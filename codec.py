@@ -74,6 +74,10 @@ __all__ = [
     "ArithmeticDecoder",
     "BitInputStream",
     "BitOutputStream",
+    "FastBitInputStream",
+    "FastBitOutputStream",
+    "FastArithmeticEncoder",
+    "FastArithmeticDecoder",
     "counts_to_cumulative",
     "encode",
     "decode",
@@ -126,8 +130,17 @@ class ArithmeticCoderBase:
         if symlow >= symhigh:
             raise ValueError("Symbol has zero frequency")
 
-        newlow = low + symlow * rng // total
-        newhigh = low + symhigh * rng // total - 1
+        # Division by a power-of-two total is exact integer arithmetic whether
+        # written as floor division or as a shift (all operands are nonnegative).
+        # The shift form is measurably cheaper in the predictive-codec hot loop
+        # and produces exactly the same low/high integer sequence.
+        if total & (total - 1) == 0:
+            total_shift = total.bit_length() - 1
+            newlow = low + ((symlow * rng) >> total_shift)
+            newhigh = low + ((symhigh * rng) >> total_shift) - 1
+        else:
+            newlow = low + symlow * rng // total
+            newhigh = low + symhigh * rng // total - 1
         self.low = newlow
         self.high = newhigh
 
@@ -228,20 +241,15 @@ class ArithmeticDecoder(ArithmeticCoderBase):
 
         rng = self.high - self.low + 1
         offset = self.code - self.low
-        value = ((offset + 1) * total - 1) // rng
+        if total & (total - 1) == 0:
+            value = (((offset + 1) << (total.bit_length() - 1)) - 1) // rng
+        else:
+            value = ((offset + 1) * total - 1) // rng
 
-        # Find the first cumulative entry strictly greater than value.
-        start = 0
-        end = len(freqs)
-        while end - start > 1:
-            middle = (start + end) >> 1
-            low = int(freqs[middle - 1]) if middle > 0 else 0
-            if low > value:
-                end = middle
-            else:
-                start = middle
-
-        symbol = start
+        # Find the first cumulative entry strictly greater than value.  This is
+        # exactly the manual binary-search predicate previously written out here,
+        # but uses the C bisect implementation when available.
+        symbol = bisect_right(freqs, value)
         self.update(freqs, symbol)
         return symbol
 
@@ -363,6 +371,181 @@ class BitOutputStream:
         self.output.truncate(position)
         self.currentbyte = int(state["currentbyte"])
         self.numbitsfilled = int(state["numbitsfilled"])
+
+
+
+# ---------------------------------------------------------------------------
+# Streaming fast paths used by the predictive codec
+# ---------------------------------------------------------------------------
+
+class FastBitOutputStream:
+    """Buffered drop-in replacement for BitOutputStream (identical bit order)."""
+
+    def __init__(self, out, flush_bytes=65536):
+        self.output = out
+        self.currentbyte = 0
+        self.numbitsfilled = 0
+        self.buf = bytearray()
+        self.flush_bytes = int(flush_bytes)
+
+    def write(self, bit):
+        self.currentbyte = (self.currentbyte << 1) | bit
+        self.numbitsfilled += 1
+        if self.numbitsfilled == 8:
+            self.buf.append(self.currentbyte)
+            self.currentbyte = 0
+            self.numbitsfilled = 0
+            if len(self.buf) >= self.flush_bytes:
+                self.output.write(self.buf)
+                self.buf.clear()
+
+    def finish(self):
+        while self.numbitsfilled != 0:
+            self.write(0)
+        if self.buf:
+            self.output.write(self.buf)
+            self.buf.clear()
+
+
+class FastBitInputStream:
+    """Memory-buffered drop-in replacement for BitInputStream.
+
+    Predictive decoding is dominated by model work; keeping the relatively small
+    compressed byte string in memory avoids one Python file-object interaction
+    per bit while preserving the exact MSB-first bit order and EOF behavior.
+    """
+
+    def __init__(self, inp):
+        self.data = inp.read()
+        self.bitpos = 0
+
+    def read(self):
+        byte_index = self.bitpos >> 3
+        if byte_index >= len(self.data):
+            self.bitpos += 1
+            return -1
+        bit = (self.data[byte_index] >> (7 - (self.bitpos & 7))) & 1
+        self.bitpos += 1
+        return bit
+
+
+class FastArithmeticEncoder:
+    """Streaming version of codec._encode_fast for power-of-two totals.
+
+    Emits bitwise the same stream as ArithmeticEncoder(32, ...) but keeps state in
+    locals during each update and uses shifts rather than division by the total.
+    """
+
+    def __init__(self, numbits, bitout):
+        if numbits != 32:
+            raise ValueError("FastArithmeticEncoder currently implements 32-bit state")
+        self.output = bitout
+        self.low = 0
+        self.high = _FAST_MASK
+        self.pending = 0
+
+    def write(self, freqs, symbol):
+        total = int(freqs[-1])
+        if total & (total - 1):
+            raise ValueError("fast streaming encoder requires power-of-two total")
+        total_shift = total.bit_length() - 1
+        symbol = int(symbol)
+        if symbol < 0 or symbol >= len(freqs):
+            raise IndexError("Symbol out of range")
+        symlow = int(freqs[symbol - 1]) if symbol else 0
+        symhigh = int(freqs[symbol])
+        if symhigh <= symlow:
+            raise ValueError("Symbol has zero frequency")
+
+        low = self.low
+        high = self.high
+        pending = self.pending
+        rng = high - low + 1
+        oldlow = low
+        low = oldlow + ((symlow * rng) >> total_shift)
+        high = oldlow + ((symhigh * rng) >> total_shift) - 1
+
+        write = self.output.write
+        half = _FAST_HALF
+        quarter = _FAST_QUARTER
+        mask = _FAST_MASK
+        while ((low ^ high) & half) == 0:
+            bit = low >> 31
+            write(bit)
+            inverse = bit ^ 1
+            while pending:
+                write(inverse)
+                pending -= 1
+            low = (low << 1) & mask
+            high = ((high << 1) & mask) | 1
+        while (low & ~high & quarter) != 0:
+            pending += 1
+            low = (low << 1) ^ half
+            high = ((high ^ half) << 1) | half | 1
+        self.low = low
+        self.high = high
+        self.pending = pending
+
+    def finish(self):
+        self.output.write(1)
+
+
+class FastArithmeticDecoder:
+    """Streaming version of codec._decode_fast for power-of-two totals."""
+
+    def __init__(self, numbits, bitin):
+        if numbits != 32:
+            raise ValueError("FastArithmeticDecoder currently implements 32-bit state")
+        self.input = bitin
+        self.low = 0
+        self.high = _FAST_MASK
+        code = 0
+        read = bitin.read
+        for _ in range(32):
+            bit = read()
+            code = (code << 1) | (0 if bit == -1 else bit)
+        self.code = code
+
+    def read(self, freqs):
+        total = int(freqs[-1])
+        if total & (total - 1):
+            raise ValueError("fast streaming decoder requires power-of-two total")
+        total_shift = total.bit_length() - 1
+        low = self.low
+        high = self.high
+        code = self.code
+        rng = high - low + 1
+        value = (((code - low + 1) << total_shift) - 1) // rng
+        symbol = bisect_right(freqs, value)
+        if symbol >= len(freqs):
+            raise ValueError("Compressed stream is inconsistent")
+        symlow = int(freqs[symbol - 1]) if symbol else 0
+        symhigh = int(freqs[symbol])
+        if symhigh <= symlow:
+            raise ValueError("Decoded zero-frequency symbol")
+
+        oldlow = low
+        low = oldlow + ((symlow * rng) >> total_shift)
+        high = oldlow + ((symhigh * rng) >> total_shift) - 1
+        read = self.input.read
+        mask = _FAST_MASK
+        half = _FAST_HALF
+        quarter = _FAST_QUARTER
+        while ((low ^ high) & half) == 0:
+            bit = read()
+            code = ((code << 1) & mask) | (0 if bit == -1 else bit)
+            low = (low << 1) & mask
+            high = ((high << 1) & mask) | 1
+        while (low & ~high & quarter) != 0:
+            bit = read()
+            code = ((code & half) | ((code << 1) & (mask >> 1)) |
+                    (0 if bit == -1 else bit))
+            low = (low << 1) ^ half
+            high = ((high ^ half) << 1) | half | 1
+        self.low = low
+        self.high = high
+        self.code = code
+        return int(symbol)
 
 
 # ---------------------------------------------------------------------------
