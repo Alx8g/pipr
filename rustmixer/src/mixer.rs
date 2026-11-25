@@ -89,7 +89,11 @@ impl Mixer {
     }
 
     fn with_external(external_enabled: bool) -> Self {
-        let n_experts = if external_enabled { MAX_EXPERTS } else { NEXPERTS };
+        let n_experts = if external_enabled {
+            MAX_EXPERTS
+        } else {
+            NEXPERTS
+        };
         let initial_weight = 1.0 / n_experts as f64;
         let mut weights = [0.0; MAX_EXPERTS];
         for w in &mut weights[..n_experts] {

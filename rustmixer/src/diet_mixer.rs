@@ -110,8 +110,12 @@ impl Mixer {
             table4: SparseCountTable::with_key_bits(SLOTS4, CAP4, true, 32, COUNT_MAX_DIET),
             table8: SparseCountTable::with_key_bits(SLOTS8, 1, true, 64, COUNT_MAX_DIET),
             table16: SparseCountTable::with_key_bits(SLOTS16, 1, true, 64, COUNT_MAX_DIET),
-            table32: zoo32
-                .then(|| SparseCountTable::with_key_bits(SLOTS32, 1, false, 64, COUNT_MAX_DIET)),
+            table32: zoo32.then(|| {
+                let mut table =
+                    SparseCountTable::with_key_bits(SLOTS32, 1, false, 64, COUNT_MAX_DIET);
+                table.enable_probe_acceleration();
+                table
+            }),
             exact4: ExactMatchExpert::new(4),
             exact8: ExactMatchExpert::new(8),
             exact16: ExactMatchExpert::new(16),

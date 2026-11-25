@@ -175,17 +175,32 @@ impl KeyStore {
 
     #[inline]
     fn get(&self, slot: usize) -> u64 {
-        match self {
-            Self::U32(v) => v[slot] as u64,
-            Self::U64(v) => v[slot],
+        // KeyStore is private to SparseCountTable and every caller supplies a
+        // slot already masked into the fixed table extent.  Keeping this proof
+        // here removes repeated panic paths from probe and update scans.
+        debug_assert!(match self {
+            Self::U32(v) => slot < v.len(),
+            Self::U64(v) => slot < v.len(),
+        });
+        unsafe {
+            match self {
+                Self::U32(v) => *v.get_unchecked(slot) as u64,
+                Self::U64(v) => *v.get_unchecked(slot),
+            }
         }
     }
 
     #[inline]
     fn set(&mut self, slot: usize, key: u64) {
-        match self {
-            Self::U32(v) => v[slot] = key as u32,
-            Self::U64(v) => v[slot] = key,
+        debug_assert!(match self {
+            Self::U32(v) => slot < v.len(),
+            Self::U64(v) => slot < v.len(),
+        });
+        unsafe {
+            match self {
+                Self::U32(v) => *v.get_unchecked_mut(slot) = key as u32,
+                Self::U64(v) => *v.get_unchecked_mut(slot) = key,
+            }
         }
     }
 
@@ -212,6 +227,10 @@ struct FullIndex {
     refs: Vec<u32>,
     mask: usize,
     len: usize,
+    // Reused deletion-cluster scratch.  Keeping this allocation across
+    // replacements removes allocator traffic from the encode loop without
+    // changing the externally visible open-addressed table semantics.
+    scratch: Vec<(u64, usize)>,
 }
 
 const FULL_INDEX_EMPTY: u32 = u32::MAX;
@@ -226,6 +245,7 @@ impl FullIndex {
             refs: vec![FULL_INDEX_EMPTY; cap],
             mask: cap - 1,
             len: 0,
+            scratch: Vec::new(),
         }
     }
 
@@ -283,7 +303,7 @@ impl FullIndex {
             i = (i + 1) & self.mask;
         };
 
-        let mut items = Vec::new();
+        let mut items = std::mem::take(&mut self.scratch);
         let mut j = (pos + 1) & self.mask;
         while self.refs[j] != FULL_INDEX_EMPTY {
             let slot = self.refs[j] as usize;
@@ -294,9 +314,10 @@ impl FullIndex {
         }
         self.refs[pos] = FULL_INDEX_EMPTY;
         self.len -= 1;
-        for (k, slot) in items {
+        for (k, slot) in items.drain(..) {
             self.insert(k, slot);
         }
+        self.scratch = items;
     }
 
     fn memory_bytes(&self) -> usize {
@@ -328,6 +349,9 @@ struct OverflowStore {
     head_nodes: Vec<u32>,
     head_mask: usize,
     head_used: usize,
+    // Reused linear-probing deletion-cluster scratch; avoids a fresh Vec
+    // allocation whenever an empty overflow list is removed.
+    head_scratch: Vec<(u32, u32)>,
 
     // Parallel node arrays avoid padding.  node_next uses NIL for list end.
     node_byte: Vec<u8>,
@@ -348,6 +372,7 @@ impl OverflowStore {
             head_nodes: vec![OVERFLOW_NIL; cap],
             head_mask: cap - 1,
             head_used: 0,
+            head_scratch: Vec::new(),
             node_byte: Vec::new(),
             node_count: Vec::new(),
             node_next: Vec::new(),
@@ -427,7 +452,7 @@ impl OverflowStore {
     /// and reinserted, avoiding tombstones and preserving all other mappings.
     fn remove_head_pos(&mut self, pos: usize) {
         debug_assert!(self.head_keys[pos] != OVERFLOW_EMPTY_KEY);
-        let mut items = Vec::new();
+        let mut items = std::mem::take(&mut self.head_scratch);
         let mut j = (pos + 1) & self.head_mask;
         while self.head_keys[j] != OVERFLOW_EMPTY_KEY {
             items.push((self.head_keys[j], self.head_nodes[j]));
@@ -439,9 +464,10 @@ impl OverflowStore {
         self.head_keys[pos] = OVERFLOW_EMPTY_KEY;
         self.head_nodes[pos] = OVERFLOW_NIL;
         self.head_used -= 1;
-        for (key, head) in items {
+        for (key, head) in items.drain(..) {
             self.insert_head_existing(key, head);
         }
+        self.head_scratch = items;
     }
 
     fn alloc_node(&mut self, byte: u8, count: u32) -> u32 {
@@ -640,6 +666,12 @@ pub struct SparseCountTable {
     // candidates merely to prove that a key is absent.  It is only an index;
     // all visible table state remains in the open-addressed arrays.
     full_index: Option<FullIndex>,
+    // True only when the side index represents a mathematically full primary
+    // table.  The order-32 table can otherwise use the same index plus an
+    // occupancy bitset as a probe accelerator while preserving the primary
+    // open-addressed insertion semantics exactly.
+    full_index_complete: bool,
+    occupied_bits: Option<Vec<u64>>,
     probe_valid: bool,
     probe_key: u64,
     probe_slot: isize,
@@ -685,6 +717,8 @@ impl SparseCountTable {
             nextbytes: match_metadata.then(|| vec![0u8; slots]),
             occupied: 0,
             full_index: None,
+            full_index_complete: false,
+            occupied_bits: None,
             probe_valid: false,
             probe_key: 0,
             probe_slot: -1,
@@ -726,6 +760,65 @@ impl SparseCountTable {
         self.overflow.max_count()
     }
 
+    /// Enable an exact inverse probe index and occupancy bitset from table
+    /// construction time.  These structures are accelerators only: every
+    /// candidate key is still verified against the primary table and insertion
+    /// still uses the first vacant slot in the primary linear-probe order.
+    pub fn enable_probe_acceleration(&mut self) {
+        if self.full_index.is_none() {
+            let mut index = FullIndex::new(self.slots);
+            for slot in 0..self.slots {
+                if self.total[slot] != 0 {
+                    index.insert(self.keys.get(slot), slot);
+                }
+            }
+            self.full_index = Some(index);
+        }
+        if self.occupied_bits.is_none() {
+            let mut bits = vec![0u64; self.slots.div_ceil(64)];
+            for slot in 0..self.slots {
+                if self.total[slot] != 0 {
+                    bits[slot >> 6] |= 1u64 << (slot & 63);
+                }
+            }
+            self.occupied_bits = Some(bits);
+        }
+    }
+
+    #[inline]
+    fn mark_occupied(&mut self, slot: usize) {
+        if let Some(bits) = &mut self.occupied_bits {
+            bits[slot >> 6] |= 1u64 << (slot & 63);
+        }
+    }
+
+    fn first_vacant_in_range(&self, mut pos: usize, end: usize) -> Option<usize> {
+        let bits = self.occupied_bits.as_ref()?;
+        while pos < end {
+            let word = pos >> 6;
+            let shift = pos & 63;
+            let chunk_end = end.min((word + 1) << 6);
+            let width = chunk_end - pos;
+            let lane_mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let vacant = !bits[word] & (lane_mask << shift);
+            if vacant != 0 {
+                return Some((word << 6) + vacant.trailing_zeros() as usize);
+            }
+            pos = chunk_end;
+        }
+        None
+    }
+
+    #[inline]
+    fn first_vacant_from(&self, start: usize) -> Option<usize> {
+        self.first_vacant_in_range(start, self.slots)
+            .or_else(|| self.first_vacant_in_range(0, start))
+    }
+
     /// Return the occupied slot for `key`, or -1.  Insertion information is
     /// cached exactly as in the Python implementation.
     pub fn probe(&mut self, key: u64) -> isize {
@@ -734,7 +827,7 @@ impl SparseCountTable {
             return self.probe_slot;
         }
         let i0 = (mix64(key) as usize) & self.mask;
-        if self.full_index.is_some() {
+        if self.full_index.is_some() && self.full_index_complete {
             // In a mathematically full table the scan can end only at a
             // matching key or, for an absent key, after wrapping all the way
             // around and choosing deterministic replacement at i0.  The
@@ -756,9 +849,43 @@ impl SparseCountTable {
             return -1;
         }
 
+        if self.full_index.is_some() && !self.full_index_complete {
+            // Accelerated incomplete-table probe.  The inverse index settles
+            // key presence at roughly one-half load instead of walking a long
+            // primary collision cluster.  For an absent key, the occupancy
+            // bitset finds exactly the same first empty primary slot that the
+            // scalar scan below would find.
+            let index = self.full_index.as_ref().unwrap();
+            if let Some(slot) = index.get_with(key, |s| self.keys.get(s)) {
+                self.probe_valid = true;
+                self.probe_key = key;
+                self.probe_slot = slot as isize;
+                self.probe_insert = slot;
+                self.probe_replace = false;
+                return slot as isize;
+            }
+            if let Some(insert) = self.first_vacant_from(i0) {
+                self.probe_valid = true;
+                self.probe_key = key;
+                self.probe_slot = -1;
+                self.probe_insert = insert;
+                self.probe_replace = false;
+                return -1;
+            }
+            self.full_index_complete = true;
+            self.occupied_bits = None;
+            self.probe_valid = true;
+            self.probe_key = key;
+            self.probe_slot = -1;
+            self.probe_insert = i0;
+            self.probe_replace = true;
+            return -1;
+        }
+
         let mut i = i0;
         loop {
-            if self.total[i] == 0 {
+            // i is always masked into the fixed table extent.
+            if unsafe { *self.total.get_unchecked(i) } == 0 {
                 self.probe_valid = true;
                 self.probe_key = key;
                 self.probe_slot = -1;
@@ -790,6 +917,8 @@ impl SparseCountTable {
 
     fn build_full_index(&mut self) {
         if self.full_index.is_some() {
+            self.full_index_complete = true;
+            self.occupied_bits = None;
             return;
         }
         let mut index = FullIndex::new(self.slots);
@@ -800,6 +929,8 @@ impl SparseCountTable {
             }
         }
         self.full_index = Some(index);
+        self.full_index_complete = true;
+        self.occupied_bits = None;
     }
 
     /// Return an occupied slot for key, inserting or replacing if needed.
@@ -823,6 +954,7 @@ impl SparseCountTable {
             }
         } else {
             self.occupied += 1;
+            self.mark_occupied(slot);
             if self.full_index.is_some() {
                 let index = self.full_index.as_mut().unwrap();
                 index.insert(key, slot);
@@ -850,18 +982,26 @@ impl SparseCountTable {
 
     #[inline]
     pub fn total(&self, slot: usize) -> u32 {
-        self.total[slot] as u32
+        debug_assert!(slot < self.total.len());
+        unsafe { *self.total.get_unchecked(slot) as u32 }
     }
 
     #[inline]
     pub fn nentry(&self, slot: usize) -> usize {
-        self.nentry[slot] as usize
+        debug_assert!(slot < self.nentry.len());
+        unsafe { *self.nentry.get_unchecked(slot) as usize }
     }
 
     #[inline]
     pub fn inline_entry(&self, slot: usize, index: usize) -> (u8, u8) {
         let base = slot * self.cap;
-        (self.ebytes[base + index], self.ecount[base + index])
+        debug_assert!(index < self.cap && base + self.cap <= self.ebytes.len());
+        unsafe {
+            (
+                *self.ebytes.get_unchecked(base + index),
+                *self.ecount.get_unchecked(base + index),
+            )
+        }
     }
 
     #[inline]

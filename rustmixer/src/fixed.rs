@@ -392,11 +392,7 @@ impl BitSse {
     /// Contexts are the 255 non-root bit-tree nodes represented exactly like
     /// paq's partial-byte c0.
     fn new() -> Self {
-        const CONFIG: &[(usize, u32, i32)] = &[
-            (18, 1023, 1),
-            (20, 1023, 2),
-            (24, 1023, 1),
-        ];
+        const CONFIG: &[(usize, u32, i32)] = &[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)];
         let apms: Vec<BitApm> = CONFIG
             .iter()
             .map(|&(nodes, limit, _)| BitApm::new(256, nodes, limit))
@@ -489,6 +485,118 @@ fn sparse32qs_count_range(table: &SparseCountTable, slot: isize, lo: usize, hi: 
         }
     });
     sum
+}
+
+/// Continuation masses for the eight high-child intervals on the path to one
+/// already-known plaintext byte.  The encoder may use the byte it is about to
+/// reveal as a scheduling hint: these are exactly the same interval masses
+/// that the causal bit loop asks for, gathered in one pass instead of eight.
+#[derive(Clone, Copy)]
+struct SparsePathCounts {
+    full: u32,
+    high: [u32; 8],
+}
+
+impl SparsePathCounts {
+    const fn zero() -> Self {
+        Self {
+            full: 0,
+            high: [0; 8],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sparse32QSPathCounts {
+    full: f64,
+    high: [f64; 8],
+}
+
+impl Sparse32QSPathCounts {
+    const fn zero() -> Self {
+        Self {
+            full: 0.0,
+            high: [0.0; 8],
+        }
+    }
+}
+
+#[inline]
+fn path_update_u8(high: &mut [u32; 8], byte: u8, target: u8, count: u32) {
+    // At depth j the query interval is the high child under the first j bits
+    // of target.  A continuation byte shares those j prefix bits exactly when
+    // j <= lcp(byte,target).  It contributes only when its own jth bit is one.
+    let lcp = (byte ^ target).leading_zeros() as usize;
+    let last = lcp.min(7);
+    for j in 0..=last {
+        if (byte >> (7 - j)) & 1 != 0 {
+            high[j] = high[j].wrapping_add(count);
+        }
+    }
+}
+
+fn sparse_count_path(table: &SparseCountTable, slot: isize, target: u8) -> SparsePathCounts {
+    if slot < 0 {
+        return SparsePathCounts::zero();
+    }
+    let slot = slot as usize;
+    let mut out = SparsePathCounts::zero();
+    for r in 0..table.nentry(slot) {
+        let (b, c) = table.inline_entry(slot, r);
+        let count = c as u32;
+        out.full = out.full.wrapping_add(count);
+        path_update_u8(&mut out.high, b, target, count);
+    }
+    table.for_each_overflow(slot, |b, count| {
+        out.full = out.full.wrapping_add(count);
+        path_update_u8(&mut out.high, b, target, count);
+    });
+    out
+}
+
+fn sparse32qs_count_path(
+    table: &SparseCountTable,
+    slot: isize,
+    target: u8,
+) -> Sparse32QSPathCounts {
+    if slot < 0 {
+        return Sparse32QSPathCounts::zero();
+    }
+    let slot = slot as usize;
+    let mut out = Sparse32QSPathCounts::zero();
+    for r in 0..table.nentry(slot) {
+        let (b, c) = table.inline_entry(slot, r);
+        let weight = pow2_count_weight(c as u32);
+        out.full += weight;
+        // Quantized evidence weights are powers of two and there are at most
+        // 256 distinct byte entries.  Their sum is exact in f64, so gathering
+        // by path depth cannot change any rounded result.
+        let lcp = (b ^ target).leading_zeros() as usize;
+        let last = lcp.min(7);
+        for j in 0..=last {
+            if (b >> (7 - j)) & 1 != 0 {
+                out.high[j] += weight;
+            }
+        }
+    }
+    table.for_each_overflow(slot, |b, count| {
+        let weight = pow2_count_weight(count);
+        out.full += weight;
+        let lcp = (b ^ target).leading_zeros() as usize;
+        let last = lcp.min(7);
+        for j in 0..=last {
+            if (b >> (7 - j)) & 1 != 0 {
+                out.high[j] += weight;
+            }
+        }
+    });
+    out
+}
+
+#[derive(Clone, Copy)]
+enum PathRange {
+    Full,
+    HighChild(usize),
 }
 
 #[inline]
@@ -1125,6 +1233,12 @@ pub struct DirectFixedPointByteMixer {
     bit_sse: Option<BitSse>,
     conf_skip_margin: u16,
     byte_confident: bool,
+    path_valid: bool,
+    path3: SparsePathCounts,
+    path4: SparsePathCounts,
+    path8: SparsePathCounts,
+    path16: SparsePathCounts,
+    path32qs: Sparse32QSPathCounts,
     // Causal byte history exists only when the match substrate is enabled.
     // It is needed by both encoder and decoder and contains bytes before the
     // current position only; no future input bytes are visible to prepare().
@@ -1214,6 +1328,12 @@ impl DirectFixedPointByteMixer {
             },
             conf_skip_margin: features.conf_skip_margin,
             byte_confident: true,
+            path_valid: false,
+            path3: SparsePathCounts::zero(),
+            path4: SparsePathCounts::zero(),
+            path8: SparsePathCounts::zero(),
+            path16: SparsePathCounts::zero(),
+            path32qs: Sparse32QSPathCounts::zero(),
             history: Vec::new(),
             prev_byte: 0,
             prev2_byte: 0,
@@ -1221,8 +1341,16 @@ impl DirectFixedPointByteMixer {
     }
 
     /// Compute the memory-diet byte experts' masses in byte-value interval [lo,hi).
-    /// Unused optional mixer inputs remain exactly zero.
-    fn masses_in_range(&self, lo: usize, hi: usize) -> [f64; MIXER_INPUTS] {
+    /// Unused optional mixer inputs remain exactly zero.  `path` is present
+    /// only in the encoder, where the plaintext byte legally selects which
+    /// aligned high-child interval will be needed next; it never selects a
+    /// different numerical model.
+    fn masses_in_range_impl(
+        &self,
+        lo: usize,
+        hi: usize,
+        path: Option<PathRange>,
+    ) -> [f64; MIXER_INPUTS] {
         let bm = &self.byte_mixer;
         let bo = &bm.backoff;
         let len = (hi - lo) as f64;
@@ -1243,11 +1371,22 @@ impl DirectFixedPointByteMixer {
             backoff_mass += bo.mlecoef[2] * c2 as f64;
         }
         if bo.mlecoef[3] != 0.0 {
-            let c3 = sparse_count_range(&bo.table3, bo.slot3, lo, hi);
+            let c3 = match path {
+                Some(PathRange::Full) => self.path3.full,
+                Some(PathRange::HighChild(depth)) => self.path3.high[depth],
+                None => sparse_count_range(&bo.table3, bo.slot3, lo, hi),
+            };
             backoff_mass += bo.mlecoef[3] * c3 as f64;
         }
+        // Backoff order-4 and sparse order-4 probe exactly the same key in the
+        // same table.  Evaluate the interval count once and reuse the identical
+        // integer for both coefficients.
+        let c4 = match path {
+            Some(PathRange::Full) => self.path4.full,
+            Some(PathRange::HighChild(depth)) => self.path4.high[depth],
+            None => sparse_count_range(&bm.table4, bo.slot4, lo, hi),
+        };
         if bo.mlecoef[4] != 0.0 {
-            let c4 = sparse_count_range(&bm.table4, bo.slot4, lo, hi);
             backoff_mass += bo.mlecoef[4] * c4 as f64;
         }
 
@@ -1262,24 +1401,36 @@ impl DirectFixedPointByteMixer {
         }
         out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
         if bm.sparse4.slot >= 0 {
-            out[SPARSE4] +=
-                sparse_count_range(&bm.table4, bm.sparse4.slot, lo, hi) as f64 / bm.sparse4.den;
+            debug_assert_eq!(bm.sparse4.slot, bo.slot4);
+            out[SPARSE4] += c4 as f64 / bm.sparse4.den;
         }
         out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
         if bm.sparse8.slot >= 0 {
-            out[SPARSE8] +=
-                sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi) as f64 / bm.sparse8.den;
+            let c8 = match path {
+                Some(PathRange::Full) => self.path8.full,
+                Some(PathRange::HighChild(depth)) => self.path8.high[depth],
+                None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
+            };
+            out[SPARSE8] += c8 as f64 / bm.sparse8.den;
         }
         out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
         if bm.sparse16.slot >= 0 {
-            out[SPARSE16] +=
-                sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi) as f64 / bm.sparse16.den;
+            let c16 = match path {
+                Some(PathRange::Full) => self.path16.full,
+                Some(PathRange::HighChild(depth)) => self.path16.high[depth],
+                None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
+            };
+            out[SPARSE16] += c16 as f64 / bm.sparse16.den;
         }
         if bm.zoo32 && bm.sparse32qs.participating {
             if let Some(table32) = bm.table32.as_ref() {
                 out[SPARSE32QS] = bm.sparse32qs.base_coeff * backoff_mass;
-                out[SPARSE32QS] +=
-                    sparse32qs_count_range(table32, bm.sparse32qs.slot, lo, hi) / bm.sparse32qs.den;
+                let q32 = match path {
+                    Some(PathRange::Full) => self.path32qs.full,
+                    Some(PathRange::HighChild(depth)) => self.path32qs.high[depth],
+                    None => sparse32qs_count_range(table32, bm.sparse32qs.slot, lo, hi),
+                };
+                out[SPARSE32QS] += q32 / bm.sparse32qs.den;
             }
         }
         out[BACKOFF] = backoff_mass;
@@ -1421,6 +1572,70 @@ impl DirectFixedPointByteMixer {
         out
     }
 
+    #[inline]
+    fn masses_in_range(&self, lo: usize, hi: usize) -> [f64; MIXER_INPUTS] {
+        self.masses_in_range_impl(lo, hi, None)
+    }
+
+    #[inline]
+    fn masses_in_encode_path(&self, lo: usize, hi: usize, range: PathRange) -> [f64; MIXER_INPUTS] {
+        debug_assert!(self.path_valid);
+        self.masses_in_range_impl(lo, hi, Some(range))
+    }
+
+    /// Encoder-only preparation.  The plaintext byte is already in hand in an
+    /// encoder, so all eight high-child continuation masses on its bit path
+    /// can be collected in one table pass.  This is purely an evaluation-order
+    /// cache: decode and the unhinted streaming path still ask for the same
+    /// masses one bit at a time, and the parent/one recurrence is unchanged.
+    fn prepare_byte_for_encode(&mut self, byte: u8) {
+        if self.external_required && self.external.is_none() {
+            panic!("external-expert mixer requires set_external before every byte");
+        }
+        self.byte_mixer.prepare_keys_only();
+        {
+            let bm = &self.byte_mixer;
+            let bo = &bm.backoff;
+            self.path3 = sparse_count_path(&bo.table3, bo.slot3, byte);
+            self.path4 = sparse_count_path(&bm.table4, bo.slot4, byte);
+            self.path8 = sparse_count_path(&bm.table8, bm.sparse8.slot, byte);
+            self.path16 = sparse_count_path(&bm.table16, bm.sparse16.slot, byte);
+            self.path32qs = if bm.zoo32 && bm.sparse32qs.participating {
+                bm.table32
+                    .as_ref()
+                    .map_or_else(Sparse32QSPathCounts::zero, |table32| {
+                        sparse32qs_count_path(table32, bm.sparse32qs.slot, byte)
+                    })
+            } else {
+                Sparse32QSPathCounts::zero()
+            };
+        }
+        self.path_valid = true;
+        if let Some(text) = self.text.as_mut() {
+            text.prepare_byte();
+        }
+        if let Some(mm) = self.match_model.as_mut() {
+            let key = self.byte_mixer.contexts().4;
+            mm.prepare(key, self.byte_mixer.position(), &self.history);
+        }
+        if let Some(mm) = self.short_match_model.as_mut() {
+            let key = self.byte_mixer.contexts().3;
+            mm.prepare(key, self.byte_mixer.position(), &self.history);
+        }
+        if let Some(mm) = self.mid_match_model.as_mut() {
+            let key = self.byte_mixer.contexts().2;
+            mm.prepare(key, self.byte_mixer.position(), &self.history);
+        }
+        self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
+        self.lo = 0;
+        self.size = 256;
+        self.mid = 128;
+        self.bitpos = 0;
+        self.partial_byte = 0;
+        self.byte_confident = true;
+        self.byte_prepared = true;
+    }
+
     fn prepare_byte(&mut self) {
         if self.external_required && self.external.is_none() {
             panic!("external-expert mixer requires set_external before every byte");
@@ -1456,14 +1671,30 @@ impl DirectFixedPointByteMixer {
     }
 
     /// Return P(next bit=1) as a 12-bit integer for the current bit position.
-    pub fn bit_prob(&mut self) -> i32 {
+    /// When `encode_byte` is present the caller is the batch encoder and the
+    /// byte is only a scheduling hint for the precomputed exact path scans.
+    fn bit_prob_impl(&mut self, encode_byte: Option<u8>) -> i32 {
         if !self.byte_prepared {
-            self.prepare_byte();
+            if let Some(byte) = encode_byte {
+                self.prepare_byte_for_encode(byte);
+            } else {
+                self.prepare_byte();
+            }
+        }
+        if let Some(byte) = encode_byte {
+            debug_assert_eq!(
+                self.partial_byte,
+                ((byte as u16) >> (8 - self.bitpos)) as u8
+            );
         }
         let half = self.size >> 1;
         self.mid = self.lo + half;
         let hi = self.lo + self.size;
-        self.one = self.masses_in_range(self.mid, hi);
+        self.one = if encode_byte.is_some() {
+            self.masses_in_encode_path(self.mid, hi, PathRange::HighChild(self.bitpos))
+        } else {
+            self.masses_in_range(self.mid, hi)
+        };
         let mut inputs = [0i16; MIXER_INPUTS];
         for e in 0..MIXER_INPUTS {
             if self.parent[e] != 0.0 {
@@ -1593,6 +1824,18 @@ impl DirectFixedPointByteMixer {
         }
     }
 
+    /// Return P(next bit=1) as a 12-bit integer for the current bit position.
+    pub fn bit_prob(&mut self) -> i32 {
+        self.bit_prob_impl(None)
+    }
+
+    /// Encoder-hinted version of `bit_prob`.  It is private to this module so
+    /// mismatched byte hints cannot be supplied through the streaming ABI.
+    #[inline]
+    fn bit_prob_for_encode(&mut self, byte: u8) -> i32 {
+        self.bit_prob_impl(Some(byte))
+    }
+
     /// Reveal one bit, train the integer mixer, and update byte state after
     /// the eighth bit.  This is exactly the streaming operation available to
     /// both encoder and decoder.
@@ -1709,6 +1952,7 @@ impl DirectFixedPointByteMixer {
             self.size = 256;
             self.byte_prepared = false;
             self.external = None;
+            self.path_valid = false;
         }
     }
 
@@ -1831,13 +2075,15 @@ pub fn adaptive_encode_fixed_direct_with_report_feature_options(
     features: FixedFeatureOptions,
 ) -> (Vec<u8>, String) {
     let mut model = DirectFixedPointByteMixer::with_feature_options(zoo32, false, features);
-    let mut encoder = ArithmeticEncoder::new(TOTAL);
+    // The arithmetic payload is byte-oriented but produced bit-by-bit.  A
+    // moderate up-front reserve avoids early vector reallocations without
+    // changing the bitstream.
+    let mut encoder = ArithmeticEncoder::with_capacity(TOTAL, data.len() / 8 + 64);
     for &byte in data {
         for bitpos in 0..8 {
             let bit = (byte >> (7 - bitpos)) & 1;
-            let p1 = coding_p12(model.bit_prob());
-            let cum = [TOTAL - p1, TOTAL];
-            encoder.write(&cum, bit as usize);
+            let p1 = coding_p12(model.bit_prob_for_encode(byte));
+            encoder.write_binary::<TOTAL_SHIFT>(p1, bit);
             model.update_bit(bit);
         }
     }
@@ -1876,8 +2122,7 @@ pub fn adaptive_decode_fixed_direct_with_feature_options(
         let mut byte = 0u8;
         for _ in 0..8 {
             let p1 = coding_p12(model.bit_prob());
-            let cum = [TOTAL - p1, TOTAL];
-            let bit = decoder.read(&cum) as u8;
+            let bit = decoder.read_binary::<TOTAL_SHIFT>(p1);
             byte = (byte << 1) | bit;
             model.update_bit(bit);
         }
