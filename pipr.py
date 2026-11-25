@@ -28,6 +28,7 @@ Bit-exactness contract
 
 import argparse
 import copy
+import multiprocessing as mp
 import os
 import sys
 import time
@@ -72,6 +73,12 @@ def resolve_args(args):
         raise ValueError("dmodel must be divisible by heads")
     if args.ctx < 1 or args.block < 1 or args.batch < 1 or args.seglen < 1:
         raise ValueError("ctx/block/batch/seglen must be positive")
+    if getattr(args, "neural_streams", 64) < 1:
+        raise ValueError("neural-streams must be positive")
+    if getattr(args, "neural_workers", 4) < 1:
+        raise ValueError("neural-workers must be positive")
+    if getattr(args, "neural_worker_threads", 1) < 1:
+        raise ValueError("neural-worker-threads must be positive")
     if args.steps < 0:
         raise ValueError("steps must be nonnegative")
     return args
@@ -100,8 +107,9 @@ def init_model(args):
             "seed": args.seed,
         }
         payload = load_prior(model, args.prior, expected_meta=meta)
-        print(f"loaded prior {args.prior}: mode={payload.get('mode')} "
-              f"artifact_bytes={artifact_size(args.prior)}", file=sys.stderr)
+        if not getattr(args, "quiet", False):
+            print(f"loaded prior {args.prior}: mode={payload.get('mode')} "
+                  f"artifact_bytes={artifact_size(args.prior)}", file=sys.stderr)
     return model
 
 
@@ -278,6 +286,157 @@ def make_mixer(args, external):
     )
 
 
+def make_mixer_batch(rows, args):
+    """Construct the hybrid row mixer backend.
+
+    The Rust backend is bit-compatible with ``Mixer(external=True)`` and is
+    used whenever available.  ``python`` and ``rust`` are explicit escape
+    hatches for debugging; both produce the same tables bitwise.
+    """
+    backend = getattr(args, "mixer_backend", "auto")
+    default_hparams = (
+        float(args.eta) == 0.7
+        and float(args.mixer_weight_floor) == 0.02
+        and float(args.sparse_alpha) == 0.0005
+    )
+    if backend == "rust" and not default_hparams:
+        raise ValueError(
+            "rust mixer backend currently implements the default eta/floor/alpha; "
+            "use --mixer-backend python for non-default mixer hyperparameters")
+    if backend in ("auto", "rust") and default_hparams:
+        try:
+            from rustbridge import RustMixerBatch
+            return RustMixerBatch(rows)
+        except Exception:
+            if backend == "rust":
+                raise
+    if backend in ("auto", "python"):
+        return [make_mixer(args, external=True) for _ in range(rows)]
+    raise ValueError(f"unknown mixer backend {backend!r}")
+
+
+def fast_chunk_plan(rows, seg, block, ctx, max_streams):
+    """Group independent same-geometry chunks for frozen-prior encode batching.
+
+    Each item is ``(chunk_indices, base, max_block)``.  The first few chunks of
+    a row can have a shorter context and therefore a different absolute base;
+    they are never mixed with later full-context chunks.  Within a group every
+    unit is an independent (row, chunk) stream at the same step positions, so
+    widening the torch batch does not alter the per-stream bit results on CPU
+    (verified by probe_hybrid_widths.py and end-to-end cmp tests).
+    """
+    nrows = len(rows)
+    nchunks = (seg + block - 1) // block
+    width_in_chunks = max(1, int(max_streams) // nrows)
+    groups = []
+    c = 0
+    while c < nchunks:
+        t = c * block
+        base = t - max(0, t - ctx)
+        chunks = []
+        while c < nchunks and len(chunks) < width_in_chunks:
+            t = c * block
+            this_base = t - max(0, t - ctx)
+            if chunks and this_base != base:
+                break
+            blk = min(block, seg - t)
+            chunks.append((c, blk))
+            c += 1
+        maxblk = max(blk for _, blk in chunks)
+        groups.append((chunks, base, maxblk))
+    return groups
+
+
+def precompute_frozen_neural_group(coding_model, padded, rows, seg, args,
+                                   chunks, base, maxblk, coding_device):
+    """Precompute exact hybrid external distributions for independent chunks.
+
+    This is an encode-only reordering made valid by ``steps=0``: the frozen
+    neural model never observes mixer output, so all row/chunk streams are
+    independent.  Every stream still uses the same prefill+single-position KV
+    step positions as the serial implementation.  Only the batch width changes;
+    CPU GEMM/SDPA row results are bitwise stable across the widths used here
+    (batch >= 4), which is verified before this path is enabled.
+    """
+    nrows = len(rows)
+    nchunks = len(chunks)
+    width = nrows * nchunks
+    cache_len = args.ctx + args.block + 1
+    inc_cache = coding_model.init_cache(width, cache_len, device=coding_device)
+    inc_host = torch.empty((width, 1), dtype=torch.int64)
+    inc_dev = torch.empty((width, 1), dtype=torch.int64, device=coding_device)
+    inc_logits_host = torch.empty((width, 1, 256), dtype=torch.float32)
+
+    # unit index u = chunk_index_in_group * nrows + row_index.  The first
+    # dimension of the result is chunk, then position, then row, so the coding
+    # loop's externals slice ``out[ci, j]`` is already contiguous [rows,256].
+    out = np.empty((nchunks, maxblk, nrows, 256), dtype=np.float64)
+
+    if base:
+        pinp = np.zeros((width, base), dtype=np.int64)
+        pinp[:, 0] = BOS_PAD
+        for u in range(width):
+            ci, k = divmod(u, nrows)
+            c, _blk = chunks[ci]
+            r = rows[k]
+            t = c * args.block
+            wstart = t - base
+            lo = r * seg
+            pinp[u, 1:] = padded[lo + wstart: lo + t - 1]
+        pinp_t = torch.from_numpy(pinp).to(coding_device)
+        with torch.no_grad():
+            coding_model.prefill(pinp_t, inc_cache)
+
+    for u in range(width):
+        ci, k = divmod(u, nrows)
+        c, _blk = chunks[ci]
+        r = rows[k]
+        t = c * args.block
+        lo = r * seg
+        inc_host[u, 0] = BOS_PAD if base == 0 else padded[lo + t - 1]
+    inc_dev.copy_(inc_host)
+    batch_probs = np.empty((width, 256), dtype=np.float64)
+
+    for j in range(maxblk):
+        with torch.no_grad():
+            lg = coding_model.step(inc_dev, inc_cache, base + j)
+        if lg.device.type == "cpu":
+            arr = lg.detach().numpy()
+        else:
+            inc_logits_host.copy_(lg)
+            arr = inc_logits_host.numpy()
+        arr = arr.reshape(-1, 256)
+
+        # Vectorized form of the serial row-wise softmax.  Max is exact, exp
+        # is elementwise, and NumPy uses the same per-row pairwise sum order
+        # for contiguous rows; randomized probes and end-to-end cmp streams
+        # are bitwise identical to the explicit per-row loop.
+        np.copyto(batch_probs, arr, casting="same_kind")
+        batch_probs -= batch_probs.max(axis=1)[:, None]
+        np.exp(batch_probs, out=batch_probs)
+        batch_probs /= batch_probs.sum(axis=1)[:, None]
+
+        for u in range(width):
+            ci, k = divmod(u, nrows)
+            c, blk = chunks[ci]
+            r = rows[k]
+            t = c * args.block
+            lo = r * seg
+            if j < blk:
+                # Preserve the exact float64 probabilities computed above;
+                # this is only a bit-preserving relocation into chunk order.
+                out[ci, j, k] = batch_probs[u]
+            if j + 1 < blk:
+                inc_host[u, 0] = padded[lo + t + j]
+            else:
+                # Completed streams are inert padding.  Their future values do
+                # not affect any independent real stream in the batch.
+                inc_host[u, 0] = 0
+        if j + 1 < maxblk:
+            inc_dev.copy_(inc_host)
+    return out
+
+
 def open_encoder(outpath, n):
     fh = open(outpath, "wb")
     fh.write(n.to_bytes(8, "big"))
@@ -390,6 +549,123 @@ def decompress_mixer(inpath, outpath, args):
 # ---------------------------------------------------------------------------
 
 
+_NEURAL_MP = {}
+
+
+def _frozen_worker_init(padded_bytes, args):
+    """Initialize one frozen model replica in a spawned neural worker."""
+    torch.set_num_threads(max(1, int(getattr(args, "neural_worker_threads", 1))))
+    model = init_model(args).to("cpu")
+    _NEURAL_MP["model"] = model
+    _NEURAL_MP["padded"] = bytearray(padded_bytes)
+    _NEURAL_MP["args"] = args
+
+
+def _frozen_worker_job(task):
+    """Evaluate one independent chunk group in a worker process.
+
+    Every task uses batch width at least four in the fast path.  Widths in
+    that regime were probed bitwise row-stable, so splitting a wide chunk
+    group across worker processes does not change any emitted distribution.
+    """
+    group_index, rows, chunks, base, maxblk = task
+    out = precompute_frozen_neural_group(
+        _NEURAL_MP["model"], _NEURAL_MP["padded"], list(rows),
+        _NEURAL_MP["args"].seglen, _NEURAL_MP["args"], chunks, base, maxblk,
+        "cpu")
+    return group_index, out
+
+
+def compress_hybrid_fast(data, outpath, args):
+    """Frozen-prior hybrid encoder with chunk-parallel neural evaluation.
+
+    The emitted byte stream is intentionally identical to ``compress_neural``:
+    the arithmetic encoder still consumes tables in position-major row order,
+    each row mixer advances byte-for-byte in the same sequence, and every real
+    neural stream uses the same prefill/KV-step positions.  Only independent
+    computations are batched or moved into the bit-compatible Rust mixer.
+    """
+    from rustbridge import RustMixerBatch
+
+    device = args.device
+    model = init_model(args).to(device)
+    # Keep construction symmetric with the serial path even though no training
+    # steps are replayed in the frozen-prior fast path.
+    opt = make_optimizer(model, args)
+    del opt
+
+    use_cpu_coding = args.cpu_coding
+    coding_model = copy.deepcopy(model).to("cpu") if use_cpu_coding else model
+    coding_device = "cpu" if use_cpu_coding else device
+
+    n = len(data)
+    seg = args.seglen
+    nsegs = (n + seg - 1) // seg
+    padded = bytearray(data) + bytearray(nsegs * seg - n)
+    fh, bitout, enc = open_encoder(outpath, n)
+
+    t0 = time.time()
+    done = 0
+    for sb in range(0, nsegs, args.batch):
+        rows = list(range(sb, min(sb + args.batch, nsegs)))
+        nrows = len(rows)
+        syms = np.empty(nrows, dtype=np.uint8)
+        with RustMixerBatch(nrows) as mixers:
+            groups = fast_chunk_plan(
+                rows, seg, args.block, args.ctx, args.neural_streams)
+
+            def encode_group(chunks, ext):
+                nonlocal done
+                for ci, (c, blk) in enumerate(chunks):
+                    t = c * args.block
+                    for j in range(blk):
+                        pos = t + j
+                        for k, r in enumerate(rows):
+                            syms[k] = padded[r * seg + pos]
+                        tables = mixers.tables_update(
+                            ext[ci, j], syms, FREQ_TOTAL)
+                        for k, r in enumerate(rows):
+                            if transmitted(n, r, seg, pos):
+                                enc.write(tables[k], int(syms[k]))
+                        done += nrows
+
+            nworkers = max(1, int(getattr(args, "neural_workers", 1)))
+            if nworkers > 1 and len(groups) > 1:
+                tasks = [
+                    (gi, tuple(rows), tuple(chunks), base, maxblk)
+                    for gi, (chunks, base, maxblk) in enumerate(groups)
+                ]
+                ctx = mp.get_context("spawn")
+                # Spawned workers each own one torch interpreter/model replica
+                # and compute disjoint independent chunk groups.  Results are
+                # consumed in stream order; only arithmetic coding must remain
+                # serial, and it is a small fraction of total encode cost.
+                with ctx.Pool(
+                        nworkers, initializer=_frozen_worker_init,
+                        initargs=(bytes(padded), args)) as pool:
+                    result_iter = pool.imap(_frozen_worker_job, tasks, chunksize=1)
+                    for expect, (chunks, _base, _maxblk) in enumerate(groups):
+                        got, ext = next(result_iter)
+                        if got != expect:
+                            raise RuntimeError("neural worker results out of order")
+                        encode_group(chunks, ext)
+            else:
+                for chunks, base, maxblk in groups:
+                    ext = precompute_frozen_neural_group(
+                        coding_model, padded, rows, seg, args,
+                        chunks, base, maxblk, coding_device)
+                    encode_group(chunks, ext)
+        if not args.quiet and (sb // args.batch) % 4 == 0:
+            el = time.time() - t0
+            print(f"  sb {sb//args.batch}: {done/1e3:.0f} kB "
+                  f"{done/max(el,1e-9)/1e3:.1f} kB/s", flush=True)
+
+    enc.finish()
+    bitout.finish()
+    fh.close()
+    print_encode_accounting(args, n, outpath, time.time() - t0)
+
+
 def compress_neural(data, outpath, args):
     """Compress with pure neural tables or neural-expert/mixer hybrid tables."""
     device = args.device
@@ -413,13 +689,14 @@ def compress_neural(data, outpath, args):
     loss = None
     for sb in range(0, nsegs, args.batch):
         rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = [make_mixer(args, external=True) for _ in rows] if hybrid else None
+        mixers = make_mixer_batch(len(rows), args) if hybrid else None
         cache_len = args.ctx + args.block + 1
         inc_cache = coding_model.init_cache(len(rows), cache_len, device=coding_device)
         inc_host = torch.empty((len(rows), 1), dtype=torch.int64)
         inc_dev = torch.empty((len(rows), 1), dtype=torch.int64, device=coding_device)
         inc_logits_host = torch.empty((len(rows), 1, 256), dtype=torch.float32)
         ext_probs = np.empty((len(rows), 256), dtype=np.float64) if hybrid else None
+        hybrid_syms = np.empty(len(rows), dtype=np.uint8) if hybrid else None
 
         for t in range(0, seg, args.block):
             blk = min(args.block, seg - t)
@@ -435,18 +712,30 @@ def compress_neural(data, outpath, args):
 
                 if hybrid:
                     softmax_rows_inplace(lg, inc_logits_host, ext_probs)
-                    for k, r in enumerate(rows):
-                        mix = mixers[k]
-                        table = prob_to_cumulative(
-                            mix.prob(external=ext_probs[k]), total=FREQ_TOTAL)
-                        lo = r * seg
-                        sym = padded[lo + pos]
-                        if transmitted(n, r, seg, pos):
-                            enc.write(table, sym)
-                        mix.update(sym)
-                        # Position base+j+1 holds the byte just coded at pos.
-                        inc_host[k, 0] = sym
-                        done += 1
+                    if hasattr(mixers, "tables_update"):
+                        for k, r in enumerate(rows):
+                            hybrid_syms[k] = padded[r * seg + pos]
+                        tables = mixers.tables_update(ext_probs, hybrid_syms, FREQ_TOTAL)
+                        for k, r in enumerate(rows):
+                            sym = int(hybrid_syms[k])
+                            if transmitted(n, r, seg, pos):
+                                enc.write(tables[k], sym)
+                            # Position base+j+1 holds the byte just coded at pos.
+                            inc_host[k, 0] = sym
+                            done += 1
+                    else:
+                        for k, r in enumerate(rows):
+                            mix = mixers[k]
+                            table = prob_to_cumulative(
+                                mix.prob(external=ext_probs[k]), total=FREQ_TOTAL)
+                            lo = r * seg
+                            sym = padded[lo + pos]
+                            if transmitted(n, r, seg, pos):
+                                enc.write(table, sym)
+                            mix.update(sym)
+                            # Position base+j+1 holds the byte just coded at pos.
+                            inc_host[k, 0] = sym
+                            done += 1
                 else:
                     tb_all = cached_coding_tables(lg, inc_logits_host)
                     for k, r in enumerate(rows):
@@ -504,13 +793,14 @@ def decompress_neural(inpath, outpath, args):
     done = 0
     for sb in range(0, nsegs, args.batch):
         rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = [make_mixer(args, external=True) for _ in rows] if hybrid else None
+        mixers = make_mixer_batch(len(rows), args) if hybrid else None
         cache_len = args.ctx + args.block + 1
         inc_cache = coding_model.init_cache(len(rows), cache_len, device=coding_device)
         inc_host = torch.empty((len(rows), 1), dtype=torch.int64)
         inc_dev = torch.empty((len(rows), 1), dtype=torch.int64, device=coding_device)
         inc_logits_host = torch.empty((len(rows), 1, 256), dtype=torch.float32)
         ext_probs = np.empty((len(rows), 256), dtype=np.float64) if hybrid else None
+        hybrid_syms = np.empty(len(rows), dtype=np.uint8) if hybrid else None
 
         for t in range(0, seg, args.block):
             blk = min(args.block, seg - t)
@@ -525,16 +815,27 @@ def decompress_neural(inpath, outpath, args):
 
                 if hybrid:
                     softmax_rows_inplace(lg, inc_logits_host, ext_probs)
-                    for k, r in enumerate(rows):
-                        mix = mixers[k]
-                        table = prob_to_cumulative(
-                            mix.prob(external=ext_probs[k]), total=FREQ_TOTAL)
-                        sym = dec.read(table) if transmitted(n, r, seg, pos) else 0
-                        lo = r * seg
-                        padded[lo + pos] = sym
-                        mix.update(sym)
-                        inc_host[k, 0] = sym
-                        done += 1
+                    if hasattr(mixers, "tables"):
+                        tables = mixers.tables(ext_probs, FREQ_TOTAL)
+                        for k, r in enumerate(rows):
+                            sym = dec.read(tables[k]) if transmitted(n, r, seg, pos) else 0
+                            lo = r * seg
+                            padded[lo + pos] = sym
+                            hybrid_syms[k] = sym
+                            inc_host[k, 0] = sym
+                            done += 1
+                        mixers.update(hybrid_syms)
+                    else:
+                        for k, r in enumerate(rows):
+                            mix = mixers[k]
+                            table = prob_to_cumulative(
+                                mix.prob(external=ext_probs[k]), total=FREQ_TOTAL)
+                            sym = dec.read(table) if transmitted(n, r, seg, pos) else 0
+                            lo = r * seg
+                            padded[lo + pos] = sym
+                            mix.update(sym)
+                            inc_host[k, 0] = sym
+                            done += 1
                 else:
                     tb_all = cached_coding_tables(lg, inc_logits_host)
                     for k, r in enumerate(rows):
@@ -569,9 +870,41 @@ def decompress_neural(inpath, outpath, args):
 # ---------------------------------------------------------------------------
 
 
+def fast_hybrid_encode_eligible(n, args):
+    """Whether the bit-identical chunk-parallel frozen hybrid encode applies."""
+    if args.codec != "hybrid" or args.steps != 0:
+        return False
+    if not getattr(args, "fast_encode", True):
+        return False
+    if getattr(args, "mixer_backend", "auto") == "python":
+        return False
+    # The native mixer fast path is currently compiled for the canonical
+    # hybrid hyperparameters.  Non-default experiments deliberately use the
+    # serial Python-mixer path rather than silently changing the bitstream.
+    if not (float(args.eta) == 0.7 and float(args.mixer_weight_floor) == 0.02
+            and float(args.sparse_alpha) == 0.0005):
+        return False
+    coding_device = "cpu" if args.cpu_coding else args.device
+    if coding_device != "cpu":
+        return False
+    seg = args.seglen
+    nsegs = (n + seg - 1) // seg
+    if nsegs < 4:
+        return False
+    group_sizes = []
+    for sb in range(0, nsegs, args.batch):
+        group_sizes.append(min(args.batch, nsegs - sb))
+    # Batch widths one to three use different CPU GEMM/vector code paths in
+    # torch.  Width four and wider are bitwise row-stable, so only then may
+    # independent chunks be widened without changing the emitted stream.
+    return min(group_sizes) >= 4
+
+
 def compress(data, outpath, args):
     if args.codec == "mixer":
         return compress_mixer(data, outpath, args)
+    if fast_hybrid_encode_eligible(len(data), args):
+        return compress_hybrid_fast(data, outpath, args)
     return compress_neural(data, outpath, args)
 
 
@@ -619,6 +952,17 @@ def build_parser():
                    help="mixer expert weight floor")
     p.add_argument("--sparse-alpha", type=float, default=0.0005,
                    help="sparse n-gram add-alpha smoothing")
+    p.add_argument("--mixer-backend", choices=["auto", "rust", "python"], default="auto",
+                   help="hybrid mixer implementation; rust is bit-compatible and default when available")
+    p.add_argument("--neural-streams", type=int, default=64,
+                   help="independent frozen-hybrid chunk streams batched in one encode forward")
+    p.add_argument("--neural-workers", type=int, default=4,
+                   help="spawned processes used for independent frozen-hybrid neural groups")
+    p.add_argument("--neural-worker-threads", type=int, default=1,
+                   help="torch CPU threads inside each spawned neural worker")
+    p.add_argument("--no-fast-encode", dest="fast_encode", action="store_false",
+                   help="disable bit-identical chunk-parallel frozen hybrid encode")
+    p.set_defaults(fast_encode=True)
     p.add_argument("--max-bytes", type=int, default=0)
     p.add_argument("--quiet", action="store_true", help="suppress per-segment progress")
     return p

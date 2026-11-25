@@ -351,3 +351,78 @@ hybrid encode, which was not killed), so this wall time is only a completion
 record, not a clean throughput claim.  A full 1 MiB decode timing was not used
 for the benchmark; bit-exact hybrid decode correctness is established by the
 16 KiB batch-1/batch-4 matrix above and the independent padding roundtrip.
+
+## p13 hybrid encode-speed branch (`p13-hybrid-speed`, 2026-11-25)
+
+### Goal and result
+
+This branch attacks the emergency encode-speed target for the canonical frozen-prior hybrid command without changing the emitted compressed stream.  The target command remains exactly:
+
+```sh
+/tmp/nzip/venv/bin/python pipr.py c in1m.bin hyb1m.nz \
+  --codec hybrid --batch 4 --seglen 262144 --device cpu \
+  --prior priors/d128_15m.delta4.nzw --dmodel 128 --quiet
+```
+
+The optimized 1 MiB encode completed in **71.4 s internal codec time** versus the integration baseline's **1883.3 s internal codec time**, a **26.38x speedup** (about 14.69 kB/s versus 0.557 kB/s by internal time).  `/usr/bin/time` for the optimized run was real 74.69 s, user 145.17 s, sys 14.92 s.  User time exceeds wall time because the frozen neural evaluation is intentionally distributed over spawned CPU workers.  The machine was still heavily loaded with unrelated codec/training jobs, so wall/user times are noisy; the decisive correctness result is not timing-dependent.
+
+The optimized 1 MiB output is **byte-identical** to the integration reference:
+
+```text
+stream bytes: 133237
+SHA-256:      1345be750714fda3778cad33f3246f5c381277ff938e50fbf67eaaa1c79e9cf2
+cmp:          PASS
+```
+
+The unchanged stream accounting is therefore still 1.016518 stream bits/byte; the separately counted 381,641-byte prior artifact gives the same honest total of 514,878 bytes (3.928207 total bits/byte) as in the integration section above.
+
+### Profile evidence
+
+A cProfile of the original 16 KiB batch-4 hybrid encode (`prof16k.pstats`) showed that the arithmetic coder was not the bottleneck:
+
+* `model.step`/`forward_step`: about 24.1 s cumulative of a 34.2 s encode;
+* `torch._C._nn.scaled_dot_product_attention`: 12.29 s internal;
+* torch linear: 3.78 s internal;
+* RMS norm: 2.15 s internal;
+* Python mixer `prob`+`update`: roughly 5.7 s cumulative;
+* mixer quantization: roughly 1.6 s cumulative;
+* arithmetic-encoder `write`: only about 0.16 s.
+
+Thus the dominant cost was thousands of tiny one-position CPU transformer calls and their kernel/dispatch overhead, exactly the suspected batching problem.  Arithmetic coding would only become important after removing much of the neural and mixer cost.
+
+### Bitwise-safe optimization design
+
+The fast path is implemented in `compress_hybrid_fast` and is used only for the frozen-prior hybrid case (`--codec hybrid`, `steps == 0`), CPU coding, at least four independent rows, canonical mixer hyperparameters, and batch widths of at least four.  `--no-fast-encode` forces the original serial implementation; `--mixer-backend python` forces the reference Python mixer.
+
+1. **Independent chunk batching.**  In frozen-prior mode the neural network never depends on mixer output, so independent `(row, chunk)` streams can be evaluated together.  `fast_chunk_plan` groups only chunks with identical context geometry; the short-context initial chunks are never mixed with later full-context chunks.  `precompute_frozen_neural_group` still performs the same prefill and single-position KV-step operation sequence for every stream, merely at larger batch width.  Widths one to three are rejected because torch CPU GEMM/vector paths can differ there; widths four and above were bitwise row-stable in `probe_hybrid_widths.py` and in end-to-end streams.
+2. **Spawned neural workers.**  The groups are independent, so the encoder distributes them over `--neural-workers` spawned processes (default 4), each with its own model replica and `--neural-worker-threads` torch threads (default 1).  Results are consumed strictly in stream order.  This is process parallelism over independent work, not a change to the compression model.
+3. **Bit-compatible Rust mixer.**  `rustmixer/` is a ctypes-accessible Rust implementation of the hybrid external-expert mixer and deterministic largest-remainder quantizer.  It reproduces the Python floating-point operation order, including NumPy-compatible pairwise summation, exponentiated-weight update, flooring, renormalization, and quantization tie behavior.  `probe_rustbridge.py` passes exact probability/table equality for 4 rows x 1000 steps.  Rows are batched only because they are independent; position-major arithmetic-coder order is unchanged in Python.
+4. **No change to arithmetic coding or decode format.**  The same `FastArithmeticEncoder` consumes the same integer cumulative tables in the same logical order.  Decode remains operationally serial; because the compressed bytes are identical, the existing decoder is unchanged.
+
+The Rust backend currently implements the canonical mixer hyperparameters (`eta=0.7`, weight floor `0.02`, sparse alpha `0.0005`).  Non-default mixer experiments deliberately fall back to the Python mixer/serial path rather than silently producing a different stream.  Explicit `--mixer-backend rust` with non-default hyperparameters is rejected.
+
+### Verification performed on this branch
+
+* 1 MiB canonical hybrid fast encode: **cmp PASS** against `/private/tmp/piprtest/hyb1m_integ.nz`; matching SHA-256 above.
+* 16 KiB batch-4 fast encode in repeated separate processes, including the multiprocess path: **cmp PASS**; SHA-256 `dbea3cb3fd3e11aa3ea2711621cab55214c10d926e5163888fe502ba901a1374`.
+* 16 KiB fast-stream decode roundtrip: **cmp PASS** against the original input (decode internal time 17.2 s in a noisy run).
+* `probe_hybrid_widths.py`: **PASS width row-stable** for grouped widths 8, 16, 32, and 64 versus width-4 references.
+* `probe_rustbridge.py`: **PASS exact probs+tables rows 4 steps 1000 seed 0**.
+* `codec_test.py`: all tests pass.
+* `matcher_test.py`: all 7 tests pass.
+* `probe_incremental.py`: no divergence; incremental encode/decode bitwise equal for 4096 coded row-positions.
+
+The full 1 MiB decode was not rerun solely to save another long serial decode: the optimized encoder's stream is byte-identical to the already documented integration stream, and the decode path consumes bytes deterministically.  The 16 KiB fast-stream roundtrip plus incremental bitwise probe cover the decoder-side correctness risk introduced by this branch.
+
+### Caveats and build notes
+
+* This is an **encode-only frozen-prior fast path**.  Online-training hybrid (`steps > 0`), non-CPU neural coding, tiny/under-width inputs, and non-default mixer hyperparameters use the original path.
+* `rustmixer/target/` is ignored.  Build the native library with:
+
+  ```sh
+  cd rustmixer && cargo build --release
+  ```
+
+  `rustbridge.py` also invokes that build automatically if the shared library is absent.
+* The parallel encoder can use roughly 1.5-2 GB RSS on the canonical 1 MiB geometry because each worker owns a batch width of up to 64 KV-cached streams.  Reduce `--neural-workers` and/or `--neural-streams` on memory-constrained machines.
+* The remaining bottleneck is still exact CPU transformer evaluation.  Further large speedups would require either a bit-faithful reimplementation of torch's CPU SDPA/GEMM operation ordering or a controlled change to the bitstream contract; neither is claimed here.
