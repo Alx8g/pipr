@@ -274,7 +274,16 @@ grand-v2.  --level 1..9 selects the legacy speed/ratio ladder exactly (level
 9 is grand-v2, not the v8 default) and implicitly disables preprocessing.
 --raw research streams do not use preprocessing because they are not
 self-describing.  --match-window N is a non-canonical experiment accepted only
-with --raw; windowed raw encode/decode invocations must use the same N.";
+with --raw; windowed raw encode/decode invocations must use the same N.
+
+PIPRPARC parallel chunked containers are strictly opt-in: `pipr c --parallel`
+(or --threads N) emits the distinct PIPRPARC v1 outer format.  Chunking uses
+the balanced adaptive policy unless --chunk-policy/--chunk-size is given;
+--candidate-policy selects raw-store, filtered, or exhaustive per-chunk
+RAW/STORE/E8E9/PP41 evaluation.  `pipr d` detects PIPRPARC by magic, decodes
+sequentially by default, uses independent workers with --parallel, and
+--extract-chunk N performs front-table random access of one chunk.  Canonical
+single-stream encode/decode remains the default when --parallel is absent.";
 
 struct Args {
     mode: String,
