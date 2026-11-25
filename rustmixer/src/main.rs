@@ -8,9 +8,9 @@ use std::time::Instant;
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
     adaptive_decode_fixed_direct_with_feature_options,
-    adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions,
-    CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3, CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG,
-    CROWN2_WORDIND, CROWN2_WORDMATCH,
+    adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions, COPYPOST_FULL,
+    COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3,
+    CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND, CROWN2_WORDMATCH,
 };
 use pipr::text_experts::TEXT_ALL;
 
@@ -27,7 +27,7 @@ const HEADER_LEN: usize = 16;
 // zoo32/match/align meanings, so p25 streams with byte7=0 decode under the
 // unified layout.  Bits 5..11 are the p26 text ablation mask and bits 12..13
 // are the validated p19 confidence-skip margin code.  Bit 14 is the grand-v3
-// PPMD escape-cascade feature; bit 15 remains reserved-zero.
+// PPMD escape-cascade feature; bit 15 is the level-namespace marker.
 const FLAG_ZOO32: u16 = 1 << 0;
 const FLAG_MATCH: u16 = 1 << 1;
 const FLAG_ALIGN4: u16 = 1 << 2;
@@ -40,11 +40,34 @@ const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
 const CONFSKIP_64_CODE: u16 = 1;
 const CONFSKIP_128_CODE: u16 = 2;
 const FLAG_PPMD: u16 = 1 << 14;
-// grand-v4 extended header byte 8 bit: p33-diet2 geometry.  The stand-alone
-// diet2 branch used feature-word bit 14, but grand-v3 had already assigned
-// that bit to PPMD; version-3 streams therefore carry diet2 here instead.
+// CENTRAL VERSION-3 EXTENSION REGISTRY.  Byte 8 is the original grand-v4
+// extension byte; byte 9 is present only when byte8 bit 0x80 is set.
+// All extension bits must be allocated here, never in branch-local headers.
+//
+// byte8: 0x01 crown2 wordmatch, 0x02 crown2 dblind, 0x04 crown2 wordind,
+//        0x08 crown2 mixer2l, 0x10 crown2 dblind3, 0x20 big wordmatch,
+//        0x40 diet2 geometry (EXT_DIET2), 0x80 grand-v5 extension escape.
+// byte9 (grand-v5, allocated centrally): 0x01 copypost full posterior
+//        marginalization, 0x02 RMSProp-preconditioned mixer,
+//        0x04 canonical generic-text cold-start prior,
+//        0x08..0x80 reserved/rejected.
+//
+// EXT_DIET2 resolves the p33/grand-v3 bit-14 collision.  The 0x80 escape was
+// reserved-and-rejected in every valid grand-v4 stream, so using it cannot
+// collide with existing anchors.  When present, byte9 is the v5 extension byte
+// and bytes 10..15 carry a 48-bit big-endian length; otherwise bytes 9..15
+// retain the grand-v4 56-bit length.  Codec id 3 is deliberately not used by
+// grand-v5: p45-precond and p42-PIPC both experimentally claimed it, so the
+// canonical resolution is that codec3 remains reserved for the future hardened
+// PIPC container line and v5 features live in this registry instead.
 const EXT_DIET2: u8 = 0x40;
-const EXT_KNOWN: u8 = CROWN2_KNOWN | EXT_DIET2;
+const EXT_V5_MORE: u8 = 0x80;
+const EXT_KNOWN: u8 = CROWN2_KNOWN | EXT_DIET2 | EXT_V5_MORE;
+const EXT5_COPYPOST: u8 = 0x01;
+const EXT5_PRECOND: u8 = 0x02;
+const EXT5_TEXTPRIOR: u8 = 0x04;
+const EXT5_KNOWN: u8 = EXT5_COPYPOST | EXT5_PRECOND | EXT5_TEXTPRIOR;
+const CANONICAL_TEXT_PRIOR_MODE: u8 = 7;
 // Bit 15 marks the legacy numeric compression-level namespace.  Level streams
 // are always version-2 and never carry grand-v4 extended features.
 const LEVEL_FLAG: u16 = 1 << 15;
@@ -63,7 +86,7 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v4 streams: grand-v3 PPMD, validated\ncrown2 families, and diet2 geometry.  Extended crown2/diet2 features use\nversion-3 byte 8; unextended grand-v3/v2/legacy streams decode exactly.\n--no-crown2 --no-diet2 reproduces grand-v3; adding --no-ppmd reproduces\ngrand-v2.  --level 1..9 selects the legacy speed/ratio ladder exactly as\ndefined by p32-levels (level 9 is grand-v2, not the grand-v4 default).";
+const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v5 streams: grand-v4 plus canonical\ncopypost and RMSProp mixer preconditioning.  Byte8 bit 0x80 is the v5 escape;\nbyte9 carries the central v5 feature registry and bytes 10..15 a 48-bit length.\nUnextended grand-v4/v3/v2/legacy streams decode exactly.  --copypost off\n--no-precond reproduces exact grand-v4; --no-crown2 --no-diet2 reproduces\ngrand-v3; adding --no-ppmd reproduces grand-v2.  --level 1..9 selects the\nlegacy speed/ratio ladder exactly (level 9 is grand-v2, not the v5 default).";
 
 struct Args {
     mode: String,
@@ -74,6 +97,8 @@ struct Args {
     features: FixedFeatureOptions,
     length: Option<usize>,
     level: Option<u8>,
+    auto_text_prior: bool,
+    text_prior_explicit: bool,
 }
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
@@ -83,6 +108,15 @@ fn parse_confskip(value: &str) -> Result<u16, String> {
     match parsed {
         0 | 64 | 128 => Ok(parsed),
         _ => Err("--confskip must be one of 0, 64, or 128".to_string()),
+    }
+}
+
+fn parse_copypost(value: &str) -> Result<u8, String> {
+    match value {
+        "off" | "0" => Ok(COPYPOST_OFF),
+        "simple" | "1" => Ok(COPYPOST_SIMPLE),
+        "full" | "2" => Ok(COPYPOST_FULL),
+        _ => Err("--copypost must be one of off, simple, or full".to_string()),
     }
 }
 
@@ -168,9 +202,19 @@ fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut raw = false;
     let mut zoo32 = true;
+    // grand-v5 measured default: the grand-v4 substrate plus canonical
+    // copypost candidate marginalization and RMSProp mixer preconditioning.
+    // The neutral text prior is available explicitly but not automatic by
+    // default.  `--copypost off --no-precond` is the exact grand-v4 operating
+    // point, and `--grand` is the exact complete grand-v4 composition.
     let mut features = FixedFeatureOptions::grand_diet2();
+    features.copypost_mode = COPYPOST_FULL;
+    features.copypost_ablate = CP_AB_NO_EVIDENCE;
+    features.preconditioner = true;
     let mut length = None;
     let mut level = None;
+    let mut auto_text_prior = false;
+    let mut text_prior_explicit = false;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -268,6 +312,43 @@ fn parse_args() -> Result<Args, String> {
             "--no-crown2" => features.crown2 = 0,
             "--diet2" => features.diet2 = true,
             "--no-diet2" => features.diet2 = false,
+            "--no-copypost" => {
+                features.copypost_mode = COPYPOST_OFF;
+                features.copypost_ablate = 0;
+            }
+            "--copypost" => {
+                let value = it.next().ok_or("--copypost requires a value")?;
+                features.copypost_mode = parse_copypost(&value)?;
+                if features.copypost_mode != COPYPOST_OFF && features.copypost_ablate == 0 {
+                    // The measured canonical winner disables the direct evidence lanes.
+                    features.copypost_ablate = CP_AB_NO_EVIDENCE;
+                } else if features.copypost_mode == COPYPOST_OFF {
+                    features.copypost_ablate = 0;
+                }
+            }
+            "--cp-ablate" => {
+                let value = it.next().ok_or("--cp-ablate requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--cp-ablate must be an integer in 0..=15")?;
+                if parsed > 15 {
+                    return Err("--cp-ablate must be an integer in 0..=15".into());
+                }
+                features.copypost_ablate = parsed;
+            }
+            "--text-prior" => {
+                text_prior_explicit = true;
+                let value = it.next().ok_or("--text-prior requires 0 or 7")?;
+                features.text_prior_mode = match value.as_str() {
+                    "0" | "off" => 0,
+                    "7" | "on" | "canonical" => CANONICAL_TEXT_PRIOR_MODE,
+                    _ => return Err("only --text-prior 0 or 7 is integrated in grand-v5".into()),
+                };
+            }
+            "--auto-text-prior" => auto_text_prior = true,
+            "--no-auto-text-prior" => auto_text_prior = false,
+            "--precond" => features.preconditioner = true,
+            "--no-precond" => features.preconditioner = false,
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -327,6 +408,8 @@ fn parse_args() -> Result<Args, String> {
         features,
         length,
         level,
+        auto_text_prior,
+        text_prior_explicit,
     })
 }
 
@@ -400,6 +483,10 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         ppmd: flags & FLAG_PPMD != 0,
         crown2: 0,
         diet2: false,
+        copypost_mode: COPYPOST_OFF,
+        copypost_ablate: 0,
+        preconditioner: false,
+        text_prior_mode: 0,
         diet_profile: DietProfile::Full,
         match_orders: 7,
         match_backward_cap: 64,
@@ -416,19 +503,58 @@ fn header_bytes(
 ) -> Result<[u8; HEADER_LEN], String> {
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
-    let extended = features.crown2 | if features.diet2 { EXT_DIET2 } else { 0 };
+    let mut ext5 = 0u8;
+    if features.copypost_mode != COPYPOST_OFF {
+        if !features.match_model {
+            return Err("copypost modes require the match model".into());
+        }
+        if features.copypost_mode != COPYPOST_FULL || features.copypost_ablate != CP_AB_NO_EVIDENCE
+        {
+            return Err(
+                "only canonical full copypost with --cp-ablate 4 is representable in v5 containers; other modes are raw research streams"
+                    .into(),
+            );
+        }
+        ext5 |= EXT5_COPYPOST;
+    } else if features.copypost_ablate != 0 {
+        return Err("copypost ablation requires --copypost simple|full".into());
+    }
+    let mut extended = features.crown2 | if features.diet2 { EXT_DIET2 } else { 0 };
+    if features.preconditioner {
+        ext5 |= EXT5_PRECOND;
+    }
+    if features.text_prior_mode == CANONICAL_TEXT_PRIOR_MODE {
+        ext5 |= EXT5_TEXTPRIOR;
+    } else if features.text_prior_mode != 0 {
+        return Err(format!(
+            "text-prior mode {} is not representable in grand-v5 containers",
+            features.text_prior_mode
+        ));
+    }
+    if ext5 != 0 {
+        extended |= EXT_V5_MORE;
+    }
     if extended != 0 {
         if features.crown2 & !CROWN2_KNOWN != 0 {
-            return Err(format!("unrepresentable crown2 feature bits {}", features.crown2));
+            return Err(format!(
+                "unrepresentable crown2 feature bits {}",
+                features.crown2
+            ));
         }
         if features.crown2 & CROWN2_WMATCHBIG != 0 && features.crown2 & CROWN2_WORDMATCH == 0 {
             return Err("extended bit 0x20 requires crown2 word-match bit 0x01".into());
         }
         // Version-3 extended header: bytes 6..7 are the unchanged grand
-        // feature word, byte 8 is the extended feature byte, and the
-        // uncompressed length is a 56-bit big-endian integer in bytes 9..15.
-        // Inputs of 64 PiB or more are not representable in this format.
-        if len >= (1usize << 56) {
+        // feature word, byte 8 is the extended feature byte.  Without the v5
+        // escape, bytes 9..15 are the grand-v4 56-bit length.  With the v5
+        // escape, byte 9 is the v5 extension byte and bytes 10..15 are a
+        // 48-bit length.  Inputs at the representability boundary are rejected.
+        let v5_more = extended & EXT_V5_MORE != 0;
+        if v5_more {
+            if len >= (1usize << 48) {
+                return Err("input length does not fit in the v5 48-bit length field".into());
+            }
+        } else if len >= (1usize << 56) {
             return Err("input length does not fit in the version-3 56-bit length field".into());
         }
         out[4] = VERSION_CROWN2;
@@ -437,7 +563,12 @@ fn header_bytes(
         out[6] = flags as u8;
         out[7] = (flags >> 8) as u8;
         out[8] = extended;
-        out[9..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[1..]);
+        if v5_more {
+            out[9] = ext5;
+            out[10..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[2..]);
+        } else {
+            out[9..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[1..]);
+        }
     } else if features.any() {
         out[4] = VERSION_GRAND;
         out[5] = CODEC_FIXED_GRAND;
@@ -551,10 +682,25 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
             features.crown2 = xbyte & CROWN2_KNOWN;
             features.diet2 = xbyte & EXT_DIET2 != 0;
             let mut lenbytes = [0u8; 8];
-            lenbytes[1..].copy_from_slice(&filebytes[9..HEADER_LEN]);
+            if xbyte & EXT_V5_MORE != 0 {
+                let x5 = filebytes[9];
+                if x5 & !EXT5_KNOWN != 0 {
+                    return Err(format!("unsupported grand-v5 extension byte 0x{x5:02x}"));
+                }
+                if x5 & EXT5_COPYPOST != 0 {
+                    features.copypost_mode = COPYPOST_FULL;
+                    features.copypost_ablate = CP_AB_NO_EVIDENCE;
+                }
+                features.preconditioner = x5 & EXT5_PRECOND != 0;
+                if x5 & EXT5_TEXTPRIOR != 0 {
+                    features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
+                }
+                lenbytes[2..].copy_from_slice(&filebytes[10..HEADER_LEN]);
+            } else {
+                lenbytes[1..].copy_from_slice(&filebytes[9..HEADER_LEN]);
+            }
             let n64 = u64::from_be_bytes(lenbytes);
-            let n = usize::try_from(n64)
-                .map_err(|_| "compressed length does not fit in usize")?;
+            let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
             return Ok((n, zoo32, features, &filebytes[16..]));
         }
         (_, _) => {
@@ -573,7 +719,7 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -583,6 +729,10 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.ppmd,
         features.crown2,
         features.diet2,
+        features.copypost_mode,
+        features.copypost_ablate,
+        features.preconditioner,
+        features.text_prior_mode,
         features.diet_profile.name(),
         features.match_orders,
         features.match_backward_cap,
@@ -591,12 +741,59 @@ fn feature_string(features: FixedFeatureOptions) -> String {
     )
 }
 
+fn codec_label(features: FixedFeatureOptions) -> &'static str {
+    if features.copypost_mode != COPYPOST_OFF
+        || features.preconditioner
+        || features.text_prior_mode != 0
+    {
+        "grandv5"
+    } else if features.diet2 {
+        "grandv4+diet2"
+    } else if features.crown2 != 0 {
+        "grandv4+crown2"
+    } else if features.ppmd {
+        "grandv3+ppmd"
+    } else if features.any() {
+        "grandv2"
+    } else {
+        "legacy"
+    }
+}
+
+fn looks_like_generic_text(data: &[u8]) -> bool {
+    // Fixed-prefix deterministic classifier: at least 75% printable ASCII or
+    // tab/LF/CR in up to the first 4 KiB.  The resulting model bit is
+    // transmitted in the v5 extension byte, so the decoder reads metadata and
+    // does not need to reproduce this classification.
+    let sample = &data[..data.len().min(4096)];
+    if sample.is_empty() {
+        return false;
+    }
+    let printable = sample
+        .iter()
+        .filter(|&&b| (32..=126).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+        .count();
+    printable * 4 >= sample.len() * 3
+}
+
 fn run() -> Result<(), String> {
-    let args = parse_args()?;
+    let mut args = parse_args()?;
     match args.mode.as_str() {
         "c" => {
             let data =
                 fs::read(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
+            // Auto text-prior selection is encode-side input classification,
+            // but never hidden state: the selected mode is transmitted as a
+            // v5 extension bit.  Raw streams remain explicitly flag-controlled
+            // for reproducible ablations.
+            if !args.raw
+                && args.auto_text_prior
+                && !args.text_prior_explicit
+                && args.features.text_prior_mode == 0
+                && looks_like_generic_text(&data)
+            {
+                args.features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
+            }
             let started = Instant::now();
             let (payload, mixer_report) = adaptive_encode_fixed_direct_with_report_feature_options(
                 &data,
@@ -620,7 +817,8 @@ fn run() -> Result<(), String> {
                 .write_all(&payload)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
-                "codec=grandv4 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                "codec={} zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                codec_label(args.features),
                 args.zoo32,
                 feature_string(args.features),
                 args.raw,
@@ -684,5 +882,78 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v5_features() -> FixedFeatureOptions {
+        let mut f = FixedFeatureOptions::grand_diet2();
+        f.copypost_mode = COPYPOST_FULL;
+        f.copypost_ablate = CP_AB_NO_EVIDENCE;
+        f.preconditioner = true;
+        f
+    }
+
+    #[test]
+    fn v5_extension_header_roundtrip_is_self_describing() {
+        let features = v5_features();
+        let header = header_bytes(123_456, true, features, None).expect("v5 header");
+        assert_eq!(header[4], VERSION_CROWN2);
+        assert_eq!(header[5], CODEC_FIXED_GRAND);
+        assert_eq!(
+            header[8],
+            EXT_V5_MORE
+                | EXT_DIET2
+                | (CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3)
+        );
+        assert_eq!(header[9], EXT5_COPYPOST | EXT5_PRECOND);
+        let mut stream = header.to_vec();
+        stream.extend_from_slice(&[0u8; 8]);
+        let (len, zoo32, decoded, payload) = parse_header(&stream).expect("parse v5 header");
+        assert_eq!(len, 123_456);
+        assert!(zoo32);
+        assert_eq!(payload.len(), 8);
+        assert_eq!(decoded.copypost_mode, COPYPOST_FULL);
+        assert_eq!(decoded.copypost_ablate, CP_AB_NO_EVIDENCE);
+        assert!(decoded.preconditioner);
+        assert_eq!(decoded.text_prior_mode, 0);
+    }
+
+    #[test]
+    fn v4_extension_header_remains_unescaped_56bit_format() {
+        let features = FixedFeatureOptions::grand_diet2();
+        let header = header_bytes(123_456, true, features, None).expect("v4 header");
+        assert_eq!(
+            header[8],
+            EXT_DIET2 | (CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3)
+        );
+        assert_eq!(header[8] & EXT_V5_MORE, 0);
+        assert_eq!(&header[9..16], &(123_456u64).to_be_bytes()[1..]);
+        let mut stream = header.to_vec();
+        stream.extend_from_slice(&[0u8; 3]);
+        let (len, _, decoded, _) = parse_header(&stream).expect("parse v4 header");
+        assert_eq!(len, 123_456);
+        assert_eq!(decoded.copypost_mode, COPYPOST_OFF);
+        assert!(!decoded.preconditioner);
+    }
+
+    #[test]
+    fn noncanonical_copypost_is_not_container_representable() {
+        let mut features = FixedFeatureOptions::grand_diet2();
+        features.copypost_mode = COPYPOST_SIMPLE;
+        features.copypost_ablate = CP_AB_NO_EVIDENCE;
+        assert!(header_bytes(8, true, features, None).is_err());
+    }
+
+    #[test]
+    fn unknown_v5_extension_bits_are_rejected() {
+        let mut header = header_bytes(8, true, v5_features(), None).expect("v5 header");
+        header[9] |= 0x80;
+        let mut stream = header.to_vec();
+        stream.extend_from_slice(&[0u8; 2]);
+        assert!(parse_header(&stream).is_err());
     }
 }

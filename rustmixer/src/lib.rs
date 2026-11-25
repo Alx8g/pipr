@@ -16,6 +16,7 @@ pub mod ffi_fixed;
 pub mod fixed;
 pub mod mixer;
 pub mod ppmd_expert;
+pub mod precond;
 pub mod quant;
 pub mod simd;
 pub mod text_experts;

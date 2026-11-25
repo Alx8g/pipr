@@ -22,7 +22,11 @@ use crate::crown2_experts::{
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
 use crate::ppmd_expert::PpmdExpert;
+use crate::precond::{
+    preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
+};
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
+use std::sync::OnceLock;
 
 /// Fixed slots in the unified paq input vector.  A zero input is neutral in
 /// the logit dot product and does not train (paq's training delta for t=0 is
@@ -127,6 +131,27 @@ pub const WORDIND_PREV: usize = 35;
 pub const WORDIND_BIGRAM: usize = 36;
 pub const DBLIND_C: usize = 37;
 
+/// Copy-posterior model modes.  The grand-v5 container format represents only
+/// the measured canonical winner: FULL marginalization with the direct
+/// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
+/// ablation masks remain raw research modes for reproduction of the p43
+/// mechanism; they are not assignable to the occupied slots 29..31 in the
+/// widened grand-v4 mixer and therefore are not self-describing container
+/// variants in v5.
+pub const COPYPOST_OFF: u8 = 0;
+pub const COPYPOST_SIMPLE: u8 = 1;
+pub const COPYPOST_FULL: u8 = 2;
+
+/// Experimental copy-posterior component ablation mask.  Bit 2 (value 4) is
+/// part of the canonical v5 copypost representation because p43 measured the
+/// direct margin/agreement/hazard evidence lanes as a small negative in the
+/// full model.  Those lanes are simply not ported: slots 29/30/31 are already
+/// PPMD and optional crown2 word-match inputs in the v4 mixer.
+pub const CP_AB_NO_POSTERIOR: u8 = 1;
+pub const CP_AB_NO_HAZARD: u8 = 2;
+pub const CP_AB_NO_EVIDENCE: u8 = 4;
+pub const CP_AB_NO_TRAIN: u8 = 8;
+
 /// Crown2 extended feature bits, stored in the version-3 header's extended
 /// feature byte (header byte 8).  These are independent composable families.
 pub const CROWN2_WORDMATCH: u8 = 1;
@@ -139,8 +164,7 @@ pub const CROWN2_DBLIND3: u8 = 16;
 /// CROWN2_WORDMATCH; changes the wordmatch model and therefore the stream.
 pub const CROWN2_WMATCHBIG: u8 = 32;
 pub const CROWN2_ALL: u8 = CROWN2_WORDMATCH | CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L;
-pub const CROWN2_KNOWN: u8 =
-    CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
+pub const CROWN2_KNOWN: u8 = CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
 
 /// Optional model features in the unified fixeddirect bitstreams.
 ///
@@ -165,6 +189,21 @@ pub struct FixedFeatureOptions {
     /// p33-diet2 table geometry.  In grand-v4 this is version-3 extended-feature
     /// bit 0x40, NOT the colliding experimental feature-word bit 14 used by p33.
     pub diet2: bool,
+    /// Copy-chain calculus mode: 0 canonical hard selection, 1 paq-style
+    /// discrete candidate uncertainty, 2 full marginalized posterior+hazard.
+    /// The self-describing grand-v5 form is mode 2 with ablation bit
+    /// CP_AB_NO_EVIDENCE; all-zero mode preserves every older stream exactly.
+    pub copypost_mode: u8,
+    /// Experimental copy-posterior component ablation mask.  In canonical v5
+    /// containers this is exactly CP_AB_NO_EVIDENCE when copypost is enabled.
+    pub copypost_ablate: u8,
+    /// Canonical H2 RMSProp-preconditioned base-mixer training.  Off preserves
+    /// every pre-v5 stream exactly; on is signaled in the v5 extension byte.
+    pub preconditioner: bool,
+    /// Canonical generic-text order-0 initialization.  Zero is off; mode 7 is
+    /// the measured strength-1024 p48 text prior.  Other p48 research modes are
+    /// intentionally not part of the v5 integration.
+    pub text_prior_mode: u8,
     /// Coarse memory-diet context profile used by the legacy numeric level ladder.
     pub diet_profile: DietProfile,
     /// Copy orders: bit 0=order4, bit1=order6, bit2=order8.
@@ -187,6 +226,10 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -206,6 +249,10 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -227,6 +274,10 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -247,6 +298,10 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: 0,
             diet2: false,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -267,6 +322,10 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: false,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -288,6 +347,10 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: true,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            preconditioner: false,
+            text_prior_mode: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -306,6 +369,10 @@ impl FixedFeatureOptions {
             || self.ppmd
             || self.crown2 != 0
             || self.diet2
+            || self.copypost_mode != COPYPOST_OFF
+            || self.copypost_ablate != 0
+            || self.preconditioner
+            || self.text_prior_mode != 0
             || !matches!(self.diet_profile, DietProfile::Full)
             || self.match_orders != 7
             || self.match_backward_cap != MATCH_BACKWARD_CAP
@@ -443,6 +510,9 @@ impl BitMixer {
 /// Direct paq8l-style integer logistic mixer with one weight vector per bit position.
 pub struct PaqLogitMixer {
     weights: [i16; BIT_CONTEXTS * MIXER_INPUTS],
+    /// Q16 input-power state used only when the H2 preconditioner is enabled.
+    input_power: [u64; BIT_CONTEXTS * MIXER_INPUTS],
+    preconditioner: Option<PrecondParams>,
     tx: [i16; MIXER_INPUTS],
     cxt: usize,
     pr: i32,
@@ -453,6 +523,8 @@ impl PaqLogitMixer {
     pub fn new(initial_weight: i16) -> Self {
         Self {
             weights: [initial_weight; BIT_CONTEXTS * MIXER_INPUTS],
+            input_power: [0; BIT_CONTEXTS * MIXER_INPUTS],
+            preconditioner: None,
             tx: [0; MIXER_INPUTS],
             cxt: 0,
             pr: 2048,
@@ -471,6 +543,25 @@ impl PaqLogitMixer {
         for bitpos in 0..BIT_CONTEXTS {
             self.weights[bitpos * MIXER_INPUTS + input] = weight;
         }
+    }
+
+    /// Enable the canonical H2 RMSProp preconditioner.  Constants are part of
+    /// the v5 model definition: beta=0.999 (32735/32768), reference input
+    /// magnitude 256 in Q8, epsilon amplitude 128 in Q8 as a variance floor,
+    /// and the fixed-point reciprocal-square-root LUT in precond.rs.
+    pub fn enable_canonical_preconditioner(&mut self) {
+        assert!(
+            !self.active,
+            "preconditioner must be configured before coding"
+        );
+        self.preconditioner = Some(PrecondParams {
+            rule: PrecondRule::RmsProp {
+                beta_q15: BETA_0_999_Q15,
+            },
+            ref_input_q8: 256,
+            eps_input_q8: 128,
+            denominator_mode: DenominatorMode::RsqrtLutVarianceFloor,
+        });
     }
 
     pub fn predict(&mut self, inputs: &[i16; MIXER_INPUTS], cxt: usize) -> i32 {
@@ -503,8 +594,15 @@ impl PaqLogitMixer {
         assert!((-32768..32768).contains(&err));
         let base = self.cxt * MIXER_INPUTS;
         for i in 0..MIXER_INPUTS {
-            let wt = self.weights[base + i] as i32 + train_delta(self.tx[i] as i32, err);
-            self.weights[base + i] = wt.clamp(-32768, 32767) as i16;
+            let index = base + i;
+            let input = self.tx[i] as i32;
+            let effective_input = if let Some(params) = self.preconditioner {
+                preconditioned_effective_input(&params, &mut self.input_power[index], input)
+            } else {
+                input
+            };
+            let wt = self.weights[index] as i32 + train_delta(effective_input, err);
+            self.weights[index] = wt.clamp(-32768, 32767) as i16;
         }
         self.active = false;
     }
@@ -1157,6 +1255,233 @@ impl MatchWay {
     }
 }
 
+// ---- H3 copy-posterior support -------------------------------------------------
+//
+// The canonical pre-v5 substrate below hard-selects one chain candidate by
+// backward extension.  Copypost mode keeps the same causal four-candidate
+// chain but evaluates all candidates.  FULL mode scores them with an integer
+// fixed-point softmax, marginalizes their continuation bytes, and uses an
+// online hazard state machine for the copy/escape mass.  SIMPLE mode is the
+// smaller hard-ranked/discrete-uncertainty research comparison.  All of this
+// state is inert in COPYPOST_OFF, preserving the hard-selection path exactly.
+
+const POST_FEATURES: usize = 10;
+const POST_SCALE: i32 = 1024;
+// Score and exponent inputs are Q8; posterior probabilities are Q12.  The
+// trainable weights use Q16 nats so small cross-entropy updates do not vanish
+// (or asymmetrically round) inside one activation.
+const POST_WEIGHT_Q: u32 = 16;
+const POST_LR_REFERENCE_SHIFT: i64 = 15; // reference eta=1/512 in Q16 weights
+                                         // Bitwise activation training emits up to eight strongly correlated examples
+                                         // per row.  Use twice that reference rate, the frozen winner selected by p43.
+const POST_BIT_LR_SHIFT: i64 = POST_LR_REFERENCE_SHIFT - 1;
+const POST_WEIGHT_LIMIT: i32 = 262144; // +/-4 nats in Q16
+const COPY_EPS_Q12: u32 = 16; // 1/256 uniform floor inside q_copy
+const HAZARD_PRIOR_COUNT: u32 = 32;
+const HAZARD_DECAY_TOTAL: u16 = 256;
+const HAZARD_LEN_BUCKETS: usize = 8;
+const HAZARD_DIST_BUCKETS: usize = 5;
+const HAZARD_MARGIN_BUCKETS: usize = 4;
+const HAZARD_FAIL_BUCKETS: usize = 3;
+const HAZARD_CONTEXTS: usize =
+    HAZARD_LEN_BUCKETS * HAZARD_DIST_BUCKETS * HAZARD_MARGIN_BUCKETS * HAZARD_FAIL_BUCKETS;
+
+static NEG_EXP_Q15_TABLE: OnceLock<[u16; 4097]> = OnceLock::new();
+
+/// Integer approximation of exp(-x), x in Q8 units over [0,16], output Q15.
+/// The table is generated by deterministic fixed-point recurrence from the
+/// Q32 ratio round(exp(-1/256)*2^32); no libm or platform transcendental enters
+/// either prediction or training.
+fn neg_exp_q15_table() -> &'static [u16; 4097] {
+    NEG_EXP_Q15_TABLE.get_or_init(|| {
+        const RATIO_Q32: u64 = 4_278_222_805; // round(exp(-1/256) * 2^32)
+        let mut out = [0u16; 4097];
+        out[0] = 32768;
+        let mut x = 1u64 << 32;
+        for item in out.iter_mut().skip(1) {
+            x = (x * RATIO_Q32 + (1u64 << 31)) >> 32;
+            *item = ((x + (1u64 << 16)) >> 17).min(32768) as u16;
+        }
+        out
+    })
+}
+
+#[inline]
+fn neg_exp_q15(x_q8: i32) -> u32 {
+    if x_q8 <= 0 {
+        32768
+    } else if x_q8 >= 4096 {
+        0
+    } else {
+        neg_exp_q15_table()[x_q8 as usize] as u32
+    }
+}
+
+#[inline]
+fn len_bucket(len: usize) -> usize {
+    match len {
+        0..=8 => 0,
+        9..=10 => 1,
+        11..=12 => 2,
+        13..=16 => 3,
+        17..=24 => 4,
+        25..=40 => 5,
+        41..=72 => 6,
+        _ => 7,
+    }
+}
+
+#[inline]
+fn distance_bucket(distance: usize) -> usize {
+    match distance {
+        0..=16 => 0,
+        17..=256 => 1,
+        257..=4096 => 2,
+        4097..=65536 => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn margin_bucket(margin_q12: u32) -> usize {
+    if margin_q12 < 256 {
+        0
+    } else if margin_q12 < 1024 {
+        1
+    } else if margin_q12 < 2048 {
+        2
+    } else {
+        3
+    }
+}
+
+#[inline]
+fn failure_bucket(fail_q12: u32) -> usize {
+    if fail_q12 < 256 {
+        0
+    } else if fail_q12 < 1024 {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn hazard_context(len: usize, distance: usize, margin_q12: u32, fail_q12: u32) -> usize {
+    ((len_bucket(len) * HAZARD_DIST_BUCKETS + distance_bucket(distance)) * HAZARD_MARGIN_BUCKETS
+        + margin_bucket(margin_q12))
+        * HAZARD_FAIL_BUCKETS
+        + failure_bucket(fail_q12)
+}
+
+/// Integer version of the canonical rational copy-length confidence ramp.
+/// It is the prior mean for the hazard state machine, not the hazard itself.
+#[inline]
+fn confidence_ramp_q12(order: usize, len: usize) -> u32 {
+    const MAXQ: u32 = 4075; // 0.995 in Q12, rounded down
+    let initial = match order {
+        SHORT_MATCH_ORDER => 2376, // 0.58
+        MID_MATCH_ORDER => 2785,   // 0.68
+        _ => 3113,                 // 0.76
+    };
+    let l = len.max(order).max(1) as u32;
+    let order32 = order as u32;
+    MAXQ - ((MAXQ - initial) * order32 + l / 2) / l
+}
+
+// Posterior feature weights are Q16 nats per full-scale (1024) feature.  They
+// are deliberately moderate: backward extension remains the initial MAP
+// hypothesis, while recency/repetition/alignment/agreement can override it
+// when evidence conflicts.  Online integer cross-entropy training adapts them
+// per order substrate from the first activation onward.
+const POST_INITIAL_WEIGHTS: [i32; POST_FEATURES] = [
+    0,      // common bias (softmax-invariant; retained as a gradient anchor)
+    81920,  // 1.25 nats: backward extension length, capped at 64
+    24576,  // 0.375 nat: nearness / inverse log distance
+    12288,  // 0.1875 nat: distance divisible by four
+    12288,  // 0.1875 nat: distance divisible by sixteen (phase-preserving)
+    32768,  // 0.5 nat: distance repeated in recent successful-copy cache
+    8192,   // 0.125 nat: chain recency (newer candidates)
+    32768,  // 0.5 nat: active continuation length at activation
+    -32768, // -0.5 nat: recent-failure x weak-backward-extension interaction
+    32768,  // 0.5 nat: continuation-byte agreement among chain candidates
+];
+
+#[derive(Clone, Copy)]
+struct CopyCandidate {
+    start: usize,
+    next: usize,
+    distance: usize,
+    back: usize,
+    len: usize,
+    /// Recency order in the original chain scan: zero is newest.
+    chain_rank: usize,
+    /// Baseline hard-selection rank: zero is the canonical winner.
+    hard_rank: usize,
+    byte: u8,
+    pi_q12: u16,
+    features: [i16; POST_FEATURES],
+    alive: bool,
+}
+
+impl CopyCandidate {
+    const fn empty() -> Self {
+        Self {
+            start: 0,
+            next: 0,
+            distance: 0,
+            back: 0,
+            len: 0,
+            chain_rank: 0,
+            hard_rank: usize::MAX,
+            byte: 0,
+            pi_q12: 0,
+            features: [0; POST_FEATURES],
+            alive: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PosteriorTrainRow {
+    features: [[i16; POST_FEATURES]; MATCH_CHAIN],
+    pi_q12: [u16; MATCH_CHAIN],
+    bytes: [u8; MATCH_CHAIN],
+    count: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default)]
+struct CopyEvidence {
+    active: bool,
+    uncertain: bool,
+    bit1_q12: u16,
+    margin_q12: u16,
+    agreement_q12: u16,
+    hazard_q12: u16,
+    strength_q32: u32,
+}
+
+#[inline]
+fn hard_candidate_better(
+    back: usize,
+    repeated: bool,
+    aligned: bool,
+    chain_rank: usize,
+    best_back: usize,
+    best_repeated: bool,
+    best_aligned: bool,
+    best_chain_rank: usize,
+) -> bool {
+    back > best_back
+        || (back == best_back && repeated && !best_repeated)
+        || (back == best_back && repeated == best_repeated && aligned && !best_aligned)
+        || (back == best_back
+            && repeated == best_repeated
+            && aligned == best_aligned
+            && chain_rank < best_chain_rank)
+}
+
 /// Causal exact-match copy substrate.
 ///
 /// This is the bit-tree descendant of p11's Python LZ expert.  A trailing
@@ -1197,6 +1522,25 @@ struct MatchCopyExpert {
     pred_len: usize,
     pred_distance: usize,
     byte_confidence: f64,
+
+    // Experimental H3 copy-posterior state.  These fields are completely
+    // inert in COPYPOST_OFF; the legacy active_* path above is then replayed
+    // bit-for-bit.  FULL/SIMPLE instead keep all currently plausible chain
+    // candidates alive until the causal bit/byte prefix contradicts them.
+    copypost_mode: u8,
+    copypost_ablate: u8,
+    candidates: [CopyCandidate; MATCH_CHAIN],
+    candidate_count: usize,
+    copypost_active: bool,
+    posterior_weights: [i32; POST_FEATURES],
+    pending_posterior: Option<PosteriorTrainRow>,
+    hazard_success: [u16; HAZARD_CONTEXTS],
+    hazard_failure: [u16; HAZARD_CONTEXTS],
+    hazard_last_context: usize,
+    hazard_last_q12: u32,
+    fail_ema_q12: u32,
+    margin_last_q12: u32,
+    agreement_last_q12: u32,
 
     stat_positions: usize,
     stat_predictions: usize,
@@ -1272,6 +1616,20 @@ impl MatchCopyExpert {
             pred_len: 0,
             pred_distance: 0,
             byte_confidence: 0.0,
+            copypost_mode: COPYPOST_OFF,
+            copypost_ablate: 0,
+            candidates: [CopyCandidate::empty(); MATCH_CHAIN],
+            candidate_count: 0,
+            copypost_active: false,
+            posterior_weights: POST_INITIAL_WEIGHTS,
+            pending_posterior: None,
+            hazard_success: [0; HAZARD_CONTEXTS],
+            hazard_failure: [0; HAZARD_CONTEXTS],
+            hazard_last_context: 0,
+            hazard_last_q12: 0,
+            fail_ema_q12: 0,
+            margin_last_q12: 0,
+            agreement_last_q12: 0,
             stat_positions: 0,
             stat_predictions: 0,
             stat_correct: 0,
@@ -1279,6 +1637,17 @@ impl MatchCopyExpert {
             stat_activations: 0,
             stat_max_len: 0,
         }
+    }
+
+    /// Select the experimental copy-posterior calculus before coding begins.
+    /// This is a constructor-time model-mode switch only; leaving the mode off
+    /// makes every added field inert and preserves the hard-candidate path.
+    fn with_copypost(mut self, copypost_mode: u8, copypost_ablate: u8) -> Self {
+        assert!(copypost_mode <= COPYPOST_FULL);
+        assert!(copypost_ablate <= 15);
+        self.copypost_mode = copypost_mode;
+        self.copypost_ablate = copypost_ablate;
+        self
     }
 
     #[inline]
@@ -1384,6 +1753,785 @@ impl MatchCopyExpert {
         MAXQ - (MAXQ - initial) * (self.order as f64 / l)
     }
 
+    // ---- copypost candidate-chain machinery ----
+
+    #[inline]
+    fn candidate_features(
+        &self,
+        back: usize,
+        distance: usize,
+        repeated: bool,
+        chain_rank: usize,
+        len: usize,
+        agreement_count: usize,
+        agreement_denom: usize,
+    ) -> [i16; POST_FEATURES] {
+        let back_q = (back.min(self.backward_cap) * 16).min(POST_SCALE as usize) as i32;
+        let logdist = if distance <= 1 {
+            0usize
+        } else {
+            usize::BITS as usize - 1 - distance.leading_zeros() as usize
+        };
+        let near_q = (POST_SCALE as usize).saturating_sub(logdist.min(20) * 51) as i32;
+        let recency_q = ((MATCH_CHAIN - 1 - chain_rank.min(MATCH_CHAIN - 1)) as i32) * POST_SCALE
+            / (MATCH_CHAIN as i32 - 1);
+        let len_q = (len.min(128) * 8).min(POST_SCALE as usize) as i32;
+        let weak_q = POST_SCALE - back_q;
+        let failure_interaction =
+            ((self.fail_ema_q12 as i32) * weak_q / POST_SCALE).min(POST_SCALE);
+        let agreement_q = if agreement_denom == 0 {
+            POST_SCALE
+        } else {
+            (agreement_count as i32) * POST_SCALE / agreement_denom as i32
+        };
+        [
+            POST_SCALE as i16,
+            back_q as i16,
+            near_q as i16,
+            if distance & 3 == 0 {
+                POST_SCALE as i16
+            } else {
+                0
+            },
+            if distance & 15 == 0 {
+                POST_SCALE as i16
+            } else {
+                0
+            },
+            if repeated { POST_SCALE as i16 } else { 0 },
+            recency_q as i16,
+            len_q as i16,
+            failure_interaction as i16,
+            agreement_q as i16,
+        ]
+    }
+
+    fn assign_hard_ranks(&mut self) {
+        for cand in self.candidates.iter_mut() {
+            cand.hard_rank = usize::MAX;
+        }
+        for rank in 0..self.candidate_count {
+            let mut best: Option<usize> = None;
+            for i in 0..self.candidate_count {
+                if self.candidates[i].hard_rank != usize::MAX {
+                    continue;
+                }
+                if let Some(b) = best {
+                    let c = &self.candidates[i];
+                    let d = &self.candidates[b];
+                    let crep = self.have_recent_distance(c.distance);
+                    let drep = self.have_recent_distance(d.distance);
+                    if hard_candidate_better(
+                        c.back,
+                        crep,
+                        c.distance & 3 == 0,
+                        c.chain_rank,
+                        d.back,
+                        drep,
+                        d.distance & 3 == 0,
+                        d.chain_rank,
+                    ) {
+                        best = Some(i);
+                    }
+                } else {
+                    best = Some(i);
+                }
+            }
+            if let Some(b) = best {
+                self.candidates[b].hard_rank = rank;
+            }
+        }
+    }
+
+    /// Fixed-point softmax over activation candidates.  Scores are Q8 nats;
+    /// posterior outputs are Q12 and normalized to sum exactly 4096.
+    fn score_posterior(&self) -> [u16; MATCH_CHAIN] {
+        let mut out = [0u16; MATCH_CHAIN];
+        let count = self.candidate_count;
+        if count == 0 {
+            return out;
+        }
+        if count == 1 || (self.copypost_ablate & CP_AB_NO_POSTERIOR) != 0 {
+            let each = 4096u32 / count as u32;
+            let mut acc = 0u32;
+            for i in 0..count {
+                if i + 1 == count {
+                    out[i] = (4096 - acc) as u16;
+                } else {
+                    out[i] = each as u16;
+                    acc += each;
+                }
+            }
+            return out;
+        }
+
+        let mut scores = [0i32; MATCH_CHAIN];
+        let mut max_score = i32::MIN;
+        for i in 0..count {
+            let mut sum = 0i64;
+            for f in 0..POST_FEATURES {
+                sum += self.posterior_weights[f] as i64 * self.candidates[i].features[f] as i64;
+            }
+            // Weights are Q16 nats per Q1024 feature.  Shift down by the
+            // feature scale plus eight fractional weight bits to produce Q8.
+            // Round-to-nearest avoids a systematic negative-score bias.
+            let shift = 10 + (POST_WEIGHT_Q - 8);
+            let half = 1i64 << (shift - 1);
+            scores[i] = (if sum >= 0 {
+                (sum + half) >> shift
+            } else {
+                -(((-sum) + half) >> shift)
+            }) as i32;
+            max_score = max_score.max(scores[i]);
+        }
+        let mut exps = [0u32; MATCH_CHAIN];
+        let mut total = 0u32;
+        for i in 0..count {
+            let diff = (max_score - scores[i]).min(4095);
+            exps[i] = neg_exp_q15(diff).max(1);
+            total += exps[i];
+        }
+        let mut acc = 0u32;
+        for i in 0..count {
+            if i + 1 == count {
+                out[i] = (4096u32 - acc) as u16;
+            } else {
+                let v = (exps[i] * 4096 + total / 2) / total;
+                out[i] = v.min(4096 - acc) as u16;
+                acc += out[i] as u32;
+            }
+        }
+        out
+    }
+
+    fn posterior_margin(pi: &[u16; MATCH_CHAIN], count: usize) -> (u32, usize) {
+        if count == 0 {
+            return (0, usize::MAX);
+        }
+        let mut best = usize::MAX;
+        let mut second = usize::MAX;
+        for i in 0..count {
+            if best == usize::MAX || pi[i] > pi[best] {
+                second = best;
+                best = i;
+            } else if second == usize::MAX || pi[i] > pi[second] {
+                second = i;
+            }
+        }
+        let margin = if count == 1 || second == usize::MAX {
+            4096
+        } else {
+            pi[best] as u32 - pi[second] as u32
+        };
+        (margin, best)
+    }
+
+    fn hazard_probability(&self, base_q12: u32, ctx: usize) -> u32 {
+        if (self.copypost_ablate & CP_AB_NO_HAZARD) != 0 || self.copypost_mode == COPYPOST_SIMPLE {
+            return base_q12;
+        }
+        let s = self.hazard_success[ctx] as u32;
+        let f = self.hazard_failure[ctx] as u32;
+        let den = HAZARD_PRIOR_COUNT + s + f;
+        let num = base_q12 * HAZARD_PRIOR_COUNT + 4096 * s;
+        ((num + den / 2) / den).min(4096)
+    }
+
+    fn train_hazard(&mut self, success: bool) {
+        if (self.copypost_ablate & CP_AB_NO_HAZARD) != 0 || self.copypost_mode == COPYPOST_SIMPLE {
+            return;
+        }
+        let ctx = self.hazard_last_context;
+        if self.hazard_success[ctx] + self.hazard_failure[ctx] >= HAZARD_DECAY_TOTAL {
+            self.hazard_success[ctx] >>= 1;
+            self.hazard_failure[ctx] >>= 1;
+        }
+        if success {
+            self.hazard_success[ctx] = self.hazard_success[ctx].saturating_add(1);
+        } else {
+            self.hazard_failure[ctx] = self.hazard_failure[ctx].saturating_add(1);
+        }
+    }
+
+    /// Online bit-cross-entropy posterior update for the activation row.
+    ///
+    /// The causal prefix is part of the target: candidates already eliminated
+    /// by earlier bits cannot win this bit.  Among prefix-surviving candidates,
+    /// the target is the softmax mass conditioned on the just-revealed bit.
+    /// If every survivor misses the bit there is no relative candidate target;
+    /// hazard/escape rather than candidate identity owns that outcome.  The
+    /// row probabilities are the probabilities actually used for prediction at
+    /// activation, so the update does not consume any future information.
+    fn train_posterior_bit_row(
+        &mut self,
+        row: PosteriorTrainRow,
+        bitpos: usize,
+        partial: u8,
+        bit: u8,
+    ) {
+        if (self.copypost_ablate & (CP_AB_NO_POSTERIOR | CP_AB_NO_TRAIN)) != 0
+            || row.count < 2
+            || bitpos >= 8
+        {
+            return;
+        }
+        let mut correct_mask = 0u8;
+        let mut survivor_mass = 0u32;
+        let mut correct_mass = 0u32;
+        for i in 0..row.count {
+            if !Self::prefix_matches(row.bytes[i], bitpos, partial) {
+                continue;
+            }
+            survivor_mass += row.pi_q12[i] as u32;
+            let cand_bit = (row.bytes[i] >> (7 - bitpos)) & 1;
+            if cand_bit == bit {
+                correct_mask |= 1 << i;
+                correct_mass += row.pi_q12[i] as u32;
+            }
+        }
+        if survivor_mass == 0 || correct_mass == 0 {
+            return;
+        }
+        for i in 0..row.count {
+            if !Self::prefix_matches(row.bytes[i], bitpos, partial) {
+                continue;
+            }
+            let correct = correct_mask & (1 << i) != 0;
+            // Condition both the prediction and target on prefix survival.
+            // This is the exact softmax gradient for the marginal bit
+            // cross-entropy; using the unrenormalized activation pi here would
+            // introduce a spurious common-mode gradient after the first bit.
+            let pred = ((row.pi_q12[i] as u32) * 4096 + survivor_mass / 2) / survivor_mass;
+            let target = if correct {
+                ((row.pi_q12[i] as u32) * 4096 + correct_mass / 2) / correct_mass
+            } else {
+                0
+            };
+            let err = pred as i32 - target as i32;
+            for f in 0..POST_FEATURES {
+                let x = row.features[i][f] as i64;
+                // Truncation toward zero is deliberately sign-symmetric.  The
+                // Q16 weight representation retains small updates that the
+                // original Q8 experiment either lost or rounded with a sign
+                // bias.  POST_BIT_LR_SHIFT is one octave above the reference
+                // rate; this was the best nearby fixed bitwise rate on the
+                // 1MiB probe and is then frozen for validation.
+                let delta = (err as i64 * x) / (1i64 << POST_BIT_LR_SHIFT);
+                self.posterior_weights[f] = (self.posterior_weights[f] as i64 - delta)
+                    .clamp(-(POST_WEIGHT_LIMIT as i64), POST_WEIGHT_LIMIT as i64)
+                    as i32;
+            }
+        }
+    }
+
+    /// Reveal one bit of the pending activation row.  Encoder and decoder both
+    /// call this after coding the bit and before advancing the partial-byte
+    /// prefix, preserving exactly the information available to each side.
+    fn observe_copypost_bit(&mut self, bitpos: usize, partial: u8, bit: u8) {
+        if self.copypost_mode == COPYPOST_FULL {
+            if let Some(row) = self.pending_posterior {
+                self.train_posterior_bit_row(row, bitpos, partial, bit);
+            }
+        }
+    }
+
+    fn activate_copypost_chain(&mut self, key: u64, pos: usize, history: &[u8]) -> bool {
+        let current_start = pos - self.order;
+        let Some(way_index) = self.find_way(key) else {
+            return false;
+        };
+        let way = &self.ways[way_index];
+        let mut count = 0usize;
+        for ri in (0..way.len as usize).rev() {
+            let cand = way.positions[ri] as usize;
+            if cand >= current_start || count >= MATCH_CHAIN {
+                continue;
+            }
+            let distance = current_start - cand;
+            let lim = self.backward_cap.min(cand).min(current_start);
+            let mut back = 0usize;
+            while back < lim && history[current_start - 1 - back] == history[cand - 1 - back] {
+                back += 1;
+            }
+            let src_next = cand + self.order;
+            if src_next >= pos || src_next >= history.len() {
+                continue;
+            }
+            let chain_rank = count;
+            let mut nc = CopyCandidate::empty();
+            nc.start = cand;
+            nc.next = src_next;
+            nc.distance = distance;
+            nc.back = back;
+            nc.len = self.order + back;
+            nc.chain_rank = chain_rank;
+            nc.byte = history[src_next];
+            nc.alive = true;
+            self.candidates[count] = nc;
+            count += 1;
+        }
+        if count == 0 {
+            self.candidate_count = 0;
+            return false;
+        }
+        self.candidate_count = count;
+        self.assign_hard_ranks();
+
+        let bytes = [
+            self.candidates[0].byte,
+            if count > 1 {
+                self.candidates[1].byte
+            } else {
+                0
+            },
+            if count > 2 {
+                self.candidates[2].byte
+            } else {
+                0
+            },
+            if count > 3 {
+                self.candidates[3].byte
+            } else {
+                0
+            },
+        ];
+        for i in 0..count {
+            let c = self.candidates[i];
+            let repeated = self.have_recent_distance(c.distance);
+            let mut agree = 0usize;
+            for j in 0..count {
+                if j != i && bytes[j] == c.byte {
+                    agree += 1;
+                }
+            }
+            self.candidates[i].features = self.candidate_features(
+                c.back,
+                c.distance,
+                repeated,
+                c.chain_rank,
+                c.len,
+                agree,
+                count.saturating_sub(1),
+            );
+        }
+        let pi = self.score_posterior();
+        for i in 0..count {
+            self.candidates[i].pi_q12 = pi[i];
+        }
+        if self.copypost_mode == COPYPOST_FULL {
+            let mut features = [[0i16; POST_FEATURES]; MATCH_CHAIN];
+            for i in 0..count {
+                features[i] = self.candidates[i].features;
+            }
+            self.pending_posterior = Some(PosteriorTrainRow {
+                features,
+                pi_q12: pi,
+                bytes,
+                count,
+            });
+        }
+        self.copypost_active = true;
+        self.stat_activations += 1;
+        true
+    }
+
+    fn finish_copypost_prepare(&mut self) {
+        if !self.copypost_active || self.candidate_count == 0 {
+            return;
+        }
+        let count = self.candidate_count;
+        let mut pi = [0u16; MATCH_CHAIN];
+        for i in 0..count {
+            pi[i] = self.candidates[i].pi_q12;
+        }
+        let (margin, post_winner) = Self::posterior_margin(&pi, count);
+
+        // SIMPLE uses the baseline hard rank.  FULL uses the posterior MAP
+        // candidate for metadata/diagnostics, while coding uses the whole
+        // marginalized candidate distribution rather than this hard winner.
+        let winner = if self.copypost_mode == COPYPOST_SIMPLE {
+            let mut w = 0usize;
+            for i in 1..count {
+                if self.candidates[i].hard_rank < self.candidates[w].hard_rank {
+                    w = i;
+                }
+            }
+            w
+        } else {
+            post_winner.min(count - 1)
+        };
+        let wc = self.candidates[winner];
+
+        // Agreement is the posterior mass (FULL) or unweighted candidate
+        // fraction (SIMPLE) assigned to the winner's continuation byte.
+        let agreement = if self.copypost_mode == COPYPOST_SIMPLE {
+            let mut agree_count = 0u32;
+            for i in 0..count {
+                if self.candidates[i].byte == wc.byte {
+                    agree_count += 1;
+                }
+            }
+            agree_count * 4096 / count as u32
+        } else {
+            let mut mass = 0u32;
+            for i in 0..count {
+                if self.candidates[i].byte == wc.byte {
+                    mass += self.candidates[i].pi_q12 as u32;
+                }
+            }
+            mass.min(4096)
+        };
+
+        let base = confidence_ramp_q12(self.order, wc.len);
+        let simple_margin = if count > 1 {
+            let mut same = true;
+            for i in 1..count {
+                same &= self.candidates[i].byte == self.candidates[0].byte;
+            }
+            if same {
+                4096
+            } else {
+                0
+            }
+        } else {
+            4096
+        };
+        let effective_margin = if self.copypost_mode == COPYPOST_SIMPLE {
+            simple_margin
+        } else {
+            margin
+        };
+        let hctx = hazard_context(wc.len, wc.distance, effective_margin, self.fail_ema_q12);
+        let hazard = self.hazard_probability(base, hctx);
+        self.hazard_last_context = hctx;
+        self.hazard_last_q12 = hazard;
+        self.margin_last_q12 = effective_margin;
+        self.agreement_last_q12 = agreement;
+
+        self.pred_byte = wc.byte as i32;
+        self.pred_distance = wc.distance;
+        self.pred_len = wc.len;
+        self.active_len = wc.len;
+        self.active_distance = wc.distance;
+        self.active_rep = self.have_recent_distance(wc.distance);
+        self.byte_confidence = if self.copypost_mode == COPYPOST_SIMPLE {
+            self.confidence(wc.len)
+        } else {
+            hazard as f64 / 4096.0
+        };
+        self.stat_predictions += 1;
+    }
+
+    fn prepare_copypost(&mut self, key: u64, pos: usize, history: &[u8]) {
+        self.valid = pos >= self.order;
+        self.key = key;
+        self.pred_byte = -1;
+        self.pred_len = 0;
+        self.pred_distance = 0;
+        self.byte_confidence = 0.0;
+        self.stat_positions += 1;
+        if !self.valid {
+            self.candidate_count = 0;
+            self.copypost_active = false;
+            self.pending_posterior = None;
+            return;
+        }
+
+        // Continuing candidates advance causally in lockstep with the target.
+        // A candidate dropped at a byte boundary never returns in this run;
+        // within a byte, prefix filtering in bit_p1/evidence is stateless.
+        if self.copypost_active {
+            let mut write = 0usize;
+            for i in 0..self.candidate_count {
+                let mut c = self.candidates[i];
+                if c.alive && c.next < pos && c.next < history.len() {
+                    c.byte = history[c.next];
+                    self.candidates[write] = c;
+                    write += 1;
+                }
+            }
+            self.candidate_count = write;
+            self.copypost_active = write != 0;
+        }
+        if !self.copypost_active {
+            self.pending_posterior = None;
+            self.activate_copypost_chain(key, pos, history);
+        }
+        self.finish_copypost_prepare();
+    }
+
+    #[inline]
+    fn prefix_matches(byte: u8, bitpos: usize, partial: u8) -> bool {
+        if bitpos == 0 {
+            true
+        } else {
+            partial == (byte >> (8 - bitpos))
+        }
+    }
+
+    fn simple_candidate_index(&self, bitpos: usize, partial: u8) -> Option<usize> {
+        if !self.copypost_active {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        for i in 0..self.candidate_count {
+            let c = &self.candidates[i];
+            if !c.alive || !Self::prefix_matches(c.byte, bitpos, partial) {
+                continue;
+            }
+            if best.map_or(true, |b| c.hard_rank < self.candidates[b].hard_rank) {
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    /// Marginalized continuation bit probability in Q12 under
+    /// uniform_escape + copy_mass * sum_j pi_j delta(continuation_j).
+    /// Prefix conditioning is exact: the uniform byte noise loses a factor
+    /// two per matching prefix bit, while point-mass candidates either survive
+    /// the prefix or drop out.
+    fn full_bit_q12(&self, bitpos: usize, partial: u8) -> Option<u16> {
+        if !self.copypost_active || self.candidate_count == 0 || bitpos >= 8 {
+            return None;
+        }
+        let hazard = self.hazard_last_q12.min(4096);
+        let copy_total = ((4096 - COPY_EPS_Q12) * hazard + 2048) / 4096;
+        let uniform = 4096u64 - copy_total as u64;
+        let scale = 1u64 << bitpos;
+        let mut all = 0u64;
+        let mut one = 0u64;
+        for i in 0..self.candidate_count {
+            let c = &self.candidates[i];
+            if !c.alive || !Self::prefix_matches(c.byte, bitpos, partial) {
+                continue;
+            }
+            // Keep the q12*q12 numerator unnormalized; a compensating factor
+            // of 4096 is included in the uniform terms below, so it cancels.
+            let mass = copy_total as u64 * c.pi_q12 as u64;
+            all += mass * scale;
+            if (c.byte >> (7 - bitpos)) & 1 != 0 {
+                one += mass * scale;
+            }
+        }
+        let den = uniform * 4096 + all;
+        let num = uniform * 2048 + one;
+        if den == 0 {
+            return Some(2048);
+        }
+        Some((((num * 4096) + den / 2) / den).min(4096) as u16)
+    }
+
+    fn copypost_bit_p1(&self, bitpos: usize, partial: u8) -> Option<f64> {
+        if self.copypost_mode == COPYPOST_FULL {
+            return self
+                .full_bit_q12(bitpos, partial)
+                .map(|q| q as f64 / 4096.0);
+        }
+        let idx = self.simple_candidate_index(bitpos, partial)?;
+        let cand = self.candidates[idx];
+        // Same exact-byte posterior shape as the canonical expert, but the
+        // selected candidate may change when the causal prefix eliminates the
+        // original winner.  This is the simple multi-candidate comparison.
+        const INV2POW: [f64; 8] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
+        let r = self.confidence(cand.len);
+        let posterior = r / (r + (1.0 - r) * INV2POW[bitpos]);
+        let p_matches_pred_bit = 0.5 + 0.5 * posterior;
+        let pred_bit = (cand.byte >> (7 - bitpos)) & 1;
+        Some(if pred_bit == 1 {
+            p_matches_pred_bit
+        } else {
+            1.0 - p_matches_pred_bit
+        })
+    }
+
+    #[allow(dead_code)]
+    fn copypost_evidence(&self, bitpos: usize, partial: u8) -> CopyEvidence {
+        let mut out = CopyEvidence {
+            hazard_q12: self.hazard_last_q12.min(4096) as u16,
+            margin_q12: self.margin_last_q12.min(4096) as u16,
+            agreement_q12: self.agreement_last_q12.min(4096) as u16,
+            ..CopyEvidence::default()
+        };
+        if !self.copypost_active || self.candidate_count == 0 || bitpos >= 8 {
+            return out;
+        }
+
+        if self.copypost_mode == COPYPOST_FULL {
+            let mut mass0 = 0u32;
+            let mut mass1 = 0u32;
+            let mut total = 0u32;
+            let mut best = 0u32;
+            let mut second = 0u32;
+            for i in 0..self.candidate_count {
+                let c = &self.candidates[i];
+                if !c.alive || !Self::prefix_matches(c.byte, bitpos, partial) {
+                    continue;
+                }
+                let mass = c.pi_q12 as u32;
+                total += mass;
+                if (c.byte >> (7 - bitpos)) & 1 != 0 {
+                    mass1 += mass;
+                } else {
+                    mass0 += mass;
+                }
+                if mass > best {
+                    second = best;
+                    best = mass;
+                } else if mass > second {
+                    second = mass;
+                }
+            }
+            if total == 0 {
+                return out;
+            }
+            out.active = true;
+            out.uncertain = mass0 != 0 && mass1 != 0;
+            out.bit1_q12 = self.full_bit_q12(bitpos, partial).unwrap_or(2048);
+            out.margin_q12 = if total == best {
+                4096
+            } else {
+                (((best - second) * 4096 + total / 2) / total).min(4096) as u16
+            };
+            let bitmass = mass0.max(mass1);
+            out.agreement_q12 = ((bitmass * 4096 + total / 2) / total).min(4096) as u16;
+        } else {
+            let mut n0 = 0u32;
+            let mut n1 = 0u32;
+            for i in 0..self.candidate_count {
+                let c = &self.candidates[i];
+                if !c.alive || !Self::prefix_matches(c.byte, bitpos, partial) {
+                    continue;
+                }
+                if (c.byte >> (7 - bitpos)) & 1 != 0 {
+                    n1 += 1;
+                } else {
+                    n0 += 1;
+                }
+            }
+            let Some(idx) = self.simple_candidate_index(bitpos, partial) else {
+                return out;
+            };
+            let cand = self.candidates[idx];
+            out.active = true;
+            out.uncertain = n0 != 0 && n1 != 0;
+            let total = n0 + n1;
+            out.agreement_q12 = if total == 0 {
+                0
+            } else {
+                (n0.max(n1) * 4096 / total) as u16
+            };
+            out.margin_q12 = if out.uncertain { 0 } else { 4096 };
+            out.hazard_q12 = confidence_ramp_q12(self.order, cand.len) as u16;
+            let pred_bit = (cand.byte >> (7 - bitpos)) & 1;
+            // Direct evidence only needs an oriented sign; approximate the
+            // canonical exact-byte posterior in integer form.
+            let r = confidence_ramp_q12(self.order, cand.len) as u64;
+            let inv = 1u64 << bitpos;
+            let post_num = r * inv;
+            let post_den = r * inv + (4096 - r);
+            let posterior_q12 = if post_den == 0 {
+                0
+            } else {
+                (post_num * 4096 + post_den / 2) / post_den
+            };
+            let centered = 2048 + posterior_q12 / 2;
+            out.bit1_q12 = if pred_bit == 1 {
+                centered.min(4096) as u16
+            } else {
+                (4096u64 - centered).max(1) as u16
+            };
+        }
+        let h = out.hazard_q12 as u32;
+        let a = out.agreement_q12 as u32;
+        out.strength_q32 = h * a * 256;
+        out
+    }
+
+    fn update_copypost(&mut self, byte: u8, pos: usize) {
+        let mut correct_mask = 0u8;
+        let mut any_correct = false;
+        for i in 0..self.candidate_count {
+            if self.candidates[i].alive && self.candidates[i].byte == byte {
+                correct_mask |= 1 << i;
+                any_correct = true;
+            }
+        }
+
+        if self.pred_byte >= 0 {
+            if byte as i32 == self.pred_byte {
+                self.stat_correct += 1;
+            } else {
+                self.stat_mismatch += 1;
+            }
+        }
+
+        if self.copypost_active {
+            self.train_hazard(any_correct);
+            let target = if any_correct { 4096u32 } else { 0 };
+            self.fail_ema_q12 = (self.fail_ema_q12 * 7 + target + 4) >> 3;
+        }
+        // Activation-row posterior training is bitwise and happens causally in
+        // observe_copypost_bit as the byte is revealed.  At byte end the row is
+        // spent; subsequent continuation bytes are filtering/hazard evidence,
+        // not fresh feature rows.
+        self.pending_posterior = None;
+
+        if any_correct {
+            let mut mass = 0u32;
+            for i in 0..self.candidate_count {
+                if correct_mask & (1 << i) != 0 {
+                    mass += self.candidates[i].pi_q12 as u32;
+                }
+            }
+            let mut write = 0usize;
+            for i in 0..self.candidate_count {
+                if correct_mask & (1 << i) == 0 {
+                    continue;
+                }
+                let mut c = self.candidates[i];
+                c.next += 1;
+                c.len += 1;
+                if self.copypost_mode == COPYPOST_FULL && mass != 0 {
+                    c.pi_q12 = (((c.pi_q12 as u32) * 4096 + mass / 2) / mass).min(4096) as u16;
+                }
+                self.stat_max_len = self.stat_max_len.max(c.len);
+                self.candidates[write] = c;
+                write += 1;
+            }
+            // Make the conditional posterior sum exactly one even after
+            // independent rounding.  Residual goes to the first survivor;
+            // scan order is deterministic and part of the format.
+            if self.copypost_mode == COPYPOST_FULL && write != 0 {
+                let sum: u32 = self.candidates[..write]
+                    .iter()
+                    .map(|c| c.pi_q12 as u32)
+                    .sum();
+                if sum != 4096 {
+                    let first = self.candidates[0].pi_q12 as i32 + 4096i32 - sum as i32;
+                    self.candidates[0].pi_q12 = first.clamp(1, 4096) as u16;
+                }
+            }
+            self.candidate_count = write;
+            self.copypost_active = write != 0;
+        } else if self.copypost_active {
+            if self.active_len >= self.order + 2 {
+                self.note_distance(self.active_distance);
+            }
+            self.candidate_count = 0;
+            self.copypost_active = false;
+            self.active_len = 0;
+            self.active_distance = 0;
+            self.active_target_start = -1;
+            self.active_rep = false;
+        }
+
+        if self.valid {
+            let start = pos - self.order;
+            self.insert(self.key, start);
+        }
+    }
+
     fn set_prediction(&mut self, byte: u8, distance: usize, len: usize) {
         self.pred_byte = byte as i32;
         self.pred_distance = distance;
@@ -1393,6 +2541,10 @@ impl MatchCopyExpert {
     }
 
     fn prepare(&mut self, key: u64, pos: usize, history: &[u8]) {
+        if self.copypost_mode != COPYPOST_OFF {
+            self.prepare_copypost(key, pos, history);
+            return;
+        }
         self.valid = pos >= self.order;
         self.key = key;
         self.pred_byte = -1;
@@ -1514,6 +2666,9 @@ impl MatchCopyExpert {
     /// already false, so continuing to emit the predicted byte's lower bits
     /// would only double-pay the endpoint error.
     fn bit_p1(&self, bitpos: usize, partial: u8) -> Option<f64> {
+        if self.copypost_mode != COPYPOST_OFF {
+            return self.copypost_bit_p1(bitpos, partial);
+        }
         if self.pred_byte < 0 || bitpos >= 8 {
             return None;
         }
@@ -1540,6 +2695,10 @@ impl MatchCopyExpert {
     }
 
     fn update(&mut self, byte: u8, pos: usize) {
+        if self.copypost_mode != COPYPOST_OFF {
+            self.update_copypost(byte, pos);
+            return;
+        }
         if self.pred_byte >= 0 {
             if byte as i32 == self.pred_byte {
                 self.stat_correct += 1;
@@ -1596,11 +2755,35 @@ impl MatchCopyExpert {
 /// cold-start geometry as the base mixer.
 fn init_crown2_companion_weights(m: &mut BitMixer) {
     for input in [
-        MATCH_COPY, ALIGN4, ALIGN16, MATCH_REP, MATCH_ALIGN, MATCH_FAR, POS4, POS16,
-        MATCH_SHORT, POS2_4, POS2_16, MATCH_MID, WORD_CUR, WORD_PREV, WORD_BIGRAM,
-        WORD_CURPREV, TEXT_NEST, TEXT_TAG, TEXT_INDIRECT16, PPMD, WMATCH_CUR,
-        WMATCH_CURPREV, WMATCH_BIGRAM, DBLIND_A, DBLIND_B, WORDIND_CUR, WORDIND_PREV,
-        WORDIND_BIGRAM, DBLIND_C,
+        MATCH_COPY,
+        ALIGN4,
+        ALIGN16,
+        MATCH_REP,
+        MATCH_ALIGN,
+        MATCH_FAR,
+        POS4,
+        POS16,
+        MATCH_SHORT,
+        POS2_4,
+        POS2_16,
+        MATCH_MID,
+        WORD_CUR,
+        WORD_PREV,
+        WORD_BIGRAM,
+        WORD_CURPREV,
+        TEXT_NEST,
+        TEXT_TAG,
+        TEXT_INDIRECT16,
+        PPMD,
+        WMATCH_CUR,
+        WMATCH_CURPREV,
+        WMATCH_BIGRAM,
+        DBLIND_A,
+        DBLIND_B,
+        WORDIND_CUR,
+        WORDIND_PREV,
+        WORDIND_BIGRAM,
+        DBLIND_C,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -1613,6 +2796,23 @@ fn match_substrate(order: usize, diet2: bool) -> MatchCopyExpert {
     } else {
         MatchCopyExpert::new(order)
     }
+}
+
+#[inline]
+fn match_substrate_with_copypost(
+    order: usize,
+    diet2: bool,
+    backward_cap: usize,
+    ways: usize,
+    copypost_mode: u8,
+    copypost_ablate: u8,
+) -> MatchCopyExpert {
+    let base = if diet2 {
+        match_substrate(order, true)
+    } else {
+        MatchCopyExpert::with_level_options(order, backward_cap, ways)
+    };
+    base.with_copypost(copypost_mode, copypost_ablate)
 }
 
 #[inline]
@@ -1678,6 +2878,7 @@ pub struct DirectFixedPointByteMixer {
     l0_copy: Option<BitMixer>,
     l1: Option<BitMixer>,
     conf_skip_margin: u16,
+    copypost_enabled: bool,
     byte_confident: bool,
     path_valid: bool,
     path3: SparsePathCounts,
@@ -1747,15 +2948,20 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(WORDIND_PREV, 0);
         logit_mixer.set_initial_input_weight(WORDIND_BIGRAM, 0);
         logit_mixer.set_initial_input_weight(DBLIND_C, 0);
+        if features.preconditioner {
+            logit_mixer.enable_canonical_preconditioner();
+        }
         let crown2 = features.crown2;
-        let crown2_lex = (crown2 & (CROWN2_WORDMATCH | CROWN2_WORDIND) != 0)
-            .then(Crown2Lexical::new);
+        let crown2_lex =
+            (crown2 & (CROWN2_WORDMATCH | CROWN2_WORDIND) != 0).then(Crown2Lexical::new);
+        assert!(features.text_prior_mode == 0 || features.text_prior_mode == 7);
+        let mut byte_mixer =
+            ByteMixer::with_profile_geometry(zoo32, features.diet_profile, features.diet2);
+        if features.text_prior_mode == 7 {
+            byte_mixer.install_zero_text_prior(1024);
+        }
         Self {
-            byte_mixer: ByteMixer::with_profile_geometry(
-                zoo32,
-                features.diet_profile,
-                features.diet2,
-            ),
+            byte_mixer,
             logit_mixer,
             stretch: make_stretch(),
             parent: [0.0; MIXER_INPUTS],
@@ -1770,37 +2976,36 @@ impl DirectFixedPointByteMixer {
             external_required,
             ppmd: features.ppmd.then(PpmdExpert::new),
             match_model: (features.match_model && features.match_orders & 4 != 0).then(|| {
-                if features.diet2 {
-                    match_substrate(MATCH_ORDER, true)
-                } else {
-                    MatchCopyExpert::with_level_options(
-                        MATCH_ORDER,
-                        features.match_backward_cap,
-                        features.match_ways,
-                    )
-                }
+                match_substrate_with_copypost(
+                    MATCH_ORDER,
+                    features.diet2,
+                    features.match_backward_cap,
+                    features.match_ways,
+                    features.copypost_mode,
+                    features.copypost_ablate,
+                )
             }),
-            short_match_model: (features.match_model && features.match_orders & 1 != 0).then(|| {
-                if features.diet2 {
-                    match_substrate(SHORT_MATCH_ORDER, true)
-                } else {
-                    MatchCopyExpert::with_level_options(
+            short_match_model: (features.match_model && features.match_orders & 1 != 0).then(
+                || {
+                    match_substrate_with_copypost(
                         SHORT_MATCH_ORDER,
+                        features.diet2,
                         features.match_backward_cap,
                         features.match_ways,
+                        features.copypost_mode,
+                        features.copypost_ablate,
                     )
-                }
-            }),
+                },
+            ),
             mid_match_model: (features.match_model && features.match_orders & 2 != 0).then(|| {
-                if features.diet2 {
-                    match_substrate(MID_MATCH_ORDER, true)
-                } else {
-                    MatchCopyExpert::with_level_options(
-                        MID_MATCH_ORDER,
-                        features.match_backward_cap,
-                        features.match_ways,
-                    )
-                }
+                match_substrate_with_copypost(
+                    MID_MATCH_ORDER,
+                    features.diet2,
+                    features.match_backward_cap,
+                    features.match_ways,
+                    features.copypost_mode,
+                    features.copypost_ablate,
+                )
             }),
             align4: features
                 .align4
@@ -1872,6 +3077,7 @@ impl DirectFixedPointByteMixer {
             }),
             l1: (crown2 & CROWN2_MIXER2L != 0).then(|| BitMixer::new(3, BIT_CONTEXTS, 128, 7)),
             conf_skip_margin: features.conf_skip_margin,
+            copypost_enabled: features.match_model && features.copypost_mode != COPYPOST_OFF,
             byte_confident: true,
             path_valid: false,
             path3: SparsePathCounts::zero(),
@@ -2596,6 +3802,22 @@ impl DirectFixedPointByteMixer {
         if let Some(text) = self.text.as_mut() {
             text.update_indirect_bit(bit);
         }
+        if self.copypost_enabled {
+            // Copy posterior training consumes the just-revealed bit while
+            // `partial_byte` still contains only the previously revealed
+            // prefix.  Encoder and decoder preserve this exact ordering.
+            let bitpos = self.bitpos;
+            let partial = self.partial_byte;
+            if let Some(mm) = self.match_model.as_mut() {
+                mm.observe_copypost_bit(bitpos, partial, bit);
+            }
+            if let Some(mm) = self.short_match_model.as_mut() {
+                mm.observe_copypost_bit(bitpos, partial, bit);
+            }
+            if let Some(mm) = self.mid_match_model.as_mut() {
+                mm.observe_copypost_bit(bitpos, partial, bit);
+            }
+        }
         if let Some(wm) = self.wmatch_cur.as_mut() {
             wm.update_bit(bit);
         }
@@ -2859,10 +4081,10 @@ impl DirectFixedPointByteMixer {
             self.dblind_b.as_ref(),
             self.dblind_c.as_ref(),
         ]
-            .into_iter()
-            .flatten()
-            .map(DoubleIndirectExpert::memory_bytes)
-            .sum();
+        .into_iter()
+        .flatten()
+        .map(DoubleIndirectExpert::memory_bytes)
+        .sum();
         if dblind_mem != 0 {
             out.push_str(&format!(" dblindmem={}B", dblind_mem));
         }
@@ -3026,8 +4248,7 @@ mod tests {
 
     #[test]
     fn crown2_ppmd_small_roundtrips() {
-        let default_crown =
-            CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3;
+        let default_crown = CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3;
         let all_crown = CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
         for data in [
             &b""[..],

@@ -469,7 +469,11 @@ impl WordIndirectExpert {
             }
             WordIndirectKey::Prev => {
                 if lex.prev1 != 0 {
-                    Some(combine2(lex.prev1, lex.cur_len.min(7) as u64, 0xD2BB22D2BB22D2BB))
+                    Some(combine2(
+                        lex.prev1,
+                        lex.cur_len.min(7) as u64,
+                        0xD2BB22D2BB22D2BB,
+                    ))
                 } else {
                     None
                 }

@@ -45,6 +45,113 @@ const SLOTS_BACKOFF3: usize = 1 << 15;
 const CAP4: usize = 2;
 const CAP_BACKOFF3: usize = 2;
 
+/// Corpus-independent printable-text weights, in arbitrary integer units.
+/// They are a deliberately simple ASCII/unigram prior: space and lowercase
+/// English letters dominate, newlines/digits/markup punctuation receive small
+/// mass, uppercase letters are rarity-discounted forms of their lowercase
+/// counterparts, and control/non-ASCII bytes receive zero.  No benchmark corpus
+/// statistics are embedded here; the table is fixed source code and therefore
+/// costs zero transmitted bytes because decoder initialization is identical.
+fn generic_text_weights() -> [u32; 256] {
+    let mut w = [0u32; 256];
+    w[b' ' as usize] = 180;
+    let lower: &[(u8, u32)] = &[
+        (b'e', 102),
+        (b't', 75),
+        (b'a', 68),
+        (b'o', 65),
+        (b'i', 62),
+        (b'n', 60),
+        (b's', 55),
+        (b'r', 55),
+        (b'h', 45),
+        (b'l', 40),
+        (b'd', 35),
+        (b'c', 30),
+        (b'u', 25),
+        (b'm', 23),
+        (b'w', 20),
+        (b'f', 20),
+        (b'g', 18),
+        (b'y', 17),
+        (b'p', 17),
+        (b'b', 13),
+        (b'v', 9),
+        (b'k', 7),
+        (b'j', 2),
+        (b'x', 2),
+        (b'q', 2),
+        (b'z', 2),
+    ];
+    for &(b, weight) in lower {
+        w[b as usize] = weight;
+        let upper = (b - b'a' + b'A') as usize;
+        w[upper] = weight / 5 + 1;
+    }
+    w[b'\n' as usize] = 30;
+    w[b'\t' as usize] = 3;
+    for b in b'0'..=b'9' {
+        w[b as usize] = 4;
+    }
+    for (b, weight) in [
+        (b'.', 12),
+        (b',', 10),
+        (b'\'', 8),
+        (b'-', 8),
+        (b'"', 6),
+        (b'(', 6),
+        (b')', 6),
+        (b':', 5),
+        (b';', 5),
+        (b'_', 5),
+        (b'/', 5),
+        (b'<', 5),
+        (b'>', 5),
+        (b'=', 4),
+        (b'[', 3),
+        (b']', 3),
+        (b'+', 3),
+        (b'?', 3),
+        (b'!', 3),
+        (b'{', 2),
+        (b'}', 2),
+        (b'*', 2),
+        (b'#', 2),
+        (b'%', 2),
+        (b'&', 2),
+        (b'@', 1),
+        (b'|', 1),
+        (b'\\', 1),
+        (b'$', 1),
+        (b'^', 1),
+        (b'`', 1),
+        (b'~', 1),
+    ] {
+        w[b as usize] = weight;
+    }
+    for b in 32..=126usize {
+        if w[b] == 0 {
+            w[b] = 1;
+        }
+    }
+    w
+}
+
+/// Scale the fixed generic-text weights to an integer pseudocount mass.
+fn scaled_generic_text_prior(strength: u32) -> ([u32; 256], u32) {
+    assert!(matches!(strength, 16 | 64 | 256 | 1024));
+    let weights = generic_text_weights();
+    let weight_sum: u32 = weights.iter().sum();
+    let mut counts = [0u32; 256];
+    let mut total = 0u32;
+    for b in 0..256 {
+        let c = (weights[b] * strength + weight_sum / 2) / weight_sum;
+        counts[b] = c;
+        total += c;
+    }
+    (counts, total)
+}
+
 // p33-diet2 capacities, measured in the full grand composition on the Lean
 // first MiB and validated on the first ten MiB (see DIET2_RESULTS.md).
 const DIET2_SLOTS16: usize = 1 << 19;
@@ -67,15 +174,32 @@ pub enum DietProfile {
 }
 
 impl DietProfile {
-    pub const fn use_table4(self) -> bool { !matches!(self, Self::Low2) }
-    pub const fn use_table8(self) -> bool { matches!(self, Self::Full | Self::Max8) }
-    pub const fn use_table16(self) -> bool { matches!(self, Self::Full) }
-    pub const fn use_order32(self) -> bool { matches!(self, Self::Full) }
+    pub const fn use_table4(self) -> bool {
+        !matches!(self, Self::Low2)
+    }
+    pub const fn use_table8(self) -> bool {
+        matches!(self, Self::Full | Self::Max8)
+    }
+    pub const fn use_table16(self) -> bool {
+        matches!(self, Self::Full)
+    }
+    pub const fn use_order32(self) -> bool {
+        matches!(self, Self::Full)
+    }
     pub const fn backoff_order(self) -> usize {
-        if matches!(self, Self::Low2) { 2 } else { 4 }
+        if matches!(self, Self::Low2) {
+            2
+        } else {
+            4
+        }
     }
     pub const fn name(self) -> &'static str {
-        match self { Self::Full => "full", Self::Max8 => "max8", Self::Max4 => "max4", Self::Low2 => "low2" }
+        match self {
+            Self::Full => "full",
+            Self::Max8 => "max8",
+            Self::Max4 => "max4",
+            Self::Low2 => "low2",
+        }
     }
 }
 
@@ -208,6 +332,22 @@ impl Mixer {
             contexts_current: (0, 0, 0, 0, 0, 0, 0),
             prepared: false,
         }
+    }
+
+    /// Install the measured p48 generic-text unigram prior in the shared
+    /// order-zero statistics.  This is deterministic initialization, not
+    /// transmitted data and not corpus-derived training.  Note: p48 contained
+    /// a dormant seed-decay helper that was never called by its head commit;
+    /// this exactly preserves the measured head behavior rather than inventing
+    /// an unmeasured decayed stream.  GRAND_V5.md documents that integration
+    /// finding explicitly.
+    pub fn install_zero_text_prior(&mut self, strength: u32) {
+        let (counts, total) = scaled_generic_text_prior(strength);
+        for b in 0..256 {
+            self.zero_counts[b] = counts[b];
+            self.zero_terms[b] = counts[b] as f64 + ZERO_ALPHA;
+        }
+        self.zero_total = total;
     }
 
     #[inline]
