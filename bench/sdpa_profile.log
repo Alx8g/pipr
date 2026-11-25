@@ -1,0 +1,28 @@
+USDT:2026-11-25 17:15:53 89512:1508094 SyncActivityProfilerHandler.cpp:39] profiler_start
+USDT:2026-11-25 17:15:53 89512:1508094 SyncActivityProfilerHandler.cpp:46] profiler_stop
+--------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                        Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg    # of Calls  
+--------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                   aten::bmm        32.83%     231.373us        32.83%     231.373us     115.687us             2  
+    aten::_scaled_dot_product_attention_math        25.63%     180.624us        98.38%     693.367us     693.367us             1  
+                                 aten::copy_         8.47%      59.665us         8.80%      62.041us       8.863us             7  
+                                   aten::mul         4.06%      28.625us         5.15%      36.291us      18.146us             2  
+                                 aten::empty         3.75%      26.458us         3.75%      26.458us       5.292us             5  
+                                 aten::where         2.73%      19.250us         9.60%      67.667us      22.556us             3  
+                              aten::_to_copy         2.29%      16.125us        13.24%      93.332us      13.333us             7  
+                         aten::empty_strided         2.15%      15.166us         2.15%      15.166us       2.167us             7  
+          aten::scaled_dot_product_attention         1.62%      11.416us       100.00%     704.783us     704.783us             1  
+                                 aten::fill_         1.55%      10.917us         1.55%      10.917us       2.729us             4  
+                                aten::matmul         1.37%       9.622us        37.90%     267.121us     133.561us             2  
+                                   aten::all         1.32%       9.333us         1.32%       9.333us       9.333us             1  
+                                  aten::view         1.27%       8.959us         1.27%       8.959us       2.986us             3  
+                                  aten::add_         1.24%       8.708us         1.24%       8.708us       8.708us             1  
+                              aten::isneginf         1.12%       7.875us         1.12%       7.875us       7.875us             1  
+                         aten::_safe_softmax         1.03%       7.293us         5.13%      36.166us      36.166us             1  
+                                  aten::tril         1.03%       7.292us         1.03%       7.292us       7.292us             1  
+                                aten::expand         0.90%       6.374us         1.05%       7.416us       1.854us             4  
+                               aten::reshape         0.72%       5.042us         2.31%      16.293us       4.073us             4  
+                                    aten::to         0.72%       5.041us        13.96%      98.373us      12.297us             8  
+--------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 704.783us
+

@@ -1,0 +1,3 @@
+running config b on mps (fp16)
+  median 0.5226 s/step, 15,675 tokens/s (synchronized-wall; wall average 15,618 tokens/s)
+wrote /tmp/nzip/bench/mps_fp16_clean_b_repeat.json

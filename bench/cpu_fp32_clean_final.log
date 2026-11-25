@@ -1,0 +1,7 @@
+running config a on cpu (fp32)
+  median 0.3037 s/step, 26,976 tokens/s (synchronized-wall; wall average 27,251 tokens/s)
+running config b on cpu (fp32)
+  median 0.7484 s/step, 10,945 tokens/s (synchronized-wall; wall average 9,790 tokens/s)
+running config c on cpu (fp32)
+  median 1.7212 s/step, 4,759 tokens/s (synchronized-wall; wall average 4,736 tokens/s)
+wrote /tmp/nzip/bench/cpu_fp32_clean_final.json

@@ -1,0 +1,9 @@
+running config a on mps (fp16)
+  median 0.2834 s/step, 28,907 tokens/s
+running config b on mps (fp16)
+  median 0.7006 s/step, 11,693 tokens/s
+running config c on mps (fp16)
+  median 1.1210 s/step, 7,308 tokens/s
+python(78911) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+python(78912) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+wrote /tmp/nzip/bench/mps_fp16_final_v2.json

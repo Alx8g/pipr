@@ -1,0 +1,3 @@
+running config a on mps (bf16)
+  median 0.2382 s/step, 34,384 tokens/s (synchronized-wall; wall average 33,012 tokens/s)
+wrote /tmp/nzip/bench/mps_bf16_clean_config_a.json
