@@ -121,8 +121,9 @@ const FLAG_PPMD: u16 = 1 << 14;
 // old streams cannot be reinterpreted.
 //
 // The version-5 container spends eight length bits to make room for byte10
-// while keeping the fixed header at 16 bytes and adding zero per-file overhead.
-// The resulting 1 TiB-1 arithmetic-decoded-length limit is far beyond the
+// while keeping the fixed header at 16 bytes; the optional chained byte is
+// present only for features/selection metadata that need it.  The resulting
+// 1 TiB-1 arithmetic-decoded-length limit is far beyond the
 // benchmark scale and far beyond what the deliberately unbounded canonical
 // match history can practically address; legacy unescaped and byte9-escaped
 // streams retain their original 56/48-bit length interpretation exactly.  When
@@ -1836,14 +1837,29 @@ fn run() -> Result<(), String> {
                     _e8e9_transformed_guard = Some(e8_data_guard);
                 }
 
+                // Select by projected total container size, not arithmetic
+                // payload alone.  In the canonical default the model passengers
+                // already force one chained byte for every candidate, so this
+                // reduces to the historical strict-payload comparison.  In
+                // ablations with those passengers off, however, E8E9 itself
+                // introduces that byte and must overcome it honestly.  Strict
+                // inequalities preserve the required tie order raw, then PP41,
+                // then E8E9.
+                let base_chain_present =
+                    args.features.subshadow != SUBSHADOW_OFF || args.features.dmc_copy_gate;
+                let chain_overhead = |preproc: PreprocContainer| -> usize {
+                    usize::from(base_chain_present || preproc == PreprocContainer::E8e9)
+                };
                 let mut selection = PreprocContainer::None;
-                let mut best_payload_len = raw_payload_len;
-                if pp_payload_len < best_payload_len {
+                let mut best_container_len = raw_payload_len + chain_overhead(selection);
+                let pp_container_len = pp_payload_len + chain_overhead(PreprocContainer::Pp41);
+                if pp_container_len < best_container_len {
                     selection = PreprocContainer::Pp41;
-                    best_payload_len = pp_payload_len;
+                    best_container_len = pp_container_len;
                 }
                 if let Some(e8_payload_len) = e8e9_payload_len {
-                    if e8_payload_len < best_payload_len {
+                    let e8_container_len = e8_payload_len + chain_overhead(PreprocContainer::E8e9);
+                    if e8_container_len < best_container_len {
                         selection = PreprocContainer::E8e9;
                     }
                 }
