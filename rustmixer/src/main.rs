@@ -550,8 +550,8 @@ fn parse_args() -> Result<Args, String> {
     features.xword = true;
     features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
     features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
-    // grand-v13 canonical passengers and the initially selected ratio-first
-    // q4 uniform SSE geometry.  The alternate validated hetero geometry remains
+    // grand-v13 canonical passengers and the measured ratio-first q4 uniform
+    // SSE geometry.  The alternate validated hetero geometry remains
     // self-describing through byte17 for measurement/ablation.
     features.synskel_mode = SYNSKEL_CANONICAL;
     features.balance_mask = BALANCE_ALL;
