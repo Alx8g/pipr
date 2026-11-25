@@ -36,6 +36,7 @@ use crate::synskel_experts::{SynSkelExperts, SYNSKEL_LANES, SYNSKEL_OFF};
 use crate::text_experts::{
     sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
 };
+use crate::u16res_experts::U16ResExperts;
 use crate::utf8_experts::{Utf8Experts, UTF8_OFF};
 use crate::wikictx_experts::WikiCtxExperts;
 use std::cell::Cell;
@@ -88,7 +89,13 @@ use std::sync::OnceLock;
 /// at 96..=107.  Their branch-local allocations all began at 72 on a v11
 /// base; the canonical whole-block remap preserves pair parity and leaves
 /// every pre-v13 lane index unchanged.
-pub const MIXER_INPUTS: usize = 108;
+///
+/// p134 appends the sleeping u16 sample-domain residual family as one further
+/// eight-lane block at 108..=115: LIN low/high evidence pairs followed by REP
+/// low/high evidence pairs.  The block starts on an even index and contributes
+/// exact zeros whenever byte17 bit 0x20 is clear or the stride-2 domain
+/// detector is asleep.
+pub const MIXER_INPUTS: usize = 116;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -342,6 +349,19 @@ pub const UTF8_LEADCLASS: usize = 105;
 pub const UTF8_CPLOW: usize = 106;
 pub const UTF8_SCRIPT: usize = 107;
 
+/// p134 sleeping u16 sample-domain residual evidence lanes.  Each predictor
+/// contributes paq ResidualMap-style scaled evidence pairs; separating low and
+/// high byte positions lets the integer mixer learn their very different
+/// reliabilities without changing the shared sample-level histogram update.
+pub const U16RES_LIN_LOW_A: usize = 108;
+pub const U16RES_LIN_LOW_B: usize = 109;
+pub const U16RES_LIN_HIGH_A: usize = 110;
+pub const U16RES_LIN_HIGH_B: usize = 111;
+pub const U16RES_REP_LOW_A: usize = 112;
+pub const U16RES_REP_LOW_B: usize = 113;
+pub const U16RES_REP_HIGH_A: usize = 114;
+pub const U16RES_REP_HIGH_B: usize = 115;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -513,6 +533,9 @@ pub struct FixedFeatureOptions {
     /// p102 UTF-8/codepoint-structure expert mask.  Zero is exact feature-off;
     /// canonical mask 15 is signaled in chained byte17.
     pub utf8_mask: u8,
+    /// p134 sleeping u16 sample-domain residual experts.  Off preserves every
+    /// pre-p134 stream exactly; on is signaled in chained byte17 bit 0x20.
+    pub u16res: bool,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -579,6 +602,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -629,6 +653,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -681,6 +706,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -732,6 +758,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -783,6 +810,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -835,6 +863,7 @@ impl FixedFeatureOptions {
             synskel_mode: SYNSKEL_OFF,
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
+            u16res: false,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -885,6 +914,7 @@ impl FixedFeatureOptions {
             || self.synskel_mode != SYNSKEL_OFF
             || self.balance_mask != BALANCE_OFF
             || self.utf8_mask != UTF8_OFF
+            || self.u16res
             || self.numeric_lms
             || self.numeric_hand
             || self.linemodel
@@ -4537,6 +4567,10 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     synskel: Option<SynSkelExperts>,
     balance: Option<BalanceExperts>,
     utf8: Option<Utf8Experts>,
+    // p134 sleeping u16 sample-domain residual family.  Absence is exact
+    // feature-off at slots 108..=115; the stride-2 detector keeps inputs zero
+    // until the u16 high-byte parity signature is causally established.
+    u16res: Option<U16ResExperts>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -4730,6 +4764,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in SYNSKEL_LANE0..=UTF8_SCRIPT {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        for slot in U16RES_LIN_LOW_A..=U16RES_REP_HIGH_B {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -4891,6 +4928,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             balance: (features.balance_mask != BALANCE_OFF)
                 .then(|| BalanceExperts::new(features.balance_mask)),
             utf8: (features.utf8_mask != UTF8_OFF).then(|| Utf8Experts::new(features.utf8_mask)),
+            u16res: features.u16res.then(U16ResExperts::new),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -5906,6 +5944,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(utf8) = self.utf8.as_mut() {
             utf8.prepare_byte();
         }
+        if let Some(u16res) = self.u16res.as_mut() {
+            u16res.prepare(self.byte_mixer.position());
+        }
         self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
@@ -5971,6 +6012,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
         if let Some(utf8) = self.utf8.as_mut() {
             utf8.prepare_byte();
+        }
+        if let Some(u16res) = self.u16res.as_mut() {
+            u16res.prepare(self.byte_mixer.position());
         }
         self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
@@ -6378,6 +6422,22 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                     self.stretch[q as usize]
                 };
             }
+        }
+
+        // p134 u16 sample-domain residual evidence.  Low-byte lanes are exact
+        // zero on high-byte positions and vice versa; before the stride-2
+        // parity detector latches, all eight lanes are exact zero and do not
+        // train because paq's input-driven training delta is zero for zero inputs.
+        if let Some(u16res) = self.u16res.as_ref() {
+            let pairs = u16res.input_pairs(self.bitpos, self.partial_byte, &self.stretch);
+            inputs[U16RES_LIN_LOW_A] = pairs[0].0;
+            inputs[U16RES_LIN_LOW_B] = pairs[0].1;
+            inputs[U16RES_LIN_HIGH_A] = pairs[1].0;
+            inputs[U16RES_LIN_HIGH_B] = pairs[1].1;
+            inputs[U16RES_REP_LOW_A] = pairs[2].0;
+            inputs[U16RES_REP_LOW_B] = pairs[2].1;
+            inputs[U16RES_REP_HIGH_A] = pairs[3].0;
+            inputs[U16RES_REP_HIGH_B] = pairs[3].1;
         }
 
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
@@ -6806,6 +6866,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if let Some(utf8) = self.utf8.as_mut() {
                 utf8.update_byte(byte, pos_before);
             }
+            if let Some(u16res) = self.u16res.as_mut() {
+                u16res.update_byte(byte, pos_before);
+            }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
                 || self.mid_match_model.is_some()
@@ -7035,6 +7098,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(utf8) = self.utf8.as_ref() {
             out.push_str(" ");
             out.push_str(&utf8.report());
+        }
+        if let Some(u16res) = self.u16res.as_ref() {
+            out.push_str(" ");
+            out.push_str(&u16res.report());
         }
         if self.cost_tracking {
             out.push_str(&format!(
@@ -7878,6 +7945,32 @@ mod tests {
         let dec =
             adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
         assert_eq!(dec, data);
+    }
+
+    #[test]
+    fn u16res_sleeping_lane_roundtrip_and_determinism() {
+        // Smooth little-endian u16 samples with small deterministic low-byte
+        // noise: enough stride-2 high-byte stability to wake the detector.
+        let mut data = Vec::new();
+        let mut sample = 7000u32;
+        for i in 0..4096u32 {
+            sample = sample
+                .wrapping_add(17 + ((i.wrapping_mul(37) >> 3) & 15))
+                .wrapping_sub((i >> 7) & 7);
+            data.extend_from_slice(&(sample as u16).to_le_bytes());
+        }
+        let mut features = FixedFeatureOptions::grand();
+        features.u16res = true;
+        let (enc, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("u16resmem="));
+        assert!(report.contains("awake=true"), "{report}");
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
+        assert_eq!(dec, data);
+        let enc2 =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features).0;
+        assert_eq!(enc, enc2);
     }
 
     fn streaming_v5_features() -> FixedFeatureOptions {

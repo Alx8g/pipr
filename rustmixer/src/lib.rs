@@ -30,6 +30,7 @@ pub mod record_experts;
 pub mod simd;
 pub mod synskel_experts;
 pub mod text_experts;
+pub mod u16res_experts;
 pub mod utf8_experts;
 pub mod wikictx_experts;
 
