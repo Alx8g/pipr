@@ -21,7 +21,9 @@ use crate::crown2_experts::{
 };
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
+use crate::dmc_experts::DmcForestLite;
 use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
+use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
 use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
@@ -54,11 +56,15 @@ use std::sync::OnceLock;
 /// The canonical v8 remapping is therefore 44/45 = record columnar/vertical
 /// and 46/47 = sparse-match 0xDF/0x0F.  This keeps the two record inputs in
 /// one pairwise accumulation pair and the two sparse inputs in the next pair,
-/// while leaving v7's slot-43 firebreak exactly zero.  Widening is
-/// bit-invisible whenever the new features are off: existing pair boundaries
+/// while leaving v7's slot-43 firebreak exactly zero.
+///
+/// p74 experimentally widens the vector from 48 to 52 inputs for the reduced
+/// deterministic DMC forest: slots 48/49/50 are the threshold-32/128/512
+/// state-graph inputs and slot 51 is a zero pairing firebreak.  Widening is
+/// bit-invisible whenever the new feature is off: existing pair boundaries
 /// are unchanged, zero inputs contribute exactly zero to the integer pairwise
 /// sum, and paq's input-driven training delta is exactly zero for zero input.
-pub const MIXER_INPUTS: usize = 48;
+pub const MIXER_INPUTS: usize = 68;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -197,6 +203,35 @@ pub const RECORD_VERT: usize = 45;
 pub const SPARSE_DF: usize = 46;
 pub const SPARSE_0F: usize = 47;
 
+/// p74 experimental DMC forest inputs.  They are exactly zero unless byte10
+/// bit 0x08 is enabled; slot 51 remains an unused zero so the four-input
+/// extension preserves pairwise accumulator boundaries.
+pub const DMC_TH32: usize = 48;
+pub const DMC_TH128: usize = 49;
+pub const DMC_TH512: usize = 50;
+pub const DMC_ZERO_PAD: usize = 51;
+
+/// p73 numeric/structured-binary ResidualMap evidence pairs, shifted past the
+/// p74 DMC block in the grand-v10 reconciliation.  Each byte-valued predictor
+/// contributes two evidence channels; pairing is therefore preserved exactly.
+/// These inputs are exact zeros whenever numeric is disabled.
+pub const NUMERIC_LMS1_A: usize = 52;
+pub const NUMERIC_LMS1_B: usize = 53;
+pub const NUMERIC_LMS2_A: usize = 54;
+pub const NUMERIC_LMS2_B: usize = 55;
+pub const NUMERIC_LMS4_A: usize = 56;
+pub const NUMERIC_LMS4_B: usize = 57;
+pub const NUMERIC_H1_A: usize = 58;
+pub const NUMERIC_H1_B: usize = 59;
+pub const NUMERIC_H2_A: usize = 60;
+pub const NUMERIC_H2_B: usize = 61;
+pub const NUMERIC_H4_A: usize = 62;
+pub const NUMERIC_H4_B: usize = 63;
+pub const NUMERIC_VLIN_A: usize = 64;
+pub const NUMERIC_VLIN_B: usize = 65;
+pub const NUMERIC_WN_A: usize = 66;
+pub const NUMERIC_WN_B: usize = 67;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -255,6 +290,12 @@ pub struct FixedFeatureOptions {
     /// p33-diet2 table geometry.  In grand-v4 this is version-3 extended-feature
     /// bit 0x40, NOT the colliding experimental feature-word bit 14 used by p33.
     pub diet2: bool,
+    /// pos2lite geometry selector: zero off.  The canonical nonzero value is
+    /// 83 = 8 hashed order-2 state bits plus both mod-4/mod-16 shift experts.
+    /// When enabled, packed count-15 lite experts replace the positional Pos2
+    /// experts at the pre-existing slots 19/20, including under diet2 where
+    /// the legacy large Pos2 experts were previously absent.
+    pub pos2lite: u8,
     /// Copy-chain calculus mode: 0 canonical hard selection, 1 paq-style
     /// discrete candidate uncertainty, 2 full marginalized posterior+hazard.
     /// The self-describing grand-v5 form is mode 2 with ablation bit
@@ -305,6 +346,21 @@ pub struct FixedFeatureOptions {
     /// grand-v8 SparseMatchModel-lite: independent masked approximate-match
     /// experts (0xDF/0x0F, stride 1, minLen 5) at slots 46/47.
     pub sparsematch: bool,
+    /// p74 experimental reduced deterministic DMC forest: three adaptive
+    /// bit-level suffix graphs (clone thresholds 32/128/512) at slots 48..50.
+    /// Off preserves every pre-p74 stream exactly; on is signaled in version-5
+    /// byte10 bit 0x20.
+    pub dmc: bool,
+    /// DMC graph capacity log2 per model.  Canonical self-describing streams
+    /// use exactly 19 (6 MiB/model, 18 MiB/forest).  Other values are raw
+    /// research geometry and are rejected in container mode.
+    pub dmc_node_bits: u8,
+    /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
+    /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
+    pub numeric_lms: bool,
+    /// p73 hand-coded numeric/record-row extrapolations, ResidualMap evidence
+    /// pairs in slots 58..=67.  Default-off specialist.
+    pub numeric_hand: bool,
 }
 
 impl FixedFeatureOptions {
@@ -319,6 +375,7 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -337,6 +394,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -351,6 +412,7 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -369,6 +431,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -385,6 +451,7 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -403,6 +470,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -418,6 +489,7 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: 0,
             diet2: false,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -436,6 +508,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -451,6 +527,7 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: false,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -469,6 +546,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -485,6 +566,7 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: true,
+            pos2lite: 0,
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
@@ -503,6 +585,10 @@ impl FixedFeatureOptions {
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
+            dmc: false,
+            dmc_node_bits: 19,
+            numeric_lms: false,
+            numeric_hand: false,
         }
     }
 
@@ -516,6 +602,7 @@ impl FixedFeatureOptions {
             || self.ppmd
             || self.crown2 != 0
             || self.diet2
+            || self.pos2lite != 0
             || self.copypost_mode != COPYPOST_OFF
             || self.copypost_ablate != 0
             || self.preconditioner
@@ -534,6 +621,7 @@ impl FixedFeatureOptions {
             || self.confrows_ppmd
             || self.record
             || self.sparsematch
+            || self.dmc
     }
 }
 
@@ -1447,14 +1535,23 @@ impl PositionBitExpert {
 
 /// Hashed order-2 positional bit expert.  The full `(position phase,
 /// byte-2, byte-1, bit-tree node)` context is too large for a dense u8 table,
-/// so the two previous bytes are mixed to a fixed 11-bit state.  This is not a
-/// replacement for the exact-order experts: it captures the large residual
+/// so the two previous bytes are mixed to a fixed-width hashed state.  This is
+/// not a replacement for the exact-order experts: it captures residual
 /// `H(byte|order2,phase)` structure in executable code and fixed-length
 /// database records even when no long exact copy is active.
+enum Pos2CountStore {
+    // Legacy grand-v2: parallel u8 lanes, count saturation at 31.
+    Lanes { n0: Vec<u8>, n1: Vec<u8> },
+    // p69 pos2lite: one byte per bit context; low nibble n0, high nibble n1,
+    // count saturation at 15 — the same bounded-memory packing diet2 proved
+    // ratio-positive for the exact positional experts.
+    Packed(Vec<u8>),
+}
+
 struct Pos2BitExpert {
     shift: u32,
-    n0: Vec<u8>,
-    n1: Vec<u8>,
+    state_bits: usize,
+    counts: Pos2CountStore,
 }
 
 impl Pos2BitExpert {
@@ -1462,21 +1559,39 @@ impl Pos2BitExpert {
     const STATES: usize = 1 << Self::STATE_BITS;
     const TREE_NODES: usize = 255;
     const COUNT_MAX: u8 = 31;
+    const COUNT_MAX_LITE: u8 = 15;
 
     fn new(shift: u32) -> Self {
         assert!(matches!(shift, 2 | 4));
         let len = (1usize << shift) * Self::STATES * Self::TREE_NODES;
         Self {
             shift,
-            n0: vec![0; len],
-            n1: vec![0; len],
+            state_bits: Self::STATE_BITS,
+            counts: Pos2CountStore::Lanes {
+                n0: vec![0; len],
+                n1: vec![0; len],
+            },
+        }
+    }
+
+    /// p69 memory-reduced variant: fewer hashed order-2 states and
+    /// nibble-packed count-15 statistics.  Canonical pos2lite-83 means
+    /// state_bits=8 and both shift experts enabled, about 1.31 MiB total.
+    fn lite(shift: u32, state_bits: usize) -> Self {
+        assert!(matches!(shift, 2 | 4));
+        assert!((6..=12).contains(&state_bits));
+        let len = (1usize << shift) * (1usize << state_bits) * Self::TREE_NODES;
+        Self {
+            shift,
+            state_bits,
+            counts: Pos2CountStore::Packed(vec![0; len]),
         }
     }
 
     #[inline]
-    fn hash2(prev1: u8, prev2: u8) -> usize {
+    fn hash2_with(prev1: u8, prev2: u8, state_bits: usize) -> usize {
         let x = ((prev1 as usize) << 8) | prev2 as usize;
-        x.wrapping_mul(0x9E79) & (Self::STATES - 1)
+        x.wrapping_mul(0x9E79) & ((1usize << state_bits) - 1)
     }
 
     #[inline]
@@ -1489,9 +1604,20 @@ impl Pos2BitExpert {
         partial: u8,
     ) -> usize {
         let phase = pos & ((1usize << self.shift) - 1);
-        let state = Self::hash2(prev_byte, prev2_byte);
+        let state = Self::hash2_with(prev_byte, prev2_byte, self.state_bits);
         let node = ((1usize << bitpos) - 1) + partial as usize;
-        (phase * Self::STATES + state) * Self::TREE_NODES + node
+        (phase * (1usize << self.state_bits) + state) * Self::TREE_NODES + node
+    }
+
+    #[inline]
+    fn counts_at(&self, idx: usize) -> (u32, u32) {
+        match &self.counts {
+            Pos2CountStore::Lanes { n0, n1 } => (n0[idx] as u32, n1[idx] as u32),
+            Pos2CountStore::Packed(v) => {
+                let x = v[idx];
+                ((x & 15) as u32, (x >> 4) as u32)
+            }
+        }
     }
 
     fn bit_p1(
@@ -1503,8 +1629,7 @@ impl Pos2BitExpert {
         partial: u8,
     ) -> Option<f64> {
         let idx = self.index(pos, prev_byte, prev2_byte, bitpos, partial);
-        let n0 = self.n0[idx] as u32;
-        let n1 = self.n1[idx] as u32;
+        let (n0, n1) = self.counts_at(idx);
         if n0 + n1 == 0 {
             None
         } else {
@@ -1523,19 +1648,44 @@ impl Pos2BitExpert {
         bit: u8,
     ) {
         let idx = self.index(pos, prev_byte, prev2_byte, bitpos, partial);
-        if bit == 1 {
-            self.n1[idx] = self.n1[idx].saturating_add(1);
-        } else {
-            self.n0[idx] = self.n0[idx].saturating_add(1);
-        }
-        if self.n0[idx] >= Self::COUNT_MAX || self.n1[idx] >= Self::COUNT_MAX {
-            self.n0[idx] = (self.n0[idx] + 1) >> 1;
-            self.n1[idx] = (self.n1[idx] + 1) >> 1;
+        match &mut self.counts {
+            Pos2CountStore::Lanes { n0, n1 } => {
+                if bit == 1 {
+                    n1[idx] = n1[idx].saturating_add(1);
+                } else {
+                    n0[idx] = n0[idx].saturating_add(1);
+                }
+                if n0[idx] >= Self::COUNT_MAX || n1[idx] >= Self::COUNT_MAX {
+                    n0[idx] = (n0[idx] + 1) >> 1;
+                    n1[idx] = (n1[idx] + 1) >> 1;
+                }
+            }
+            Pos2CountStore::Packed(v) => {
+                // Same nibble packing discipline as the diet2 exact
+                // positional experts: rescale before the increment when either
+                // count sits at the saturation point.
+                let x = v[idx];
+                let mut z = x & 15;
+                let mut o = x >> 4;
+                if z == Self::COUNT_MAX_LITE || o == Self::COUNT_MAX_LITE {
+                    z >>= 1;
+                    o >>= 1;
+                }
+                if bit == 1 {
+                    o = o.wrapping_add(1);
+                } else {
+                    z = z.wrapping_add(1);
+                }
+                v[idx] = (o << 4) | z;
+            }
         }
     }
 
     fn memory_bytes(&self) -> usize {
-        self.n0.len() + self.n1.len()
+        match &self.counts {
+            Pos2CountStore::Lanes { n0, n1 } => n0.len() + n1.len(),
+            Pos2CountStore::Packed(v) => v.len(),
+        }
     }
 }
 
@@ -3440,6 +3590,26 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         RECORD_VERT,
         SPARSE_DF,
         SPARSE_0F,
+        DMC_TH32,
+        DMC_TH128,
+        DMC_TH512,
+        DMC_ZERO_PAD,
+        NUMERIC_LMS1_A,
+        NUMERIC_LMS1_B,
+        NUMERIC_LMS2_A,
+        NUMERIC_LMS2_B,
+        NUMERIC_LMS4_A,
+        NUMERIC_LMS4_B,
+        NUMERIC_H1_A,
+        NUMERIC_H1_B,
+        NUMERIC_H2_A,
+        NUMERIC_H2_B,
+        NUMERIC_H4_A,
+        NUMERIC_H4_B,
+        NUMERIC_VLIN_A,
+        NUMERIC_VLIN_B,
+        NUMERIC_WN_A,
+        NUMERIC_WN_B,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -3541,6 +3711,13 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     record: Option<RecordModelLite>,
     sparse_df: Option<SparseMatchExpert>,
     sparse_0f: Option<SparseMatchExpert>,
+    // p74 experimental adaptive suffix-state graphs.  This is present only in
+    // byte10-bit-0x08 streams; otherwise slots 48..50 remain exactly zero.
+    dmc: Option<DmcForestLite>,
+    // p73 numeric/structured-binary ResidualMap experts.  The object is absent
+    // unless at least one numeric family is enabled; disabled family contexts
+    // are skipped inside the model and their slots remain exact zeros.
+    numeric: Option<NumericModel>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -3585,6 +3762,24 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     prev_byte: u8,
     prev2_byte: u8,
     prev3_byte: u8,
+    // Encoder-only ideal-cost/copy-regime accounting.  These fields are
+    // write-only diagnostic metadata with respect to the codec: no prediction,
+    // update, container, or arithmetic-coder path reads them.  Decoder objects
+    // leave cost_tracking false and therefore skip even the accounting.
+    copy_regime_active: bool,
+    copy_regime_wrong: bool,
+    copy_regime_order: u8,
+    cost_tracking: bool,
+    cost_total_bits: f64,
+    cost_bitpos_bits: [f64; 8],
+    cost_copy_active_bits: f64,
+    cost_copy_active_count: u64,
+    cost_copy_correct_bits: f64,
+    cost_copy_correct_count: u64,
+    cost_copy_wrong_bits: f64,
+    cost_copy_wrong_count: u64,
+    cost_no_copy_bits: f64,
+    cost_no_copy_count: u64,
 }
 
 impl DirectFixedPointByteMixer<FullByteHistory> {
@@ -3667,6 +3862,13 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         logit_mixer.set_initial_input_weight(RECORD_VERT, 0);
         logit_mixer.set_initial_input_weight(SPARSE_DF, 0);
         logit_mixer.set_initial_input_weight(SPARSE_0F, 0);
+        logit_mixer.set_initial_input_weight(DMC_TH32, 0);
+        logit_mixer.set_initial_input_weight(DMC_TH128, 0);
+        logit_mixer.set_initial_input_weight(DMC_TH512, 0);
+        logit_mixer.set_initial_input_weight(DMC_ZERO_PAD, 0);
+        for slot in NUMERIC_LMS1_A..=NUMERIC_WN_B {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -3751,8 +3953,26 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             pos16: features
                 .align16
                 .then(|| position_bit_expert(4, false, features.diet2, features.count_decay95)),
-            pos2_4: (features.align4 && !features.diet2).then(|| Pos2BitExpert::new(2)),
-            pos2_16: (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4)),
+            pos2_4: {
+                let spec = features.pos2lite;
+                let sb = (spec / 10) as usize;
+                let smask = spec % 10;
+                if spec != 0 && smask & 1 != 0 && features.align4 {
+                    Some(Pos2BitExpert::lite(2, sb))
+                } else {
+                    (features.align4 && !features.diet2).then(|| Pos2BitExpert::new(2))
+                }
+            },
+            pos2_16: {
+                let spec = features.pos2lite;
+                let sb = (spec / 10) as usize;
+                let smask = spec % 10;
+                if spec != 0 && smask & 2 != 0 && features.align16 {
+                    Some(Pos2BitExpert::lite(4, sb))
+                } else {
+                    (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4))
+                }
+            },
             text: (features.text_mask != 0).then(|| {
                 TextByteExperts::with_diet_decay(
                     features.text_mask,
@@ -3780,6 +4000,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             sparse_0f: features
                 .sparsematch
                 .then(|| SparseMatchExpert::new(0x0F, 5, 16)),
+            dmc: features
+                .dmc
+                .then(|| DmcForestLite::with_node_bits(features.dmc_node_bits as usize)),
+            numeric: (features.numeric_lms || features.numeric_hand)
+                .then(|| NumericModel::new(features.numeric_lms, features.numeric_hand)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -3847,6 +4072,20 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             prev_byte: 0,
             prev2_byte: 0,
             prev3_byte: 0,
+            copy_regime_active: false,
+            copy_regime_wrong: false,
+            copy_regime_order: 0,
+            cost_tracking: false,
+            cost_total_bits: 0.0,
+            cost_bitpos_bits: [0.0; 8],
+            cost_copy_active_bits: 0.0,
+            cost_copy_active_count: 0,
+            cost_copy_correct_bits: 0.0,
+            cost_copy_correct_count: 0,
+            cost_copy_wrong_bits: 0.0,
+            cost_copy_wrong_count: 0,
+            cost_no_copy_bits: 0.0,
+            cost_no_copy_count: 0,
         }
     }
 
@@ -4194,6 +4433,59 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
     }
 
+    /// Highest-precision active byte-order copy prediction at this bit node.
+    /// Order 8 is preferred, then order 6, then order 4.  This read-only probe
+    /// is used only by encoder diagnostics; model inputs continue to use each
+    /// substrate independently exactly as before.
+    fn copy_regime_p1_order(&self, bitpos: usize, partial: u8) -> Option<(f64, u8)> {
+        if let Some(mm) = self.match_model.as_ref() {
+            if let Some(p) = mm.bit_p1(bitpos, partial) {
+                return Some((p, MATCH_ORDER as u8));
+            }
+        }
+        if let Some(mm) = self.mid_match_model.as_ref() {
+            if let Some(p) = mm.bit_p1(bitpos, partial) {
+                return Some((p, MID_MATCH_ORDER as u8));
+            }
+        }
+        if let Some(mm) = self.short_match_model.as_ref() {
+            if let Some(p) = mm.bit_p1(bitpos, partial) {
+                return Some((p, SHORT_MATCH_ORDER as u8));
+            }
+        }
+        None
+    }
+
+    /// Causal byte-boundary copy regime for encoder-side cost anatomy.  Exact
+    /// copy-wrongness is unknowable before the plaintext byte is revealed;
+    /// copy-active is the honest decodable superset.  The resulting labels are
+    /// never consulted by the model.
+    fn prepare_copy_regime(&mut self) {
+        self.copy_regime_wrong = false;
+        if let Some((_p, order)) = self.copy_regime_p1_order(0, 0) {
+            self.copy_regime_active = true;
+            self.copy_regime_order = order;
+        } else {
+            self.copy_regime_active = false;
+            self.copy_regime_order = 0;
+        }
+    }
+
+    /// Ex-post operational copy-wrong bit label: the highest-precision active
+    /// copy hypothesis pointed the other way.  Balanced exact-one-half
+    /// marginal predictions are unknown rather than wrong, matching the prior
+    /// cost-anatomy convention.
+    fn observe_copy_regime_bit(&mut self, bit: u8, copy_p1: Option<(f64, u8)>) {
+        if !self.copy_regime_active || self.copy_regime_wrong {
+            return;
+        }
+        if let Some((p, _order)) = copy_p1 {
+            if (p > 0.5 && bit == 0) || (p < 0.5 && bit == 1) {
+                self.copy_regime_wrong = true;
+            }
+        }
+    }
+
     /// Capture the causal order-4 exact-match recurrence gate used by
     /// information-mass preset 36.  `prepare_keys_only` has already resolved
     /// the same table slot; age is measured between context start positions.
@@ -4245,7 +4537,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
     /// the masked trailing bytes and probe the position table in exactly the
     /// same order on encoder and decoder.
     fn prepare_v8_structure(&mut self) {
-        if self.record.is_none() && self.sparse_df.is_none() && self.sparse_0f.is_none() {
+        if self.record.is_none()
+            && self.sparse_df.is_none()
+            && self.sparse_0f.is_none()
+            && self.numeric.is_none()
+        {
             return;
         }
         let pos = self.byte_mixer.position();
@@ -4257,6 +4553,19 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
         if let Some(sm) = self.sparse_0f.as_mut() {
             sm.prepare(pos, &self.history);
+        }
+        if let Some(num) = self.numeric.as_mut() {
+            num.prepare(pos);
+        }
+    }
+
+    /// Byte-boundary DMC forest maintenance.  Unlike the table-based experts
+    /// the graph's current node already advances bit-causally; this hook only
+    /// implements paq's deterministic reset schedule for saturated fast graphs
+    /// before the first bit of a byte.
+    fn prepare_p74_dmc(&mut self) {
+        if let Some(dmc) = self.dmc.as_mut() {
+            dmc.prepare_byte();
         }
     }
 
@@ -4319,8 +4628,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             let key = self.byte_mixer.contexts().2;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
+        if self.cost_tracking {
+            self.prepare_copy_regime();
+        }
         self.prepare_crown2();
         self.prepare_v8_structure();
+        self.prepare_p74_dmc();
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
         self.size = 256;
@@ -4364,8 +4677,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             let key = self.byte_mixer.contexts().2;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
+        if self.cost_tracking {
+            self.prepare_copy_regime();
+        }
         self.prepare_crown2();
         self.prepare_v8_structure();
+        self.prepare_p74_dmc();
         self.parent = self.masses_in_range(0, 256);
         self.lo = 0;
         self.size = 256;
@@ -4616,6 +4933,33 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(sm) = self.sparse_0f.as_ref() {
             inputs[SPARSE_0F] = sm.input(self.bitpos);
         }
+        // p74 DMC count predictions are count-only paq `st1` logits.  A
+        // perfectly balanced node is forced to exact zero rather than feeding
+        // the one-unit stretch-table asymmetry as noise; this preserves the
+        // sleeping-input discipline for untouched regions of the initial
+        // order-1 forest.  Any count imbalance is real causal evidence and is
+        // allowed to train its zero-initialized mixer weight.
+        if let Some(dmc) = self.dmc.as_ref() {
+            let dq = dmc.inputs_q12();
+            for (q, slot) in [(dq[0], DMC_TH32), (dq[1], DMC_TH128), (dq[2], DMC_TH512)] {
+                inputs[slot] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+        // p73 numeric linear-prediction evidence.  ResidualMap turns each
+        // byte-valued prediction into two next-bit evidence channels.  High-error
+        // or inactive predictors return exact zeros inside NumericModel.
+        if let Some(num) = self.numeric.as_ref() {
+            for c in 0..NUMERIC_CONTEXTS {
+                let (a, b) = num.input_pair(c, self.bitpos, self.partial_byte, &self.stretch);
+                let slot = NUMERIC_LMS1_A + c * 2;
+                inputs[slot] = a;
+                inputs[slot + 1] = b;
+            }
+        }
 
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
         // maximum byte probability in the current PPMD distribution is fixed
@@ -4730,6 +5074,35 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
     /// both encoder and decoder.
     pub fn update_bit(&mut self, bit: u8) {
         assert!(bit <= 1);
+        // Encoder-only ideal-cost accounting.  The ex-post copy-wrong label is
+        // causal after reveal (encoder and decoder both know the bit at this
+        // point), but on this branch it is used solely for diagnostic metadata
+        // and never for a model decision.  The probability is the final q12
+        // value already supplied to the arithmetic coder, including SSE.
+        if self.cost_tracking {
+            let bitpos_before = self.bitpos;
+            let copy_p1 = self.copy_regime_p1_order(bitpos_before, self.partial_byte);
+            self.observe_copy_regime_bit(bit, copy_p1);
+            let p = self.last_final_p1.clamp(1, 4094) as f64;
+            let pc = if bit == 1 { p } else { 4096.0 - p };
+            let bit_cost = -(pc / 4096.0).log2();
+            self.cost_total_bits += bit_cost;
+            self.cost_bitpos_bits[bitpos_before] += bit_cost;
+            if self.copy_regime_active {
+                self.cost_copy_active_bits += bit_cost;
+                self.cost_copy_active_count += 1;
+                if self.copy_regime_wrong {
+                    self.cost_copy_wrong_bits += bit_cost;
+                    self.cost_copy_wrong_count += 1;
+                } else {
+                    self.cost_copy_correct_bits += bit_cost;
+                    self.cost_copy_correct_count += 1;
+                }
+            } else {
+                self.cost_no_copy_bits += bit_cost;
+                self.cost_no_copy_count += 1;
+            }
+        }
         // Confidence-skip tracking uses the raw integer-mixer probability for
         // the bit just coded, before any weight update.  This deliberately
         // preserves the causal rule measured in p19 even when SSE is enabled;
@@ -4895,6 +5268,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(sm) = self.sparse_0f.as_mut() {
             sm.update_bit(bit, self.bitpos);
         }
+        // DMC state advances strictly from the revealed bit.  Cloning uses
+        // only the pre-update transition count and existing child counts, so
+        // this update is exactly replayable by the decoder.
+        if let Some(dmc) = self.dmc.as_mut() {
+            dmc.update_bit(bit);
+        }
 
         self.partial_byte = (self.partial_byte << 1) | bit;
         let half = self.size >> 1;
@@ -4986,6 +5365,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if let Some(rec) = self.record.as_mut() {
                 rec.update_byte(byte, pos_before);
             }
+            // Numeric residual histograms and their independent record-period
+            // detector consume the fully revealed byte after all prediction uses.
+            if let Some(num) = self.numeric.as_mut() {
+                num.update_byte(byte, pos_before);
+            }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
                 || self.mid_match_model.is_some()
@@ -5043,6 +5427,13 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         let base = cxt * MIXER_INPUTS;
         out.copy_from_slice(&self.logit_mixer.weights[base..base + MIXER_INPUTS]);
         out
+    }
+
+    /// Enable encoder-side ideal bit-cost accounting.  Decoder instances never
+    /// call this.  The accounting is write-only metadata: it cannot influence
+    /// bitstream replay or cross-process determinism.
+    pub fn enable_cost_tracking(&mut self) {
+        self.cost_tracking = true;
     }
 
     /// Reserve causal history capacity when the caller knows the plaintext
@@ -5166,6 +5557,36 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             out.push_str(" ");
             out.push_str(&sm.report());
         }
+        if let Some(dmc) = self.dmc.as_ref() {
+            out.push_str(" ");
+            out.push_str(&dmc.report());
+        }
+        if let Some(num) = self.numeric.as_ref() {
+            out.push_str(" ");
+            out.push_str(&num.report());
+        }
+        if self.cost_tracking {
+            out.push_str(&format!(
+                " costbits={:.3} copyact={:.3}/{} copycorrect={:.3}/{} copywrong={:.3}/{} nocopy={:.3}/{} bitposcost={:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
+                self.cost_total_bits,
+                self.cost_copy_active_bits,
+                self.cost_copy_active_count,
+                self.cost_copy_correct_bits,
+                self.cost_copy_correct_count,
+                self.cost_copy_wrong_bits,
+                self.cost_copy_wrong_count,
+                self.cost_no_copy_bits,
+                self.cost_no_copy_count,
+                self.cost_bitpos_bits[0],
+                self.cost_bitpos_bits[1],
+                self.cost_bitpos_bits[2],
+                self.cost_bitpos_bits[3],
+                self.cost_bitpos_bits[4],
+                self.cost_bitpos_bits[5],
+                self.cost_bitpos_bits[6],
+                self.cost_bitpos_bits[7]
+            ));
+        }
         out
     }
 }
@@ -5243,7 +5664,15 @@ pub fn adaptive_encode_stream_with_feature_options<R: Read, W: Write>(
     zoo32: bool,
     features: FixedFeatureOptions,
 ) -> io::Result<(usize, String)> {
-    adaptive_encode_stream_inner(input, output, zoo32, features, FullByteHistory::new(), None)
+    adaptive_encode_stream_inner(
+        input,
+        output,
+        zoo32,
+        features,
+        FullByteHistory::new(),
+        None,
+        false,
+    )
 }
 
 /// Experimental-window form of the streaming encoder.  A `Some` window is not
@@ -5258,6 +5687,29 @@ pub fn adaptive_encode_stream_with_feature_options_and_window<R: Read, W: Write>
     history_window: Option<usize>,
     history_len_hint: Option<usize>,
 ) -> io::Result<(usize, String)> {
+    adaptive_encode_stream_with_feature_options_and_window_costdiag(
+        input,
+        output,
+        zoo32,
+        features,
+        history_window,
+        history_len_hint,
+        false,
+    )
+}
+
+/// Encoder-side diagnostic form of the streaming encoder.  `costdiag` enables
+/// write-only ideal-cost/copy-regime accounting in the returned report; the
+/// arithmetic payload remains byte-identical either way.
+pub fn adaptive_encode_stream_with_feature_options_and_window_costdiag<R: Read, W: Write>(
+    input: R,
+    output: W,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    history_window: Option<usize>,
+    history_len_hint: Option<usize>,
+    costdiag: bool,
+) -> io::Result<(usize, String)> {
     match history_window {
         None => adaptive_encode_stream_inner(
             input,
@@ -5266,6 +5718,7 @@ pub fn adaptive_encode_stream_with_feature_options_and_window<R: Read, W: Write>
             features,
             FullByteHistory::new(),
             history_len_hint,
+            costdiag,
         ),
         Some(window) => adaptive_encode_stream_inner(
             input,
@@ -5274,6 +5727,7 @@ pub fn adaptive_encode_stream_with_feature_options_and_window<R: Read, W: Write>
             features,
             WindowByteHistory::new(window),
             history_len_hint,
+            costdiag,
         ),
     }
 }
@@ -5285,9 +5739,13 @@ fn adaptive_encode_stream_inner<H: ByteHistoryStorage, R: Read, W: Write>(
     features: FixedFeatureOptions,
     history: H,
     history_len_hint: Option<usize>,
+    costdiag: bool,
 ) -> io::Result<(usize, String)> {
     let mut model =
         DirectFixedPointByteMixer::with_history_storage(zoo32, false, features, history);
+    if costdiag {
+        model.enable_cost_tracking();
+    }
     if let Some(n) = history_len_hint {
         model.reserve_history(n);
     }
@@ -5646,6 +6104,96 @@ mod tests {
                 assert_eq!(enc, enc2, "v8 encode determinism");
             }
         }
+    }
+
+    #[test]
+    fn p74_dmc_roundtrips_determinism_streaming_and_costdiag_neutral() {
+        let mut data = Vec::new();
+        for i in 0..160u32 {
+            data.extend_from_slice(b"dynamic markov suffix structure adaptive adaptive ");
+            data.extend_from_slice(&(i % 31).to_le_bytes());
+            data.extend_from_slice(b" variable-length-context probe\n");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.dmc = true;
+        let (batch, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("dmc32mem="));
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&batch, data.len(), true, features);
+        assert_eq!(dec, data, "p74 dmc batch roundtrip");
+        let (batch2, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert_eq!(batch, batch2, "p74 dmc encode determinism");
+
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch, "p74 dmc streaming=batch");
+
+        let mut diag_payload = Vec::new();
+        let (_, diag_report) = adaptive_encode_stream_with_feature_options_and_window_costdiag(
+            std::io::Cursor::new(&data),
+            &mut diag_payload,
+            true,
+            features,
+            None,
+            Some(data.len()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(diag_payload, batch, "costdiag must not alter payload");
+        assert!(diag_report.contains("costbits="));
+        assert!(diag_report.contains("copywrong="));
+    }
+
+    #[test]
+    fn grandv10_pos2_numeric_roundtrips_determinism_and_streaming() {
+        let mut data = Vec::new();
+        for row in 0..90u32 {
+            data.extend_from_slice(b"fixed-record numeric binary row ");
+            data.extend_from_slice(&row.to_le_bytes());
+            data.extend_from_slice(&(row * 17).to_le_bytes());
+            data.extend_from_slice(b"   ");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.pos2lite = 83;
+        features.numeric_lms = true;
+        features.numeric_hand = true;
+        let (batch, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("numericmem="));
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&batch, data.len(), true, features);
+        assert_eq!(dec, data, "grand-v10 pos2+numeric batch roundtrip");
+        let (batch2, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert_eq!(batch, batch2, "grand-v10 pos2+numeric encode determinism");
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(
+            streamed_payload, batch,
+            "grand-v10 pos2+numeric streaming=batch"
+        );
     }
 
     #[test]

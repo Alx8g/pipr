@@ -9,10 +9,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
     adaptive_decode_stream_with_feature_options_and_window,
-    adaptive_encode_stream_with_feature_options_and_window, FixedFeatureOptions, COPYPOST_FULL,
-    COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3,
-    CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND, CROWN2_WORDMATCH, INFOMASS_OFF,
-    INFOMASS_PRESET36,
+    adaptive_encode_stream_with_feature_options_and_window,
+    adaptive_encode_stream_with_feature_options_and_window_costdiag, FixedFeatureOptions,
+    COPYPOST_FULL, COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND,
+    CROWN2_DBLIND3, CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND,
+    CROWN2_WORDMATCH, INFOMASS_OFF, INFOMASS_PRESET36,
 };
 use pipr::text_experts::TEXT_ALL;
 use pipr::wikictx_experts::WIKI_ALL;
@@ -96,7 +97,9 @@ const FLAG_PPMD: u16 = 1 << 14;
 //            is the exact raw-model candidate.  When set, bytes 11..15 are
 //            the arithmetic-decoded PP41 bundle length and decode must invert
 //            that self-describing bundle before producing plaintext.
-//        0x10..0x40 unallocated, reject on decode,
+//        0x10 pos2lite-83 packed positional experts (grand-v10),
+//        0x20 reduced deterministic DMC forest, canonical 2^19-node geometry,
+//        0x40 numeric umbrella (fixed-point LMS + hand extrapolation specialists),
 //        0x80 reserved as a future chained-extension escape.  If ever used,
 //        extension bytes will follow the fixed 16-byte base header before the
 //        arithmetic payload; the arithmetic-decoded length remains in bytes
@@ -135,8 +138,19 @@ const EXTV8_CONFROWS_PPMD: u8 = 0x01;
 const EXTV8_SPARSEMATCH: u8 = 0x02;
 const EXTV8_RECORD: u8 = 0x04;
 const EXTV8_PREPROC: u8 = 0x08;
+const EXTV8_POS2LITE: u8 = 0x10;
+const EXTV8_DMC: u8 = 0x20;
+const EXTV8_NUMERIC: u8 = 0x40;
 const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
-const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD | EXTV8_PREPROC;
+const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD
+    | EXTV8_SPARSEMATCH
+    | EXTV8_RECORD
+    | EXTV8_PREPROC
+    | EXTV8_POS2LITE
+    | EXTV8_DMC
+    | EXTV8_NUMERIC;
+const CANONICAL_POS2LITE_SPEC: u8 = 83;
+const CANONICAL_DMC_NODE_BITS: u8 = 19;
 const EXT5_KNOWN: u8 = EXT5_COPYPOST
     | EXT5_PRECOND
     | EXT5_TEXTPRIOR
@@ -165,20 +179,22 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--preproc|--no-preproc] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
-Default files are self-describing grand-v9 streams: the canonical grand-v8
-model plus the PP41 try-both preprocessing layer.  The encoder compresses the
+Default files are self-describing grand-v10 streams: canonical grand-v9 plus
+pos2lite-83 and the canonical DMC forest, with the PP41 try-both preprocessing layer.  The encoder compresses the
 raw input and the cap-512 identifier-substitution bundle, then emits the
 smaller self-describing form (ties select raw).  RecordModel-lite remains
-wired but default-off as a binary-domain specialist.  The version-5 registry
+wired but default-off as a binary-domain specialist, as are the p73 numeric
+families.  The version-5 registry
 container is emitted whenever a byte10 feature is enabled.  In that container
 byte8 bit 0x80 remains the byte9-present marker, byte9 carries the v5..v7
 registry, byte10 carries the v8+ registry, and bytes 11..15 a 40-bit
 arithmetic-decoded length.  When byte10 bit 0x08 is set that length is the
 PP41 bundle length; otherwise it is the final plaintext length.  Use
---no-preproc for exact grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
+--no-pos2lite --no-dmc for exact grand-v9 and add --no-preproc for exact
+grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
 --no-record reproduces exact grand-v7; with all byte10 features off,
 unextended and byte9-escaped grand-v7/v6/v5/v4/v3/v2/legacy streams decode
 exactly.  Use --no-reanchor --no-cm2conf for exact grand-v6; adding
@@ -204,6 +220,7 @@ struct Args {
     auto_text_prior: bool,
     text_prior_explicit: bool,
     preproc: bool,
+    costdiag: bool,
 }
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
@@ -332,6 +349,14 @@ fn parse_args() -> Result<Args, String> {
     features.confrows_ppmd = true;
     features.sparsematch = true;
     features.record = false;
+    // grand-v10 candidate passengers.  Pos2lite restores the binary positional
+    // mechanism in packed 1.31MiB form; DMC attacks copy-wrong tails.  Both are
+    // self-describing independently so ablations can disable either one.
+    features.pos2lite = CANONICAL_POS2LITE_SPEC;
+    features.dmc = true;
+    features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
+    features.numeric_lms = false;
+    features.numeric_hand = false;
     let mut length = None;
     let mut history_window = None;
     let mut level = None;
@@ -343,6 +368,7 @@ fn parse_args() -> Result<Args, String> {
     // container family.
     let mut preproc = true;
     let mut preproc_explicit = false;
+    let mut costdiag = false;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -520,6 +546,50 @@ fn parse_args() -> Result<Args, String> {
             "--no-sparsematch" => features.sparsematch = false,
             "--record" => features.record = true,
             "--no-record" => features.record = false,
+            "--pos2lite" => {
+                let value = it.next().ok_or("--pos2lite requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--pos2lite must be state_bits*10+shiftmask or 0")?;
+                if parsed != 0 {
+                    let sb = parsed / 10;
+                    let sm = parsed % 10;
+                    if !(6..=12).contains(&sb) || !(1..=3).contains(&sm) {
+                        return Err(
+                            "--pos2lite must be state_bits(6..=12)*10 + shiftmask(1..=3), or 0"
+                                .into(),
+                        );
+                    }
+                }
+                features.pos2lite = parsed;
+            }
+            "--no-pos2lite" => features.pos2lite = 0,
+            "--dmc" => features.dmc = true,
+            "--no-dmc" => features.dmc = false,
+            "--dmc-geom" => {
+                let value = it.next().ok_or("--dmc-geom requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--dmc-geom must be 17, 18, or 19")?;
+                if !(17..=19).contains(&parsed) {
+                    return Err("--dmc-geom must be 17, 18, or 19".into());
+                }
+                features.dmc_node_bits = parsed;
+                features.dmc = true;
+            }
+            "--numeric" => {
+                features.numeric_lms = true;
+                features.numeric_hand = true;
+            }
+            "--no-numeric" => {
+                features.numeric_lms = false;
+                features.numeric_hand = false;
+            }
+            "--numeric-lms" => features.numeric_lms = true,
+            "--no-numeric-lms" => features.numeric_lms = false,
+            "--numeric-hand" => features.numeric_hand = true,
+            "--no-numeric-hand" => features.numeric_hand = false,
+            "--costdiag" => costdiag = true,
             "--preproc" => {
                 preproc = true;
                 preproc_explicit = true;
@@ -610,6 +680,7 @@ fn parse_args() -> Result<Args, String> {
         auto_text_prior,
         text_prior_explicit,
         preproc,
+        costdiag,
     })
 }
 
@@ -701,6 +772,11 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         confrows_ppmd: false,
         record: false,
         sparsematch: false,
+        pos2lite: 0,
+        dmc: false,
+        dmc_node_bits: CANONICAL_DMC_NODE_BITS,
+        numeric_lms: false,
+        numeric_hand: false,
     })
 }
 
@@ -797,6 +873,26 @@ fn header_bytes_with_preproc(
     }
     if features.record {
         extv8 |= EXTV8_RECORD;
+    }
+    if features.pos2lite == CANONICAL_POS2LITE_SPEC {
+        extv8 |= EXTV8_POS2LITE;
+    } else if features.pos2lite != 0 {
+        return Err(format!(
+            "pos2lite spec {} is not representable in grand-v10 containers; only canonical spec {} is",
+            features.pos2lite, CANONICAL_POS2LITE_SPEC
+        ));
+    }
+    if features.dmc {
+        if features.dmc_node_bits != CANONICAL_DMC_NODE_BITS {
+            return Err("noncanonical DMC graph geometry is raw-research-only and not representable in grand-v10 containers".into());
+        }
+        extv8 |= EXTV8_DMC;
+    }
+    if features.numeric_lms || features.numeric_hand {
+        if !(features.numeric_lms && features.numeric_hand) {
+            return Err("single-family numeric ablations are raw-research-only; the grand-v10 container bit is the combined --numeric umbrella".into());
+        }
+        extv8 |= EXTV8_NUMERIC;
     }
     if preproc {
         extv8 |= EXTV8_PREPROC;
@@ -1054,6 +1150,19 @@ fn parse_header_bytes(
             features.confrows_ppmd = xv8 & EXTV8_CONFROWS_PPMD != 0;
             features.sparsematch = xv8 & EXTV8_SPARSEMATCH != 0;
             features.record = xv8 & EXTV8_RECORD != 0;
+            features.pos2lite = if xv8 & EXTV8_POS2LITE != 0 {
+                CANONICAL_POS2LITE_SPEC
+            } else {
+                0
+            };
+            features.dmc = xv8 & EXTV8_DMC != 0;
+            if features.dmc {
+                features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
+            }
+            if xv8 & EXTV8_NUMERIC != 0 {
+                features.numeric_lms = true;
+                features.numeric_hand = true;
+            }
             let preproc = xv8 & EXTV8_PREPROC != 0;
             let mut lenbytes = [0u8; 8];
             lenbytes[3..].copy_from_slice(&header[11..HEADER_LEN]);
@@ -1077,7 +1186,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} confrows_ppmd={} sparsematch={} record={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1100,6 +1209,11 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.confrows_ppmd,
         features.sparsematch,
         features.record,
+        features.pos2lite,
+        features.dmc,
+        features.dmc_node_bits,
+        features.numeric_lms,
+        features.numeric_hand,
         features.diet_profile.name(),
         features.match_orders,
         features.match_backward_cap,
@@ -1121,8 +1235,16 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.confrows_ppmd
         || features.sparsematch
         || features.record
+        || features.pos2lite != 0
+        || features.dmc
+        || features.numeric_lms
+        || features.numeric_hand
     {
-        if features.confrows_ppmd || features.sparsematch || features.record {
+        if features.numeric_lms || features.numeric_hand {
+            "grandv10+numeric"
+        } else if features.pos2lite != 0 || features.dmc {
+            "grandv10"
+        } else if features.confrows_ppmd || features.sparsematch || features.record {
             "grandv8"
         } else if features.reanchor || features.cm2_confidence {
             "grandv7"
@@ -1526,13 +1648,14 @@ fn run() -> Result<(), String> {
                 }
                 let started = Instant::now();
                 let (input_bytes, mixer_report) =
-                    adaptive_encode_stream_with_feature_options_and_window(
+                    adaptive_encode_stream_with_feature_options_and_window_costdiag(
                         input_stream,
                         output,
                         args.zoo32,
                         args.features,
                         args.history_window,
                         input_meta.is_file().then_some(expected_len),
+                        args.costdiag,
                     )
                     .map_err(|e| format!("streaming encode failed for {}: {e}", args.output))?;
                 if input_meta.is_file() && input_bytes != expected_len {
@@ -1856,18 +1979,31 @@ mod tests {
     }
 
     #[test]
-    fn v8_byte10_unknown_and_future_escape_bits_reject() {
+    fn grandv10_byte10_passenger_bits_roundtrip_and_future_escape_rejects() {
         let mut features = v5_features();
         features.confrows_ppmd = true;
-        let header = header_bytes(8, true, features, None).expect("v8 header");
-        for badbit in [0x10, 0x40, EXTV8_FUTURE_ESCAPE] {
-            let mut bad = header;
-            bad[10] |= badbit;
-            assert!(
-                parse_header_bytes(&bad).is_err(),
-                "byte10 bad bit 0x{badbit:02x} must reject"
-            );
-        }
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.numeric_lms = true;
+        features.numeric_hand = true;
+        let header = header_bytes(8, true, features, None).expect("v10 header");
+        assert_eq!(
+            header[10] & (EXTV8_POS2LITE | EXTV8_DMC | EXTV8_NUMERIC),
+            EXTV8_POS2LITE | EXTV8_DMC | EXTV8_NUMERIC
+        );
+        let (_, _, decoded, _) = parse_header_bytes(&header).expect("parse v10 header");
+        assert_eq!(decoded.pos2lite, CANONICAL_POS2LITE_SPEC);
+        assert!(decoded.dmc);
+        assert_eq!(decoded.dmc_node_bits, CANONICAL_DMC_NODE_BITS);
+        assert!(decoded.numeric_lms);
+        assert!(decoded.numeric_hand);
+
+        let mut bad = header;
+        bad[10] |= EXTV8_FUTURE_ESCAPE;
+        assert!(
+            parse_header_bytes(&bad).is_err(),
+            "byte10 future escape must reject"
+        );
     }
 
     #[test]

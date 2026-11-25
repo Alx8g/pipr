@@ -153,6 +153,17 @@ impl RecordDetector {
         self.rlength[0]
     }
 
+    /// Bounded table sizes used by downstream numeric-model memory accounting.
+    #[inline]
+    pub fn cpos_len(&self) -> usize {
+        self.cpos.len()
+    }
+
+    #[inline]
+    pub fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+
     /// Reveal byte `v` at exact stream position `p`.  Runs the spacing
     /// detection for this occurrence, then records the occurrence and the
     /// byte.  Encoder and decoder replay exactly this ordering.
