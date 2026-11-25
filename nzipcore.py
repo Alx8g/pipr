@@ -18,40 +18,42 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-FREQ_TOTAL = 8192
+# Frequency-table total for the arithmetic coder.  codec.py uses 32-bit
+# low/high state; its Nayuki-derived maximum_total is minimum_range =
+# quarter_range + 2 = 2^30 + 2, so any power-of-two total up to 2^30 is legal
+# (and power-of-two totals keep the fast backend's shift division exact).
+# 2^24 raises the maximum representable probability to (T-255)/T = 99.9985%
+# (from 96.89% at T=8192), which costs only ~2.2e-5 bits on a near-certain
+# byte instead of ~0.045 bits, while the per-symbol range-quantization noise
+# (proportional to T/rng, rng >= 2^30) stays below ~0.01 bits even for the
+# rarest frequency-1 symbols.  All arithmetic inside the coder is exact
+# integer math, so encode/decode bit-exactness is unaffected.
+FREQ_TOTAL = 1 << 24
+VOCAB = 256
 BOS_PAD = 0
 
 
 def _row_table(row):
     """One logits row (fp64 numpy, shape [vocab]) -> cumulative int64 table with
     exact total FREQ_TOTAL.  Plain serial numpy ops: bitwise reproducible across
-    processes and independent of any batched tensor shape."""
+    processes and independent of any batched tensor shape.
+
+    Quantization rule (largest-remainder-to-argmax variant):
+        f_v = 1 + floor(p_v * (FREQ_TOTAL - VOCAB))
+    then the deficit FREQ_TOTAL - sum(f) is added to the argmax-probability
+    symbol.  Every frequency stays >= 1 (the arithmetic coder can never hit a
+    zero-frequency symbol), the total is exact, and the maximum representable
+    probability is (FREQ_TOTAL - VOCAB + 1) / FREQ_TOTAL.
+    """
     e = np.exp(row - row.max())
     p = e / e.sum()
-    freq = np.round(p * FREQ_TOTAL)  # round-half-even, deterministic
-    freq = np.maximum(freq, 1.0)
-    # force the total to exactly FREQ_TOTAL by adjusting the largest entries,
-    # never dropping any frequency below 1 (every symbol keeps positive mass,
-    # so the arithmetic coder can never hit a zero-frequency symbol).
-    for _ in range(8):
-        err = int(freq.sum()) - FREQ_TOTAL
-        if err == 0:
-            break
-        idx = int(freq.argmax())
-        if err > 0:
-            take = min(err, int(freq[idx]) - 1)
-            freq[idx] -= take
-            if take < err:  # extremely unusual: spread over next-largest entries
-                order = np.argsort(-freq)
-                left = err - take
-                for o in order:
-                    if left <= 0:
-                        break
-                    t2 = min(left, int(freq[o]) - 1)
-                    freq[o] -= t2
-                    left -= t2
-        else:
-            freq[idx] += -err
+    freq = 1.0 + np.floor(p * (FREQ_TOTAL - VOCAB))
+    # sum floor(x_v) <= floor(sum x_v) <= sum x_v ~= (T - VOCAB), and the fp64
+    # rounding of sum(p) away from 1.0 is far below 1/(T-VOCAB), so the deficit
+    # is always >= 0; the assert guards that reasoning cheaply, once per row.
+    deficit = FREQ_TOTAL - int(freq.sum())
+    assert deficit >= 0, "frequency quantization overshot the total"
+    freq[int(p.argmax())] += deficit
     assert int(freq.sum()) == FREQ_TOTAL, "frequency total adjustment failed"
     return np.cumsum(freq).astype(np.int64)
 

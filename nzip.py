@@ -54,10 +54,60 @@ def init_model(args):
     return model
 
 
+def make_optimizer(model, args):
+    """Construct the online optimizer.  Both sides build it identically so the
+    replayed update math is bitwise identical.  Defaults match torch.optim.AdamW
+    exactly, so the legacy invocation (no new flags) is unchanged."""
+    return torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        betas=(args.beta1, args.beta2),
+        eps=args.eps,
+        weight_decay=args.weight_decay,
+    )
+
+
+def total_train_steps(n, args):
+    """Total number of optimizer steps for a file of n bytes.  Both sides run
+    the same nested loops (every segment is padded to full seglen, every chunk
+    gets args.steps steps), so this count is exact on encode and decode."""
+    seg = args.seglen
+    nsegs = (n + seg - 1) // seg
+    chunks_per_seg = (seg + args.block - 1) // args.block
+    return nsegs * chunks_per_seg * args.steps
+
+
+def set_lr(opt, lr):
+    for group in opt.param_groups:
+        group["lr"] = lr
+
+
+class LrSchedule:
+    """Optional linear decay of the base lr across the file's training steps:
+    lr_i = base * (1 - i / total).  The step index is a pure integer counter
+    advanced once per optimizer step on both sides, so the schedule is exactly
+    reproducible in the decoder.  With lr_decay off, lr stays constant."""
+
+    def __init__(self, base_lr, total, enabled):
+        self.base_lr = base_lr
+        self.total = max(1, total)
+        self.enabled = enabled
+        self.i = 0
+
+    def lr_now(self):
+        if not self.enabled:
+            return self.base_lr
+        return self.base_lr * (1.0 - self.i / self.total)
+
+    def advance(self):
+        self.i += 1
+
+
 def compress(data, outpath, args):
     device = args.device
     model = init_model(args).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    opt = make_optimizer(model, args)
+    sched = LrSchedule(args.lr, total_train_steps(len(data), args), args.lr_decay)
     n = len(data)
     seg = args.seglen
     nsegs = (n + seg - 1) // seg
@@ -113,7 +163,9 @@ def compress(data, outpath, args):
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                set_lr(opt, sched.lr_now())
                 opt.step()
+                sched.advance()
             done += blk * len(rows)
         if (sb // B) % 4 == 0:
             el = time.time() - t0
@@ -131,9 +183,10 @@ def compress(data, outpath, args):
 def decompress(inpath, outpath, args):
     device = args.device
     model = init_model(args).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     fh = open(inpath, "rb")
     n = int.from_bytes(fh.read(8), "big")
+    opt = make_optimizer(model, args)
+    sched = LrSchedule(args.lr, total_train_steps(n, args), args.lr_decay)
     bitin = acodec.BitInputStream(fh)
     dec = acodec.ArithmeticDecoder(32, bitin)
 
@@ -188,7 +241,9 @@ def decompress(inpath, outpath, args):
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                set_lr(opt, sched.lr_now())
                 opt.step()
+                sched.advance()
         el = time.time() - t0
         done = min((sb + B) * seg, nsegs * seg)
         print(f"  decode sb {sb//B}: {done/1e3:.0f} kB {done/max(el,1e-9)/1e3:.1f} kB/s",
@@ -208,11 +263,20 @@ def main():
     p.add_argument("--dmodel", type=int, default=256)
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--ctx", type=int, default=256)
-    p.add_argument("--block", type=int, default=256)
+    p.add_argument("--block", "--inc", dest="block", type=int, default=256,
+                   help="bytes coded per chunk before each training increment "
+                        "(smaller = more frequent online updates)")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--seglen", type=int, default=4096)
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--steps", type=int, default=1)
+    p.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1 (default 0.9)")
+    p.add_argument("--beta2", type=float, default=0.999, help="AdamW beta2 (default 0.999)")
+    p.add_argument("--eps", type=float, default=1e-8, help="AdamW epsilon (default 1e-8)")
+    p.add_argument("--weight-decay", type=float, default=0.01,
+                   help="AdamW decoupled weight decay (default 0.01)")
+    p.add_argument("--lr-decay", action="store_true",
+                   help="linearly decay lr to zero across the file's training steps")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--prior", default="", help="quantized offline-prior artifact; its file size counts as weight bytes")
     p.add_argument("--max-bytes", type=int, default=0)

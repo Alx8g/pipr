@@ -28,8 +28,12 @@ def run_one(args, nbytes, tag):
         "--layers", str(args.layers), "--dmodel", str(args.dmodel), "--heads", str(args.heads),
         "--ctx", str(args.ctx), "--block", str(args.block), "--batch", str(args.batch),
         "--seglen", str(args.seglen), "--lr", str(args.lr), "--steps", str(args.steps),
+        "--beta1", str(args.beta1), "--beta2", str(args.beta2),
+        "--eps", str(args.eps), "--weight-decay", str(args.weight_decay),
         "--seed", str(args.seed), "--max-bytes", str(nbytes),
     ]
+    if args.lr_decay:
+        cmd += ["--lr-decay"]
     if args.prior:
         cmd += ["--prior", args.prior]
     t0 = time.time()
@@ -55,6 +59,8 @@ def run_one(args, nbytes, tag):
             "layers": args.layers, "dmodel": args.dmodel, "heads": args.heads,
             "ctx": args.ctx, "block": args.block, "batch": args.batch,
             "seglen": args.seglen, "lr": args.lr, "steps": args.steps,
+            "beta1": args.beta1, "beta2": args.beta2, "eps": args.eps,
+            "weight_decay": args.weight_decay, "lr_decay": args.lr_decay,
             "seed": args.seed, "prior": args.prior or None,
         },
         "log": log,
@@ -66,8 +72,12 @@ def run_one(args, nbytes, tag):
             "--layers", str(args.layers), "--dmodel", str(args.dmodel), "--heads", str(args.heads),
             "--ctx", str(args.ctx), "--block", str(args.block), "--batch", str(args.batch),
             "--seglen", str(args.seglen), "--lr", str(args.lr), "--steps", str(args.steps),
+            "--beta1", str(args.beta1), "--beta2", str(args.beta2),
+            "--eps", str(args.eps), "--weight-decay", str(args.weight_decay),
             "--seed", str(args.seed),
         ]
+        if args.lr_decay:
+            cmd += ["--lr-decay"]
         if args.prior:
             cmd += ["--prior", args.prior]
         t0 = time.time()
@@ -102,6 +112,11 @@ def main():
     p.add_argument("--seglen", type=int, default=65536)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--steps", type=int, default=3)
+    p.add_argument("--beta1", type=float, default=0.9)
+    p.add_argument("--beta2", type=float, default=0.999)
+    p.add_argument("--eps", type=float, default=1e-8)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--lr-decay", action="store_true")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--prior", default="")
     args = p.parse_args()
