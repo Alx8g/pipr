@@ -15,6 +15,10 @@
 //! bit-probability quantization, and arithmetic coding are integer.
 
 use crate::coder::{ArithmeticDecoder, ArithmeticEncoder};
+use crate::crown2_experts::{
+    Crown2Lexical, DoubleIndirectExpert, WordIndirectExpert, WordIndirectKey, WordMatchExpert,
+    WordMatchKey,
+};
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::Mixer as ByteMixer;
 use crate::ppmd_expert::PpmdExpert;
@@ -25,9 +29,18 @@ use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 /// zero), so optional sleeping experts are represented exactly by leaving
 /// their input zero.  Slots 0..=21 retain the p25 assignments exactly; the
 /// text experts are appended at 22..=28 rather than overlaid on the p25
-/// slots.  Slot 29 is the grand-v3 PPMD escape-cascade input; slots 30..=31
-/// remain reserved and always zero in this format.
-pub const MIXER_INPUTS: usize = 32;
+/// slots.  Slot 29 is the grand-v3 PPMD escape-cascade input.  Crown2's
+/// default indirect additions occupy slots 32..=37, its optional word-match
+/// inputs use slots 30, 31, and 38 (slot 29 collided with PPMD in the
+/// experimental branch and is remapped here), and slot 39 remains reserved.
+///
+/// The vector is widened from 32 to 40 inputs for this composition.  This is
+/// bit-invisible for every pre-crown2 stream: the mixer layout is indexed by
+/// input position, weight initialization is uniform, zero inputs contribute
+/// exactly zero to the pairwise logit accumulation, and paq's input-driven
+/// training delta is exactly zero for a zero input, so encode/decode replay
+/// is unchanged whenever the new slots are disabled.
+pub const MIXER_INPUTS: usize = 40;
 const BIT_CONTEXTS: usize = 8;
 const TOTAL_SHIFT: u32 = 12;
 const TOTAL: u32 = 1 << TOTAL_SHIFT;
@@ -98,6 +111,37 @@ pub const TEXT_INDIRECT16: usize = 28;
 /// p25/p26/live external-slot collision while preserving the 32-input mixer.
 pub const PPMD: usize = 29;
 
+// Crown2 slots: cmix word-match copy continuation, additional double-indirect
+// configurations, and sparse-word indirect bit-history experts.  Each family
+// is exactly zero unless its extended feature bit is enabled.  The indirect
+// slots retain the experimental crown2 positions.  Word-match current-word is
+// remapped from the experimental slot 29 (now PPMD) to slot 38; the other two
+// word-match inputs remain in formerly reserved slots 30/31.
+pub const WMATCH_CUR: usize = 38;
+pub const WMATCH_CURPREV: usize = 30;
+pub const WMATCH_BIGRAM: usize = 31;
+pub const DBLIND_A: usize = 32;
+pub const DBLIND_B: usize = 33;
+pub const WORDIND_CUR: usize = 34;
+pub const WORDIND_PREV: usize = 35;
+pub const WORDIND_BIGRAM: usize = 36;
+pub const DBLIND_C: usize = 37;
+
+/// Crown2 extended feature bits, stored in the version-3 header's extended
+/// feature byte (header byte 8).  These are independent composable families.
+pub const CROWN2_WORDMATCH: u8 = 1;
+pub const CROWN2_DBLIND: u8 = 2;
+pub const CROWN2_WORDIND: u8 = 4;
+pub const CROWN2_MIXER2L: u8 = 8;
+/// Experimental third double-indirect configuration {2,8,1,8} in slot 37.
+pub const CROWN2_DBLIND3: u8 = 16;
+/// Experimental large-table (2^18-entry) wordmatch variant.  Requires
+/// CROWN2_WORDMATCH; changes the wordmatch model and therefore the stream.
+pub const CROWN2_WMATCHBIG: u8 = 32;
+pub const CROWN2_ALL: u8 = CROWN2_WORDMATCH | CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L;
+pub const CROWN2_KNOWN: u8 =
+    CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
+
 /// Optional model features in the unified fixeddirect bitstreams.
 ///
 /// `legacy()` is the exact final-merge fixeddirect model.  The standalone
@@ -116,6 +160,10 @@ pub struct FixedFeatureOptions {
     pub conf_skip_margin: u16,
     /// PPMD-style high-order escape-cascade mixer input at slot 29.
     pub ppmd: bool,
+    /// Crown2 extended feature bits (CROWN2_WORDMATCH et al).  Zero selects
+    /// no crown2 additions; any nonzero value selects the version-3 extended
+    /// container header.
+    pub crown2: u8,
 }
 
 impl FixedFeatureOptions {
@@ -128,6 +176,7 @@ impl FixedFeatureOptions {
             text_mask: 0,
             conf_skip_margin: 0,
             ppmd: false,
+            crown2: 0,
         }
     }
 
@@ -140,6 +189,7 @@ impl FixedFeatureOptions {
             text_mask: 0,
             conf_skip_margin: 0,
             ppmd: false,
+            crown2: 0,
         }
     }
 
@@ -157,6 +207,26 @@ impl FixedFeatureOptions {
             text_mask: TEXT_DEFAULT,
             conf_skip_margin: 64,
             ppmd: true,
+            crown2: 0,
+        }
+    }
+
+    /// Intermediate grand-v4 composition before the diet2 integration:
+    /// canonical grand-v3 plus the crown2 families that were codelength-positive
+    /// in composition on every benchmarked input class, including binary data.
+    /// Word-match copy continuation is deliberately absent for the reasons
+    /// documented in CROWN2_RESULTS.md; it remains available as feature bits
+    /// 1/32 for text-like inputs.
+    pub const fn crown2full() -> Self {
+        Self {
+            match_model: true,
+            align4: true,
+            align16: true,
+            sse: true,
+            text_mask: TEXT_DEFAULT,
+            conf_skip_margin: 64,
+            ppmd: true,
+            crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
         }
     }
 
@@ -168,6 +238,7 @@ impl FixedFeatureOptions {
             || self.text_mask != 0
             || self.conf_skip_margin != 0
             || self.ppmd
+            || self.crown2 != 0
     }
 }
 
@@ -210,6 +281,91 @@ fn make_stretch() -> [i16; 4096] {
 fn train_delta(t: i32, err: i32) -> i32 {
     // paq8l NOASM train(): w[i]+((t[i]*err*2>>16)+1>>1).
     (((t * err * 2) >> 16) + 1) >> 1
+}
+
+/// Generic small paq8l-style integer logistic mixer with runtime input and
+/// context counts.  The arithmetic is exactly the paq8l/pipr pairwise integer
+/// recurrence: identical pair accumulation order, identical squash table, and
+/// identical input-driven training delta.  `rate` is the integer error
+/// multiplier replacing the base mixer's hardwired 7.  This type backs the
+/// crown2 multi-layer mixer experiment; the base layer-0 mixer remains the
+/// original `PaqLogitMixer` so the mixer2l-disabled path is untouched.
+pub struct BitMixer {
+    weights: Vec<i16>,
+    n_inputs: usize,
+    n_contexts: usize,
+    rate: i32,
+    tx: Vec<i16>,
+    cxt: usize,
+    pr: i32,
+    active: bool,
+}
+
+impl BitMixer {
+    pub fn new(n_inputs: usize, n_contexts: usize, initial_weight: i16, rate: i32) -> Self {
+        assert!(n_inputs > 0 && n_contexts > 0);
+        assert!(rate > 0 && rate < 64);
+        Self {
+            weights: vec![initial_weight; n_contexts * n_inputs],
+            n_inputs,
+            n_contexts,
+            rate,
+            tx: vec![0; n_inputs],
+            cxt: 0,
+            pr: 2048,
+            active: false,
+        }
+    }
+
+    /// Set one input's initial weight in every context.  Only meaningful
+    /// before the first prediction, exactly like the base mixer's helper.
+    pub fn set_initial_input_weight(&mut self, input: usize, weight: i16) {
+        assert!(input < self.n_inputs);
+        for cxt in 0..self.n_contexts {
+            self.weights[cxt * self.n_inputs + input] = weight;
+        }
+    }
+
+    pub fn predict(&mut self, inputs: &[i16], cxt: usize) -> i32 {
+        assert_eq!(inputs.len(), self.n_inputs);
+        assert!(cxt < self.n_contexts);
+        self.tx.copy_from_slice(inputs);
+        let base = cxt * self.n_inputs;
+        let mut sum = 0i32;
+        let mut i = 0usize;
+        while i < self.n_inputs {
+            let t0 = self.tx[i] as i32;
+            let w0 = self.weights[base + i] as i32;
+            let (t1, w1) = if i + 1 < self.n_inputs {
+                (self.tx[i + 1] as i32, self.weights[base + i + 1] as i32)
+            } else {
+                (0, 0)
+            };
+            sum += (t0 * w0 + t1 * w1) >> 8;
+            i += 2;
+        }
+        self.pr = squash(sum >> 8);
+        self.cxt = cxt;
+        self.active = true;
+        self.pr
+    }
+
+    pub fn update(&mut self, y: u8) {
+        assert!(self.active, "predict must precede update");
+        assert!(y <= 1);
+        let err = (((y as i32) << 12) - self.pr) * self.rate;
+        let base = self.cxt * self.n_inputs;
+        for i in 0..self.n_inputs {
+            let wt = self.weights[base + i] as i32 + train_delta(self.tx[i] as i32, err);
+            self.weights[base + i] = wt.clamp(-32768, 32767) as i16;
+        }
+        self.active = false;
+    }
+
+    #[inline]
+    pub fn prob(&self) -> i32 {
+        self.pr
+    }
 }
 
 /// Direct paq8l-style integer logistic mixer with one weight vector per bit position.
@@ -1216,6 +1372,22 @@ impl MatchCopyExpert {
     }
 }
 
+/// Mirror the base mixer's initial weight pattern into a crown2 companion
+/// mixer: paq's uniform 128 for the memory-diet inputs and exactly zero for
+/// every optional expert input, so companion mixtures begin with the same
+/// cold-start geometry as the base mixer.
+fn init_crown2_companion_weights(m: &mut BitMixer) {
+    for input in [
+        MATCH_COPY, ALIGN4, ALIGN16, MATCH_REP, MATCH_ALIGN, MATCH_FAR, POS4, POS16,
+        MATCH_SHORT, POS2_4, POS2_16, MATCH_MID, WORD_CUR, WORD_PREV, WORD_BIGRAM,
+        WORD_CURPREV, TEXT_NEST, TEXT_TAG, TEXT_INDIRECT16, PPMD, WMATCH_CUR,
+        WMATCH_CURPREV, WMATCH_BIGRAM, DBLIND_A, DBLIND_B, WORDIND_CUR, WORDIND_PREV,
+        WORDIND_BIGRAM, DBLIND_C,
+    ] {
+        m.set_initial_input_weight(input, 0);
+    }
+}
+
 /// Fixed-point bitwise mixer over the bounded-memory dieted context experts.
 ///
 /// Expert probabilities are evaluated only on the binary interval needed at
@@ -1249,6 +1421,26 @@ pub struct DirectFixedPointByteMixer {
     pos2_16: Option<Pos2BitExpert>,
     text: Option<TextByteExperts>,
     bit_sse: Option<BitSse>,
+    crown2_lex: Option<Crown2Lexical>,
+    wmatch_cur: Option<WordMatchExpert>,
+    wmatch_curprev: Option<WordMatchExpert>,
+    wmatch_bigram: Option<WordMatchExpert>,
+    dblind_a: Option<DoubleIndirectExpert>,
+    dblind_b: Option<DoubleIndirectExpert>,
+    dblind_c: Option<DoubleIndirectExpert>,
+    wordind_cur: Option<WordIndirectExpert>,
+    wordind_prev: Option<WordIndirectExpert>,
+    wordind_bigram: Option<WordIndirectExpert>,
+    // crown2 item-4 multi-layer contextual mixer.  When enabled, the output
+    // probability is produced by a second-layer mixer over the stretched
+    // outputs of three layer-0 mixtures of the same expert inputs: the base
+    // mixer (rate 7), a slow reference mixture (rate 2), and a
+    // copy-regime-conditional mixture (rate 7, sixteen weight-vector
+    // contexts).  This is the bounded integer analogue of cmix's multi-layer
+    // contextual mixing stack.
+    l0_slow: Option<BitMixer>,
+    l0_copy: Option<BitMixer>,
+    l1: Option<BitMixer>,
     conf_skip_margin: u16,
     byte_confident: bool,
     path_valid: bool,
@@ -1310,6 +1502,18 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(TEXT_TAG, 0);
         logit_mixer.set_initial_input_weight(TEXT_INDIRECT16, 0);
         logit_mixer.set_initial_input_weight(PPMD, 0);
+        logit_mixer.set_initial_input_weight(WMATCH_CUR, 0);
+        logit_mixer.set_initial_input_weight(WMATCH_CURPREV, 0);
+        logit_mixer.set_initial_input_weight(WMATCH_BIGRAM, 0);
+        logit_mixer.set_initial_input_weight(DBLIND_A, 0);
+        logit_mixer.set_initial_input_weight(DBLIND_B, 0);
+        logit_mixer.set_initial_input_weight(WORDIND_CUR, 0);
+        logit_mixer.set_initial_input_weight(WORDIND_PREV, 0);
+        logit_mixer.set_initial_input_weight(WORDIND_BIGRAM, 0);
+        logit_mixer.set_initial_input_weight(DBLIND_C, 0);
+        let crown2 = features.crown2;
+        let crown2_lex = (crown2 & (CROWN2_WORDMATCH | CROWN2_WORDIND) != 0)
+            .then(Crown2Lexical::new);
         Self {
             byte_mixer: ByteMixer::with_zoo32(zoo32),
             logit_mixer,
@@ -1346,6 +1550,54 @@ impl DirectFixedPointByteMixer {
             } else {
                 None
             },
+            wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
+                if crown2 & CROWN2_WMATCHBIG != 0 {
+                    WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
+                } else {
+                    WordMatchExpert::new(WordMatchKey::Cur)
+                }
+            }),
+            wmatch_curprev: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
+                if crown2 & CROWN2_WMATCHBIG != 0 {
+                    WordMatchExpert::with_buckets(WordMatchKey::CurPrev, 1 << 18)
+                } else {
+                    WordMatchExpert::new(WordMatchKey::CurPrev)
+                }
+            }),
+            wmatch_bigram: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
+                if crown2 & CROWN2_WMATCHBIG != 0 {
+                    WordMatchExpert::with_buckets(WordMatchKey::Bigram, 1 << 18)
+                } else {
+                    WordMatchExpert::new(WordMatchKey::Bigram)
+                }
+            }),
+            // cmix double-indirect representatives beyond p26's {2,8,2,8}:
+            // {1,8,1,8} is the shortest exact configuration and {1,8,3,8}
+            // the deepest order-1 continuation fingerprint in cmix's list.
+            dblind_a: (crown2 & CROWN2_DBLIND != 0)
+                .then(|| DoubleIndirectExpert::new(1, 8, 1, 8, 1 << 16)),
+            dblind_b: (crown2 & CROWN2_DBLIND != 0)
+                .then(|| DoubleIndirectExpert::new(1, 8, 3, 8, 1 << 16)),
+            dblind_c: (crown2 & CROWN2_DBLIND3 != 0)
+                .then(|| DoubleIndirectExpert::new(2, 8, 1, 8, 1 << 16)),
+            wordind_cur: (crown2 & CROWN2_WORDIND != 0)
+                .then(|| WordIndirectExpert::new(WordIndirectKey::Cur, 1 << 16)),
+            wordind_prev: (crown2 & CROWN2_WORDIND != 0)
+                .then(|| WordIndirectExpert::new(WordIndirectKey::Prev, 1 << 16)),
+            wordind_bigram: (crown2 & CROWN2_WORDIND != 0)
+                .then(|| WordIndirectExpert::new(WordIndirectKey::PrevBigram, 1 << 16)),
+            crown2_lex,
+            l0_slow: (crown2 & CROWN2_MIXER2L != 0).then(|| {
+                let mut m = BitMixer::new(MIXER_INPUTS, BIT_CONTEXTS, 128, 2);
+                init_crown2_companion_weights(&mut m);
+                m
+            }),
+            l0_copy: (crown2 & CROWN2_MIXER2L != 0).then(|| {
+                let mut m = BitMixer::new(MIXER_INPUTS, 2 * BIT_CONTEXTS, 128, 7);
+                init_crown2_companion_weights(&mut m);
+                m
+            }),
+            l1: (crown2 & CROWN2_MIXER2L != 0).then(|| BitMixer::new(3, BIT_CONTEXTS, 128, 7)),
             conf_skip_margin: features.conf_skip_margin,
             byte_confident: true,
             path_valid: false,
@@ -1608,6 +1860,25 @@ impl DirectFixedPointByteMixer {
                 }
             }
         }
+        // Crown2 word-match copy experts use the same coherent binary
+        // parent-product representation as the byte-order copy experts.  The
+        // double-indirect and sparse-word indirect experts are per-bit binary
+        // experts and bypass the interval-mass path exactly like the p26
+        // indirect expert.
+        for (expert, slot) in [
+            (self.wmatch_cur.as_ref(), WMATCH_CUR),
+            (self.wmatch_curprev.as_ref(), WMATCH_CURPREV),
+            (self.wmatch_bigram.as_ref(), WMATCH_BIGRAM),
+        ] {
+            if let Some(wm) = expert {
+                if root {
+                    out[slot] = 1.0;
+                } else {
+                    let p1 = wm.bit_p1(self.bitpos).unwrap_or(0.5);
+                    out[slot] = self.parent[slot] * p1;
+                }
+            }
+        }
         out
     }
 
@@ -1620,6 +1891,31 @@ impl DirectFixedPointByteMixer {
     fn masses_in_encode_path(&self, lo: usize, hi: usize, range: PathRange) -> [f64; MIXER_INPUTS] {
         debug_assert!(self.path_valid);
         self.masses_in_range_impl(lo, hi, Some(range))
+    }
+
+    /// Byte-boundary preparation for the crown2 context experts.  Keys are
+    /// computed from the causal lexical state, which at this point describes
+    /// only bytes before the current position.  The same sequence runs in
+    /// encoder and decoder.
+    fn prepare_crown2(&mut self) {
+        if self.crown2_lex.is_none() && self.dblind_a.is_none() {
+            return;
+        }
+        let pos = self.byte_mixer.position();
+        if let Some(lex) = self.crown2_lex {
+            let key_cur = WordMatchExpert::context_key(WordMatchKey::Cur, &lex);
+            let key_curprev = WordMatchExpert::context_key(WordMatchKey::CurPrev, &lex);
+            let key_bigram = WordMatchExpert::context_key(WordMatchKey::Bigram, &lex);
+            if let Some(wm) = self.wmatch_cur.as_mut() {
+                wm.prepare(key_cur, pos, &self.history);
+            }
+            if let Some(wm) = self.wmatch_curprev.as_mut() {
+                wm.prepare(key_curprev, pos, &self.history);
+            }
+            if let Some(wm) = self.wmatch_bigram.as_mut() {
+                wm.prepare(key_bigram, pos, &self.history);
+            }
+        }
     }
 
     /// Encoder-only preparation.  The plaintext byte is already in hand in an
@@ -1677,6 +1973,7 @@ impl DirectFixedPointByteMixer {
             let key = self.byte_mixer.contexts().2;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
+        self.prepare_crown2();
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
         self.size = 256;
@@ -1714,6 +2011,7 @@ impl DirectFixedPointByteMixer {
             let key = self.byte_mixer.contexts().2;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
+        self.prepare_crown2();
         self.parent = self.masses_in_range(0, 256);
         self.lo = 0;
         self.size = 256;
@@ -1856,6 +2154,19 @@ impl DirectFixedPointByteMixer {
                 }
             }
         }
+        // Crown2 word-match copy experts sleep exactly like the byte-order
+        // copy experts: no continuation source means an exactly zero input.
+        for (expert, slot) in [
+            (self.wmatch_cur.as_ref(), WMATCH_CUR),
+            (self.wmatch_curprev.as_ref(), WMATCH_CURPREV),
+            (self.wmatch_bigram.as_ref(), WMATCH_BIGRAM),
+        ] {
+            if let Some(wm) = expert {
+                if wm.bit_p1(self.bitpos).is_none() {
+                    inputs[slot] = 0;
+                }
+            }
+        }
         // The indirect text context is a true per-bit binary expert rather
         // than a byte-mass expert.  Its table emits an already quantized
         // conditional P(bit=1); bypass the interval-ratio path exactly as in
@@ -1866,7 +2177,79 @@ impl DirectFixedPointByteMixer {
                 inputs[TEXT_INDIRECT16] = self.stretch[q as usize];
             }
         }
-        let pr = self.logit_mixer.predict(&inputs, self.bitpos);
+        // Crown2 double-indirect and sparse-word indirect contexts are the
+        // same kind of per-bit binary experts as the p26 indirect input.
+        let bitctx8 = ((1usize << self.bitpos) | self.partial_byte as usize) as u8;
+        if let Some(di) = self.dblind_a.as_mut() {
+            if let Some(q) = di.input(bitctx8, 0x1D1BEC71000u64) {
+                inputs[DBLIND_A] = self.stretch[q as usize];
+            }
+        }
+        if let Some(di) = self.dblind_b.as_mut() {
+            if let Some(q) = di.input(bitctx8, 0x1D1BEC72000u64) {
+                inputs[DBLIND_B] = self.stretch[q as usize];
+            }
+        }
+        if let Some(di) = self.dblind_c.as_mut() {
+            if let Some(q) = di.input(bitctx8, 0x1D1BEC73000u64) {
+                inputs[DBLIND_C] = self.stretch[q as usize];
+            }
+        }
+        if let Some(lex) = self.crown2_lex {
+            if let Some(wi) = self.wordind_cur.as_mut() {
+                if let Some(q) = wi.input(&lex, bitctx8) {
+                    inputs[WORDIND_CUR] = self.stretch[q as usize];
+                }
+            }
+            if let Some(wi) = self.wordind_prev.as_mut() {
+                if let Some(q) = wi.input(&lex, bitctx8) {
+                    inputs[WORDIND_PREV] = self.stretch[q as usize];
+                }
+            }
+            if let Some(wi) = self.wordind_bigram.as_mut() {
+                if let Some(q) = wi.input(&lex, bitctx8) {
+                    inputs[WORDIND_BIGRAM] = self.stretch[q as usize];
+                }
+            }
+        }
+        let pr = if self.l1.is_some() {
+            // crown2 multi-layer mixing.  The base mixer predicts exactly as
+            // in the single-layer format; two companion layer-0 mixtures see
+            // the same inputs, and a second-layer mixer combines their
+            // stretched output probabilities.  Every mixer trains greedily on
+            // the revealed bit against its own output, mirroring cmix's
+            // per-mixer logistic updates.  The base mixer's state and output
+            // are not altered by the presence of the extra layers.
+            let pr0 = self.logit_mixer.predict(&inputs, self.bitpos);
+            let pr1 = self
+                .l0_slow
+                .as_mut()
+                .expect("mixer2l companion")
+                .predict(&inputs, self.bitpos);
+            let copy_active = inputs[MATCH_COPY] != 0
+                || inputs[MATCH_SHORT] != 0
+                || inputs[MATCH_MID] != 0
+                || inputs[WMATCH_CUR] != 0
+                || inputs[WMATCH_CURPREV] != 0
+                || inputs[WMATCH_BIGRAM] != 0;
+            let copy_cxt = self.bitpos | ((copy_active as usize) << 3);
+            let pr2 = self
+                .l0_copy
+                .as_mut()
+                .expect("mixer2l companion")
+                .predict(&inputs, copy_cxt);
+            let lin = [
+                self.stretch[pr0 as usize],
+                self.stretch[pr1 as usize],
+                self.stretch[pr2 as usize],
+            ];
+            self.l1
+                .as_mut()
+                .expect("mixer2l second layer")
+                .predict(&lin, self.bitpos)
+        } else {
+            self.logit_mixer.predict(&inputs, self.bitpos)
+        };
         if let Some(sse) = self.bit_sse.as_mut() {
             // The sentinel partial-byte form is exactly paq's c0: bit position
             // is implicit in its highest set bit and the low bits are the prior
@@ -1901,17 +2284,60 @@ impl DirectFixedPointByteMixer {
         // the interaction is explicitly part of the grand-v2 format rather
         // than a post-hoc use of the calibrated probability.
         if self.conf_skip_margin != 0 {
-            let pr = self.logit_mixer.prob();
+            // The mixer2l composition uses the final pre-SSE layer-1
+            // probability as "the raw integer-mixer probability"; the
+            // single-layer composition keeps the grand-v2 base-mixer rule.
+            let pr = if let Some(l1) = self.l1.as_ref() {
+                l1.prob()
+            } else {
+                self.logit_mixer.prob()
+            };
             let m = self.conf_skip_margin as i32;
             let confident_correct = if bit == 1 { pr >= 4096 - m } else { pr <= m };
             self.byte_confident &= confident_correct;
         }
         self.logit_mixer.update(bit);
+        if let Some(m) = self.l0_slow.as_mut() {
+            m.update(bit);
+        }
+        if let Some(m) = self.l0_copy.as_mut() {
+            m.update(bit);
+        }
+        if let Some(m) = self.l1.as_mut() {
+            m.update(bit);
+        }
         if let Some(sse) = self.bit_sse.as_mut() {
             sse.update(bit);
         }
         if let Some(text) = self.text.as_mut() {
             text.update_indirect_bit(bit);
+        }
+        if let Some(wm) = self.wmatch_cur.as_mut() {
+            wm.update_bit(bit);
+        }
+        if let Some(wm) = self.wmatch_curprev.as_mut() {
+            wm.update_bit(bit);
+        }
+        if let Some(wm) = self.wmatch_bigram.as_mut() {
+            wm.update_bit(bit);
+        }
+        if let Some(di) = self.dblind_a.as_mut() {
+            di.update_bit(bit);
+        }
+        if let Some(di) = self.dblind_b.as_mut() {
+            di.update_bit(bit);
+        }
+        if let Some(di) = self.dblind_c.as_mut() {
+            di.update_bit(bit);
+        }
+        if let Some(wi) = self.wordind_cur.as_mut() {
+            wi.update_bit(bit);
+        }
+        if let Some(wi) = self.wordind_prev.as_mut() {
+            wi.update_bit(bit);
+        }
+        if let Some(wi) = self.wordind_bigram.as_mut() {
+            wi.update_bit(bit);
         }
 
         // Bit-level positional statistics are updated immediately after the
@@ -2002,7 +2428,33 @@ impl DirectFixedPointByteMixer {
             if let Some(mm) = self.mid_match_model.as_mut() {
                 mm.update(byte, pos_before);
             }
-            if self.match_model.is_some() {
+            // Crown2 byte-boundary state advances after the byte is fully
+            // revealed, in the same order on encoder and decoder: first the
+            // continuation-position inserts keyed on this byte's prepare-time
+            // contexts, then the double-indirect fingerprint state, then the
+            // lexical state that the next byte's keys will derive from.
+            if let Some(wm) = self.wmatch_cur.as_mut() {
+                wm.update_byte(pos_before);
+            }
+            if let Some(wm) = self.wmatch_curprev.as_mut() {
+                wm.update_byte(pos_before);
+            }
+            if let Some(wm) = self.wmatch_bigram.as_mut() {
+                wm.update_byte(pos_before);
+            }
+            if let Some(di) = self.dblind_a.as_mut() {
+                di.update_byte(byte);
+            }
+            if let Some(di) = self.dblind_b.as_mut() {
+                di.update_byte(byte);
+            }
+            if let Some(di) = self.dblind_c.as_mut() {
+                di.update_byte(byte);
+            }
+            if let Some(lex) = self.crown2_lex.as_mut() {
+                lex.update_byte(byte);
+            }
+            if self.match_model.is_some() || self.wmatch_cur.is_some() {
                 self.history.push(byte);
             }
             self.prev2_byte = self.prev_byte;
@@ -2102,6 +2554,41 @@ impl DirectFixedPointByteMixer {
         }
         if self.bit_sse.is_some() {
             out.push_str(" bitsse=63488B");
+        }
+        for wm in [
+            self.wmatch_cur.as_ref(),
+            self.wmatch_curprev.as_ref(),
+            self.wmatch_bigram.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push_str(" ");
+            out.push_str(&wm.report());
+        }
+        let dblind_mem: usize = [
+            self.dblind_a.as_ref(),
+            self.dblind_b.as_ref(),
+            self.dblind_c.as_ref(),
+        ]
+            .into_iter()
+            .flatten()
+            .map(DoubleIndirectExpert::memory_bytes)
+            .sum();
+        if dblind_mem != 0 {
+            out.push_str(&format!(" dblindmem={}B", dblind_mem));
+        }
+        let wordind_mem: usize = [
+            self.wordind_cur.as_ref(),
+            self.wordind_prev.as_ref(),
+            self.wordind_bigram.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(WordIndirectExpert::memory_bytes)
+        .sum();
+        if wordind_mem != 0 {
+            out.push_str(&format!(" wordindmem={}B", wordind_mem));
         }
         out
     }
@@ -2247,6 +2734,53 @@ mod tests {
         let a = adaptive_encode_fixed_direct(data);
         let b = adaptive_encode_fixed_direct(data);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn crown2_ppmd_small_roundtrips() {
+        let default_crown =
+            CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3;
+        let all_crown = CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
+        for data in [
+            &b""[..],
+            &b"\0"[..],
+            &b"A"[..],
+            &b"hello world hello world hello world"[..],
+            &[0, 1, 2, 3, 250, 251, 252, 253, 254, 255][..],
+            &[7u8; 300][..],
+        ] {
+            for crown2 in [
+                0,
+                CROWN2_MIXER2L,
+                CROWN2_DBLIND,
+                CROWN2_DBLIND3,
+                CROWN2_WORDIND,
+                default_crown,
+                all_crown,
+            ] {
+                for ppmd in [false, true] {
+                    let mut features = FixedFeatureOptions::crown2full();
+                    features.crown2 = crown2;
+                    features.ppmd = ppmd;
+                    let enc = adaptive_encode_fixed_direct_with_report_feature_options(
+                        data, true, features,
+                    )
+                    .0;
+                    let dec = adaptive_decode_fixed_direct_with_feature_options(
+                        &enc,
+                        data.len(),
+                        true,
+                        features,
+                    );
+                    assert_eq!(dec, data, "crown2 roundtrip crown2={crown2} ppmd={ppmd}");
+                    let enc2 = adaptive_encode_fixed_direct_with_report_feature_options(
+                        data, true, features,
+                    )
+                    .0;
+                    assert_eq!(enc, enc2, "crown2 determinism crown2={crown2} ppmd={ppmd}");
+                }
+            }
+        }
     }
 
     #[test]

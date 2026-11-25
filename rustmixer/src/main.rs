@@ -8,12 +8,15 @@ use std::time::Instant;
 use pipr::fixed::{
     adaptive_decode_fixed_direct_with_feature_options,
     adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions,
+    CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3, CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG,
+    CROWN2_WORDIND, CROWN2_WORDMATCH,
 };
 use pipr::text_experts::TEXT_ALL;
 
 const MAGIC: &[u8; 4] = b"PIPR";
 const VERSION_LEGACY: u8 = 1;
 const VERSION_GRAND: u8 = 2;
+const VERSION_CROWN2: u8 = 3;
 const CODEC_FIXED_DIRECT: u8 = 1;
 const CODEC_FIXED_GRAND: u8 = 2;
 const HEADER_LEN: usize = 16;
@@ -50,7 +53,7 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v3 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, conservative confidence-skip M64, and the PPMD\nescape-cascade mixer input.  --no-ppmd reproduces the canonical grand-v2\nbitstream.  --legacy selects the exact version-1/codec-1 final-merge\nbitstream.  --raw reads/writes only the arithmetic payload; raw decoding\nrequires --length and explicitly matching model flags.";
+const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v4 PIPR streams.  Streams without\nextended features remain version-2/codec-2 with a 16-bit feature word in\nheader bytes 6..7 and a 64-bit big-endian length; streams with crown2\nextended features use version-3/codec-2, put the extension byte in header\nbyte 8, and use a 56-bit length in bytes 9..15.  The default composition\nenables grand-v3 (including PPMD) plus the validated crown2 indirect and\nmulti-layer-mixer families.  --no-crown2 reproduces canonical grand-v3;\n--no-crown2 --no-ppmd reproduces canonical grand-v2.  --legacy selects the\nexact version-1/codec-1 final-merge bitstream.  --raw reads/writes only the\narithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
 
 struct Args {
     mode: String,
@@ -76,7 +79,7 @@ fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut raw = false;
     let mut zoo32 = true;
-    let mut features = FixedFeatureOptions::grand();
+    let mut features = FixedFeatureOptions::crown2full();
     let mut length = None;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -118,6 +121,19 @@ fn parse_args() -> Result<Args, String> {
             "--no-confskip" => features.conf_skip_margin = 0,
             "--ppmd" => features.ppmd = true,
             "--no-ppmd" => features.ppmd = false,
+            "--wordmatch" => features.crown2 |= CROWN2_WORDMATCH,
+            "--no-wordmatch" => features.crown2 &= !CROWN2_WORDMATCH,
+            "--dblind" => features.crown2 |= CROWN2_DBLIND,
+            "--no-dblind" => features.crown2 &= !CROWN2_DBLIND,
+            "--wordind" => features.crown2 |= CROWN2_WORDIND,
+            "--no-wordind" => features.crown2 &= !CROWN2_WORDIND,
+            "--mixer2l" => features.crown2 |= CROWN2_MIXER2L,
+            "--no-mixer2l" => features.crown2 &= !CROWN2_MIXER2L,
+            "--dblind3" => features.crown2 |= CROWN2_DBLIND3,
+            "--no-dblind3" => features.crown2 &= !CROWN2_DBLIND3,
+            "--wmatchbig" => features.crown2 |= CROWN2_WMATCHBIG,
+            "--crown2" => features.crown2 |= CROWN2_ALL,
+            "--no-crown2" => features.crown2 = 0,
             "--legacy" => features = FixedFeatureOptions::legacy(),
             "--grand" => features = FixedFeatureOptions::grand(),
             "--length" => {
@@ -203,6 +219,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         text_mask: ((flags & TEXT_MASK_FLAGS) >> TEXT_SHIFT) as u8,
         conf_skip_margin: confskip_margin(conf_code)?,
         ppmd: flags & FLAG_PPMD != 0,
+        crown2: 0,
     })
 }
 
@@ -213,12 +230,31 @@ fn header_bytes(
 ) -> Result<[u8; HEADER_LEN], String> {
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
-    if features.any() {
+    if features.crown2 != 0 {
+        if features.crown2 & !CROWN2_KNOWN != 0 {
+            return Err(format!("unrepresentable crown2 feature bits {}", features.crown2));
+        }
+        // Version-3 extended header: bytes 6..7 are the unchanged grand
+        // feature word, byte 8 is the crown2 extended feature byte, and the
+        // uncompressed length is a 56-bit big-endian integer in bytes 9..15.
+        // Inputs of 64 PiB or more are not representable in this format.
+        if len >= (1usize << 56) {
+            return Err("input length does not fit in the version-3 56-bit length field".into());
+        }
+        out[4] = VERSION_CROWN2;
+        out[5] = CODEC_FIXED_GRAND;
+        let flags = feature_flags(zoo32, features)?;
+        out[6] = flags as u8;
+        out[7] = (flags >> 8) as u8;
+        out[8] = features.crown2;
+        out[9..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[1..]);
+    } else if features.any() {
         out[4] = VERSION_GRAND;
         out[5] = CODEC_FIXED_GRAND;
         let flags = feature_flags(zoo32, features)?;
         out[6] = flags as u8;
         out[7] = (flags >> 8) as u8;
+        out[8..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes());
     } else {
         // Bit-for-bit the final-merge container header.  In particular the
         // variant/extension byte is zero and the payload is the legacy model.
@@ -226,8 +262,8 @@ fn header_bytes(
         out[5] = CODEC_FIXED_DIRECT;
         out[6] = if zoo32 { FLAG_ZOO32 as u8 } else { 0 };
         out[7] = 0;
+        out[8..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes());
     }
-    out[8..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes());
     Ok(out)
 }
 
@@ -284,6 +320,24 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
             zoo32 = flags & FLAG_ZOO32 != 0;
             features = features_from_flags(flags)?;
         }
+        (VERSION_CROWN2, CODEC_FIXED_GRAND) => {
+            let flags = byte6 as u16 | ((byte7 as u16) << 8);
+            zoo32 = flags & FLAG_ZOO32 != 0;
+            features = features_from_flags(flags)?;
+            let xbyte = filebytes[8];
+            if xbyte & !CROWN2_KNOWN != 0 {
+                return Err(format!(
+                    "unsupported crown2 extended feature byte 0x{xbyte:02x}"
+                ));
+            }
+            features.crown2 = xbyte;
+            let mut lenbytes = [0u8; 8];
+            lenbytes[1..].copy_from_slice(&filebytes[9..HEADER_LEN]);
+            let n64 = u64::from_be_bytes(lenbytes);
+            let n = usize::try_from(n64)
+                .map_err(|_| "compressed length does not fit in usize")?;
+            return Ok((n, zoo32, features, &filebytes[16..]));
+        }
         (_, _) => {
             return Err(format!(
                 "unsupported PIPR version/codec combination {version}/{codec}"
@@ -300,7 +354,7 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x}",
         features.match_model,
         features.align4,
         features.align16,
@@ -308,6 +362,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.text_mask,
         features.conf_skip_margin,
         features.ppmd,
+        features.crown2,
     )
 }
 
@@ -340,7 +395,7 @@ fn run() -> Result<(), String> {
                 .write_all(&payload)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
-                "codec=grandv3 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                "codec=grandv4 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                 args.zoo32,
                 feature_string(args.features),
                 args.raw,
