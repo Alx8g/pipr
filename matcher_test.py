@@ -26,7 +26,7 @@ import codec
 import matcher
 
 
-TOTAL = 8192
+TOTAL = matcher.FREQ_TOTAL
 
 
 def lean_like_block() -> bytes:

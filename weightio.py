@@ -31,7 +31,7 @@ def _quant_sym(arr, bits):
     Scale shape is broadcastable to arr.  Zero rows use scale 1.0 (their quantized
     values are all zero), avoiding division by zero while remaining exact.
     """
-    assert bits in (4, 8)
+    assert bits in (2, 3, 4, 5, 6, 7, 8)
     qmax = (1 << (bits - 1)) - 1
     a = arr.astype(np.float32, copy=False)
     if a.ndim >= 2:
@@ -39,11 +39,39 @@ def _quant_sym(arr, bits):
         maxabs = np.max(np.abs(a), axis=axes, keepdims=True)
     else:
         maxabs = np.max(np.abs(a), keepdims=True)
-    scale = (maxabs / np.float32(qmax)).astype(np.float32)
-    scale = np.where(scale == 0, np.float32(1.0), scale).astype(np.float32)
-    q = np.rint(a / scale)
-    q = np.clip(q, -qmax, qmax)
-    q = q.astype(np.int8 if bits == 8 else np.int8)
+    base_scale = (maxabs / np.float32(qmax)).astype(np.float32)
+    base_scale = np.where(base_scale == 0, np.float32(1.0), base_scale).astype(np.float32)
+
+    # Max-abs scaling is needlessly conservative when a row has one or two large
+    # outliers.  Choose the per-row scale minimizing actual reconstruction MSE
+    # from a small deterministic candidate ladder; clipping outliers is often
+    # much less harmful than coarse quantization of every ordinary weight.  The
+    # selected fp32 scale is serialized, so encoder/decoder reconstruct exactly
+    # the same values regardless of how the choice was made offline.
+    flat = a.reshape(-1, a.shape[-1] if a.ndim == 1 else int(np.prod(a.shape[1:])))
+    # For ndim>=2 rows are dim 0; for 1-D there is one row.
+    if a.ndim >= 2:
+        work = a.reshape(flat.shape)
+        base_flat = base_scale.reshape(-1, 1)
+    else:
+        work = a.reshape(1, -1)
+        base_flat = base_scale.reshape(1, 1)
+    best_err = np.full(work.shape[0], np.inf, dtype=np.float64)
+    best_scale = base_flat[:, 0].copy()
+    best_q = np.zeros_like(work, dtype=np.int8)
+    # Include 1.0 so the optimized path is never worse than the original ladder.
+    for frac in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3):
+        sc = base_flat * np.float32(frac)
+        qq = np.clip(np.rint(work / sc), -qmax, qmax).astype(np.int8)
+        deqq = qq.astype(np.float32) * sc
+        err = np.mean((deqq - work).astype(np.float64) ** 2, axis=1)
+        better = err < best_err
+        best_err[better] = err[better]
+        best_scale[better] = sc[better, 0]
+        best_q[better] = qq[better]
+    q = best_q.reshape(a.shape)
+    scale_shape = (a.shape[0],) + (1,) * (a.ndim - 1) if a.ndim >= 2 else (1,)
+    scale = best_scale.reshape(scale_shape).astype(np.float32)
     if bits == 4:
         # Pack two signed nibbles per byte.  Values are first biased by +8 into
         # [1,15] (qmax=7, qmin=-7), high nibble first.  This is exact and compact.
@@ -77,11 +105,11 @@ def _encode_tensor(arr, mode, initial=None):
     if mode == "fp16":
         h = a.astype(np.float16)
         return {"kind": "fp16", "shape": a.shape, "data": h}, h.astype(np.float32)
-    if mode in ("int8", "int4"):
-        bits = 8 if mode == "int8" else 4
+    if mode in ("int8", "int4", "int3", "int2", "int5", "int6", "int7"):
+        bits = {"int8": 8, "int4": 4, "int3": 3, "int2": 2, "int5": 5, "int6": 6, "int7": 7}[mode]
         q, scale, deq = _quant_sym(a, bits)
         return {"kind": mode, "shape": a.shape, "q": q, "scale": scale}, deq
-    if mode in ("delta8", "delta4", "delta16"):
+    if mode in ("delta8", "delta4", "delta3", "delta2", "delta5", "delta6", "delta7", "delta16"):
         if initial is None:
             raise ValueError("delta mode requires initial tensor")
         delta = (a - initial.astype(np.float32)).astype(np.float32)
@@ -89,7 +117,7 @@ def _encode_tensor(arr, mode, initial=None):
             h = delta.astype(np.float16)
             rec = initial.astype(np.float32) + h.astype(np.float32)
             return {"kind": mode, "shape": a.shape, "data": h}, rec.astype(np.float32)
-        bits = 8 if mode == "delta8" else 4
+        bits = {"delta8": 8, "delta4": 4, "delta3": 3, "delta2": 2, "delta5": 5, "delta6": 6, "delta7": 7}[mode]
         q, scale, deqd = _quant_sym(delta, bits)
         rec = initial.astype(np.float32) + deqd.astype(np.float32)
         return {"kind": mode, "shape": a.shape, "q": q, "scale": scale}, rec.astype(np.float32)
@@ -103,7 +131,7 @@ def _decode_tensor(rec):
         return rec["data"].astype(np.float32, copy=False).reshape(shape)
     if kind in ("fp16", "delta16"):
         return rec["data"].astype(np.float32).reshape(shape)
-    if kind in ("int8", "delta8"):
+    if kind in ("int8", "delta8", "int3", "int2", "delta3", "delta2", "int5", "int6", "int7", "delta5", "delta6", "delta7"):
         q = rec["q"].astype(np.int8, copy=False).reshape(shape)
     elif kind in ("int4", "delta4"):
         q = _unpack_q4(rec["q"], shape)
@@ -123,7 +151,34 @@ def save_prior(model, path, mode="int8", initial_state=None, meta=None):
     for name, p in model.named_parameters():
         arr = _as_fp32_cpu(p)
         init = None if initial_state is None else initial_state[name]
-        rec, deq = _encode_tensor(arr, mode, init)
+        encmode = mode
+        if mode.startswith("mix") or mode.startswith("dmix"):
+            # Mixed precision is tensor-wise but reconstructs through exactly the
+            # same artifact format.  The byte embedding/head is tied and unusually
+            # sensitive; 1-D RMSNorm weights are tiny, so spending a few extra bits
+            # there costs almost nothing.  Large matrices use the second digit.
+            sensitive = (name == "embed.weight") or (arr.ndim == 1)
+            if mode == "mix43":
+                encmode = "int4" if sensitive else "int3"
+            elif mode == "mix42":
+                encmode = "int4" if sensitive else "int2"
+            elif mode == "mix32":
+                encmode = "int3" if sensitive else "int2"
+            elif mode == "mix82":
+                encmode = "int8" if name == "embed.weight" else ("int4" if arr.ndim == 1 else "int2")
+            elif mode == "mixf2":
+                encmode = "fp16" if name == "embed.weight" else ("int4" if arr.ndim == 1 else "int2")
+            elif mode == "dmix43":
+                encmode = "delta4" if sensitive else "delta3"
+            elif mode == "dmix53":
+                encmode = "delta5" if sensitive else "delta3"
+            elif mode == "dmix54":
+                encmode = "delta5" if sensitive else "delta4"
+            elif mode == "dmix64":
+                encmode = "delta6" if sensitive else "delta4"
+            else:
+                raise ValueError(f"unknown mixed mode {mode!r}")
+        rec, deq = _encode_tensor(arr, encmode, init)
         tensors[name] = rec
         reconstruction_error = max(
             reconstruction_error,
@@ -168,7 +223,11 @@ def load_prior(model, path, expected_meta=None):
         if mismatches:
             raise ValueError(f"prior config mismatch: {mismatches}")
     initial = None
-    if payload["mode"].startswith("delta"):
+    needs_initial = any(
+        str(rec.get("kind", "")).startswith("delta")
+        for rec in payload.get("tensors", {}).values()
+    )
+    if needs_initial:
         initial = snapshot_state(model)
     with torch.no_grad():
         for name, p in model.named_parameters():

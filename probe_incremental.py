@@ -14,7 +14,7 @@ import torch
 
 from model import ByteTransformer
 from nzipcore import make_tables
-from nzip import begin_incremental_chunk, build_train_tensors, train_chunk
+from pipr import begin_incremental_chunk, build_train_tensors, train_chunk
 
 
 def build(device, seed=1234, layers=4, dmodel=256, heads=4, ctx=256, block=256):

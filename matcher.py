@@ -51,6 +51,7 @@ __all__ = [
     "BackoffNGramExpert",
     "Mixer",
     "MixerBatch",
+    "FREQ_TOTAL",
     "prob_to_counts",
     "prob_to_cumulative",
     "adaptive_encode",
@@ -66,6 +67,11 @@ _ROLL_BASE = 1099511628211
 _ROLL_POW16 = pow(_ROLL_BASE, 15, 1 << 64)
 _ROLL_POW32 = pow(_ROLL_BASE, 31, 1 << 64)
 _COUNT_MAX = 255
+
+# Arithmetic-coder frequency total shared with the neural codec.  2^24
+# keeps every byte positive while making the maximum representable
+# probability (FREQ_TOTAL-255)/FREQ_TOTAL = 99.9985%.
+FREQ_TOTAL = 1 << 24
 
 
 def _u64(x: int) -> int:
@@ -1273,7 +1279,7 @@ class MixerBatch:
             self.rows[r].update(int(b))
 
 
-def prob_to_counts(prob: Union[np.ndarray, Sequence[float]], total: int = 8192) -> np.ndarray:
+def prob_to_counts(prob: Union[np.ndarray, Sequence[float]], total: int = FREQ_TOTAL) -> np.ndarray:
     """Quantize one 256-way probability vector to integer counts summing to total.
 
     Every byte first receives one count.  The remaining ``total-256`` counts
@@ -1311,7 +1317,7 @@ def prob_to_counts(prob: Union[np.ndarray, Sequence[float]], total: int = 8192) 
     return counts
 
 
-def prob_to_cumulative(prob: Union[np.ndarray, Sequence[float]], total: int = 8192) -> np.ndarray:
+def prob_to_cumulative(prob: Union[np.ndarray, Sequence[float]], total: int = FREQ_TOTAL) -> np.ndarray:
     """Quantize a probability vector and return cumulative frequencies."""
     return np.cumsum(prob_to_counts(prob, total=total), dtype=np.int64)
 
@@ -1320,7 +1326,7 @@ def adaptive_encode(
     data: Union[bytes, bytearray, memoryview, Sequence[int]],
     mixer: Optional[Mixer] = None,
     *,
-    total: int = 8192,
+    total: int = FREQ_TOTAL,
     externals: Optional[Union[Sequence, Callable[[int], object]]] = None,
     backend: str = "fast",
 ) -> bytes:
@@ -1370,7 +1376,7 @@ def adaptive_decode(
     num_symbols: int,
     *,
     mixer: Optional[Mixer] = None,
-    total: int = 8192,
+    total: int = FREQ_TOTAL,
     externals: Optional[Union[Sequence, Callable[[int], object]]] = None,
     backend: str = "fast",
 ) -> bytes:

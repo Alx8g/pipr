@@ -227,3 +227,127 @@ per-position steps at larger row batches and from CPU-coding at small batch.
 - Exact-match experts (orders 4/8/16/32), sparse continuation-count experts (orders 2/4/8/16), and a Jelinek-Mercer order-1..4 backoff expert are combined with exponentiated weights and a small weight floor.  Order 2 uses a dense perfect-index count table shared by the sparse and backoff components; higher sparse orders use fixed-size open-addressed tables.
 - The mixer validates causal adaptive decoding by feeding only already-decoded bytes back into the model.  `matcher_test.py` passes 7/7 tests, including bitwise determinism and exact arithmetic-codec roundtrips.
 - Compression on the first 1MiB beat the zstd slice baseline, but throughput did not meet the requested >50kB/s target.  Profiling shows the remaining cost is Python-level per-byte expert preparation/probing/count updates rather than the arithmetic codec itself.
+
+## Integration: unified `pipr.py` codec (branch `integration`)
+
+**Implementation.**
+
+- `pipr.py` is now the canonical codec driver.  It exposes one positional CLI
+  (`pipr.py c|d inp out`) with three modes: `--codec neural` (pure online
+  neural compression), `--codec mixer` (context experts only), and
+  `--codec hybrid` (neural distribution as an external mixer expert).
+  `nzip.py` is only a backward-compatible neural-mode entry point; the hybrid
+  reference script `nzipmix.py` was not carried forward as a second codec.
+- The hybrid path follows the verified reference design: frozen prior by
+  default (`steps=0`), KV-cached neural probabilities converted row-by-row to
+  float64 softmaxes, supplied as the mixer's external expert, mixed with the
+  exact-match/sparse/backoff experts, and arithmetic-coded.  Encode and decode
+  use the same segment batching, position-major row interleaving, chunking,
+  padding, and optimizer-replay rules.
+- The verified quant-fix online recipe is the neural default: block 64,
+  steps 1, lr 3e-4, beta1 0, beta2 0.9999, eps 1e-9, weight decay 0.  Mixer
+  and hybrid default to block 256; hybrid requires `--prior`.
+- **All arithmetic-coded frequency tables in both neural and mixer paths use
+  `FREQ_TOTAL = 2^24`**.  `matcher.py` now exports the same constant and its
+  adaptive helper functions use it by default.  Exact-total/positive-frequency
+  invariants were checked directly for randomized neural rows and adaptive
+  mixer rows.  The earlier matcher-1m table entry above was a historical
+  8192-total branch measurement, not the integrated quantization.
+- The fast streaming bit I/O and arithmetic coder are shared by all modes.
+  Final-segment zero padding is implicit from the length header: it is fed to
+  the models/mixers for symmetric state updates but is not arithmetic-coded.
+- `weightio.py`, `train_prior.py`, and `requantize_prior.py` carry the weight
+  artifact support needed for quantized delta priors.  The small d128 delta4
+  artifact used below is included at `priors/d128_15m.delta4.nzw` (381,641
+  bytes, SHA-256 `e7ae3ce7933dc6a2c39b429e3a166e27b9d8210e2131d506255f962f6f931826`).
+  Its metadata is 4 layers, dmodel 128, heads 4, ctx 256, block 256, seed 1234;
+  invoke hybrid with at least `--dmodel 128` (the other architecture defaults
+  already match).
+
+**Correctness probes.**
+
+- `codec_test.py`: PASS (10/10).
+- `matcher_test.py`: PASS (7/7) after the 2^24 quantization change.
+- Thirty randomized streaming arithmetic roundtrips were byte-identical to the
+  batch fast encoder.
+- `probe_incremental.py cpu 256 1 1 64 64 256 2 64 2`: PASS; coding logits,
+  quantized tables, training tensors, and post-step weights bitwise equal at
+  every chunk.  The batch-2 variant (`probe_incremental.py cpu 512 2 1 64 64
+  256 2 64 2`) also passed.  `probe_ab.py` is now a small compatibility wrapper
+  around this incremental probe rather than the obsolete non-cache comparison.
+- Non-multiple padding smokes (1500 input bytes, seglen 1024): mixer-only,
+  hybrid d128, and pure-neural roundtrips all passed `cmp` exactly.
+- Weight-artifact support check: deterministic save/load reconstruction passed
+  for all 26 serialized weight modes exposed by `weightio.py`/`requantize_prior.py`.
+
+**Required 16 KiB verification matrix.**  Input was the first 16,384 bytes of
+`data/ns_corpus.bin` (SHA-256
+`d1eb3b6ccb5e8df475546437ea5f14ebd57550de533a5bcef7080540a89f98e9`), with
+`--seglen 4096` so batch 4 truly exercises four rows.  For every cell, two
+separate encoder processes were run concurrently and their compressed outputs
+compared byte-for-byte; the first stream was then decoded and `cmp`ed against
+the original.  Neural used `--device mps` and the default online recipe.
+Mixer used `--device cpu`.  Hybrid used `--device cpu`, the d128 delta4 prior,
+and `--dmodel 128`; all other prior-matched architecture/window flags were the
+defaults above.  Wall times in the harness are omitted here because the machine
+was simultaneously running several unrelated heavy benchmarks; they are not a
+clean performance measurement.  Correctness and bitstreams are unaffected.
+
+| mode | batch | stream bytes | encode determinism | decode roundtrip | compressed SHA-256 |
+|---|---:|---:|---|---|---|
+| neural | 1 | 8,326 | PASS | PASS | `df21515f70bb7d7fb82ea305c0439d197e684619692c8f20d330e0570c1ee832` |
+| neural | 4 | 10,489 | PASS | PASS | `04a2a559a3200606ed640217c4212be76947184cfb7c2918fd99323a7f3ac948` |
+| mixer | 1 | 5,631 | PASS | PASS | `b0c0dd6351f72a26db8366c53cea028760b8d7591810cce01e49da13b7e01135` |
+| mixer | 4 | 5,631 | PASS | PASS | `b1b5c9d65b57bc5933ebf2d9135f659474c286fc6e771199cca3abda35e91161` |
+| hybrid | 1 | 2,644 | PASS | PASS | `cc5f5d9a1259fd4e1036999827e04d062eb19ae4181ec68cd6f50bebd6fcf0f9` |
+| hybrid | 4 | 2,644 | PASS | PASS | `dbea3cb3fd3e11aa3ea2711621cab55214c10d926e5163888fe502ba901a1374` |
+
+Thus the required bit-exact 16 KiB batch-1/batch-4 roundtrips and cross-process
+encode determinism checks pass in every mode.  Stream-size differences between
+neural batch shapes are expected: the batched floating-point operation shapes
+and row interleaving are part of the invocation, not portable across different
+`--batch` values.
+
+**Integrated hybrid 1 MiB benchmark.**  Input was the first 1,048,576 bytes of
+`data/ns_corpus.bin` (SHA-256
+`f3ccc4eb9a7e7204013d4627df0ec217fc7e6947a514ee6c33bd7ea973c2c8d6`).  zstd-19
+was produced with `zstd -19 -q -f` and is 159,061 bytes (1.213539 bits/byte),
+matching the earlier slice reference.  The integrated command was equivalent to:
+
+```sh
+/tmp/nzip/venv/bin/python pipr.py c in1m.bin hyb1m.nz \
+  --codec hybrid --batch 4 --seglen 262144 --device cpu \
+  --prior priors/d128_15m.delta4.nzw --dmodel 128 --quiet
+```
+
+(The measured run used the byte-identical `/tmp/exp_prior_d128_15m.delta4.nzw`
+before that artifact was copied into `priors/`; SHA-256 is the same.)  The
+geometry is four independent 262,144-byte rows processed position-major in one
+batch.  This keeps mixer segments long while exposing row parallelism, but it
+still resets mixer and neural context at three row boundaries; zstd sees the
+slice continuously.
+
+| compressor | stream bytes | weight bytes | total bytes | stream bits/byte | total bits/byte |
+|---|---:|---:|---:|---:|---:|
+| zstd-19 | 159,061 | 0 | 159,061 | 1.213539 | 1.213539 |
+| pipr hybrid d128 delta4 | **133,237** | 381,641 | 514,878 | **1.016518** | 3.928207 |
+
+The hybrid stream is therefore **25,824 bytes (16.24%) smaller than zstd-19**
+on the same 1 MiB slice.  Compressed-stream SHA-256:
+`1345be750714fda3778cad33f3246f5c381277ff938e50fbf67eaaa1c79e9cf2`.
+Honest total accounting is much less favorable on this small slice: the
+381,641-byte prior artifact alone is 2.911690 bits/byte at 1 MiB, already more
+than zstd's entire 1.213539 bits/byte, so no stream size whatsoever could have
+won the stream+weights comparison here.  The measured total is 514,878 bytes
+(3.928207 bits/byte, 3.24x zstd).  The artifact metadata says it was trained on
+all 34,170,744 corpus bytes; because its bytes are counted in full this is
+honest two-part/self-model compression accounting, but the stream win is not
+evidence of out-of-sample generalization.
+
+Benchmark timing: internal codec time 1883.3 s; `/usr/bin/time` real 1895.0 s,
+user 752.9 s, sys 159.0 s.  The machine was simultaneously running several
+heavy unrelated codec/training jobs (including the pre-existing full-corpus
+hybrid encode, which was not killed), so this wall time is only a completion
+record, not a clean throughput claim.  A full 1 MiB decode timing was not used
+for the benchmark; bit-exact hybrid decode correctness is established by the
+16 KiB batch-1/batch-4 matrix above and the independent padding roundtrip.
