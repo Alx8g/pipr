@@ -20,7 +20,7 @@ use crate::crown2_experts::{
     WordMatchKey,
 };
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
-use crate::diet_mixer::Mixer as ByteMixer;
+use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
 use crate::ppmd_expert::PpmdExpert;
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 
@@ -160,17 +160,19 @@ pub struct FixedFeatureOptions {
     pub conf_skip_margin: u16,
     /// PPMD-style high-order escape-cascade mixer input at slot 29.
     pub ppmd: bool,
-    /// Crown2 extended feature bits (CROWN2_WORDMATCH et al).  Zero selects
-    /// no crown2 additions; any nonzero value selects the version-3 extended
-    /// container header.
+    /// Crown2 extended feature bits.  Nonzero selects the version-3 extended header.
     pub crown2: u8,
-    /// p33-diet2 table geometry: smaller match substrate with victim-policy
-    /// eviction, dropped order-2 positional experts, nibble-packed saturating
-    /// positional counts, truncated order-16/32 keys, a smaller dense order-2
-    /// arena, and halved text continuation tables.  In grand-v4 this is
-    /// version-3 extended-feature bit 0x40, NOT the colliding experimental
-    /// feature-word bit 14 used by the stand-alone p33 branch.
+    /// p33-diet2 table geometry.  In grand-v4 this is version-3 extended-feature
+    /// bit 0x40, NOT the colliding experimental feature-word bit 14 used by p33.
     pub diet2: bool,
+    /// Coarse memory-diet context profile used by the legacy numeric level ladder.
+    pub diet_profile: DietProfile,
+    /// Copy orders: bit 0=order4, bit1=order6, bit2=order8.
+    pub match_orders: u8,
+    pub match_backward_cap: usize,
+    pub match_ways: usize,
+    /// SSE variant: zero canonical three-lane, nonzero light speed-tier variants.
+    pub sse_variant: u8,
 }
 
 impl FixedFeatureOptions {
@@ -185,6 +187,11 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
@@ -199,14 +206,36 @@ impl FixedFeatureOptions {
             ppmd: false,
             crown2: 0,
             diet2: false,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
-    /// Canonical grand-v3 composition.  M64 is the conservative confidence
-    /// margin: it was ratio-neutral-or-better on every p19 cross-file probe,
-    /// whereas M128 is the more aggressive scale-optimal Lean/text variant.
-    /// The PPMD cascade is enabled here only because the grand-v3 composition
-    /// measurement showed a substantial positive interaction (GRAND_V3.md).
+    /// Exact canonical grand-v2 composition (pre-PPMD).  Numeric levels 8/9
+    /// inherit this for bitstream compatibility with p32-levels.
+    pub const fn grand_v2() -> Self {
+        Self {
+            match_model: true,
+            align4: true,
+            align16: true,
+            sse: true,
+            text_mask: TEXT_DEFAULT,
+            conf_skip_margin: 64,
+            ppmd: false,
+            crown2: 0,
+            diet2: false,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
+        }
+    }
+
+    /// Exact canonical grand-v3 composition: grand-v2 plus PPMD.
     pub const fn grand() -> Self {
         Self {
             match_model: true,
@@ -218,13 +247,15 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: 0,
             diet2: false,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
-    /// Intermediate composition measured during integration: canonical
-    /// grand-v3 plus crown2, before diet2.  Word-match copy continuation is
-    /// deliberately absent for the reasons documented in CROWN2_RESULTS.md;
-    /// it remains available as feature bits 1/32 for text-like inputs.
+    /// Intermediate integration composition: grand-v3 plus validated crown2.
     pub const fn crown2full() -> Self {
         Self {
             match_model: true,
@@ -236,13 +267,16 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: false,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
-    /// Canonical grand-v4 composition: grand-v3 plus the validated crown2
-    /// default families and p33-diet2 memory geometry.  Diet2's stand-alone
-    /// experimental feature-word bit is not reused; see the container format
-    /// documentation in main.rs/GRAND_V4.md.
+    /// Canonical grand-v4 composition: grand-v3 plus validated crown2 families
+    /// and p33-diet2 memory geometry.
     pub const fn grand_diet2() -> Self {
         Self {
             match_model: true,
@@ -254,6 +288,11 @@ impl FixedFeatureOptions {
             ppmd: true,
             crown2: CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3,
             diet2: true,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
@@ -267,6 +306,11 @@ impl FixedFeatureOptions {
             || self.ppmd
             || self.crown2 != 0
             || self.diet2
+            || !matches!(self.diet_profile, DietProfile::Full)
+            || self.match_orders != 7
+            || self.match_backward_cap != MATCH_BACKWARD_CAP
+            || self.match_ways != MATCH_WAYS
+            || self.sse_variant != 0
     }
 }
 
@@ -588,23 +632,32 @@ struct BitSse {
 }
 
 impl BitSse {
-    /// Canonical p21 configuration: 18/20/24 logit-bin APMs, count cap 1023,
-    /// weights 1/2/1, and a 1/16 safety blend of the direct mixer probability.
-    /// Contexts are the 255 non-root bit-tree nodes represented exactly like
-    /// paq's partial-byte c0.
-    fn new() -> Self {
-        const CONFIG: &[(usize, u32, i32)] = &[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)];
-        let apms: Vec<BitApm> = CONFIG
+    /// Construct the canonical or a lighter speed-tier calibrator.
+    ///
+    /// Variant 0 is the canonical p21 configuration: 18/20/24 logit-bin APMs,
+    /// count cap 1023, weights 1/2/1, and a 1/16 safety blend of the direct
+    /// mixer probability.  Variants 1 and 2 retain the same count dynamics and
+    /// safety blend but use fewer resolution lanes.  Variant 3 is the single
+    /// 20-bin lane without the direct-input safety blend.
+    fn with_variant(variant: u8) -> Self {
+        let (config, input_parts16): (&[(usize, u32, i32)], i32) = match variant {
+            0 => (&[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)], 1),
+            1 => (&[(20, 1023, 1)], 1),
+            2 => (&[(18, 1023, 1), (20, 1023, 1)], 1),
+            3 => (&[(20, 1023, 1)], 0),
+            _ => panic!("unsupported SSE variant"),
+        };
+        let apms: Vec<BitApm> = config
             .iter()
             .map(|&(nodes, limit, _)| BitApm::new(256, nodes, limit))
             .collect();
-        let weights: Vec<i32> = CONFIG.iter().map(|&(_, _, weight)| weight).collect();
+        let weights: Vec<i32> = config.iter().map(|&(_, _, weight)| weight).collect();
         let weight_sum = weights.iter().sum();
         Self {
             apms,
             weights,
             weight_sum,
-            input_parts16: 1,
+            input_parts16,
         }
     }
 
@@ -1123,6 +1176,7 @@ impl MatchWay {
 /// instead of charging the remaining bits with a stale point mass.
 struct MatchCopyExpert {
     order: usize,
+    backward_cap: usize,
     ways: Vec<MatchWay>,
     victims: Vec<u8>,
     nways: usize,
@@ -1154,22 +1208,52 @@ struct MatchCopyExpert {
 
 impl MatchCopyExpert {
     fn new(order: usize) -> Self {
-        Self::with_geometry(order, MATCH_BUCKETS.trailing_zeros() as usize, MATCH_WAYS, false)
+        Self::with_geometry(
+            order,
+            MATCH_BUCKETS.trailing_zeros() as usize,
+            MATCH_WAYS,
+            false,
+            MATCH_BACKWARD_CAP,
+        )
     }
 
     fn diet2(order: usize) -> Self {
-        Self::with_geometry(order, DIET2_MATCH_BUCKETS_LOG2, DIET2_MATCH_WAYS, true)
+        Self::with_geometry(
+            order,
+            DIET2_MATCH_BUCKETS_LOG2,
+            DIET2_MATCH_WAYS,
+            true,
+            MATCH_BACKWARD_CAP,
+        )
     }
 
-    fn with_geometry(order: usize, buckets_log2: usize, nways: usize, len_victim: bool) -> Self {
+    fn with_level_options(order: usize, backward_cap: usize, ways: usize) -> Self {
+        Self::with_geometry(
+            order,
+            MATCH_BUCKETS.trailing_zeros() as usize,
+            ways,
+            false,
+            backward_cap,
+        )
+    }
+
+    fn with_geometry(
+        order: usize,
+        buckets_log2: usize,
+        nways: usize,
+        len_victim: bool,
+        backward_cap: usize,
+    ) -> Self {
         assert!(matches!(
             order,
             SHORT_MATCH_ORDER | MID_MATCH_ORDER | MATCH_ORDER
         ));
-        assert!(nways.is_power_of_two());
+        assert!(matches!(nways, 1 | 2 | 4));
+        assert!(backward_cap <= MATCH_BACKWARD_CAP);
         let buckets = 1usize << buckets_log2;
         Self {
             order,
+            backward_cap,
             ways: vec![MatchWay::empty(); buckets * nways],
             victims: vec![0; buckets],
             nways,
@@ -1346,7 +1430,7 @@ impl MatchCopyExpert {
                 continue;
             }
             let distance = current_start - cand;
-            let lim = MATCH_BACKWARD_CAP.min(cand).min(current_start);
+            let lim = self.backward_cap.min(cand).min(current_start);
             let mut back = 0usize;
             while back < lim && history[current_start - 1 - back] == history[cand - 1 - back] {
                 back += 1;
@@ -1667,7 +1751,11 @@ impl DirectFixedPointByteMixer {
         let crown2_lex = (crown2 & (CROWN2_WORDMATCH | CROWN2_WORDIND) != 0)
             .then(Crown2Lexical::new);
         Self {
-            byte_mixer: ByteMixer::with_zoo32_diet(zoo32, features.diet2),
+            byte_mixer: ByteMixer::with_profile_geometry(
+                zoo32,
+                features.diet_profile,
+                features.diet2,
+            ),
             logit_mixer,
             stretch: make_stretch(),
             parent: [0.0; MIXER_INPUTS],
@@ -1681,15 +1769,39 @@ impl DirectFixedPointByteMixer {
             external: None,
             external_required,
             ppmd: features.ppmd.then(PpmdExpert::new),
-            match_model: features
-                .match_model
-                .then(|| match_substrate(MATCH_ORDER, features.diet2)),
-            short_match_model: features
-                .match_model
-                .then(|| match_substrate(SHORT_MATCH_ORDER, features.diet2)),
-            mid_match_model: features
-                .match_model
-                .then(|| match_substrate(MID_MATCH_ORDER, features.diet2)),
+            match_model: (features.match_model && features.match_orders & 4 != 0).then(|| {
+                if features.diet2 {
+                    match_substrate(MATCH_ORDER, true)
+                } else {
+                    MatchCopyExpert::with_level_options(
+                        MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }
+            }),
+            short_match_model: (features.match_model && features.match_orders & 1 != 0).then(|| {
+                if features.diet2 {
+                    match_substrate(SHORT_MATCH_ORDER, true)
+                } else {
+                    MatchCopyExpert::with_level_options(
+                        SHORT_MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }
+            }),
+            mid_match_model: (features.match_model && features.match_orders & 2 != 0).then(|| {
+                if features.diet2 {
+                    match_substrate(MID_MATCH_ORDER, true)
+                } else {
+                    MatchCopyExpert::with_level_options(
+                        MID_MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }
+            }),
             align4: features
                 .align4
                 .then(|| position_bit_expert(2, true, features.diet2)),
@@ -1702,16 +1814,12 @@ impl DirectFixedPointByteMixer {
             pos16: features
                 .align16
                 .then(|| position_bit_expert(4, false, features.diet2)),
-            // The order-2 positional experts cost 20.9 MiB of dense bit-node
-            // tables for a measured four bytes of ratio in the full
-            // composition; the diet2 format drops them entirely.  They remain
-            // implemented for bit-exact replay of pre-diet streams.
             pos2_4: (features.align4 && !features.diet2).then(|| Pos2BitExpert::new(2)),
             pos2_16: (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4)),
             text: (features.text_mask != 0)
                 .then(|| TextByteExperts::with_diet(features.text_mask, features.diet2)),
             bit_sse: if features.sse {
-                Some(BitSse::new())
+                Some(BitSse::with_variant(features.sse_variant))
             } else {
                 None
             },
@@ -1790,6 +1898,7 @@ impl DirectFixedPointByteMixer {
     ) -> [f64; MIXER_INPUTS] {
         let bm = &self.byte_mixer;
         let bo = &bm.backoff;
+        let diet = bm.diet_profile();
         let len = (hi - lo) as f64;
         // In ppmd streams the escape cascade already blends the shared
         // order-4/8/16 count evidence with zero-frequency escape estimation.
@@ -1834,20 +1943,28 @@ impl DirectFixedPointByteMixer {
         }
 
         let mut out = [0.0f64; MIXER_INPUTS];
-        out[EXACT4] = exact_mass(&bm.exact4, backoff_mass, lo, hi);
-        out[EXACT8] = exact_mass(&bm.exact8, backoff_mass, lo, hi);
-        out[EXACT16] = exact_mass(&bm.exact16, backoff_mass, lo, hi);
+        if diet.use_table4() {
+            out[EXACT4] = exact_mass(&bm.exact4, backoff_mass, lo, hi);
+        }
+        if diet.use_table8() {
+            out[EXACT8] = exact_mass(&bm.exact8, backoff_mass, lo, hi);
+        }
+        if diet.use_table16() {
+            out[EXACT16] = exact_mass(&bm.exact16, backoff_mass, lo, hi);
+        }
 
         out[SPARSE2] = bm.sparse2.base_coeff * backoff_mass;
         if bm.sparse2.slot >= 0 {
             out[SPARSE2] += c2 as f64 / bm.sparse2.den;
         }
-        if !ppmd_active {
+        if !ppmd_active && diet.use_table4() {
             out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
             if bm.sparse4.slot >= 0 {
                 debug_assert_eq!(bm.sparse4.slot, bo.slot4);
                 out[SPARSE4] += c4 as f64 / bm.sparse4.den;
             }
+        }
+        if !ppmd_active && diet.use_table8() {
             out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
             if bm.sparse8.slot >= 0 {
                 let c8 = match path {
@@ -1857,6 +1974,8 @@ impl DirectFixedPointByteMixer {
                 };
                 out[SPARSE8] += c8 as f64 / bm.sparse8.den;
             }
+        }
+        if !ppmd_active && diet.use_table16() {
             out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
             if bm.sparse16.slot >= 0 {
                 let c16 = match path {
@@ -2619,7 +2738,11 @@ impl DirectFixedPointByteMixer {
             if let Some(lex) = self.crown2_lex.as_mut() {
                 lex.update_byte(byte);
             }
-            if self.match_model.is_some() || self.wmatch_cur.is_some() {
+            if self.match_model.is_some()
+                || self.short_match_model.is_some()
+                || self.mid_match_model.is_some()
+                || self.wmatch_cur.is_some()
+            {
                 self.history.push(byte);
             }
             self.prev2_byte = self.prev_byte;

@@ -81,6 +81,8 @@ def resolve_args(args):
         raise ValueError("neural-workers must be positive")
     if getattr(args, "neural_worker_threads", 1) < 1:
         raise ValueError("neural-worker-threads must be positive")
+    if args.codec == "mixer" and getattr(args, "level", None) is not None and not args.zoo32:
+        raise ValueError("--level is a complete curated fixed-mixer composition and cannot be combined with --no-zoo32")
     if args.steps < 0:
         raise ValueError("steps must be nonnegative")
     return args
@@ -503,7 +505,9 @@ def compress_mixer(data, outpath, args):
         with open(inp, "wb") as fh:
             fh.write(data)
         cmd = [exe, "c"]
-        if not args.zoo32:
+        if getattr(args, "level", None) is not None:
+            cmd.extend(["--level", str(args.level)])
+        elif not args.zoo32:
             cmd.append("--no-zoo32")
         if not getattr(args, "ppmd", True):
             cmd.append("--no-ppmd")
@@ -1000,6 +1004,8 @@ def build_parser():
                    help="enable the grand-v3 PPMD escape-cascade mixer input (default)")
     p.add_argument("--no-ppmd", dest="ppmd", action="store_false",
                    help="disable the PPMD escape-cascade mixer input")
+    p.add_argument("--level", type=int, choices=range(1, 10), default=None,
+                   help="fixed-mixer legacy speed/ratio level 1..9; omit for the canonical grand-v4 stream")
     p.add_argument("--zoo32", dest="zoo32", action="store_true", default=True,
                    help="enable sleeping sparse32qs in the fixed-point mixer (default)")
     p.add_argument("--no-zoo32", dest="zoo32", action="store_false",
