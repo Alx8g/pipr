@@ -31,9 +31,11 @@ pub fn roll_hash(h: u64, outgoing: u8, incoming: u8, powbase: u64) -> u64 {
 /// few thousand rows, avoiding a 16 MiB per-stream allocation.
 pub struct DenseOrder2Counts {
     count_max: u8,
-    // Perfect-index row pointer for each two-byte context; u32::MAX means the
-    // row is still all zero and has not been materialized.
-    row_index: Vec<u32>,
+    // Perfect-index row pointer for each two-byte context; u16::MAX means the
+    // row is still all zero and has not been materialized.  Sixteen bits are
+    // exact because the row arena is capped far below 65535 rows in every
+    // configuration; this is purely a narrower index into identical storage.
+    row_index: Vec<u16>,
     // Contiguous row arena, row-major [materialized_rows][256].
     rows: Vec<u8>,
     row_total: Vec<u16>,
@@ -45,7 +47,7 @@ pub struct DenseOrder2Counts {
 }
 
 const ZERO_ROW: [u8; 256] = [0u8; 256];
-const NO_ROW: u32 = u32::MAX;
+const NO_ROW: u16 = u16::MAX;
 
 impl DenseOrder2Counts {
     pub fn new() -> Self {
@@ -58,7 +60,9 @@ impl DenseOrder2Counts {
 
     pub fn with_options(count_max: u8, row_limit: usize) -> Self {
         assert!(count_max > 0);
-        assert!((1..=65536).contains(&row_limit));
+        // u16 row indices exact-address at most 65535 rows; the NO_ROW
+        // sentinel must stay distinct from every materialized row id.
+        assert!((1..=65535).contains(&row_limit));
         Self {
             count_max,
             row_index: vec![NO_ROW; 65536],
@@ -99,7 +103,7 @@ impl DenseOrder2Counts {
     /// Logical bytes in the lazy perfect-index table (excluding Vec capacity
     /// over-allocation and allocator metadata).
     pub fn memory_bytes(&self) -> usize {
-        self.row_index.len() * 4
+        self.row_index.len() * 2
             + self.rows.len()
             + self.row_total.len() * 2
             + self.row_owner.len() * 2
@@ -110,7 +114,7 @@ impl DenseOrder2Counts {
         let mut row = self.row_index[context];
         if row == NO_ROW {
             if self.row_total.len() < self.row_limit {
-                row = self.row_total.len() as u32;
+                row = self.row_total.len() as u16;
                 self.row_index[context] = row;
                 self.rows.resize(self.rows.len() + 256, 0);
                 self.row_total.push(0);
@@ -128,9 +132,9 @@ impl DenseOrder2Counts {
                 self.rows[base..base + 256].fill(0);
                 self.row_total[victim] = 0;
                 self.row_owner[victim] = context as u16;
-                self.row_index[context] = victim as u32;
+                self.row_index[context] = victim as u16;
                 self.next_victim = (self.next_victim + 1) % self.row_limit;
-                row = victim as u32;
+                row = victim as u16;
             }
         }
         let rowi = row as usize;

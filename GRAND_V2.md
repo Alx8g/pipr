@@ -51,7 +51,8 @@ Bytes 6..7 are a 16-bit **little-endian** feature word:
 | 4 | bit-node SSE calibration |
 | 5..11 | 7-bit p26 text-expert mask |
 | 12..13 | confidence-skip code: 0=off, 1=M64, 2=M128 |
-| 14..15 | reserved; must be zero |
+| 14 | p33-diet2 table geometry (see DIET2_RESULTS.md) |
+| 15 | reserved; must be zero |
 
 The text mask bits are the p26 meanings:
 
@@ -64,11 +65,12 @@ The text mask bits are the p26 meanings:
 * 64 indirect bit-history continuation.
 
 The all-feature default text mask is 123 (`1+2+8+16+32+64`).  The full default
-feature word is therefore `0x1f7f`, stored as bytes `7f 1f`.  For example, a
-first-byte header begins:
+feature word is therefore `0x5f7f`, stored as bytes `7f 5f` (bit 14 is the
+p33-diet2 memory geometry; `--no-diet2` produces the original `0x1f7f`
+composition bit-exactly).  For example, a first-byte header begins:
 
 ```text
-50 49 50 52 02 02 7f 1f
+50 49 50 52 02 02 7f 5f
  P  I  P  R  v2 c2  flags-le
 ```
 
