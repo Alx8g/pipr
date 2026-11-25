@@ -400,14 +400,20 @@ impl DoubleIndirectExpert {
     #[inline]
     pub fn input(&mut self, bitctx: u8, namespace: u64) -> Option<u16> {
         let active = self.byte_pos >= self.warmup && self.fingerprint != 0;
+        if !active {
+            self.bits.mark_inactive();
+            return None;
+        }
         let context = (self.fingerprint as u64) ^ namespace;
-        self.bits.prepare(context, active, bitctx);
+        self.bits.prepare(context, true, bitctx);
         self.bits.prediction_q12()
     }
 
     #[inline]
     pub fn update_bit(&mut self, bit: u8) {
-        self.bits.update(bit);
+        if self.bits.is_active() {
+            self.bits.update(bit);
+        }
     }
 
     /// cmix IndirectHash::Update order: store the shifted continuation
@@ -449,6 +455,10 @@ pub enum WordIndirectKey {
 pub struct WordIndirectExpert {
     mode: WordIndirectKey,
     pub bits: BinaryContextTable,
+    // Lexical state is constant while the eight bits of one byte are coded.
+    // The byte-invariant context is therefore prepared once at the byte
+    // boundary rather than recomputing its multiplicative mixes per bit.
+    prepared_context: Option<u64>,
 }
 
 impl WordIndirectExpert {
@@ -456,6 +466,7 @@ impl WordIndirectExpert {
         Self {
             mode,
             bits: BinaryContextTable::new(bit_slots, 2),
+            prepared_context: None,
         }
     }
 
@@ -498,17 +509,31 @@ impl WordIndirectExpert {
         }
     }
 
+    /// Snapshot this expert's byte-invariant lexical context.  `lex` is not
+    /// mutated again until after the full byte is revealed, so per-bit use of
+    /// the snapshot is exactly the repeated recomputation it replaces.
     #[inline]
-    pub fn input(&mut self, lex: &Crown2Lexical, bitctx: u8) -> Option<u16> {
-        let context = Self::context(self.mode, lex);
-        self.bits
-            .prepare(context.unwrap_or(0), context.is_some(), bitctx);
+    pub fn prepare_context(&mut self, lex: &Crown2Lexical) {
+        self.prepared_context = Self::context(self.mode, lex);
+        if self.prepared_context.is_none() {
+            self.bits.mark_inactive();
+        }
+    }
+
+    #[inline]
+    pub fn input(&mut self, bitctx: u8) -> Option<u16> {
+        let Some(context) = self.prepared_context else {
+            return None;
+        };
+        self.bits.prepare(context, true, bitctx);
         self.bits.prediction_q12()
     }
 
     #[inline]
     pub fn update_bit(&mut self, bit: u8) {
-        self.bits.update(bit);
+        if self.prepared_context.is_some() {
+            self.bits.update(bit);
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {

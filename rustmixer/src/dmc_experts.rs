@@ -88,7 +88,6 @@ pub struct DmcModelLite {
     pub stat_clones: u64,
     pub stat_full_events: u64,
     pub stat_resets: u64,
-    pub stat_bits: u64,
 }
 
 impl DmcModelLite {
@@ -116,7 +115,6 @@ impl DmcModelLite {
             stat_clones: 0,
             stat_full_events: 0,
             stat_resets: 0,
-            stat_bits: 0,
         };
         out.reset_state_graph(false);
         out
@@ -184,6 +182,13 @@ impl DmcModelLite {
     #[inline]
     pub fn input_q12(&self) -> u16 {
         let n = &self.nodes[self.curr as usize];
+        if n.c0 == n.c1 {
+            // Equal counts are exactly the balanced st1 output: with
+            // x=c0+1=c1+1, (x<<12)/(x+x)=2048 without rounding ambiguity.
+            // Fresh order-1 forest nodes hit this case often, and the caller
+            // forces that value to a zero mixer input anyway.
+            return 2048;
+        }
         let n0 = n.c0 as u32 + 1;
         let n1 = n.c1 as u32 + 1;
         ((n1 << 12) / (n0 + n1)) as u16
@@ -196,7 +201,6 @@ impl DmcModelLite {
     #[inline]
     pub fn update_bit(&mut self, bit: u8) {
         debug_assert!(bit <= 1);
-        self.stat_bits += 1;
         let curr = self.curr as usize;
         let old0 = self.nodes[curr].c0 as u32;
         let old1 = self.nodes[curr].c1 as u32;

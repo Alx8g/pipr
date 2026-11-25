@@ -425,42 +425,75 @@ impl WikiCtxExperts {
                 combine3(self.prev1_stem, feats, self.prev2_stem, 0x57E111BEAF57E111);
         }
         self.act_stem_prev = prev_active;
+
+        // Activity is byte-invariant.  Deactivate dormant tables once here
+        // rather than performing eight no-op associative-table prepares and
+        // updates per byte.  This is exactly the same visible state because
+        // an inactive prepare never mutates keys or counts.
+        if !self.act_coarse {
+            self.table_coarse.mark_inactive();
+        }
+        if !self.act_fine {
+            self.table_fine.mark_inactive();
+        }
+        if !self.act_entity {
+            self.table_entity.mark_inactive();
+        }
+        if !self.act_stem_cur {
+            self.table_stem_cur.mark_inactive();
+        }
+        if !self.act_stem_prev {
+            self.table_stem_prev.mark_inactive();
+        }
     }
 
     /// Per-bit input for the coarse parser-state table.
     pub fn coarse_input(&mut self, bitctx: u8) -> Option<u16> {
+        if !self.act_coarse {
+            return None;
+        }
         let context = self.key_coarse | 0xC0A75E00000000u64;
-        self.table_coarse.prepare(context, self.act_coarse, bitctx);
+        self.table_coarse.prepare(context, true, bitctx);
         self.table_coarse.prediction_q12()
     }
 
     /// Per-bit input for the fine parser-state table.
     pub fn fine_input(&mut self, bitctx: u8) -> Option<u16> {
+        if !self.act_fine {
+            return None;
+        }
         let context = self.key_fine | 0xF11E5000000000u64;
-        self.table_fine.prepare(context, self.act_fine, bitctx);
+        self.table_fine.prepare(context, true, bitctx);
         self.table_fine.prediction_q12()
     }
 
     /// Per-bit input for the entity-position table.
     pub fn entity_input(&mut self, bitctx: u8) -> Option<u16> {
+        if !self.act_entity {
+            return None;
+        }
         let context = self.key_entity | 0xE1717E00000000u64;
-        self.table_entity.prepare(context, self.act_entity, bitctx);
+        self.table_entity.prepare(context, true, bitctx);
         self.table_entity.prediction_q12()
     }
 
     /// Per-bit input for the current-stem table.
     pub fn stem_cur_input(&mut self, bitctx: u8) -> Option<u16> {
+        if !self.act_stem_cur {
+            return None;
+        }
         let context = self.key_stem_cur | 0x57EC01200000000u64;
-        self.table_stem_cur
-            .prepare(context, self.act_stem_cur, bitctx);
+        self.table_stem_cur.prepare(context, true, bitctx);
         self.table_stem_cur.prediction_q12()
     }
 
     /// Per-bit input for the previous-stem table.
     pub fn stem_prev_input(&mut self, bitctx: u8) -> Option<u16> {
+        if !self.act_stem_prev {
+            return None;
+        }
         let context = self.key_stem_prev | 0x57E9E9000000000u64;
-        self.table_stem_prev
-            .prepare(context, self.act_stem_prev, bitctx);
+        self.table_stem_prev.prepare(context, true, bitctx);
         self.table_stem_prev.prediction_q12()
     }
 
@@ -468,15 +501,19 @@ impl WikiCtxExperts {
     /// was established by its per-bit input call earlier in the same bit
     /// cycle, exactly like the p26 indirect expert.
     pub fn update_bit(&mut self, bit: u8) {
-        if self.use_parser {
+        if self.act_coarse {
             self.table_coarse.update(bit);
+        }
+        if self.act_fine {
             self.table_fine.update(bit);
         }
-        if self.use_entity {
+        if self.act_entity {
             self.table_entity.update(bit);
         }
-        if self.use_stem {
+        if self.act_stem_cur {
             self.table_stem_cur.update(bit);
+        }
+        if self.act_stem_prev {
             self.table_stem_prev.update(bit);
         }
     }

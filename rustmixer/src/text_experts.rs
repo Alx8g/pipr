@@ -446,13 +446,22 @@ impl TextByteExperts {
     /// node because `bitctx` (leading-one partial byte) is part of the key.
     pub fn indirect_input(&mut self, bitctx: u8) -> Option<u16> {
         let active = self.use_indirect && self.byte_pos >= 4 && self.indirect_context != 0;
+        if !active {
+            // Inactivity is constant for the whole byte.  A direct dormant
+            // mark is exactly the no-op prepare/update state, without paying
+            // an associative-table call for every bit of the byte.
+            self.indirect_bits.mark_inactive();
+            return None;
+        }
         let context = (self.indirect_context as u64) | 0x1D1BEC70000u64;
-        self.indirect_bits.prepare(context, active, bitctx);
+        self.indirect_bits.prepare(context, true, bitctx);
         self.indirect_bits.prediction_q12()
     }
 
     pub fn update_indirect_bit(&mut self, bit: u8) {
-        self.indirect_bits.update(bit);
+        if self.indirect_bits.is_active() {
+            self.indirect_bits.update(bit);
+        }
     }
 
     /// Reveal the coded byte, train all active context tables (including
@@ -684,7 +693,83 @@ pub struct BinaryContextTable {
     pending_key: u64,
 }
 
+// Compact saturating counts never exceed 31 per side.  The exact integer
+// q12 posterior can therefore come from a 2KiB constant table instead of a
+// variable integer division on every active probe.  Table entries are the
+// identical floor((ones+1)*4095/(total+2)) values.
+const fn build_compact_q12() -> [[u16; 32]; 32] {
+    let mut out = [[0u16; 32]; 32];
+    let mut z = 0usize;
+    while z < 32 {
+        let mut o = 0usize;
+        while o < 32 {
+            out[z][o] = ((((o + 1) as u32) * 4095) / ((z + o) as u32 + 2)) as u16;
+            o += 1;
+        }
+        z += 1;
+    }
+    out
+}
+static COMPACT_Q12: [[u16; 32]; 32] = build_compact_q12();
+
+#[cfg(feature = "match-diagnostics")]
+mod binary_probe_stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static TOTAL: AtomicU64 = AtomicU64::new(0);
+    pub static INACTIVE: AtomicU64 = AtomicU64::new(0);
+    pub static ACTIVE: AtomicU64 = AtomicU64::new(0);
+    pub static FOUND: AtomicU64 = AtomicU64::new(0);
+    pub static PARTICIPATING: AtomicU64 = AtomicU64::new(0);
+    pub static ABSENT: AtomicU64 = AtomicU64::new(0);
+    pub static ABSENT_BOTH_EMPTY: AtomicU64 = AtomicU64::new(0);
+    pub static ABSENT_ONE_EMPTY: AtomicU64 = AtomicU64::new(0);
+    pub static ABSENT_FULL: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn report() -> String {
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            " binprep_total={} inactive={} active={} found={} part={} absent={} absent2empty={} absent1empty={} absentfull={}",
+            load(&TOTAL),
+            load(&INACTIVE),
+            load(&ACTIVE),
+            load(&FOUND),
+            load(&PARTICIPATING),
+            load(&ABSENT),
+            load(&ABSENT_BOTH_EMPTY),
+            load(&ABSENT_ONE_EMPTY),
+            load(&ABSENT_FULL),
+        )
+    }
+}
+
+#[cfg(feature = "match-diagnostics")]
+pub use binary_probe_stats::report as binary_probe_stats_report;
+
 impl BinaryContextTable {
+    /// Mark this table dormant for the current bit/byte without probing.
+    /// This is exactly the externally visible state left by `prepare` with
+    /// `active=false`: no prediction is participating and the next `update`
+    /// is a no-op.  Byte-level callers can therefore deactivate an inactive
+    /// context once instead of performing a no-op probe at every bit.
+    #[inline]
+    pub fn mark_inactive(&mut self) {
+        self.active_context = false;
+        self.participating = false;
+        self.q12 = 0;
+        self.update_index = 0;
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active_context
+    }
+
     pub fn new(slots: usize, ways: usize) -> Self {
         Self::new_with_decay(slots, ways, false)
     }
@@ -718,6 +803,15 @@ impl BinaryContextTable {
     }
 
     pub fn prepare(&mut self, context: u64, active: bool, bitctx: u8) {
+        #[cfg(feature = "match-diagnostics")]
+        {
+            binary_probe_stats::bump(&binary_probe_stats::TOTAL);
+            if active {
+                binary_probe_stats::bump(&binary_probe_stats::ACTIVE);
+            } else {
+                binary_probe_stats::bump(&binary_probe_stats::INACTIVE);
+            }
+        }
         self.active_context = active;
         self.participating = false;
         self.q12 = 0;
@@ -732,24 +826,35 @@ impl BinaryContextTable {
         let home = (mix64(key) as usize) & self.mask;
         let mut first_empty = usize::MAX;
         let mut found = usize::MAX;
+        #[cfg(feature = "match-diagnostics")]
+        let mut empty_ways = 0usize;
         for w in 0..self.ways {
             let idx = home * self.ways + w;
             if self.keys[idx] == key {
                 found = idx;
                 break;
             }
-            if self.keys[idx] == 0 && first_empty == usize::MAX {
-                first_empty = idx;
+            if self.keys[idx] == 0 {
+                #[cfg(feature = "match-diagnostics")]
+                {
+                    empty_ways += 1;
+                }
+                if first_empty == usize::MAX {
+                    first_empty = idx;
+                }
             }
         }
         if found != usize::MAX {
+            #[cfg(feature = "match-diagnostics")]
+            binary_probe_stats::bump(&binary_probe_stats::FOUND);
             match &self.counts {
                 BinaryCountStore::Compact { n0, n1 } => {
-                    let z = n0[found] as u32;
-                    let o = n1[found] as u32;
+                    let z = n0[found] as usize;
+                    let o = n1[found] as usize;
                     let total = z + o;
                     if total != 0 {
-                        self.q12 = (((o + 1) * 4095) / (total + 2)) as u16;
+                        debug_assert!(z < 32 && o < 32);
+                        self.q12 = COMPACT_Q12[z][o];
                         self.participating = true;
                     }
                 }
@@ -763,10 +868,28 @@ impl BinaryContextTable {
                     }
                 }
             }
+            #[cfg(feature = "match-diagnostics")]
+            if self.participating {
+                binary_probe_stats::bump(&binary_probe_stats::PARTICIPATING);
+            }
             self.update_index = found;
         } else if first_empty != usize::MAX {
+            #[cfg(feature = "match-diagnostics")]
+            {
+                binary_probe_stats::bump(&binary_probe_stats::ABSENT);
+                if empty_ways == self.ways {
+                    binary_probe_stats::bump(&binary_probe_stats::ABSENT_BOTH_EMPTY);
+                } else {
+                    binary_probe_stats::bump(&binary_probe_stats::ABSENT_ONE_EMPTY);
+                }
+            }
             self.update_index = first_empty;
         } else {
+            #[cfg(feature = "match-diagnostics")]
+            {
+                binary_probe_stats::bump(&binary_probe_stats::ABSENT);
+                binary_probe_stats::bump(&binary_probe_stats::ABSENT_FULL);
+            }
             // Deterministic collision replacement: way selected by a high key
             // bit.  This is part of the bounded-memory format.  Counts are
             // cleared because the resident key changes identity.

@@ -31,6 +31,7 @@ use crate::precond::{
 use crate::record_experts::{RecordModelLite, SparseMatchExpert};
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 use crate::wikictx_experts::WikiCtxExperts;
+use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::OnceLock;
 
@@ -202,6 +203,15 @@ pub const RECORD_COL: usize = 44;
 pub const RECORD_VERT: usize = 45;
 pub const SPARSE_DF: usize = 46;
 pub const SPARSE_0F: usize = 47;
+
+/// Number of leading mixer lanes that can carry byte-interval mass.  Slots
+/// 0..=42 are the memory-diet/copy/CM2 interval inputs; slot 43 is the exact
+/// zero pairing firebreak.  Every slot from 44 onward is a direct per-bit
+/// evidence input (record, sparse-match, DMC, or numeric), so its parent mass
+/// is statically zero in `masses_in_range_impl`.  Evaluating interval ratios
+/// only through slot 43 is therefore exact and avoids a large block of dead
+/// divisions introduced by the grand-v10 widening.
+const INTERVAL_RATIO_INPUTS: usize = 44;
 
 /// p74 experimental DMC forest inputs.  They are exactly zero unless byte10
 /// bit 0x08 is enabled; slot 51 remains an unused zero so the four-input
@@ -704,7 +714,6 @@ pub struct BitMixer {
     n_inputs: usize,
     n_contexts: usize,
     rate: i32,
-    tx: Vec<i16>,
     cxt: usize,
     pr: i32,
     active: bool,
@@ -719,7 +728,6 @@ impl BitMixer {
             n_inputs,
             n_contexts,
             rate,
-            tx: vec![0; n_inputs],
             cxt: 0,
             pr: 2048,
             active: false,
@@ -738,34 +746,44 @@ impl BitMixer {
     pub fn predict(&mut self, inputs: &[i16], cxt: usize) -> i32 {
         assert_eq!(inputs.len(), self.n_inputs);
         assert!(cxt < self.n_contexts);
-        self.tx.copy_from_slice(inputs);
         let base = cxt * self.n_inputs;
-        let mut sum = 0i32;
-        let mut i = 0usize;
-        while i < self.n_inputs {
-            let t0 = self.tx[i] as i32;
-            let w0 = self.weights[base + i] as i32;
-            let (t1, w1) = if i + 1 < self.n_inputs {
-                (self.tx[i + 1] as i32, self.weights[base + i + 1] as i32)
-            } else {
-                (0, 0)
-            };
-            sum += (t0 * w0 + t1 * w1) >> 8;
-            i += 2;
-        }
+        let sum = if self.n_inputs == MIXER_INPUTS {
+            // The crown2 layer-0 companions have canonical-width rows (68
+            // lanes in grand-v10).  LLVM cannot prove that length through the
+            // Vec-backed generic mixer and leaves the dot product scalar; the
+            // NEON helper performs the same integer pair/shift accumulation
+            // eight lanes at a time, with a scalar exact tail.
+            crate::simd::dot_pairs_i16_q8(inputs, &self.weights[base..base + MIXER_INPUTS])
+        } else {
+            let mut sum = 0i32;
+            let mut i = 0usize;
+            while i < self.n_inputs {
+                let t0 = inputs[i] as i32;
+                let w0 = self.weights[base + i] as i32;
+                let (t1, w1) = if i + 1 < self.n_inputs {
+                    (inputs[i + 1] as i32, self.weights[base + i + 1] as i32)
+                } else {
+                    (0, 0)
+                };
+                sum += (t0 * w0 + t1 * w1) >> 8;
+                i += 2;
+            }
+            sum
+        };
         self.pr = squash(sum >> 8);
         self.cxt = cxt;
         self.active = true;
         self.pr
     }
 
-    pub fn update(&mut self, y: u8) {
+    pub fn update(&mut self, y: u8, inputs: &[i16]) {
         assert!(self.active, "predict must precede update");
         assert!(y <= 1);
+        assert_eq!(inputs.len(), self.n_inputs);
         let err = (((y as i32) << 12) - self.pr) * self.rate;
         let base = self.cxt * self.n_inputs;
         for i in 0..self.n_inputs {
-            let wt = self.weights[base + i] as i32 + train_delta(self.tx[i] as i32, err);
+            let wt = self.weights[base + i] as i32 + train_delta(inputs[i] as i32, err);
             self.weights[base + i] = wt.clamp(-32768, 32767) as i16;
         }
         self.active = false;
@@ -786,7 +804,6 @@ pub struct PaqLogitMixer {
     /// Q16 input-power state used only when the H2 preconditioner is enabled.
     input_power: [u64; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
     preconditioner: Option<PrecondParams>,
-    tx: [i16; MIXER_INPUTS],
     cxt: usize,
     pr: i32,
     active: bool,
@@ -798,7 +815,6 @@ impl PaqLogitMixer {
             weights: [initial_weight; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             input_power: [0; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             preconditioner: None,
-            tx: [0; MIXER_INPUTS],
             cxt: 0,
             pr: 2048,
             active: false,
@@ -840,15 +856,14 @@ impl PaqLogitMixer {
 
     pub fn predict(&mut self, inputs: &[i16; MIXER_INPUTS], cxt: usize) -> i32 {
         assert!(cxt < MIXER_ROW_CONTEXTS);
-        self.tx.copy_from_slice(inputs);
         let base = cxt * MIXER_INPUTS;
         let mut sum = 0i32;
         let mut i = 0usize;
         while i < MIXER_INPUTS {
-            let t0 = self.tx[i] as i32;
+            let t0 = inputs[i] as i32;
             let w0 = self.weights[base + i] as i32;
             let (t1, w1) = if i + 1 < MIXER_INPUTS {
-                (self.tx[i + 1] as i32, self.weights[base + i + 1] as i32)
+                (inputs[i + 1] as i32, self.weights[base + i + 1] as i32)
             } else {
                 (0, 0)
             };
@@ -861,7 +876,7 @@ impl PaqLogitMixer {
         self.pr
     }
 
-    pub fn update(&mut self, y: u8) {
+    pub fn update(&mut self, y: u8, inputs: &[i16; MIXER_INPUTS]) {
         assert!(self.active, "predict must precede update");
         assert!(y <= 1);
         let err = (((y as i32) << 12) - self.pr) * 7;
@@ -869,7 +884,7 @@ impl PaqLogitMixer {
         let base = self.cxt * MIXER_INPUTS;
         for i in 0..MIXER_INPUTS {
             let index = base + i;
-            let input = self.tx[i] as i32;
+            let input = inputs[i] as i32;
             let effective_input = if let Some(params) = self.preconditioner {
                 preconditioned_effective_input(&params, &mut self.input_power[index], input)
             } else {
@@ -1158,15 +1173,6 @@ impl BitSse {
 }
 
 #[inline]
-fn sum_u8_range(row: &[u8], lo: usize, hi: usize) -> u32 {
-    row[lo..hi].iter().map(|&x| x as u32).sum()
-}
-
-#[inline]
-fn sum_u32_range(row: &[u32], lo: usize, hi: usize) -> u32 {
-    row[lo..hi].iter().sum()
-}
-
 fn sparse_count_range(table: &SparseCountTable, slot: isize, lo: usize, hi: usize) -> u32 {
     if slot < 0 {
         return 0;
@@ -1337,13 +1343,6 @@ fn exact_mass(expert: &ExactMatchExpert, backoff_mass: f64, lo: usize, hi: usize
         }
     }
     p
-}
-
-#[inline]
-fn quantize_f64_ratio_p12(one: f64, parent: f64) -> u16 {
-    assert!(parent.is_finite() && parent > 0.0);
-    let q = (one / parent * 4095.0 + 0.5).floor();
-    q.clamp(0.0, 4095.0) as u16
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,6 +1551,10 @@ struct Pos2BitExpert {
     shift: u32,
     state_bits: usize,
     counts: Pos2CountStore,
+    // Byte-invariant dense-row base.  Position and both previous bytes are
+    // constant while the eight bits of a byte are coded, so only the small
+    // bit-tree node offset changes per bit.
+    byte_base: usize,
 }
 
 impl Pos2BitExpert {
@@ -1571,6 +1574,7 @@ impl Pos2BitExpert {
                 n0: vec![0; len],
                 n1: vec![0; len],
             },
+            byte_base: 0,
         }
     }
 
@@ -1585,6 +1589,7 @@ impl Pos2BitExpert {
             shift,
             state_bits,
             counts: Pos2CountStore::Packed(vec![0; len]),
+            byte_base: 0,
         }
     }
 
@@ -1594,19 +1599,21 @@ impl Pos2BitExpert {
         x.wrapping_mul(0x9E79) & ((1usize << state_bits) - 1)
     }
 
+    /// Snapshot the byte-invariant positional row base.  `pos`, `prev_byte`,
+    /// and `prev2_byte` cannot change while the byte's eight bits are coded;
+    /// this is exactly the repeated index arithmetic it replaces, not a model
+    /// approximation.
     #[inline]
-    fn index(
-        &self,
-        pos: usize,
-        prev_byte: u8,
-        prev2_byte: u8,
-        bitpos: usize,
-        partial: u8,
-    ) -> usize {
+    fn prepare_byte(&mut self, pos: usize, prev_byte: u8, prev2_byte: u8) {
         let phase = pos & ((1usize << self.shift) - 1);
         let state = Self::hash2_with(prev_byte, prev2_byte, self.state_bits);
+        self.byte_base = (phase * (1usize << self.state_bits) + state) * Self::TREE_NODES;
+    }
+
+    #[inline]
+    fn index(&self, bitpos: usize, partial: u8) -> usize {
         let node = ((1usize << bitpos) - 1) + partial as usize;
-        (phase * (1usize << self.state_bits) + state) * Self::TREE_NODES + node
+        self.byte_base + node
     }
 
     #[inline]
@@ -1620,15 +1627,8 @@ impl Pos2BitExpert {
         }
     }
 
-    fn bit_p1(
-        &self,
-        pos: usize,
-        prev_byte: u8,
-        prev2_byte: u8,
-        bitpos: usize,
-        partial: u8,
-    ) -> Option<f64> {
-        let idx = self.index(pos, prev_byte, prev2_byte, bitpos, partial);
+    fn bit_p1(&self, bitpos: usize, partial: u8) -> Option<f64> {
+        let idx = self.index(bitpos, partial);
         let (n0, n1) = self.counts_at(idx);
         if n0 + n1 == 0 {
             None
@@ -1638,16 +1638,8 @@ impl Pos2BitExpert {
     }
 
     #[inline]
-    fn observe(
-        &mut self,
-        pos: usize,
-        prev_byte: u8,
-        prev2_byte: u8,
-        bitpos: usize,
-        partial: u8,
-        bit: u8,
-    ) {
-        let idx = self.index(pos, prev_byte, prev2_byte, bitpos, partial);
+    fn observe(&mut self, bitpos: usize, partial: u8, bit: u8) {
+        let idx = self.index(bitpos, partial);
         match &mut self.counts {
             Pos2CountStore::Lanes { n0, n1 } => {
                 if bit == 1 {
@@ -3674,8 +3666,8 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     byte_mixer: ByteMixer,
     logit_mixer: PaqLogitMixer,
     stretch: [i16; 4096],
-    parent: [f64; MIXER_INPUTS],
-    one: [f64; MIXER_INPUTS],
+    parent: [f64; INTERVAL_RATIO_INPUTS],
+    one: [f64; INTERVAL_RATIO_INPUTS],
     lo: usize,
     size: usize,
     mid: usize,
@@ -3747,6 +3739,17 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     last_final_p1: i32,
     iw_context_age64_o4: bool,
     path_valid: bool,
+    // Performance-only memo of which dynamic binary experts were awake in
+    // the masses_in_range evaluation for the current bit.  The evaluation
+    // already had to compute that exact Option to form coherent interval
+    // masses; reusing the presence bit avoids a second identical table
+    // probe/division in the sleep gate.  It never influences model state.
+    bit_awake: Cell<u64>,
+    // Snapshot of the exact mixer inputs for the bit awaiting training.  One
+    // shared snapshot replaces per-mixer copies; inputs are pure functions of
+    // pre-bit state and cannot change before update_bit.
+    pending_inputs: [i16; MIXER_INPUTS],
+    pending_l1_inputs: [i16; 3],
     path3: SparsePathCounts,
     path4: SparsePathCounts,
     path8: SparsePathCounts,
@@ -3895,8 +3898,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             byte_mixer,
             logit_mixer,
             stretch: make_stretch(),
-            parent: [0.0; MIXER_INPUTS],
-            one: [0.0; MIXER_INPUTS],
+            parent: [0.0; INTERVAL_RATIO_INPUTS],
+            one: [0.0; INTERVAL_RATIO_INPUTS],
             lo: 0,
             size: 256,
             mid: 128,
@@ -4063,6 +4066,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             last_final_p1: 2048,
             iw_context_age64_o4: false,
             path_valid: false,
+            bit_awake: Cell::new(0),
+            pending_inputs: [0; MIXER_INPUTS],
+            pending_l1_inputs: [0; 3],
             path3: SparsePathCounts::zero(),
             path4: SparsePathCounts::zero(),
             path8: SparsePathCounts::zero(),
@@ -4089,6 +4095,21 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
     }
 
+    #[inline]
+    fn awake_p1(&self, slot: usize, p1: Option<f64>) -> f64 {
+        if let Some(p) = p1 {
+            self.bit_awake.set(self.bit_awake.get() | (1u64 << slot));
+            p
+        } else {
+            0.5
+        }
+    }
+
+    #[inline]
+    fn was_awake(&self, slot: usize) -> bool {
+        self.bit_awake.get() & (1u64 << slot) != 0
+    }
+
     /// Compute the memory-diet byte experts' masses in byte-value interval [lo,hi).
     /// Unused optional mixer inputs remain exactly zero.  `path` is present
     /// only in the encoder, where the plaintext byte legally selects which
@@ -4099,11 +4120,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         lo: usize,
         hi: usize,
         path: Option<PathRange>,
-    ) -> [f64; MIXER_INPUTS] {
+    ) -> [f64; INTERVAL_RATIO_INPUTS] {
         let bm = &self.byte_mixer;
         let bo = &bm.backoff;
         let diet = bm.diet_profile();
         let len = (hi - lo) as f64;
+        self.bit_awake.set(0);
         // In ppmd streams the escape cascade already blends the shared
         // order-4/8/16 count evidence with zero-frequency escape estimation.
         // Their old fixed-alpha direct mixer inputs are therefore suppressed
@@ -4113,16 +4135,24 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
 
         // Zero-order prior mass.  alpha=0.25 exactly, so the numerator needs
         // only an integer count sum plus len/4.
-        let zcounts = sum_u32_range(&bm.zero_counts, lo, hi);
+        // The three dense backoff rows are scanned over exactly the same
+        // interval.  Integer interval sums are associative, so one fused NEON
+        // pass is exactly the three independent scalar sums while touching
+        // each row only once per node.
+        let base1 = bo.k1 << 8;
+        let (c1, c2, zcounts) = crate::simd::sum_dense_node_ranges(
+            &bo.count1[base1..base1 + 256],
+            bm.dense2.row_slice(bo.k2),
+            &bm.zero_counts,
+            lo,
+            hi,
+        );
         let zmass = (zcounts as f64 + 0.25 * len) / (bm.zero_total as f64 + 64.0);
         let mut backoff_mass = bo.base_coeff * zmass;
 
         if bo.mlecoef[1] != 0.0 {
-            let base = bo.k1 << 8;
-            let c1 = sum_u8_range(&bo.count1[base..base + 256], lo, hi);
             backoff_mass += bo.mlecoef[1] * c1 as f64;
         }
-        let c2 = sum_u8_range(bm.dense2.row_slice(bo.k2), lo, hi);
         if bo.mlecoef[2] != 0.0 {
             backoff_mass += bo.mlecoef[2] * c2 as f64;
         }
@@ -4146,7 +4176,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             backoff_mass += bo.mlecoef[4] * c4 as f64;
         }
 
-        let mut out = [0.0f64; MIXER_INPUTS];
+        let mut out = [0.0f64; INTERVAL_RATIO_INPUTS];
         if diet.use_table4() {
             out[EXACT4] = exact_mass(&bm.exact4, backoff_mass, lo, hi);
         }
@@ -4253,7 +4283,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 out[MATCH_ALIGN] = 1.0;
                 out[MATCH_FAR] = 1.0;
             } else {
-                let p1 = mm.bit_p1(self.bitpos, self.partial_byte).unwrap_or(0.5);
+                let p1 = self.awake_p1(MATCH_COPY, mm.bit_p1(self.bitpos, self.partial_byte));
                 out[MATCH_COPY] = self.parent[MATCH_COPY] * p1;
                 out[MATCH_REP] = self.parent[MATCH_REP] * p1;
                 out[MATCH_ALIGN] = self.parent[MATCH_ALIGN] * p1;
@@ -4282,7 +4312,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[MATCH_SHORT] = 1.0;
             } else {
-                let p1 = mm.bit_p1(self.bitpos, self.partial_byte).unwrap_or(0.5);
+                let p1 = self.awake_p1(MATCH_SHORT, mm.bit_p1(self.bitpos, self.partial_byte));
                 out[MATCH_SHORT] = self.parent[MATCH_SHORT] * p1;
             }
         }
@@ -4290,7 +4320,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[MATCH_MID] = 1.0;
             } else {
-                let p1 = mm.bit_p1(self.bitpos, self.partial_byte).unwrap_or(0.5);
+                let p1 = self.awake_p1(MATCH_MID, mm.bit_p1(self.bitpos, self.partial_byte));
                 out[MATCH_MID] = self.parent[MATCH_MID] * p1;
             }
         }
@@ -4298,14 +4328,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[ALIGN4] = 1.0;
             } else {
-                let p1 = align
-                    .bit_p1(
+                let p1 = self.awake_p1(
+                    ALIGN4,
+                    align.bit_p1(
                         self.byte_mixer.position(),
                         self.prev_byte,
                         self.bitpos,
                         self.partial_byte,
-                    )
-                    .unwrap_or(0.5);
+                    ),
+                );
                 out[ALIGN4] = self.parent[ALIGN4] * p1;
             }
         }
@@ -4313,14 +4344,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[ALIGN16] = 1.0;
             } else {
-                let p1 = align
-                    .bit_p1(
+                let p1 = self.awake_p1(
+                    ALIGN16,
+                    align.bit_p1(
                         self.byte_mixer.position(),
                         self.prev_byte,
                         self.bitpos,
                         self.partial_byte,
-                    )
-                    .unwrap_or(0.5);
+                    ),
+                );
                 out[ALIGN16] = self.parent[ALIGN16] * p1;
             }
         }
@@ -4328,14 +4360,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[POS4] = 1.0;
             } else {
-                let p1 = posexp
-                    .bit_p1(
+                let p1 = self.awake_p1(
+                    POS4,
+                    posexp.bit_p1(
                         self.byte_mixer.position(),
                         self.prev_byte,
                         self.bitpos,
                         self.partial_byte,
-                    )
-                    .unwrap_or(0.5);
+                    ),
+                );
                 out[POS4] = self.parent[POS4] * p1;
             }
         }
@@ -4343,14 +4376,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if root {
                 out[POS16] = 1.0;
             } else {
-                let p1 = posexp
-                    .bit_p1(
+                let p1 = self.awake_p1(
+                    POS16,
+                    posexp.bit_p1(
                         self.byte_mixer.position(),
                         self.prev_byte,
                         self.bitpos,
                         self.partial_byte,
-                    )
-                    .unwrap_or(0.5);
+                    ),
+                );
                 out[POS16] = self.parent[POS16] * p1;
             }
         }
@@ -4362,15 +4396,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 if root {
                     out[slot] = 1.0;
                 } else {
-                    let p1 = p2
-                        .bit_p1(
-                            self.byte_mixer.position(),
-                            self.prev_byte,
-                            self.prev2_byte,
-                            self.bitpos,
-                            self.partial_byte,
-                        )
-                        .unwrap_or(0.5);
+                    let p1 = self.awake_p1(slot, p2.bit_p1(self.bitpos, self.partial_byte));
                     out[slot] = self.parent[slot] * p1;
                 }
             }
@@ -4389,7 +4415,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 if root {
                     out[slot] = 1.0;
                 } else {
-                    let p1 = wm.bit_p1(self.bitpos).unwrap_or(0.5);
+                    let p1 = self.awake_p1(slot, wm.bit_p1(self.bitpos));
                     out[slot] = self.parent[slot] * p1;
                 }
             }
@@ -4398,12 +4424,17 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
     }
 
     #[inline]
-    fn masses_in_range(&self, lo: usize, hi: usize) -> [f64; MIXER_INPUTS] {
+    fn masses_in_range(&self, lo: usize, hi: usize) -> [f64; INTERVAL_RATIO_INPUTS] {
         self.masses_in_range_impl(lo, hi, None)
     }
 
     #[inline]
-    fn masses_in_encode_path(&self, lo: usize, hi: usize, range: PathRange) -> [f64; MIXER_INPUTS] {
+    fn masses_in_encode_path(
+        &self,
+        lo: usize,
+        hi: usize,
+        range: PathRange,
+    ) -> [f64; INTERVAL_RATIO_INPUTS] {
         debug_assert!(self.path_valid);
         self.masses_in_range_impl(lo, hi, Some(range))
     }
@@ -4429,6 +4460,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
             if let Some(wm) = self.wmatch_bigram.as_mut() {
                 wm.prepare(key_bigram, pos, &self.history);
+            }
+            if let Some(wi) = self.wordind_cur.as_mut() {
+                wi.prepare_context(&lex);
+            }
+            if let Some(wi) = self.wordind_prev.as_mut() {
+                wi.prepare_context(&lex);
+            }
+            if let Some(wi) = self.wordind_bigram.as_mut() {
+                wi.prepare_context(&lex);
             }
         }
     }
@@ -4528,6 +4568,25 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             0
         } else {
             1
+        }
+    }
+
+    /// Byte-boundary preparation for positional order-2 experts.  This is the
+    /// same byte-invariant deactivation/caching discipline as the indirect
+    /// experts: the causal position and two previous bytes are constant for
+    /// all eight bits, so the dense row base is computed once per byte.
+    fn prepare_pos2_rows(&mut self) {
+        if self.pos2_4.is_none() && self.pos2_16.is_none() {
+            return;
+        }
+        let pos = self.byte_mixer.position();
+        let prev = self.prev_byte;
+        let prev2 = self.prev2_byte;
+        if let Some(p2) = self.pos2_4.as_mut() {
+            p2.prepare_byte(pos, prev, prev2);
+        }
+        if let Some(p2) = self.pos2_16.as_mut() {
+            p2.prepare_byte(pos, prev, prev2);
         }
     }
 
@@ -4632,6 +4691,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.prepare_copy_regime();
         }
         self.prepare_crown2();
+        self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
@@ -4681,6 +4741,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.prepare_copy_regime();
         }
         self.prepare_crown2();
+        self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
         self.parent = self.masses_in_range(0, 256);
@@ -4721,9 +4782,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.masses_in_range(self.mid, hi)
         };
         let mut inputs = [0i16; MIXER_INPUTS];
-        for e in 0..MIXER_INPUTS {
+        let mut ratio_terms = [0.0f64; INTERVAL_RATIO_INPUTS];
+        crate::simd::ratio_terms_4095_half(&mut ratio_terms, &self.one, &self.parent);
+        for e in 0..INTERVAL_RATIO_INPUTS {
             if self.parent[e] != 0.0 {
-                let q = quantize_f64_ratio_p12(self.one[e], self.parent[e]);
+                // ratio_terms contains exactly the division, multiplication,
+                // and addition sequence of quantize_f64_ratio_p12; only the
+                // lane-independent floor/clamp/conversion is done here.
+                let q = ratio_terms[e].floor().clamp(0.0, 4095.0) as u16;
                 inputs[e] = self.stretch[q as usize];
             }
         }
@@ -4740,7 +4806,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         // if a more specific descendant wakes later in the same byte; the zero
         // input itself neither affects the mixed logit nor trains its weight.
         if let Some(mm) = self.match_model.as_ref() {
-            let asleep = mm.bit_p1(self.bitpos, self.partial_byte).is_none();
+            let asleep = !self.was_awake(MATCH_COPY);
             if asleep {
                 inputs[MATCH_COPY] = 0;
             }
@@ -4754,85 +4820,30 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 inputs[MATCH_FAR] = 0;
             }
         }
-        if let Some(mm) = self.short_match_model.as_ref() {
-            if mm.bit_p1(self.bitpos, self.partial_byte).is_none() {
-                inputs[MATCH_SHORT] = 0;
-            }
+        if self.short_match_model.is_some() && !self.was_awake(MATCH_SHORT) {
+            inputs[MATCH_SHORT] = 0;
         }
-        if let Some(mm) = self.mid_match_model.as_ref() {
-            if mm.bit_p1(self.bitpos, self.partial_byte).is_none() {
-                inputs[MATCH_MID] = 0;
-            }
+        if self.mid_match_model.is_some() && !self.was_awake(MATCH_MID) {
+            inputs[MATCH_MID] = 0;
         }
-        if let Some(align) = self.align4.as_ref() {
-            if align
-                .bit_p1(
-                    self.byte_mixer.position(),
-                    self.prev_byte,
-                    self.bitpos,
-                    self.partial_byte,
-                )
-                .is_none()
-            {
-                inputs[ALIGN4] = 0;
-            }
+        if self.align4.is_some() && !self.was_awake(ALIGN4) {
+            inputs[ALIGN4] = 0;
         }
-        if let Some(align) = self.align16.as_ref() {
-            if align
-                .bit_p1(
-                    self.byte_mixer.position(),
-                    self.prev_byte,
-                    self.bitpos,
-                    self.partial_byte,
-                )
-                .is_none()
-            {
-                inputs[ALIGN16] = 0;
-            }
+        if self.align16.is_some() && !self.was_awake(ALIGN16) {
+            inputs[ALIGN16] = 0;
         }
-        if let Some(posexp) = self.pos4.as_ref() {
-            if posexp
-                .bit_p1(
-                    self.byte_mixer.position(),
-                    self.prev_byte,
-                    self.bitpos,
-                    self.partial_byte,
-                )
-                .is_none()
-            {
-                inputs[POS4] = 0;
-            }
+        if self.pos4.is_some() && !self.was_awake(POS4) {
+            inputs[POS4] = 0;
         }
-        if let Some(posexp) = self.pos16.as_ref() {
-            if posexp
-                .bit_p1(
-                    self.byte_mixer.position(),
-                    self.prev_byte,
-                    self.bitpos,
-                    self.partial_byte,
-                )
-                .is_none()
-            {
-                inputs[POS16] = 0;
-            }
+        if self.pos16.is_some() && !self.was_awake(POS16) {
+            inputs[POS16] = 0;
         }
         for (expert, slot) in [
             (self.pos2_4.as_ref(), POS2_4),
             (self.pos2_16.as_ref(), POS2_16),
         ] {
-            if let Some(p2) = expert {
-                if p2
-                    .bit_p1(
-                        self.byte_mixer.position(),
-                        self.prev_byte,
-                        self.prev2_byte,
-                        self.bitpos,
-                        self.partial_byte,
-                    )
-                    .is_none()
-                {
-                    inputs[slot] = 0;
-                }
+            if expert.is_some() && !self.was_awake(slot) {
+                inputs[slot] = 0;
             }
         }
         // Crown2 word-match copy experts sleep exactly like the byte-order
@@ -4842,10 +4853,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             (self.wmatch_curprev.as_ref(), WMATCH_CURPREV),
             (self.wmatch_bigram.as_ref(), WMATCH_BIGRAM),
         ] {
-            if let Some(wm) = expert {
-                if wm.bit_p1(self.bitpos).is_none() {
-                    inputs[slot] = 0;
-                }
+            if expert.is_some() && !self.was_awake(slot) {
+                inputs[slot] = 0;
             }
         }
         // The indirect text context is a true per-bit binary expert rather
@@ -4896,19 +4905,19 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 inputs[DBLIND_C] = self.stretch[q as usize];
             }
         }
-        if let Some(lex) = self.crown2_lex {
+        if self.crown2_lex.is_some() {
             if let Some(wi) = self.wordind_cur.as_mut() {
-                if let Some(q) = wi.input(&lex, bitctx8) {
+                if let Some(q) = wi.input(bitctx8) {
                     inputs[WORDIND_CUR] = self.stretch[q as usize];
                 }
             }
             if let Some(wi) = self.wordind_prev.as_mut() {
-                if let Some(q) = wi.input(&lex, bitctx8) {
+                if let Some(q) = wi.input(bitctx8) {
                     inputs[WORDIND_PREV] = self.stretch[q as usize];
                 }
             }
             if let Some(wi) = self.wordind_bigram.as_mut() {
-                if let Some(q) = wi.input(&lex, bitctx8) {
+                if let Some(q) = wi.input(bitctx8) {
                     inputs[WORDIND_BIGRAM] = self.stretch[q as usize];
                 }
             }
@@ -4999,6 +5008,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.bitpos
         };
 
+        self.pending_inputs = inputs;
         let pr = if self.l1.is_some() {
             // crown2 multi-layer mixing.  The base mixer predicts exactly as
             // in the single-layer format; two companion layer-0 mixtures see
@@ -5030,6 +5040,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 self.stretch[pr1 as usize],
                 self.stretch[pr2 as usize],
             ];
+            self.pending_l1_inputs = lin;
             self.l1
                 .as_mut()
                 .expect("mixer2l second layer")
@@ -5137,15 +5148,18 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 .byte_cost_q12
                 .saturating_add(bit_cost_q12(self.last_final_p1, bit));
         }
-        self.logit_mixer.update(bit);
+        {
+            let inputs = &self.pending_inputs;
+            self.logit_mixer.update(bit, inputs);
+        }
         if let Some(m) = self.l0_slow.as_mut() {
-            m.update(bit);
+            m.update(bit, &self.pending_inputs);
         }
         if let Some(m) = self.l0_copy.as_mut() {
-            m.update(bit);
+            m.update(bit, &self.pending_inputs);
         }
         if let Some(m) = self.l1.as_mut() {
-            m.update(bit);
+            m.update(bit, &self.pending_l1_inputs);
         }
         if let Some(sse) = self.bit_sse.as_mut() {
             sse.update(bit);
@@ -5232,26 +5246,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(posexp) = self.pos16.as_mut() {
             posexp.observe(pos_before, prev_byte, self.bitpos, self.partial_byte, bit);
         }
-        let prev2_before = self.prev2_byte;
         if let Some(p2) = self.pos2_4.as_mut() {
-            p2.observe(
-                pos_before,
-                prev_byte,
-                prev2_before,
-                self.bitpos,
-                self.partial_byte,
-                bit,
-            );
+            p2.observe(self.bitpos, self.partial_byte, bit);
         }
         if let Some(p2) = self.pos2_16.as_mut() {
-            p2.observe(
-                pos_before,
-                prev_byte,
-                prev2_before,
-                self.bitpos,
-                self.partial_byte,
-                bit,
-            );
+            p2.observe(self.bitpos, self.partial_byte, bit);
         }
 
         // grand-v8 per-bit updates.  The record tables train the bit-tree
@@ -5281,7 +5280,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.parent = self.one;
             self.lo = self.mid;
         } else {
-            for e in 0..MIXER_INPUTS {
+            for e in 0..INTERVAL_RATIO_INPUTS {
                 if self.parent[e] != 0.0 {
                     self.parent[e] -= self.one[e];
                     // Roundoff can produce a tiny negative residual for a nearly
@@ -5586,6 +5585,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 self.cost_bitpos_bits[6],
                 self.cost_bitpos_bits[7]
             ));
+        }
+        #[cfg(feature = "match-diagnostics")]
+        {
+            out.push_str(crate::text_experts::binary_probe_stats_report().as_str());
         }
         out
     }

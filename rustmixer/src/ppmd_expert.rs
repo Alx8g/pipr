@@ -124,12 +124,7 @@ fn cascade_dense_level_u8(row: &[u8], valid: bool, dist: &mut [f64; 256], mass: 
     }
     let den = n as f64 + ESCW * d as f64;
     let m = *mass;
-    for b in 0..256usize {
-        let c = row[b];
-        if c != 0 {
-            dist[b] += m * (c as f64 / den);
-        }
-    }
+    crate::simd::add_u8_row_ratio_scaled(dist, row, m, den);
     *mass *= ESCW * d as f64 / den;
 }
 
@@ -149,12 +144,7 @@ fn cascade_dense_level_u32(row: &[u32; 256], dist: &mut [f64; 256], mass: &mut f
     }
     let den = n as f64 + ESCW * d as f64;
     let m = *mass;
-    for b in 0..256usize {
-        let c = row[b];
-        if c != 0 {
-            dist[b] += m * (c as f64 / den);
-        }
-    }
+    crate::simd::add_u32_row_ratio_scaled(dist, row, m, den);
     *mass *= ESCW * d as f64 / den;
 }
 
