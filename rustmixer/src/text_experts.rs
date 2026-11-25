@@ -106,6 +106,21 @@ fn sparse_count_range(table: &SparseCountTable, slot: isize, lo: usize, hi: usiz
     sum
 }
 
+/// Linear sleeping-expert mass when the integer continuation count has
+/// already been materialized.  The fp64 operation sequence is deliberately
+/// identical to `sleeping_byte_mass`: coefficient multiplication first,
+/// count/denominator division second, then one addition.
+pub fn sleeping_byte_mass_from_count(
+    expert: &SleepingByteExpert,
+    backoff_mass: f64,
+    count: u32,
+) -> f64 {
+    if !expert.participating || expert.slot < 0 {
+        return 0.0;
+    }
+    expert.base_coeff * backoff_mass + count as f64 / expert.den
+}
+
 pub fn sleeping_byte_mass(
     expert: &SleepingByteExpert,
     table: &SparseCountTable,
@@ -116,8 +131,8 @@ pub fn sleeping_byte_mass(
     if !expert.participating || expert.slot < 0 {
         return 0.0;
     }
-    expert.base_coeff * backoff_mass
-        + sparse_count_range(table, expert.slot, lo, hi) as f64 / expert.den
+    let count = sparse_count_range(table, expert.slot, lo, hi);
+    sleeping_byte_mass_from_count(expert, backoff_mass, count)
 }
 
 #[inline]

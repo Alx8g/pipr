@@ -29,7 +29,9 @@ use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
 use crate::record_experts::{RecordModelLite, SparseMatchExpert};
-use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
+use crate::text_experts::{
+    sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
+};
 use crate::wikictx_experts::WikiCtxExperts;
 use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
@@ -1251,6 +1253,146 @@ impl Sparse32QSPathCounts {
             full: 0.0,
             high: [0.0; 8],
         }
+    }
+}
+
+/// Compressed target-independent dyadic interval-count cache.
+///
+/// Index zero is the root interval `[0,256)`.  For a bit node whose already
+/// revealed prefix has length `j` and value `partial`, index `(1<<j)|partial`
+/// is the count in that node's high child.  Only 255 such high-child nodes
+/// exist below the root, so the complete decoder-safe cache fits in 256 lanes.
+/// The bit loop never queries low children directly: after a zero bit their
+/// parent masses are formed by the existing fp64 subtraction recurrence.
+type DyadicU32Cache = [u32; 256];
+type DyadicU64Cache = [u64; 256];
+
+const DYC_TABLE3: u16 = 1 << 0;
+const DYC_TABLE4: u16 = 1 << 1;
+const DYC_TABLE8: u16 = 1 << 2;
+const DYC_TABLE16: u16 = 1 << 3;
+const DYC_Q32: u16 = 1 << 4;
+const DYC_TEXT_CUR: u16 = 1 << 5;
+const DYC_TEXT_PREV: u16 = 1 << 6;
+const DYC_TEXT_BIGRAM: u16 = 1 << 7;
+const DYC_TEXT_CURPREV: u16 = 1 << 8;
+const DYC_TEXT_NEST: u16 = 1 << 9;
+const DYC_TEXT_TAG: u16 = 1 << 10;
+
+const fn make_dyadic_index_tables() -> ([[u8; 8]; 256], [u8; 256]) {
+    let mut indices = [[0u8; 8]; 256];
+    let mut lengths = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut prefix = 0usize;
+        let mut n = 0usize;
+        let mut j = 0usize;
+        while j < 8 {
+            let bit = (b >> (7 - j)) & 1;
+            if bit != 0 {
+                indices[b][n] = ((1usize << j) | prefix) as u8;
+                n += 1;
+            }
+            prefix = (prefix << 1) | bit;
+            j += 1;
+        }
+        lengths[b] = n as u8;
+        b += 1;
+    }
+    (indices, lengths)
+}
+
+const DYADIC_INDEX_TABLES: ([[u8; 8]; 256], [u8; 256]) = make_dyadic_index_tables();
+const DYADIC_INDICES: [[u8; 8]; 256] = DYADIC_INDEX_TABLES.0;
+const DYADIC_INDEX_LEN: [u8; 256] = DYADIC_INDEX_TABLES.1;
+
+#[inline]
+fn dyadic_add_u32(cache: &mut DyadicU32Cache, byte: u8, count: u32) {
+    cache[0] = cache[0].wrapping_add(count);
+    let b = byte as usize;
+    for k in 0..DYADIC_INDEX_LEN[b] as usize {
+        let idx = DYADIC_INDICES[b][k] as usize;
+        cache[idx] = cache[idx].wrapping_add(count);
+    }
+}
+
+#[inline]
+fn dyadic_add_u64(cache: &mut DyadicU64Cache, byte: u8, count: u64) {
+    cache[0] = cache[0].wrapping_add(count);
+    let b = byte as usize;
+    for k in 0..DYADIC_INDEX_LEN[b] as usize {
+        let idx = DYADIC_INDICES[b][k] as usize;
+        cache[idx] = cache[idx].wrapping_add(count);
+    }
+}
+
+/// Scan one sparse continuation row once and distribute every entry into the
+/// dyadic high-child nodes containing its byte.  All arithmetic is integer, so
+/// this regrouping is exactly the same sum as the per-query inline/overflow
+/// scans; insertion order cannot affect the result.
+fn build_sparse_dyadic_u32(
+    cache: &mut DyadicU32Cache,
+    table: &SparseCountTable,
+    slot: isize,
+) -> bool {
+    if slot < 0 {
+        return false;
+    }
+    cache.fill(0);
+    let slot = slot as usize;
+    for r in 0..table.nentry(slot) {
+        let (b, c) = table.inline_entry(slot, r);
+        dyadic_add_u32(cache, b, c as u32);
+    }
+    table.for_each_overflow(slot, |b, c| {
+        dyadic_add_u32(cache, b, c);
+    });
+    true
+}
+
+#[inline]
+fn pow2_count_weight_u64(count: u32) -> u64 {
+    if count == 0 {
+        0
+    } else {
+        1u64 << (31 - count.leading_zeros())
+    }
+}
+
+/// sparse32qs uses the largest-power-of-two count weight rather than the raw
+/// count.  Byte continuations are unique, so a row has at most 256 entries.
+/// Each weight is at most 2^31 and the exact integer sum is therefore below
+/// 2^39, safely exact both in u64 and when converted once to f64.  The old
+/// scalar f64 accumulation was exact for the same reason (all addends are
+/// powers of two spanning fewer than 53 significand bits), making the integer
+/// regrouping bit-identical rather than merely associative-in-theory.
+fn build_sparse32qs_dyadic(
+    cache: &mut DyadicU64Cache,
+    table: &SparseCountTable,
+    slot: isize,
+) -> bool {
+    if slot < 0 {
+        return false;
+    }
+    cache.fill(0);
+    let slot = slot as usize;
+    for r in 0..table.nentry(slot) {
+        let (b, c) = table.inline_entry(slot, r);
+        dyadic_add_u64(cache, b, pow2_count_weight_u64(c as u32));
+    }
+    table.for_each_overflow(slot, |b, c| {
+        dyadic_add_u64(cache, b, pow2_count_weight_u64(c));
+    });
+    true
+}
+
+#[inline]
+fn dyadic_index(lo: usize, hi: usize, bitpos: usize, partial_byte: u8) -> usize {
+    if lo == 0 && hi == 256 {
+        0
+    } else {
+        debug_assert_eq!(hi - lo, 256usize >> (bitpos + 1));
+        (1usize << bitpos) | partial_byte as usize
     }
 }
 
@@ -3755,6 +3897,22 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     path8: SparsePathCounts,
     path16: SparsePathCounts,
     path32qs: Sparse32QSPathCounts,
+    // Target-independent dyadic interval-count caches.  These are evaluation
+    // caches only: continuation tables remain the authoritative causal model
+    // state, and the integer regrouping cannot alter any count or downstream
+    // fp64 operation.  `dyadic_valid` is reset and repopulated once per byte.
+    dyadic_valid: u16,
+    dyadic_table3: DyadicU32Cache,
+    dyadic_table4: DyadicU32Cache,
+    dyadic_table8: DyadicU32Cache,
+    dyadic_table16: DyadicU32Cache,
+    dyadic_q32: DyadicU64Cache,
+    dyadic_text_cur: DyadicU32Cache,
+    dyadic_text_prev: DyadicU32Cache,
+    dyadic_text_bigram: DyadicU32Cache,
+    dyadic_text_curprev: DyadicU32Cache,
+    dyadic_text_nest: DyadicU32Cache,
+    dyadic_text_tag: DyadicU32Cache,
     // Causal byte history exists only when the match substrate is enabled.
     // It is needed by both encoder and decoder and contains bytes before the
     // current position only; no future input bytes are visible to prepare().
@@ -4074,6 +4232,18 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             path8: SparsePathCounts::zero(),
             path16: SparsePathCounts::zero(),
             path32qs: Sparse32QSPathCounts::zero(),
+            dyadic_valid: 0,
+            dyadic_table3: [0; 256],
+            dyadic_table4: [0; 256],
+            dyadic_table8: [0; 256],
+            dyadic_table16: [0; 256],
+            dyadic_q32: [0; 256],
+            dyadic_text_cur: [0; 256],
+            dyadic_text_prev: [0; 256],
+            dyadic_text_bigram: [0; 256],
+            dyadic_text_curprev: [0; 256],
+            dyadic_text_nest: [0; 256],
+            dyadic_text_tag: [0; 256],
             history,
             prev_byte: 0,
             prev2_byte: 0,
@@ -4108,6 +4278,157 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
     #[inline]
     fn was_awake(&self, slot: usize) -> bool {
         self.bit_awake.get() & (1u64 << slot) != 0
+    }
+
+    /// Build the per-byte target-independent continuation-count caches.  The
+    /// encoder already has plaintext-hinted path counts for the n-gram tables,
+    /// so `include_model_rows` is true only for the unhinted/decoder path.
+    /// Sleeping text rows have no plaintext-path cache and are gathered in
+    /// both modes.  Every cache row is repopulated after that row's ordinary
+    /// causal prepare() has run and before the first interval-mass query.
+    fn prepare_dyadic_caches(&mut self, include_model_rows: bool) {
+        self.dyadic_valid = 0;
+        if include_model_rows {
+            let diet = self.byte_mixer.diet_profile();
+            let ppmd_active = self.ppmd.is_some();
+            {
+                let bm = &self.byte_mixer;
+                let bo = &bm.backoff;
+                if bo.mlecoef[3] != 0.0
+                    && build_sparse_dyadic_u32(&mut self.dyadic_table3, &bo.table3, bo.slot3)
+                {
+                    self.dyadic_valid |= DYC_TABLE3;
+                }
+                if build_sparse_dyadic_u32(&mut self.dyadic_table4, &bm.table4, bo.slot4) {
+                    self.dyadic_valid |= DYC_TABLE4;
+                }
+                // In PPMD streams the primary sparse8 lane is subordinated.
+                // Its count is needed in such streams only when the CM2 lane
+                // will actually consume it; otherwise the scan is dead work
+                // and can be elided without changing any model value.
+                let need_sparse8 = diet.use_table8()
+                    && bm.sparse8.slot >= 0
+                    && (!ppmd_active || (self.cm2_confidence && bm.sparse8.n >= 3));
+                if need_sparse8
+                    && build_sparse_dyadic_u32(&mut self.dyadic_table8, &bm.table8, bm.sparse8.slot)
+                {
+                    self.dyadic_valid |= DYC_TABLE8;
+                }
+                if !ppmd_active
+                    && diet.use_table16()
+                    && bm.sparse16.slot >= 0
+                    && build_sparse_dyadic_u32(
+                        &mut self.dyadic_table16,
+                        &bm.table16,
+                        bm.sparse16.slot,
+                    )
+                {
+                    self.dyadic_valid |= DYC_TABLE16;
+                }
+                if bm.zoo32 && bm.sparse32qs.participating {
+                    if let Some(table32) = bm.table32.as_ref() {
+                        if build_sparse32qs_dyadic(
+                            &mut self.dyadic_q32,
+                            table32,
+                            bm.sparse32qs.slot,
+                        ) {
+                            self.dyadic_valid |= DYC_Q32;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(text) = self.text.as_ref() {
+            if text.cur.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_cur,
+                    &text.table_cur,
+                    text.cur.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_CUR;
+            }
+            if text.prev.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_prev,
+                    &text.table_prev,
+                    text.prev.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_PREV;
+            }
+            if text.bigram.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_bigram,
+                    &text.table_bigram,
+                    text.bigram.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_BIGRAM;
+            }
+            if text.curprev.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_curprev,
+                    &text.table_curprev,
+                    text.curprev.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_CURPREV;
+            }
+            if text.nest.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_nest,
+                    &text.table_nest,
+                    text.nest.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_NEST;
+            }
+            if text.tag.participating
+                && build_sparse_dyadic_u32(
+                    &mut self.dyadic_text_tag,
+                    &text.table_tag,
+                    text.tag.slot,
+                )
+            {
+                self.dyadic_valid |= DYC_TEXT_TAG;
+            }
+        }
+    }
+
+    #[inline]
+    fn sparse_count_maybe_dyadic(
+        &self,
+        valid: u16,
+        cache: &DyadicU32Cache,
+        table: &SparseCountTable,
+        slot: isize,
+        lo: usize,
+        hi: usize,
+    ) -> u32 {
+        if self.dyadic_valid & valid != 0 {
+            cache[dyadic_index(lo, hi, self.bitpos, self.partial_byte)]
+        } else {
+            sparse_count_range(table, slot, lo, hi)
+        }
+    }
+
+    #[inline]
+    fn sleeping_mass_maybe_dyadic(
+        &self,
+        expert: &SleepingByteExpert,
+        table: &SparseCountTable,
+        valid: u16,
+        cache: &DyadicU32Cache,
+        backoff_mass: f64,
+        lo: usize,
+        hi: usize,
+    ) -> f64 {
+        if !expert.participating || expert.slot < 0 {
+            return 0.0;
+        }
+        let count = self.sparse_count_maybe_dyadic(valid, cache, table, expert.slot, lo, hi);
+        sleeping_byte_mass_from_count(expert, backoff_mass, count)
     }
 
     /// Compute the memory-diet byte experts' masses in byte-value interval [lo,hi).
@@ -4160,7 +4481,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             let c3 = match path {
                 Some(PathRange::Full) => self.path3.full,
                 Some(PathRange::HighChild(depth)) => self.path3.high[depth],
-                None => sparse_count_range(&bo.table3, bo.slot3, lo, hi),
+                None => self.sparse_count_maybe_dyadic(
+                    DYC_TABLE3,
+                    &self.dyadic_table3,
+                    &bo.table3,
+                    bo.slot3,
+                    lo,
+                    hi,
+                ),
             };
             backoff_mass += bo.mlecoef[3] * c3 as f64;
         }
@@ -4170,7 +4498,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         let c4 = match path {
             Some(PathRange::Full) => self.path4.full,
             Some(PathRange::HighChild(depth)) => self.path4.high[depth],
-            None => sparse_count_range(&bm.table4, bo.slot4, lo, hi),
+            None => self.sparse_count_maybe_dyadic(
+                DYC_TABLE4,
+                &self.dyadic_table4,
+                &bm.table4,
+                bo.slot4,
+                lo,
+                hi,
+            ),
         };
         if bo.mlecoef[4] != 0.0 {
             backoff_mass += bo.mlecoef[4] * c4 as f64;
@@ -4200,11 +4535,24 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
         if diet.use_table8() {
             let mut sparse8_mass = bm.sparse8.base_coeff * backoff_mass;
-            if bm.sparse8.slot >= 0 {
+            // With PPMD active the primary sparse8 output is deliberately
+            // subordinated.  The count is then read only by a mature CM2 side
+            // input; outside that case the scan is dead work and skipping it
+            // cannot change any mixer-visible value.
+            let need_c8 = bm.sparse8.slot >= 0
+                && (!ppmd_active || (self.cm2_confidence && bm.sparse8.n >= 3));
+            if need_c8 {
                 let c8 = match path {
                     Some(PathRange::Full) => self.path8.full,
                     Some(PathRange::HighChild(depth)) => self.path8.high[depth],
-                    None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
+                    None => self.sparse_count_maybe_dyadic(
+                        DYC_TABLE8,
+                        &self.dyadic_table8,
+                        &bm.table8,
+                        bm.sparse8.slot,
+                        lo,
+                        hi,
+                    ),
                 };
                 sparse8_mass += c8 as f64 / bm.sparse8.den;
             }
@@ -4224,7 +4572,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 let c16 = match path {
                     Some(PathRange::Full) => self.path16.full,
                     Some(PathRange::HighChild(depth)) => self.path16.high[depth],
-                    None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
+                    None => self.sparse_count_maybe_dyadic(
+                        DYC_TABLE16,
+                        &self.dyadic_table16,
+                        &bm.table16,
+                        bm.sparse16.slot,
+                        lo,
+                        hi,
+                    ),
                 };
                 out[SPARSE16] += c16 as f64 / bm.sparse16.den;
             }
@@ -4235,7 +4590,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 let q32 = match path {
                     Some(PathRange::Full) => self.path32qs.full,
                     Some(PathRange::HighChild(depth)) => self.path32qs.high[depth],
-                    None => sparse32qs_count_range(table32, bm.sparse32qs.slot, lo, hi),
+                    None => {
+                        if self.dyadic_valid & DYC_Q32 != 0 {
+                            self.dyadic_q32[dyadic_index(lo, hi, self.bitpos, self.partial_byte)]
+                                as f64
+                        } else {
+                            sparse32qs_count_range(table32, bm.sparse32qs.slot, lo, hi)
+                        }
+                    }
                 };
                 out[SPARSE32QS] += q32 / bm.sparse32qs.den;
             }
@@ -4253,14 +4615,60 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             out[PPMD] = s;
         }
         if let Some(text) = self.text.as_ref() {
-            out[WORD_CUR] = sleeping_byte_mass(&text.cur, &text.table_cur, backoff_mass, lo, hi);
-            out[WORD_PREV] = sleeping_byte_mass(&text.prev, &text.table_prev, backoff_mass, lo, hi);
-            out[WORD_BIGRAM] =
-                sleeping_byte_mass(&text.bigram, &text.table_bigram, backoff_mass, lo, hi);
-            out[WORD_CURPREV] =
-                sleeping_byte_mass(&text.curprev, &text.table_curprev, backoff_mass, lo, hi);
-            out[TEXT_NEST] = sleeping_byte_mass(&text.nest, &text.table_nest, backoff_mass, lo, hi);
-            out[TEXT_TAG] = sleeping_byte_mass(&text.tag, &text.table_tag, backoff_mass, lo, hi);
+            out[WORD_CUR] = self.sleeping_mass_maybe_dyadic(
+                &text.cur,
+                &text.table_cur,
+                DYC_TEXT_CUR,
+                &self.dyadic_text_cur,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[WORD_PREV] = self.sleeping_mass_maybe_dyadic(
+                &text.prev,
+                &text.table_prev,
+                DYC_TEXT_PREV,
+                &self.dyadic_text_prev,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[WORD_BIGRAM] = self.sleeping_mass_maybe_dyadic(
+                &text.bigram,
+                &text.table_bigram,
+                DYC_TEXT_BIGRAM,
+                &self.dyadic_text_bigram,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[WORD_CURPREV] = self.sleeping_mass_maybe_dyadic(
+                &text.curprev,
+                &text.table_curprev,
+                DYC_TEXT_CURPREV,
+                &self.dyadic_text_curprev,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[TEXT_NEST] = self.sleeping_mass_maybe_dyadic(
+                &text.nest,
+                &text.table_nest,
+                DYC_TEXT_NEST,
+                &self.dyadic_text_nest,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[TEXT_TAG] = self.sleeping_mass_maybe_dyadic(
+                &text.tag,
+                &text.table_tag,
+                DYC_TEXT_TAG,
+                &self.dyadic_text_tag,
+                backoff_mass,
+                lo,
+                hi,
+            );
         }
         if let Some(ext) = self.external.as_ref() {
             out[EXTERNAL] = ext[lo..hi].iter().sum();
@@ -4694,6 +5102,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
+        self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
         self.size = 256;
@@ -4744,6 +5153,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
+        self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
         self.lo = 0;
         self.size = 256;
@@ -6362,6 +6772,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn dyadic_cache_matches_sparse_range_scans() {
+        let mut table = SparseCountTable::new(16, 2, false);
+        let slot = table.slot_for_update(0xD1A11C);
+        // Exercise both inline entries and a deterministic overflow chain,
+        // including repeated counts and zero bits in every prefix position.
+        for rep in 0..23u32 {
+            let byte = (rep.wrapping_mul(53).wrapping_add(17) & 0xff) as u8;
+            for _ in 0..=rep % 5 {
+                table.increment(slot, byte);
+            }
+        }
+        let mut cache = [0u32; 256];
+        assert!(build_sparse_dyadic_u32(&mut cache, &table, slot as isize));
+        assert_eq!(cache[0], sparse_count_range(&table, slot as isize, 0, 256));
+        for bitpos in 0..8usize {
+            let width = 256usize >> (bitpos + 1);
+            for partial in 0usize..(1usize << bitpos) {
+                let lo = (partial << (8 - bitpos)) + width;
+                let hi = lo + width;
+                let idx = dyadic_index(lo, hi, bitpos, partial as u8);
+                assert_eq!(
+                    cache[idx],
+                    sparse_count_range(&table, slot as isize, lo, hi),
+                    "bitpos={bitpos} partial={partial} interval=[{lo},{hi})"
+                );
+            }
+        }
+
+        let mut qcache = [0u64; 256];
+        assert!(build_sparse32qs_dyadic(&mut qcache, &table, slot as isize));
+        assert_eq!(
+            qcache[0] as f64,
+            sparse32qs_count_range(&table, slot as isize, 0, 256)
+        );
+        for bitpos in 0..8usize {
+            let width = 256usize >> (bitpos + 1);
+            for partial in 0usize..(1usize << bitpos) {
+                let lo = (partial << (8 - bitpos)) + width;
+                let hi = lo + width;
+                let idx = dyadic_index(lo, hi, bitpos, partial as u8);
+                assert_eq!(
+                    qcache[idx] as f64,
+                    sparse32qs_count_range(&table, slot as isize, lo, hi),
+                    "q32 bitpos={bitpos} partial={partial} interval=[{lo},{hi})"
+                );
+            }
+        }
     }
 
     #[test]
