@@ -34,20 +34,23 @@ const CONFSKIP_SHIFT: u16 = 12;
 const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
 const CONFSKIP_64_CODE: u16 = 1;
 const CONFSKIP_128_CODE: u16 = 2;
+// Bit 14 is the p33-diet2 table-geometry variant.  Bit 15 remains reserved.
+const FLAG_DIET2: u16 = 1 << 14;
 const KNOWN_FLAGS: u16 = FLAG_ZOO32
     | FLAG_MATCH
     | FLAG_ALIGN4
     | FLAG_ALIGN16
     | FLAG_SSE
     | TEXT_MASK_FLAGS
-    | CONFSKIP_MASK_FLAGS;
+    | CONFSKIP_MASK_FLAGS
+    | FLAG_DIET2;
 
 // Compatibility namespace for p21's experimental version-1/codec-2 SSE-only
 // files.  New grand-v2 files are never written in that ambiguous form.
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, and conservative confidence-skip M64.  --legacy selects\nthe exact version-1/codec-1 final-merge bitstream.  --raw reads/writes only\nthe arithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
+const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--diet2|--no-diet2] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, conservative confidence-skip M64, and the p33-diet2\ntable geometry (feature bit 14, disable with --no-diet2).  --legacy selects\nthe exact version-1/codec-1 final-merge bitstream.  --raw reads/writes only\nthe arithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
 
 struct Args {
     mode: String,
@@ -73,7 +76,7 @@ fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut raw = false;
     let mut zoo32 = true;
-    let mut features = FixedFeatureOptions::grand();
+    let mut features = FixedFeatureOptions::grand_diet2();
     let mut length = None;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -113,8 +116,10 @@ fn parse_args() -> Result<Args, String> {
                 features.conf_skip_margin = parse_confskip(&value)?;
             }
             "--no-confskip" => features.conf_skip_margin = 0,
+            "--diet2" => features.diet2 = true,
+            "--no-diet2" => features.diet2 = false,
             "--legacy" => features = FixedFeatureOptions::legacy(),
-            "--grand" => features = FixedFeatureOptions::grand(),
+            "--grand" => features = FixedFeatureOptions::grand_diet2(),
             "--length" => {
                 let value = it.next().ok_or("--length requires a value")?;
                 length = Some(
@@ -179,6 +184,9 @@ fn feature_flags(zoo32: bool, features: FixedFeatureOptions) -> Result<u16, Stri
     }
     flags |= (features.text_mask as u16) << TEXT_SHIFT;
     flags |= confskip_code(features.conf_skip_margin)? << CONFSKIP_SHIFT;
+    if features.diet2 {
+        flags |= FLAG_DIET2;
+    }
     Ok(flags)
 }
 
@@ -194,6 +202,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         sse: flags & FLAG_SSE != 0,
         text_mask: ((flags & TEXT_MASK_FLAGS) >> TEXT_SHIFT) as u8,
         conf_skip_margin: confskip_margin(conf_code)?,
+        diet2: flags & FLAG_DIET2 != 0,
     })
 }
 
@@ -291,13 +300,14 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} diet2={}",
         features.match_model,
         features.align4,
         features.align16,
         features.sse,
         features.text_mask,
         features.conf_skip_margin,
+        features.diet2,
     )
 }
 

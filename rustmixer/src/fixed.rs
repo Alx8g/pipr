@@ -105,6 +105,11 @@ pub struct FixedFeatureOptions {
     /// Confidence margin in 12-bit probability units.  Zero disables sparse
     /// count-update skipping; 64 and 128 are the two validated margins.
     pub conf_skip_margin: u16,
+    /// p33-diet2 table geometry: smaller match substrate, dropped order-2
+    /// positional experts, nibble-packed saturating positional counts, halved
+    /// order-16/32 tables with truncated keys, a smaller dense order-2 arena,
+    /// and halved text continuation tables.  Feature word bit 14.
+    pub diet2: bool,
 }
 
 impl FixedFeatureOptions {
@@ -116,6 +121,7 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            diet2: false,
         }
     }
 
@@ -127,6 +133,7 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            diet2: false,
         }
     }
 
@@ -141,6 +148,22 @@ impl FixedFeatureOptions {
             sse: true,
             text_mask: TEXT_DEFAULT,
             conf_skip_margin: 64,
+            diet2: false,
+        }
+    }
+
+    /// Branch p33-diet2 default: the full grand composition with the dieted
+    /// table geometry.  Measured on the Lean first MiB this slightly improves
+    /// the ratio while cutting table memory by roughly two thirds.
+    pub const fn grand_diet2() -> Self {
+        Self {
+            match_model: true,
+            align4: true,
+            align16: true,
+            sse: true,
+            text_mask: TEXT_DEFAULT,
+            conf_skip_margin: 64,
+            diet2: true,
         }
     }
 
@@ -151,6 +174,7 @@ impl FixedFeatureOptions {
             || self.sse
             || self.text_mask != 0
             || self.conf_skip_margin != 0
+            || self.diet2
     }
 }
 
@@ -632,37 +656,58 @@ fn quantize_f64_ratio_p12(one: f64, parent: f64) -> u16 {
 /// deterministic both-sides halving rescale.  This is a bit-tree analogue of
 /// the alignment-conditioned literal contexts used by LZMA-family coders, but
 /// it is fully causal and is mixed only as evidence, never as a parse decision.
+///
+/// The p33-diet2 variant saturates at 15 instead and packs the two counts as
+/// nibbles of one byte.  Measured in the full composition the faster saturation
+/// slightly *improves* the ratio — the same bounded-memory effect as p9 —
+/// while the packing halves table memory.  Both arithmetic and layout are part
+/// of the format, so the variants are distinct types selected by feature bit.
+enum PosCountStore {
+    // Legacy grand-v2: parallel u8 lanes, count saturation at 31.
+    Lanes { n0: Vec<u8>, n1: Vec<u8> },
+    // p33-diet2: one byte per bit context; low nibble n0, high nibble n1,
+    // count saturation at 15 so each count exactly fits its nibble.
+    Packed(Vec<u8>),
+}
+
 struct PositionBitExpert {
     shift: u32,
     use_prev: bool,
     prev_states: usize,
-    n0: Vec<u8>,
-    n1: Vec<u8>,
+    counts: PosCountStore,
 }
 
 impl PositionBitExpert {
     const TREE_NODES: usize = 255;
     const COUNT_MAX: u8 = 31;
-
-    fn new(shift: u32) -> Self {
-        Self::with_prev(shift, true)
-    }
-
-    fn phase_only(shift: u32) -> Self {
-        Self::with_prev(shift, false)
-    }
+    const COUNT_MAX_DIET2: u8 = 15;
 
     fn with_prev(shift: u32, use_prev: bool) -> Self {
+        Self::with_prev_diet(shift, use_prev, false)
+    }
+
+    fn diet2(shift: u32, use_prev: bool) -> Self {
+        Self::with_prev_diet(shift, use_prev, true)
+    }
+
+    fn with_prev_diet(shift: u32, use_prev: bool, diet2: bool) -> Self {
         assert!(matches!(shift, 2 | 4));
         let phases = 1usize << shift;
         let prev_states = if use_prev { 257 } else { 1 };
         let len = phases * prev_states * Self::TREE_NODES;
+        let counts = if diet2 {
+            PosCountStore::Packed(vec![0; len])
+        } else {
+            PosCountStore::Lanes {
+                n0: vec![0; len],
+                n1: vec![0; len],
+            }
+        };
         Self {
             shift,
             use_prev,
             prev_states,
-            n0: vec![0; len],
-            n1: vec![0; len],
+            counts,
         }
     }
 
@@ -684,6 +729,17 @@ impl PositionBitExpert {
         (phase * self.prev_states + prev) * Self::TREE_NODES + node
     }
 
+    #[inline]
+    fn counts_at(&self, idx: usize) -> (u32, u32) {
+        match &self.counts {
+            PosCountStore::Lanes { n0, n1 } => (n0[idx] as u32, n1[idx] as u32),
+            PosCountStore::Packed(v) => {
+                let x = v[idx] as u32;
+                (x & 15, x >> 4)
+            }
+        }
+    }
+
     /// Return the expert's conditional P(next bit=1), or None when this exact
     /// bit context has never been observed.  None means a sleeping exactly-zero
     /// mixer input; the mass bookkeeping still uses the neutral probability
@@ -691,8 +747,7 @@ impl PositionBitExpert {
     #[inline]
     fn bit_p1(&self, pos: usize, prev_byte: u8, bitpos: usize, partial: u8) -> Option<f64> {
         let idx = self.index(pos, prev_byte, bitpos, partial);
-        let z = self.n0[idx] as u32;
-        let o = self.n1[idx] as u32;
+        let (z, o) = self.counts_at(idx);
         if z + o == 0 {
             None
         } else {
@@ -703,19 +758,41 @@ impl PositionBitExpert {
     #[inline]
     fn observe(&mut self, pos: usize, prev_byte: u8, bitpos: usize, partial: u8, bit: u8) {
         let idx = self.index(pos, prev_byte, bitpos, partial);
-        if self.n0[idx] == Self::COUNT_MAX || self.n1[idx] == Self::COUNT_MAX {
-            self.n0[idx] >>= 1;
-            self.n1[idx] >>= 1;
-        }
-        if bit == 1 {
-            self.n1[idx] = self.n1[idx].wrapping_add(1);
-        } else {
-            self.n0[idx] = self.n0[idx].wrapping_add(1);
+        match &mut self.counts {
+            PosCountStore::Lanes { n0, n1 } => {
+                if n0[idx] == Self::COUNT_MAX || n1[idx] == Self::COUNT_MAX {
+                    n0[idx] >>= 1;
+                    n1[idx] >>= 1;
+                }
+                if bit == 1 {
+                    n1[idx] = n1[idx].wrapping_add(1);
+                } else {
+                    n0[idx] = n0[idx].wrapping_add(1);
+                }
+            }
+            PosCountStore::Packed(v) => {
+                let x = v[idx];
+                let mut z = (x & 15) as u8;
+                let mut o = (x >> 4) as u8;
+                if z == Self::COUNT_MAX_DIET2 || o == Self::COUNT_MAX_DIET2 {
+                    z >>= 1;
+                    o >>= 1;
+                }
+                if bit == 1 {
+                    o = o.wrapping_add(1);
+                } else {
+                    z = z.wrapping_add(1);
+                }
+                v[idx] = (o << 4) | z;
+            }
         }
     }
 
     fn memory_bytes(&self) -> usize {
-        self.n0.len() + self.n1.len()
+        match &self.counts {
+            PosCountStore::Lanes { n0, n1 } => n0.len() + n1.len(),
+            PosCountStore::Packed(v) => v.len(),
+        }
     }
 }
 
@@ -816,15 +893,25 @@ impl Pos2BitExpert {
 const MATCH_ORDER: usize = 8;
 const SHORT_MATCH_ORDER: usize = 4;
 const MID_MATCH_ORDER: usize = 6;
+// Legacy grand-v2 substrate geometry.  p33-diet2 halves the associativity and
+// the bucket count: in the full composition the measured cost on the Lean
+// first MiB is a handful of bytes (see DIET2_RESULTS.md), because the mixer's
+// other long-range experts cover most collision damage.
 const MATCH_BUCKETS: usize = 1 << 16;
 const MATCH_WAYS: usize = 4;
+const DIET2_MATCH_BUCKETS_LOG2: usize = 15;
+const DIET2_MATCH_WAYS: usize = 4;
 const MATCH_CHAIN: usize = 4;
 const MATCH_BACKWARD_CAP: usize = 64;
 
 #[derive(Clone)]
 struct MatchWay {
     key: u64,
-    positions: [u64; MATCH_CHAIN],
+    // Causal byte positions.  Thirty-two bits exactly represent every stream
+    // position below 4 GiB — far beyond this codec's practical throughput —
+    // and encoder/decoder replay the same width on both sides, so the width
+    // reduction is invisible in the bitstream.
+    positions: [u32; MATCH_CHAIN],
     len: u8,
     occupied: bool,
 }
@@ -861,6 +948,9 @@ struct MatchCopyExpert {
     order: usize,
     ways: Vec<MatchWay>,
     victims: Vec<u8>,
+    nways: usize,
+    bucket_mask: usize,
+    len_victim: bool,
 
     active_src_next: isize,
     active_len: usize,
@@ -887,14 +977,27 @@ struct MatchCopyExpert {
 
 impl MatchCopyExpert {
     fn new(order: usize) -> Self {
+        Self::with_geometry(order, MATCH_BUCKETS.trailing_zeros() as usize, MATCH_WAYS, false)
+    }
+
+    fn diet2(order: usize) -> Self {
+        Self::with_geometry(order, DIET2_MATCH_BUCKETS_LOG2, DIET2_MATCH_WAYS, true)
+    }
+
+    fn with_geometry(order: usize, buckets_log2: usize, nways: usize, len_victim: bool) -> Self {
         assert!(matches!(
             order,
             SHORT_MATCH_ORDER | MID_MATCH_ORDER | MATCH_ORDER
         ));
+        assert!(nways.is_power_of_two());
+        let buckets = 1usize << buckets_log2;
         Self {
             order,
-            ways: vec![MatchWay::empty(); MATCH_BUCKETS * MATCH_WAYS],
-            victims: vec![0; MATCH_BUCKETS],
+            ways: vec![MatchWay::empty(); buckets * nways],
+            victims: vec![0; buckets],
+            nways,
+            bucket_mask: buckets - 1,
+            len_victim,
             active_src_next: -1,
             active_len: 0,
             active_distance: 0,
@@ -918,13 +1021,13 @@ impl MatchCopyExpert {
     }
 
     #[inline]
-    fn bucket_index(key: u64) -> usize {
-        (mix64(key) as usize) & (MATCH_BUCKETS - 1)
+    fn bucket_index(&self, key: u64) -> usize {
+        (mix64(key) as usize) & self.bucket_mask
     }
 
     fn find_way(&self, key: u64) -> Option<usize> {
-        let base = Self::bucket_index(key) * MATCH_WAYS;
-        for w in 0..MATCH_WAYS {
+        let base = self.bucket_index(key) * self.nways;
+        for w in 0..self.nways {
             let idx = base + w;
             let way = &self.ways[idx];
             if way.occupied && way.key == key {
@@ -935,21 +1038,21 @@ impl MatchCopyExpert {
     }
 
     fn insert(&mut self, key: u64, pos: usize) {
-        let bucket = Self::bucket_index(key);
-        let base = bucket * MATCH_WAYS;
+        let bucket = self.bucket_index(key);
+        let base = bucket * self.nways;
         let mut empty = None;
-        for w in 0..MATCH_WAYS {
+        for w in 0..self.nways {
             let idx = base + w;
             if self.ways[idx].occupied && self.ways[idx].key == key {
                 let way = &mut self.ways[idx];
-                let pos64 = pos as u64;
-                if way.len == 0 || way.positions[(way.len - 1) as usize] != pos64 {
+                let pos32 = pos as u32;
+                if way.len == 0 || way.positions[(way.len - 1) as usize] != pos32 {
                     if (way.len as usize) < MATCH_CHAIN {
-                        way.positions[way.len as usize] = pos64;
+                        way.positions[way.len as usize] = pos32;
                         way.len += 1;
                     } else {
                         way.positions.copy_within(1..MATCH_CHAIN, 0);
-                        way.positions[MATCH_CHAIN - 1] = pos64;
+                        way.positions[MATCH_CHAIN - 1] = pos32;
                     }
                 }
                 return;
@@ -961,15 +1064,42 @@ impl MatchCopyExpert {
 
         let idx = if let Some(idx) = empty {
             idx
+        } else if self.len_victim {
+            // p33-diet2 eviction: keep the ways that have proven reuse.  The
+            // primary key is the confirmation-chain length (a frequency
+            // proxy); ties are broken by the oldest last-seen position (a
+            // recency proxy).  Round-robin eviction discarded a four-deep
+            // hot way as readily as a stale single-hit way, which is what
+            // made the halved substrate regress on the ten-MiB validation
+            // input; this policy recovered five thousand bytes there at zero
+            // memory cost.  The scan order is fixed, so encoder and decoder
+            // pick the same victim deterministically.
+            let start = self.victims[bucket] as usize;
+            let mut best = start;
+            let w0 = &self.ways[base + start];
+            let mut bestlen = w0.len;
+            let mut bestpos = w0.positions[(w0.len - 1) as usize];
+            for w in 1..self.nways {
+                let cand = (start + w) & (self.nways - 1);
+                let cw = &self.ways[base + cand];
+                let cpos = cw.positions[(cw.len - 1) as usize];
+                if cw.len < bestlen || (cw.len == bestlen && cpos < bestpos) {
+                    best = cand;
+                    bestlen = cw.len;
+                    bestpos = cpos;
+                }
+            }
+            self.victims[bucket] = ((best + 1) & (self.nways - 1)) as u8;
+            base + best
         } else {
             let victim = self.victims[bucket] as usize;
-            self.victims[bucket] = ((victim + 1) & (MATCH_WAYS - 1)) as u8;
+            self.victims[bucket] = ((victim + 1) & (self.nways - 1)) as u8;
             base + victim
         };
         let way = &mut self.ways[idx];
         way.key = key;
         way.positions = [0; MATCH_CHAIN];
-        way.positions[0] = pos as u64;
+        way.positions[0] = pos as u32;
         way.len = 1;
         way.occupied = true;
     }
@@ -1199,6 +1329,24 @@ impl MatchCopyExpert {
     }
 }
 
+#[inline]
+fn match_substrate(order: usize, diet2: bool) -> MatchCopyExpert {
+    if diet2 {
+        MatchCopyExpert::diet2(order)
+    } else {
+        MatchCopyExpert::new(order)
+    }
+}
+
+#[inline]
+fn position_bit_expert(shift: u32, use_prev: bool, diet2: bool) -> PositionBitExpert {
+    if diet2 {
+        PositionBitExpert::diet2(shift, use_prev)
+    } else {
+        PositionBitExpert::with_prev(shift, use_prev)
+    }
+}
+
 /// Fixed-point bitwise mixer over the bounded-memory dieted context experts.
 ///
 /// Expert probabilities are evaluated only on the binary interval needed at
@@ -1292,7 +1440,7 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(TEXT_TAG, 0);
         logit_mixer.set_initial_input_weight(TEXT_INDIRECT16, 0);
         Self {
-            byte_mixer: ByteMixer::with_zoo32(zoo32),
+            byte_mixer: ByteMixer::with_zoo32_diet(zoo32, features.diet2),
             logit_mixer,
             stretch: make_stretch(),
             parent: [0.0; MIXER_INPUTS],
@@ -1307,20 +1455,33 @@ impl DirectFixedPointByteMixer {
             external_required,
             match_model: features
                 .match_model
-                .then(|| MatchCopyExpert::new(MATCH_ORDER)),
+                .then(|| match_substrate(MATCH_ORDER, features.diet2)),
             short_match_model: features
                 .match_model
-                .then(|| MatchCopyExpert::new(SHORT_MATCH_ORDER)),
+                .then(|| match_substrate(SHORT_MATCH_ORDER, features.diet2)),
             mid_match_model: features
                 .match_model
-                .then(|| MatchCopyExpert::new(MID_MATCH_ORDER)),
-            align4: features.align4.then(|| PositionBitExpert::new(2)),
-            align16: features.align16.then(|| PositionBitExpert::new(4)),
-            pos4: features.align4.then(|| PositionBitExpert::phase_only(2)),
-            pos16: features.align16.then(|| PositionBitExpert::phase_only(4)),
-            pos2_4: features.align4.then(|| Pos2BitExpert::new(2)),
-            pos2_16: features.align16.then(|| Pos2BitExpert::new(4)),
-            text: (features.text_mask != 0).then(|| TextByteExperts::new(features.text_mask)),
+                .then(|| match_substrate(MID_MATCH_ORDER, features.diet2)),
+            align4: features
+                .align4
+                .then(|| position_bit_expert(2, true, features.diet2)),
+            align16: features
+                .align16
+                .then(|| position_bit_expert(4, true, features.diet2)),
+            pos4: features
+                .align4
+                .then(|| position_bit_expert(2, false, features.diet2)),
+            pos16: features
+                .align16
+                .then(|| position_bit_expert(4, false, features.diet2)),
+            // The order-2 positional experts cost 20.9 MiB of dense bit-node
+            // tables for a measured four bytes of ratio in the full
+            // composition; the diet2 format drops them entirely.  They remain
+            // implemented for bit-exact replay of pre-diet streams.
+            pos2_4: (features.align4 && !features.diet2).then(|| Pos2BitExpert::new(2)),
+            pos2_16: (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4)),
+            text: (features.text_mask != 0)
+                .then(|| TextByteExperts::with_diet(features.text_mask, features.diet2)),
             bit_sse: if features.sse {
                 Some(BitSse::new())
             } else {

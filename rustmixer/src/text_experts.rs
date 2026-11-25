@@ -276,8 +276,29 @@ pub const TEXT_DEFAULT: u8 =
     TEXT_WORD_CUR | TEXT_WORD_PREV | TEXT_WORD_CURPREV | TEXT_NEST | TEXT_TAG | TEXT_INDIRECT;
 
 impl TextByteExperts {
-    pub fn new(mask: u8) -> Self {
+    /// Real continuation table for an enabled expert, minimum-size inert table
+    /// for a mask-disabled one.  Disabled experts never activate, so their
+    /// tables are never read: the small allocation is purely a type filler.
+    fn table_for(enabled: bool, slots: usize, cap: usize) -> SparseCountTable {
         const COUNT_MAX_DIET: u8 = 31;
+        if enabled {
+            SparseCountTable::with_key_bits(slots, cap, false, 64, COUNT_MAX_DIET)
+        } else {
+            SparseCountTable::with_key_bits(16, 1, false, 64, COUNT_MAX_DIET)
+        }
+    }
+
+    pub fn new(mask: u8) -> Self {
+        Self::with_diet(mask, false)
+    }
+
+    /// `diet2` halves every continuation table's slot count.  The measured
+    /// cost in the full composition on the Lean first MiB is small because
+    /// repeated text contexts concentrate in a working set much smaller than
+    /// the table; see DIET2_RESULTS.md.  The choice is part of the format.
+    pub fn with_diet(mask: u8, diet2: bool) -> Self {
+        let shift = if diet2 { 1 } else { 0 };
+        let slots = move |full: usize| full >> shift;
         Self {
             cur_hash: 0,
             prev1: 0,
@@ -309,13 +330,15 @@ impl TextByteExperts {
             // The capacities mirror the memory-diet design: exact keys,
             // saturating count31 continuations, small inline rows, deterministic
             // overflow order and replacement.  Memory is bounded even for
-            // adversarial input.
-            table_cur: SparseCountTable::with_key_bits(1 << 17, 2, false, 64, COUNT_MAX_DIET),
-            table_prev: SparseCountTable::with_key_bits(1 << 16, 2, false, 64, COUNT_MAX_DIET),
-            table_bigram: SparseCountTable::with_key_bits(1 << 16, 1, false, 64, COUNT_MAX_DIET),
-            table_curprev: SparseCountTable::with_key_bits(1 << 17, 1, false, 64, COUNT_MAX_DIET),
-            table_nest: SparseCountTable::with_key_bits(1 << 17, 2, false, 64, COUNT_MAX_DIET),
-            table_tag: SparseCountTable::with_key_bits(1 << 16, 2, false, 64, COUNT_MAX_DIET),
+            // adversarial input.  A mask-disabled expert is never active, so
+            // its table is never probed, updated, or read; constructing that
+            // table at the minimum size is exactly invisible in the bitstream.
+            table_cur: Self::table_for(mask & TEXT_WORD_CUR != 0, slots(1 << 17), 2),
+            table_prev: Self::table_for(mask & TEXT_WORD_PREV != 0, slots(1 << 16), 2),
+            table_bigram: Self::table_for(mask & TEXT_WORD_BIGRAM != 0, slots(1 << 16), 1),
+            table_curprev: Self::table_for(mask & TEXT_WORD_CURPREV != 0, slots(1 << 17), 1),
+            table_nest: Self::table_for(mask & TEXT_NEST != 0, slots(1 << 17), 2),
+            table_tag: Self::table_for(mask & TEXT_TAG != 0, slots(1 << 16), 2),
             cur: SleepingByteExpert::new(),
             prev: SleepingByteExpert::new(),
             bigram: SleepingByteExpert::new(),

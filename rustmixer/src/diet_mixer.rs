@@ -45,6 +45,24 @@ const SLOTS_BACKOFF3: usize = 1 << 15;
 const CAP4: usize = 2;
 const CAP_BACKOFF3: usize = 2;
 
+// p33-diet2 capacities, measured in the full grand composition on the Lean
+// first MiB and validated on the first ten MiB (see DIET2_RESULTS.md).  The
+// composition changed the value of the long-order tables relative to the
+// isolated memory-diet pareto study: the causal match substrate already
+// covers exact long-range continuations, so the order-16/32 tables can
+// truncate their keys to thirty-two bits for a handful of bytes.  Order-16
+// keeps the legacy slot count: halving it cost +5.0K bytes on the 10MiB
+// validation input, while order-32 still halves its slots because the
+// sleeping sparse32qs expert reaches far fewer distinct contexts.  dense2's
+// smaller row arena actually improved the ratio slightly at both scales,
+// repeating the p9 bounded-memory lesson.
+const DIET2_SLOTS16: usize = 1 << 19;
+const DIET2_SLOTS32: usize = 1 << 17;
+const DIET2_KEY16_BITS: u8 = 32;
+const DIET2_KEY32_BITS: u8 = 32;
+const DIET2_DENSE2_ROWS: usize = 2048;
+const LEGACY_DENSE2_ROWS: usize = 4096;
+
 /// Streaming byte mixer using the production memory-diet configuration.
 ///
 /// `matcher.Mixer()` remains the configurable Python reference; construct it
@@ -99,20 +117,39 @@ impl Mixer {
     }
 
     pub fn with_zoo32(zoo32: bool) -> Self {
+        Self::with_zoo32_diet(zoo32, false)
+    }
+
+    /// `diet2` selects the p33-diet2 capacities.  The choice is part of the
+    /// compressed format (feature word bit 14): encoder and decoder construct
+    /// identical tables, so either sizing replays bit-exactly; mixing sizes
+    /// across the wire would diverge.
+    pub fn with_zoo32_diet(zoo32: bool, diet2: bool) -> Self {
         let initial_weight = 1.0 / NEXPERTS as f64;
+        let (slots16, slots32, key16_bits, key32_bits, dense2_rows) = if diet2 {
+            (
+                DIET2_SLOTS16,
+                DIET2_SLOTS32,
+                DIET2_KEY16_BITS,
+                DIET2_KEY32_BITS,
+                DIET2_DENSE2_ROWS,
+            )
+        } else {
+            (SLOTS16, SLOTS32, 64, 64, LEGACY_DENSE2_ROWS)
+        };
         Self {
             history: [0u8; 32],
             pos: 0,
             c8: 0,
             h16: 0,
             h32: 0,
-            dense2: DenseOrder2Counts::with_count_max(COUNT_MAX_DIET),
+            dense2: DenseOrder2Counts::with_options(COUNT_MAX_DIET, dense2_rows),
             table4: SparseCountTable::with_key_bits(SLOTS4, CAP4, true, 32, COUNT_MAX_DIET),
             table8: SparseCountTable::with_key_bits(SLOTS8, 1, true, 64, COUNT_MAX_DIET),
-            table16: SparseCountTable::with_key_bits(SLOTS16, 1, true, 64, COUNT_MAX_DIET),
+            table16: SparseCountTable::with_key_bits(slots16, 1, true, key16_bits, COUNT_MAX_DIET),
             table32: zoo32.then(|| {
                 let mut table =
-                    SparseCountTable::with_key_bits(SLOTS32, 1, false, 64, COUNT_MAX_DIET);
+                    SparseCountTable::with_key_bits(slots32, 1, false, key32_bits, COUNT_MAX_DIET);
                 table.enable_probe_acceleration();
                 table
             }),
