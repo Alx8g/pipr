@@ -14,6 +14,7 @@
 //! same operation order on encode and decode; the mixing, weight adaptation,
 //! bit-probability quantization, and arithmetic coding are integer.
 
+use crate::balance_experts::{BalanceExperts, BALANCE_OFF};
 use crate::coder::{ArithmeticDecoder, ArithmeticEncoder};
 use crate::crown2_experts::{
     Crown2Lexical, DoubleIndirectExpert, WordIndirectExpert, WordIndirectKey, WordMatchExpert,
@@ -31,9 +32,11 @@ use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
 use crate::record_experts::{RecordModelLite, SparseMatchExpert};
+use crate::synskel_experts::{SynSkelExperts, SYNSKEL_LANES, SYNSKEL_OFF};
 use crate::text_experts::{
     sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
 };
+use crate::utf8_experts::{Utf8Experts, UTF8_OFF};
 use crate::wikictx_experts::WikiCtxExperts;
 use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
@@ -80,7 +83,12 @@ use std::sync::OnceLock;
 /// branch-local experimental allocations began at 68/76/76 respectively;
 /// the canonical integration remaps them densely after subshadow while
 /// preserving each block's internal even/odd pairing exactly.
-pub const MIXER_INPUTS: usize = 96;
+///
+/// grand-v13 appends SYNSKEL/BALANCE/UTF8 as three further four-lane blocks
+/// at 96..=107.  Their branch-local allocations all began at 72 on a v11
+/// base; the canonical whole-block remap preserves pair parity and leaves
+/// every pre-v13 lane index unchanged.
+pub const MIXER_INPUTS: usize = 108;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -313,6 +321,27 @@ pub const TYPESTREAM2_TYPESEQ_IN: usize = 93;
 pub const TYPESTREAM2_SENTENCE_IN: usize = 94;
 pub const TYPESTREAM2_PARAGRAPH_IN: usize = 95;
 
+/// grand-v13 SYNSKEL landmark/quantized-context indirect bit-history lanes,
+/// remapped as a block from p103's branch-local 72..=75.
+pub const SYNSKEL_LANE0: usize = 96;
+pub const SYNSKEL_LANE1: usize = 97;
+pub const SYNSKEL_LANE2: usize = 98;
+pub const SYNSKEL_LANE3: usize = 99;
+
+/// grand-v13 BALANCE closure-state indirect bit-history lanes, remapped as a
+/// block from p104's branch-local 72..=75.
+pub const BALANCE_CLOSER: usize = 100;
+pub const BALANCE_SEQ: usize = 101;
+pub const BALANCE_QUOTE: usize = 102;
+pub const BALANCE_DISTANCE: usize = 103;
+
+/// grand-v13 UTF-8 codepoint-structure indirect bit-history lanes, remapped
+/// as a block from p102's branch-local 72..=75.
+pub const UTF8_SEQLEN: usize = 104;
+pub const UTF8_LEADCLASS: usize = 105;
+pub const UTF8_CPLOW: usize = 106;
+pub const UTF8_SCRIPT: usize = 107;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -354,6 +383,18 @@ pub const CROWN2_DBLIND3: u8 = 16;
 pub const CROWN2_WMATCHBIG: u8 = 32;
 pub const CROWN2_ALL: u8 = CROWN2_WORDMATCH | CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L;
 pub const CROWN2_KNOWN: u8 = CROWN2_ALL | CROWN2_DBLIND3 | CROWN2_WMATCHBIG;
+
+/// Canonical pre-v13 SSE cascade interpolation resolution: 2^5 intervals
+/// plus the endpoint, hence the paq-style 33 centers.  The zero stage-width
+/// array is the preset-geometry sentinel documented on FixedFeatureOptions.
+pub const SSE_CASCADE_CANONICAL_QBITS: u8 = 5;
+pub const SSE_CASCADE_PRESET_STAGE_BITS: [u8; 3] = [0, 0, 0];
+/// The two measured grand-v13 q4 container geometries.  Exactly one is the
+/// canonical default; both are representable so the composition measurement
+/// and generation ablations remain self-describing.
+pub const SSE13_QBITS: u8 = 4;
+pub const SSE13_HETERO_STAGE_BITS: [u8; 3] = [12, 14, 12];
+pub const SSE13_UNIFORM_STAGE_BITS: [u8; 3] = [15, 15, 15];
 
 /// Optional model features in the unified fixeddirect bitstreams.
 ///
@@ -411,6 +452,13 @@ pub struct FixedFeatureOptions {
     /// Experimental SSE cascade geometry: 0 off, 1=3x16bit original,
     /// 2=3x15bit half-memory, 3=2x16bit, 4=2x15bit, 5=3x14bit.
     pub sse_cascade_geometry: u8,
+    /// Cascade interpolation-grid resolution.  The grid has `(1 << qbits) + 1`
+    /// centers; 5 is the pre-v13 canonical paq-style 33-center grid.
+    pub sse_cascade_qbits: u8,
+    /// Per-stage cascade context hash widths.  All zero means the preset
+    /// geometry above supplies one uniform width and depth.  Nonzero contiguous
+    /// entries are exact custom/canonical-v13 stage widths.
+    pub sse_cascade_stage_bits: [u8; 3],
     /// Coarse memory-diet context profile used by the legacy numeric level ladder.
     pub diet_profile: DietProfile,
     /// Copy orders: bit 0=order4, bit1=order6, bit2=order8.
@@ -456,6 +504,15 @@ pub struct FixedFeatureOptions {
     /// their mixer evidence for this bit is suppressed.  Off preserves every
     /// pre-p87 stream exactly; on is signaled by version-5 byte10 escape 0x80 plus chained bit 0x02.
     pub dmc_copy_gate: bool,
+    /// p103 syntax-skeleton/quantized-context experiment selector.  Zero is
+    /// exact feature-off; canonical mode 3 is signaled in chained byte17.
+    pub synskel_mode: u8,
+    /// p104 delimiter/quote/wiki closure-state expert mask.  Zero is exact
+    /// feature-off; canonical mask 15 is signaled in chained byte17.
+    pub balance_mask: u8,
+    /// p102 UTF-8/codepoint-structure expert mask.  Zero is exact feature-off;
+    /// canonical mask 15 is signaled in chained byte17.
+    pub utf8_mask: u8,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -503,6 +560,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -517,6 +576,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -548,6 +610,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -562,6 +626,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -595,6 +662,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -609,6 +678,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -641,6 +713,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -655,6 +729,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -687,6 +764,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -701,6 +780,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -734,6 +816,8 @@ impl FixedFeatureOptions {
             wiki_mask: 0,
             count_decay95: false,
             sse_cascade_geometry: 0,
+            sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+            sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -748,6 +832,9 @@ impl FixedFeatureOptions {
             dmc: false,
             dmc_node_bits: 19,
             dmc_copy_gate: false,
+            synskel_mode: SYNSKEL_OFF,
+            balance_mask: BALANCE_OFF,
+            utf8_mask: UTF8_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -778,6 +865,10 @@ impl FixedFeatureOptions {
             || self.wiki_mask != 0
             || self.count_decay95
             || self.sse_cascade_geometry != 0
+            || self.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
+            || self.sse_cascade_stage_bits[0] != 0
+            || self.sse_cascade_stage_bits[1] != 0
+            || self.sse_cascade_stage_bits[2] != 0
             || !matches!(self.diet_profile, DietProfile::Full)
             || self.match_orders != 7
             || self.match_backward_cap != MATCH_BACKWARD_CAP
@@ -791,6 +882,9 @@ impl FixedFeatureOptions {
             || self.sparsematch
             || self.dmc
             || self.dmc_copy_gate
+            || self.synskel_mode != SYNSKEL_OFF
+            || self.balance_mask != BALANCE_OFF
+            || self.utf8_mask != UTF8_OFF
             || self.numeric_lms
             || self.numeric_hand
             || self.linemodel
@@ -1101,7 +1195,10 @@ static APM_DT: [u32; 1024] = make_apm_dt();
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ApmGridKind {
     UniformCenters,
-    Paq33,
+    /// Endpoint-inclusive paq-style interpolation grid with `2^qbits`
+    /// intervals and `2^qbits + 1` centers.  At qbits=5 this is exactly the
+    /// historical 33-center grid.
+    PaqQuant(u8),
 }
 
 struct BitApm {
@@ -1121,8 +1218,9 @@ impl BitApm {
     fn with_grid(contexts: usize, nodes: usize, grid: ApmGridKind, limit: u32) -> Self {
         assert!(contexts > 0 && nodes >= 4 && nodes <= 128);
         assert!(limit > 0 && limit < 1024);
-        if grid == ApmGridKind::Paq33 {
-            assert_eq!(nodes, 33);
+        if let ApmGridKind::PaqQuant(qbits) = grid {
+            assert!((2..=6).contains(&qbits));
+            assert_eq!(nodes, (1usize << qbits) + 1);
         }
         let mut table = vec![0u32; contexts * nodes];
         for c in 0..contexts {
@@ -1131,7 +1229,7 @@ impl BitApm {
                     ApmGridKind::UniformCenters => {
                         (((j * 2 + 1) * 4096) / (2 * nodes)) as i32 - 2048
                     }
-                    ApmGridKind::Paq33 => -2048 + 128 * j as i32,
+                    ApmGridKind::PaqQuant(qbits) => -2048 + (4096i32 >> qbits) * j as i32,
                 };
                 table[c * nodes + j] = ((squash(x) as u32) << 20) + 6;
             }
@@ -1152,7 +1250,7 @@ impl BitApm {
     fn predict(&mut self, x: i32, cxt: usize) -> i32 {
         let scaled = match self.grid {
             ApmGridKind::UniformCenters => (x + 2048) * (self.nodes as i32 - 1),
-            ApmGridKind::Paq33 => (x + 2048) * 32,
+            ApmGridKind::PaqQuant(qbits) => (x + 2048) * (1i32 << qbits),
         };
         let wt = (scaled & 4095) as u32;
         let slot = ((scaled >> 12) as usize).min(self.nodes - 2);
@@ -1233,7 +1331,7 @@ struct BitSse {
     weight_sum: i32,
     input_parts16: i32,
     cascade_apms: Vec<BitApm>,
-    cascade_bits: u8,
+    cascade_bits: Vec<u8>,
 }
 
 impl BitSse {
@@ -1244,7 +1342,12 @@ impl BitSse {
     /// mixer probability.  Variants 1 and 2 retain the same count dynamics and
     /// safety blend but use fewer resolution lanes.  Variant 3 is the single
     /// 20-bin lane without the direct-input safety blend.
-    fn with_variant(variant: u8, cascade_geometry: u8) -> Self {
+    fn with_variant(
+        variant: u8,
+        cascade_geometry: u8,
+        cascade_qbits: u8,
+        cascade_stage_bits: [u8; 3],
+    ) -> Self {
         let (config, input_parts16): (&[(usize, u32, i32)], i32) = match variant {
             0 => (&[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)], 1),
             1 => (&[(20, 1023, 1)], 1),
@@ -1258,7 +1361,7 @@ impl BitSse {
             .collect();
         let weights: Vec<i32> = config.iter().map(|&(_, _, weight)| weight).collect();
         let weight_sum = weights.iter().sum();
-        let (stages, cascade_bits) = match cascade_geometry {
+        let (preset_stages, preset_bits) = match cascade_geometry {
             0 => (0, 0),
             1 => (3, 16),
             2 => (3, 15),
@@ -1267,8 +1370,43 @@ impl BitSse {
             5 => (3, 14),
             _ => panic!("unsupported SSE cascade geometry"),
         };
-        let cascade_apms = (0..stages)
-            .map(|_| BitApm::with_grid(1usize << cascade_bits, 33, ApmGridKind::Paq33, 1023))
+        assert!((2..=6).contains(&cascade_qbits));
+        let mut widths = Vec::new();
+        if preset_stages != 0 {
+            if cascade_stage_bits == SSE_CASCADE_PRESET_STAGE_BITS {
+                widths.resize(preset_stages, preset_bits);
+            } else {
+                for (i, &bits) in cascade_stage_bits.iter().enumerate() {
+                    if bits == 0 {
+                        assert!(
+                            cascade_stage_bits[i..].iter().all(|&rest| rest == 0),
+                            "custom SSE cascade stage widths must be contiguous from stage 1"
+                        );
+                        break;
+                    }
+                    assert!(
+                        (6..=16).contains(&bits),
+                        "custom SSE cascade stage widths must be in 6..=16 bits"
+                    );
+                    widths.push(bits);
+                }
+                assert!(
+                    !widths.is_empty(),
+                    "custom SSE cascade stages require a nonzero first width"
+                );
+            }
+        }
+        let nodes = (1usize << cascade_qbits) + 1;
+        let cascade_apms = widths
+            .iter()
+            .map(|&bits| {
+                BitApm::with_grid(
+                    1usize << bits,
+                    nodes,
+                    ApmGridKind::PaqQuant(cascade_qbits),
+                    1023,
+                )
+            })
             .collect();
         Self {
             apms,
@@ -1276,7 +1414,7 @@ impl BitSse {
             weight_sum,
             input_parts16,
             cascade_apms,
-            cascade_bits,
+            cascade_bits: widths,
         }
     }
 
@@ -1303,17 +1441,23 @@ impl BitSse {
         let mut pcur = (pavg * (16 - self.input_parts16) + pin * self.input_parts16 + 8) / 16;
         if !self.cascade_apms.is_empty() {
             let xcur = stretch[(pcur.clamp(1, 4094)) as usize] as i32;
-            let mask = (1u32 << self.cascade_bits) - 1;
-            let c1 = ((node as u32) | ((prev_byte as u32) << 8)) & mask;
-            let c2 = ((node as u32) ^ paq_hash2(prev_byte, prev2_byte)) & mask;
+            let mask1 = (1u32 << self.cascade_bits[0]) - 1;
+            let c1 = ((node as u32) | ((prev_byte as u32) << 8)) & mask1;
             let p1 = self.cascade_apms[0].predict(xcur, c1 as usize);
-            let p2 = self.cascade_apms[1].predict(xcur, c2 as usize);
-            pcur = if self.cascade_apms.len() == 2 {
-                (p1 + 2 * p2 + 1) / 3
+            pcur = if self.cascade_apms.len() == 1 {
+                p1
             } else {
-                let c3 = ((node as u32) ^ paq_hash3(prev_byte, prev2_byte, prev3_byte)) & mask;
-                let p3 = self.cascade_apms[2].predict(xcur, c3 as usize);
-                (p1 + 2 * p2 + p3 + 2) / 4
+                let mask2 = (1u32 << self.cascade_bits[1]) - 1;
+                let c2 = ((node as u32) ^ paq_hash2(prev_byte, prev2_byte)) & mask2;
+                let p2 = self.cascade_apms[1].predict(xcur, c2 as usize);
+                if self.cascade_apms.len() == 2 {
+                    (p1 + 2 * p2 + 1) / 3
+                } else {
+                    let mask3 = (1u32 << self.cascade_bits[2]) - 1;
+                    let c3 = ((node as u32) ^ paq_hash3(prev_byte, prev2_byte, prev3_byte)) & mask3;
+                    let p3 = self.cascade_apms[2].predict(xcur, c3 as usize);
+                    (p1 + 2 * p2 + p3 + 2) / 4
+                }
             };
         }
         pcur
@@ -4255,6 +4399,18 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         TYPESTREAM2_TYPESEQ_IN,
         TYPESTREAM2_SENTENCE_IN,
         TYPESTREAM2_PARAGRAPH_IN,
+        SYNSKEL_LANE0,
+        SYNSKEL_LANE1,
+        SYNSKEL_LANE2,
+        SYNSKEL_LANE3,
+        BALANCE_CLOSER,
+        BALANCE_SEQ,
+        BALANCE_QUOTE,
+        BALANCE_DISTANCE,
+        UTF8_SEQLEN,
+        UTF8_LEADCLASS,
+        UTF8_CPLOW,
+        UTF8_SCRIPT,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -4376,6 +4532,11 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     // p88 GAPJOINT/XWORD lexical-capture byte experts.  These feed the
     // grand-v12-remapped slots 80..=87 and are absent when both families off.
     gapxword: Option<GapXWordExperts>,
+    // grand-v13 structural/text passengers.  Absence is exact feature-off at
+    // slots 96..=107; no lane aliases or mutates any incumbent expert state.
+    synskel: Option<SynSkelExperts>,
+    balance: Option<BalanceExperts>,
+    utf8: Option<Utf8Experts>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -4566,6 +4727,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in XMLATTR2_STATE_IN..=TYPESTREAM2_PARAGRAPH_IN {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        for slot in SYNSKEL_LANE0..=UTF8_SCRIPT {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -4695,6 +4859,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 Some(BitSse::with_variant(
                     features.sse_variant,
                     features.sse_cascade_geometry,
+                    features.sse_cascade_qbits,
+                    features.sse_cascade_stage_bits,
                 ))
             } else {
                 None
@@ -4720,6 +4886,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             linemodel: features.linemodel.then(LineModelLite::new),
             gapxword: (features.gapjoint || features.xword)
                 .then(|| GapXWordExperts::new(features.gapjoint, features.xword)),
+            synskel: (features.synskel_mode != SYNSKEL_OFF)
+                .then(|| SynSkelExperts::new(features.synskel_mode)),
+            balance: (features.balance_mask != BALANCE_OFF)
+                .then(|| BalanceExperts::new(features.balance_mask)),
+            utf8: (features.utf8_mask != UTF8_OFF).then(|| Utf8Experts::new(features.utf8_mask)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -5726,6 +5897,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(line) = self.linemodel.as_mut() {
             line.prepare_byte(self.byte_mixer.position());
         }
+        if let Some(synskel) = self.synskel.as_mut() {
+            synskel.prepare_byte(self.byte_mixer.position());
+        }
+        if let Some(balance) = self.balance.as_mut() {
+            balance.prepare_byte();
+        }
+        if let Some(utf8) = self.utf8.as_mut() {
+            utf8.prepare_byte();
+        }
         self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
@@ -5782,6 +5962,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         self.prepare_p74_dmc();
         if let Some(line) = self.linemodel.as_mut() {
             line.prepare_byte(self.byte_mixer.position());
+        }
+        if let Some(synskel) = self.synskel.as_mut() {
+            synskel.prepare_byte(self.byte_mixer.position());
+        }
+        if let Some(balance) = self.balance.as_mut() {
+            balance.prepare_byte();
+        }
+        if let Some(utf8) = self.utf8.as_mut() {
+            utf8.prepare_byte();
         }
         self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
@@ -6120,6 +6309,77 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
         }
 
+        // grand-v13 syntax/closure/UTF-8 lanes are indirect binary contexts.
+        // First-use bit nodes train invisibly; exact neutral q12 is forced to
+        // zero for BALANCE/UTF8 just as in their passenger branches.
+        if let Some(synskel) = self.synskel.as_mut() {
+            for lane in 0..SYNSKEL_LANES {
+                if let Some(q) = synskel.input(lane, bitctx8) {
+                    inputs[SYNSKEL_LANE0 + lane] = self.stretch[q as usize];
+                }
+            }
+        }
+        if let Some(balance) = self.balance.as_mut() {
+            if let Some(q) = balance.closer_input(bitctx8) {
+                inputs[BALANCE_CLOSER] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = balance.seq_input(bitctx8) {
+                inputs[BALANCE_SEQ] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = balance.quote_input(bitctx8) {
+                inputs[BALANCE_QUOTE] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = balance.distance_input(bitctx8) {
+                inputs[BALANCE_DISTANCE] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+        if let Some(utf8) = self.utf8.as_mut() {
+            if let Some(q) = utf8.seq_input(bitctx8) {
+                inputs[UTF8_SEQLEN] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = utf8.lead_input(bitctx8) {
+                inputs[UTF8_LEADCLASS] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = utf8.cplow_input(bitctx8) {
+                inputs[UTF8_CPLOW] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            if let Some(q) = utf8.script_input(bitctx8) {
+                inputs[UTF8_SCRIPT] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
         // maximum byte probability in the current PPMD distribution is fixed
         // before the first bit of the byte and is therefore causal for all
@@ -6426,6 +6686,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(dmc) = self.dmc.as_mut() {
             dmc.update_bit(bit);
         }
+        if let Some(synskel) = self.synskel.as_mut() {
+            synskel.update_bit(bit);
+        }
+        if let Some(balance) = self.balance.as_mut() {
+            balance.update_bit(bit);
+        }
+        if let Some(utf8) = self.utf8.as_mut() {
+            utf8.update_bit(bit);
+        }
 
         self.partial_byte = (self.partial_byte << 1) | bit;
         let half = self.size >> 1;
@@ -6527,6 +6796,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
             if let Some(line) = self.linemodel.as_mut() {
                 line.update_byte(byte, pos_before);
+            }
+            if let Some(synskel) = self.synskel.as_mut() {
+                synskel.update_byte(byte, pos_before);
+            }
+            if let Some(balance) = self.balance.as_mut() {
+                balance.update_byte(byte);
+            }
+            if let Some(utf8) = self.utf8.as_mut() {
+                utf8.update_byte(byte, pos_before);
             }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
@@ -6745,6 +7023,18 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(line) = self.linemodel.as_ref() {
             out.push_str(" ");
             out.push_str(&line.report());
+        }
+        if let Some(synskel) = self.synskel.as_ref() {
+            out.push_str(" ");
+            out.push_str(&synskel.report());
+        }
+        if let Some(balance) = self.balance.as_ref() {
+            out.push_str(" ");
+            out.push_str(&balance.report());
+        }
+        if let Some(utf8) = self.utf8.as_ref() {
+            out.push_str(" ");
+            out.push_str(&utf8.report());
         }
         if self.cost_tracking {
             out.push_str(&format!(

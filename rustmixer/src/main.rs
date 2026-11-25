@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use pipr::balance_experts::{BALANCE_ALL, BALANCE_OFF};
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
     adaptive_decode_stream_with_feature_options_and_window,
@@ -13,9 +14,13 @@ use pipr::fixed::{
     adaptive_encode_stream_with_feature_options_and_window_costdiag, FixedFeatureOptions,
     COPYPOST_FULL, COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND,
     CROWN2_DBLIND3, CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND,
-    CROWN2_WORDMATCH, INFOMASS_OFF, INFOMASS_PRESET36, SUBSHADOW_CANONICAL, SUBSHADOW_OFF,
+    CROWN2_WORDMATCH, INFOMASS_OFF, INFOMASS_PRESET36, SSE13_HETERO_STAGE_BITS, SSE13_QBITS,
+    SSE13_UNIFORM_STAGE_BITS, SSE_CASCADE_CANONICAL_QBITS, SSE_CASCADE_PRESET_STAGE_BITS,
+    SUBSHADOW_CANONICAL, SUBSHADOW_OFF,
 };
+use pipr::synskel_experts::{SYNSKEL_CANONICAL, SYNSKEL_OFF, SYNSKEL_RAW_MAX_MODE};
 use pipr::text_experts::TEXT_ALL;
+use pipr::utf8_experts::{UTF8_ALL, UTF8_OFF};
 use pipr::wikictx_experts::WIKI_ALL;
 
 const MAGIC: &[u8; 4] = b"PIPR";
@@ -119,13 +124,29 @@ const FLAG_PPMD: u16 = 1 << 14;
 //        0x40 STORE selection metadata.  STORE is mutually exclusive with PP41
 //            and E8E9; bytes 11..15 are plaintext length and the payload is
 //            exactly that many literal bytes with no arithmetic coder/model;
-//        0x80 reserved as a further-chain marker and rejected here.
+//        0x80 further-chain marker: byte17 is physically present.
 // The three text bits are passenger umbrellas because the branch-local
 // subfeature allocations collided (0x04/0x08, and two independent claims to
 // 0x10/0x20).  Partial subfeature combinations remain raw-research-only.
 // The chained byte follows the fixed 16-byte base header before the payload;
 // the decoded/stored length remains in bytes 11..15.  No pre-p82 encoder emits
 // byte10 0x80, so old streams cannot be reinterpreted.
+//
+// byte17 (the second chained-extension byte, physically at zero-based offset
+// 17 when byte16 bit 0x80 is set) is the grand-v13 registry:
+//        0x01 SYNSKEL canonical mode 3;
+//        0x02 BALANCE full canonical mask 15;
+//        0x04 UTF8 full canonical mask 15;
+//        0x08 SSE cascade q4 heterogeneous widths 12/14/12;
+//        0x10 SSE cascade q4 uniform widths 15/15/15;
+//        0x20/0x40 reserved zero;
+//        0x80 reserved for a future byte18 marker and rejected here.
+// The two SSE bits are mutually exclusive generation-select metadata.  Their
+// absence with byte9 EXT5_SSEGEOM preserves the exact pre-v13 q5/15/15/15
+// cascade; either set bit requires that same byte9 cascade feature.  The
+// passenger bits centrally reassign colliding branch-local claims: p103 and
+// p104 both used byte16 0x08 on a v11 base, while p102 used byte16 0x40.
+// Partial SYNSKEL modes and BALANCE/UTF8 masks remain raw-research-only.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes; the optional chained byte is
@@ -188,6 +209,20 @@ const EXTC_KNOWN: u8 = EXTC_SUBSHADOW
     | EXTC_XMLTYPE
     | EXTC_STORE;
 
+// Second chained-extension byte (physical byte17), present when byte16 bit
+// 0x80 is set.  grand-v13 centrally reassigns the colliding branch-local
+// SYNSKEL/BALANCE claims here because byte16 is full in canonical v12.  UTF8's
+// branch-local 0x40 likewise collided with STORE and is remapped.  The two q4
+// SSE geometry bits are mutually exclusive generation-select metadata.
+const EXTC2_SYNSKEL: u8 = 0x01;
+const EXTC2_BALANCE: u8 = 0x02;
+const EXTC2_UTF8: u8 = 0x04;
+const EXTC2_SSE_Q4HETERO: u8 = 0x08;
+const EXTC2_SSE_Q4UNIFORM: u8 = 0x10;
+const EXTC2_MORE: u8 = 0x80;
+const EXTC2_KNOWN: u8 =
+    EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8 | EXTC2_SSE_Q4HETERO | EXTC2_SSE_Q4UNIFORM;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreprocContainer {
     None,
@@ -243,7 +278,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v11 streams: canonical grand-v10
@@ -389,6 +424,62 @@ fn level_features(level: u8) -> Result<(bool, FixedFeatureOptions), String> {
     Ok((zoo32, f))
 }
 
+fn parse_sse_cascade_stage_bits(value: &str) -> Result<[u8; 3], String> {
+    if matches!(value, "preset" | "default" | "canonical" | "v12") {
+        return Ok(SSE_CASCADE_PRESET_STAGE_BITS);
+    }
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err("SSE cascade stage widths must be one to three comma-separated values".into());
+    }
+    let mut out = SSE_CASCADE_PRESET_STAGE_BITS;
+    for (i, part) in parts.iter().enumerate() {
+        let width = part
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| "SSE cascade stage widths must be integers in 6..=16".to_string())?;
+        if !(6..=16).contains(&width) {
+            return Err("SSE cascade stage widths must be integers in 6..=16".into());
+        }
+        out[i] = width;
+    }
+    Ok(out)
+}
+
+fn parse_sse_cascade_qbits(value: &str) -> Result<u8, String> {
+    let parsed = value
+        .parse::<u8>()
+        .map_err(|_| "SSE cascade qbits must be an integer in 2..=6".to_string())?;
+    if !(2..=6).contains(&parsed) {
+        return Err("SSE cascade qbits must be an integer in 2..=6".into());
+    }
+    Ok(parsed)
+}
+
+fn sse13_geometry_bit(features: FixedFeatureOptions) -> Result<u8, String> {
+    if features.sse_cascade_geometry == 0 {
+        // The shape controls are inert when the cascade itself is disabled.
+        // In particular --no-sse-cascade remains a valid one-flag ablation of
+        // the grand-v13 default and needs no shape override.
+        return Ok(0);
+    }
+    if features.sse_cascade_geometry == 2
+        && features.sse_cascade_qbits == SSE_CASCADE_CANONICAL_QBITS
+        && features.sse_cascade_stage_bits == SSE_CASCADE_PRESET_STAGE_BITS
+    {
+        return Ok(0);
+    }
+    if features.sse_cascade_geometry == 2 && features.sse_cascade_qbits == SSE13_QBITS {
+        if features.sse_cascade_stage_bits == SSE13_HETERO_STAGE_BITS {
+            return Ok(EXTC2_SSE_Q4HETERO);
+        }
+        if features.sse_cascade_stage_bits == SSE13_UNIFORM_STAGE_BITS {
+            return Ok(EXTC2_SSE_Q4UNIFORM);
+        }
+    }
+    Err("noncanonical SSE cascade widths/qbits are raw-research-only; use --raw with explicit matching geometry on decode".into())
+}
+
 fn validate_dmc_copy_gate(features: &FixedFeatureOptions) -> Result<(), String> {
     if !features.dmc_copy_gate {
         return Ok(());
@@ -459,6 +550,14 @@ fn parse_args() -> Result<Args, String> {
     features.xword = true;
     features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
     features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+    // grand-v13 canonical passengers and the initially selected ratio-first
+    // q4 uniform SSE geometry.  The alternate validated hetero geometry remains
+    // self-describing through byte17 for measurement/ablation.
+    features.synskel_mode = SYNSKEL_CANONICAL;
+    features.balance_mask = BALANCE_ALL;
+    features.utf8_mask = UTF8_ALL;
+    features.sse_cascade_qbits = SSE13_QBITS;
+    features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
     let mut length = None;
     let mut history_window = None;
     let mut level = None;
@@ -642,6 +741,24 @@ fn parse_args() -> Result<Args, String> {
                 features.sse_cascade_geometry = parsed;
             }
             "--no-sse-cascade" => features.sse_cascade_geometry = 0,
+            "--sse-cascade-stage-bits" => {
+                let value = it.next().ok_or(
+                    "--sse-cascade-stage-bits requires one to three comma-separated widths",
+                )?;
+                features.sse_cascade_stage_bits = parse_sse_cascade_stage_bits(&value)?;
+            }
+            "--sse-cascade-qbits" => {
+                let value = it.next().ok_or("--sse-cascade-qbits requires 2..=6")?;
+                features.sse_cascade_qbits = parse_sse_cascade_qbits(&value)?;
+            }
+            "--ssegeom12" | "--no-ssegeom13" => {
+                features.sse_cascade_qbits = SSE_CASCADE_CANONICAL_QBITS;
+                features.sse_cascade_stage_bits = SSE_CASCADE_PRESET_STAGE_BITS;
+            }
+            "--ssegeom13" => {
+                features.sse_cascade_qbits = SSE13_QBITS;
+                features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
+            }
             "--reanchor" => features.reanchor = true,
             "--no-reanchor" => features.reanchor = false,
             "--cm2conf" => features.cm2_confidence = true,
@@ -676,6 +793,41 @@ fn parse_args() -> Result<Args, String> {
             "--no-dmc" => features.dmc = false,
             "--dmcgate" => features.dmc_copy_gate = true,
             "--no-dmcgate" => features.dmc_copy_gate = false,
+            "--synskel" => {
+                let value = it.next().ok_or("--synskel requires a mode in 0..=5")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--synskel requires a mode in 0..=5")?;
+                if parsed > SYNSKEL_RAW_MAX_MODE {
+                    return Err("--synskel requires a mode in 0..=5".into());
+                }
+                features.synskel_mode = parsed;
+            }
+            "--no-synskel" => features.synskel_mode = SYNSKEL_OFF,
+            "--balance" => features.balance_mask = BALANCE_ALL,
+            "--balancemask" => {
+                let value = it.next().ok_or("--balancemask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--balancemask must be an integer in 0..=15")?;
+                if parsed > BALANCE_ALL {
+                    return Err("--balancemask must be an integer in 0..=15".into());
+                }
+                features.balance_mask = parsed;
+            }
+            "--no-balance" => features.balance_mask = BALANCE_OFF,
+            "--utf8" => features.utf8_mask = UTF8_ALL,
+            "--utf8mask" => {
+                let value = it.next().ok_or("--utf8mask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--utf8mask must be an integer in 0..=15")?;
+                if parsed > UTF8_ALL {
+                    return Err("--utf8mask must be an integer in 0..=15".into());
+                }
+                features.utf8_mask = parsed;
+            }
+            "--no-utf8" => features.utf8_mask = UTF8_OFF,
             "--dmc-geom" => {
                 let value = it.next().ok_or("--dmc-geom requires a value")?;
                 let parsed = value
@@ -917,6 +1069,8 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         count_decay95: false,
         sse_cascade_geometry: 0,
         diet_profile: DietProfile::Full,
+        sse_cascade_qbits: SSE_CASCADE_CANONICAL_QBITS,
+        sse_cascade_stage_bits: SSE_CASCADE_PRESET_STAGE_BITS,
         match_orders: 7,
         match_backward_cap: 64,
         match_ways: 4,
@@ -932,6 +1086,9 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         dmc_node_bits: CANONICAL_DMC_NODE_BITS,
         dmc_copy_gate: false,
         numeric_lms: false,
+        synskel_mode: SYNSKEL_OFF,
+        balance_mask: BALANCE_OFF,
+        utf8_mask: UTF8_OFF,
         numeric_hand: false,
         linemodel: false,
         capstate: false,
@@ -1002,12 +1159,47 @@ fn chained_extension_bytes(
     {
         x |= EXTC_XMLTYPE;
     }
+    let mut x2 = 0u8;
+    if features.synskel_mode == SYNSKEL_CANONICAL {
+        x2 |= EXTC2_SYNSKEL;
+    } else if features.synskel_mode != SYNSKEL_OFF {
+        return Err(format!(
+            "synskel mode {} is raw-research-only; only canonical mode {} is container-representable",
+            features.synskel_mode, SYNSKEL_CANONICAL
+        ));
+    }
+    if features.balance_mask == BALANCE_ALL {
+        x2 |= EXTC2_BALANCE;
+    } else if features.balance_mask != BALANCE_OFF {
+        return Err(format!(
+            "balance lane mask {} is raw-research-only; only canonical mask {} is container-representable",
+            features.balance_mask, BALANCE_ALL
+        ));
+    }
+    if features.utf8_mask == UTF8_ALL {
+        x2 |= EXTC2_UTF8;
+    } else if features.utf8_mask != UTF8_OFF {
+        return Err(format!(
+            "UTF-8 lane mask {} is raw-research-only; only canonical mask {} is container-representable",
+            features.utf8_mask, UTF8_ALL
+        ));
+    }
+    x2 |= sse13_geometry_bit(features)?;
     match preproc {
         PreprocContainer::E8e9 => x |= EXTC_E8E9,
         PreprocContainer::Store => x |= EXTC_STORE,
         PreprocContainer::None | PreprocContainer::Pp41 => {}
     }
-    Ok(if x == 0 { Vec::new() } else { vec![x] })
+    if x2 != 0 {
+        x |= EXTC_MORE;
+    }
+    Ok(if x == 0 {
+        Vec::new()
+    } else if x2 != 0 {
+        vec![x, x2]
+    } else {
+        vec![x]
+    })
 }
 
 /// Apply the first chained byte to model features and return any chained
@@ -1025,7 +1217,7 @@ fn apply_chained_extension_byte(
             "unsupported further chained extension byte 0x{x:02x}"
         ));
     }
-    if x & !EXTC_KNOWN != 0 {
+    if x & !(EXTC_KNOWN | EXTC_MORE) != 0 {
         return Err(format!("unsupported chained extension byte 0x{x:02x}"));
     }
     if x & EXTC_E8E9 != 0 && x & EXTC_STORE != 0 {
@@ -1062,6 +1254,51 @@ fn apply_chained_extension_byte(
     } else {
         PreprocContainer::None
     })
+}
+
+fn apply_second_chained_extension_byte(
+    x: u8,
+    features: &mut FixedFeatureOptions,
+) -> Result<(), String> {
+    if x == 0 {
+        return Err("byte16 further-chain marker with an empty byte17".into());
+    }
+    if x & EXTC2_MORE != 0 {
+        return Err(format!(
+            "unsupported third chained extension byte 0x{x:02x}"
+        ));
+    }
+    if x & !EXTC2_KNOWN != 0 {
+        return Err(format!(
+            "unsupported second chained extension byte 0x{x:02x}"
+        ));
+    }
+    if x & EXTC2_SSE_Q4HETERO != 0 && x & EXTC2_SSE_Q4UNIFORM != 0 {
+        return Err(format!("conflicting SSE geometry bits in byte17 0x{x:02x}"));
+    }
+    if x & EXTC2_SYNSKEL != 0 {
+        features.synskel_mode = SYNSKEL_CANONICAL;
+    }
+    if x & EXTC2_BALANCE != 0 {
+        features.balance_mask = BALANCE_ALL;
+    }
+    if x & EXTC2_UTF8 != 0 {
+        features.utf8_mask = UTF8_ALL;
+    }
+    if x & EXTC2_SSE_Q4HETERO != 0 {
+        features.sse_cascade_qbits = SSE13_QBITS;
+        features.sse_cascade_stage_bits = SSE13_HETERO_STAGE_BITS;
+    }
+    if x & EXTC2_SSE_Q4UNIFORM != 0 {
+        features.sse_cascade_qbits = SSE13_QBITS;
+        features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
+    }
+    if x & (EXTC2_SSE_Q4HETERO | EXTC2_SSE_Q4UNIFORM) != 0
+        && !(features.count_decay95 && features.sse_cascade_geometry == 2)
+    {
+        return Err("byte17 SSE geometry requires canonical decay0.95 cascade geometry2".into());
+    }
+    Ok(())
 }
 
 fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
@@ -1507,7 +1744,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1525,6 +1762,10 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.wiki_mask,
         features.count_decay95,
         features.sse_cascade_geometry,
+        features.sse_cascade_qbits,
+        features.sse_cascade_stage_bits[0],
+        features.sse_cascade_stage_bits[1],
+        features.sse_cascade_stage_bits[2],
         features.reanchor,
         features.cm2_confidence,
         features.subshadow,
@@ -1535,6 +1776,9 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.dmc,
         features.dmc_copy_gate,
         features.dmc_node_bits,
+        features.synskel_mode,
+        features.balance_mask,
+        features.utf8_mask,
         features.numeric_lms,
         features.numeric_hand,
         features.linemodel,
@@ -1575,8 +1819,26 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.xword
         || features.xmlattr_mask != 0
         || features.typestream_mask != 0
+        || features.synskel_mode != SYNSKEL_OFF
+        || features.balance_mask != BALANCE_OFF
+        || features.utf8_mask != UTF8_OFF
+        || features.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
+        || features.sse_cascade_stage_bits != SSE_CASCADE_PRESET_STAGE_BITS
     {
-        if features.linemodel
+        if features.synskel_mode != SYNSKEL_OFF
+            && features.balance_mask != BALANCE_OFF
+            && features.utf8_mask != UTF8_OFF
+            && features.sse_cascade_qbits == SSE13_QBITS
+        {
+            "grandv13"
+        } else if features.synskel_mode != SYNSKEL_OFF
+            || features.balance_mask != BALANCE_OFF
+            || features.utf8_mask != UTF8_OFF
+            || features.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
+            || features.sse_cascade_stage_bits != SSE_CASCADE_PRESET_STAGE_BITS
+        {
+            "grandv13-ablated"
+        } else if features.linemodel
             && features.capstate
             && features.gapjoint
             && features.xword
@@ -2026,13 +2288,21 @@ fn run() -> Result<(), String> {
                 // introduces that byte and must overcome it honestly.  Strict
                 // inequalities preserve the required tie order raw, then PP41,
                 // then E8E9.
-                let base_chain_present =
-                    args.features.subshadow != SUBSHADOW_OFF || args.features.dmc_copy_gate;
+                let chain_none_len =
+                    chained_extension_bytes(args.features, PreprocContainer::None)?.len();
+                let chain_pp41_len =
+                    chained_extension_bytes(args.features, PreprocContainer::Pp41)?.len();
+                let chain_e8e9_len =
+                    chained_extension_bytes(args.features, PreprocContainer::E8e9)?.len();
+                let chain_store_len =
+                    chained_extension_bytes(args.features, PreprocContainer::Store)?.len();
                 let chain_overhead = |preproc: PreprocContainer| -> usize {
-                    usize::from(
-                        base_chain_present
-                            || matches!(preproc, PreprocContainer::E8e9 | PreprocContainer::Store),
-                    )
+                    match preproc {
+                        PreprocContainer::None => chain_none_len,
+                        PreprocContainer::Pp41 => chain_pp41_len,
+                        PreprocContainer::E8e9 => chain_e8e9_len,
+                        PreprocContainer::Store => chain_store_len,
+                    }
                 };
                 let mut selection = PreprocContainer::None;
                 let mut best_container_len = raw_payload_len + chain_overhead(selection);
@@ -2253,7 +2523,22 @@ fn run() -> Result<(), String> {
                             args.input
                         )
                     })?;
-                    let chained_preproc = apply_chained_extension_byte(x[0], &mut features)?;
+                    let has_byte17 = x[0] & EXTC_MORE != 0;
+                    let chained_preproc = if has_byte17 {
+                        // The single-byte applier deliberately rejects a dangling
+                        // further-chain marker.  Strip it here only because byte17 is
+                        // physically present and is validated immediately below.  A
+                        // byte16 value of exactly 0x80 is valid: it means that every
+                        // feature bit lives in byte17.
+                        let base = x[0] & !EXTC_MORE;
+                        if base == 0 {
+                            PreprocContainer::None
+                        } else {
+                            apply_chained_extension_byte(base, &mut features)?
+                        }
+                    } else {
+                        apply_chained_extension_byte(x[0], &mut features)?
+                    };
                     if chained_preproc != PreprocContainer::None {
                         if preproc == PreprocContainer::Pp41 {
                             return Err(
@@ -2264,6 +2549,16 @@ fn run() -> Result<(), String> {
                         preproc = chained_preproc;
                     }
                     prefix_len += 1;
+                    if has_byte17 {
+                        input.read_exact(&mut x).map_err(|e| {
+                            format!(
+                                "cannot read the second chained extension byte from {}: {e}",
+                                args.input
+                            )
+                        })?;
+                        apply_second_chained_extension_byte(x[0], &mut features)?;
+                        prefix_len += 1;
+                    }
                 }
                 (
                     n,
@@ -2731,6 +3026,68 @@ mod tests {
         let mut partial_xml = features;
         partial_xml.typestream_mask = 0;
         assert!(chained_extension_bytes(partial_xml, PreprocContainer::None).is_err());
+    }
+
+    #[test]
+    fn grandv13_byte17_passengers_and_sse_geometries_are_self_describing() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.synskel_mode = SYNSKEL_CANONICAL;
+        features.balance_mask = BALANCE_ALL;
+        features.utf8_mask = UTF8_ALL;
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::None).unwrap(),
+            vec![EXTC_MORE, EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8]
+        );
+        let header = header_bytes(123_456, true, features, None).expect("v13 byte17 header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        let (_, _, mut decoded, _) = parse_header_bytes(&header).expect("parse v13 base");
+        assert_eq!(decoded.synskel_mode, SYNSKEL_OFF);
+        assert_eq!(decoded.balance_mask, BALANCE_OFF);
+        assert_eq!(decoded.utf8_mask, UTF8_OFF);
+        apply_second_chained_extension_byte(
+            EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8,
+            &mut decoded,
+        )
+        .expect("v13 passenger byte17");
+        assert_eq!(decoded.synskel_mode, SYNSKEL_CANONICAL);
+        assert_eq!(decoded.balance_mask, BALANCE_ALL);
+        assert_eq!(decoded.utf8_mask, UTF8_ALL);
+        assert!(apply_second_chained_extension_byte(0, &mut decoded).is_err());
+        assert!(apply_second_chained_extension_byte(EXTC2_MORE, &mut decoded).is_err());
+        assert!(apply_second_chained_extension_byte(
+            EXTC2_SSE_Q4HETERO | EXTC2_SSE_Q4UNIFORM,
+            &mut decoded
+        )
+        .is_err());
+
+        let mut hetero = features;
+        hetero.count_decay95 = true;
+        hetero.sse_cascade_geometry = 2;
+        hetero.sse_cascade_qbits = SSE13_QBITS;
+        hetero.sse_cascade_stage_bits = SSE13_HETERO_STAGE_BITS;
+        assert_eq!(
+            chained_extension_bytes(hetero, PreprocContainer::None).unwrap(),
+            vec![
+                EXTC_MORE,
+                EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8 | EXTC2_SSE_Q4HETERO
+            ]
+        );
+        let mut uniform = hetero;
+        uniform.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
+        assert_eq!(
+            chained_extension_bytes(uniform, PreprocContainer::None).unwrap(),
+            vec![
+                EXTC_MORE,
+                EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8 | EXTC2_SSE_Q4UNIFORM
+            ]
+        );
+        let mut invalid = hetero;
+        invalid.sse_cascade_stage_bits = [13, 13, 13];
+        assert!(chained_extension_bytes(invalid, PreprocContainer::None).is_err());
     }
 
     #[test]
