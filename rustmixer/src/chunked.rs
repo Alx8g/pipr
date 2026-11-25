@@ -2128,6 +2128,33 @@ pub mod tests {
     }
 
     #[test]
+    fn worker_count_is_scheduling_only_and_container_bytes_are_deterministic() {
+        let mut data = compressible_text(900);
+        data.extend_from_slice(&deterministic_bytes(213, 31));
+        let mut one = fixed_encode_options(1);
+        one.chunk_size = Some(128);
+        let mut two = fixed_encode_options(2);
+        two.chunk_size = Some(128);
+        let (_in1, container1, summary1) = encode_test_file("det-w1", &data, one);
+        let (_in2, container2, summary2) = encode_test_file("det-w2", &data, two);
+        assert_eq!(summary1.worker_plan.workers, 1);
+        assert_eq!(summary2.worker_plan.workers, 2);
+        assert_eq!(summary1.chunk_count, 9);
+        assert_eq!(
+            fs::read(&container1).expect("read one-worker container"),
+            fs::read(&container2).expect("read two-worker container"),
+            "worker completion order must not affect the PIPRPARC wire bytes"
+        );
+
+        let decoded1 = test_path("det-dec-w1");
+        let decoded2 = test_path("det-dec-w2");
+        decode_test_file(&container1, &decoded1, fixed_decode_options(1)).expect("decode w1");
+        decode_test_file(&container2, &decoded2, fixed_decode_options(2)).expect("decode w2");
+        assert_eq!(fs::read(&decoded1).unwrap(), data);
+        assert_eq!(fs::read(&decoded1).unwrap(), fs::read(&decoded2).unwrap());
+    }
+
+    #[test]
     fn raw_chunk_payload_is_bit_identical_to_canonical_cold_start_stream() {
         let data = compressible_text(512);
         let mut options = fixed_encode_options(1);
