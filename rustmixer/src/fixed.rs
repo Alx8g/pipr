@@ -37,15 +37,21 @@ use std::sync::OnceLock;
 /// slots.  Slot 29 is the grand-v3 PPMD escape-cascade input.  Crown2's
 /// default indirect additions occupy slots 32..=37, its optional word-match
 /// inputs use slots 30, 31, and 38 (slot 29 collided with PPMD in the
-/// experimental branch and is remapped here), and slot 39 remains reserved.
+/// experimental branch and is remapped here), slot 39 is the grand-v6 wiki
+/// current-stem lane, and slots 40..=42 are the default-off CM2 confidence
+/// secondary inputs.  Slot 43 remains reserved/zero.
 ///
-/// The vector is widened from 32 to 40 inputs for this composition.  This is
+/// CM2 input registry (never reuse these positions in another experiment):
+/// 40 = uncertainty-gated sparse8 evidence, 41 = uncertainty-gated PPMD
+/// evidence, 42 = uncertainty-gated order-8 copy evidence, 43 = reserved.
+///
+/// The vector is widened from 32 to 44 inputs for this composition.  This is
 /// bit-invisible for every pre-crown2 stream: the mixer layout is indexed by
 /// input position, weight initialization is uniform, zero inputs contribute
 /// exactly zero to the pairwise logit accumulation, and paq's input-driven
 /// training delta is exactly zero for a zero input, so encode/decode replay
 /// is unchanged whenever the new slots are disabled.
-pub const MIXER_INPUTS: usize = 40;
+pub const MIXER_INPUTS: usize = 44;
 const BIT_CONTEXTS: usize = 8;
 const TOTAL_SHIFT: u32 = 12;
 const TOTAL: u32 = 1 << TOTAL_SHIFT;
@@ -154,6 +160,14 @@ pub const WIKI_ENTITY: usize = 38;
 pub const WIKI_STEM_CUR: usize = 39;
 pub const WIKI_STEM_PREV: usize = 15;
 
+/// Default-off CM2 confidence-shaped secondary inputs.  They are exactly zero
+/// unless byte9 bit 0x80 is enabled.  The sparse8 input deliberately does not
+/// reactivate the subordinated primary SPARSE8 slot in PPMD streams; it is a
+/// separate measured probe of the underlying order-8 count evidence.
+pub const CM2_SPARSE8_CONF: usize = 40;
+pub const CM2_PPMD_CONF: usize = 41;
+pub const CM2_COPY_CONF: usize = 42;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -247,6 +261,12 @@ pub struct FixedFeatureOptions {
     pub match_ways: usize,
     /// SSE variant: zero canonical three-lane, nonzero light speed-tier variants.
     pub sse_variant: u8,
+    /// T3 indel/reanchor recovery for the causal copy substrates.  Zero/off
+    /// preserves every pre-v7 stream exactly; on is signaled in byte9 bit 0x40.
+    pub reanchor: bool,
+    /// CM2 uncertainty-gated confidence-shaped secondary mixer inputs.
+    /// Off preserves every pre-v7 stream exactly; on is signaled in byte9 bit 0x80.
+    pub cm2_confidence: bool,
 }
 
 impl FixedFeatureOptions {
@@ -274,6 +294,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -301,6 +323,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -330,6 +354,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -358,6 +384,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -386,6 +414,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -415,6 +445,8 @@ impl FixedFeatureOptions {
             match_backward_cap: MATCH_BACKWARD_CAP,
             match_ways: MATCH_WAYS,
             sse_variant: 0,
+            reanchor: false,
+            cm2_confidence: false,
         }
     }
 
@@ -441,6 +473,8 @@ impl FixedFeatureOptions {
             || self.match_backward_cap != MATCH_BACKWARD_CAP
             || self.match_ways != MATCH_WAYS
             || self.sse_variant != 0
+            || self.reanchor
+            || self.cm2_confidence
     }
 }
 
@@ -1737,6 +1771,20 @@ struct MatchCopyExpert {
     active_distance: usize,
     active_target_start: isize,
     active_rep: bool,
+    // T3 indel/reanchor state.  With `reanchor` disabled every field is inert
+    // and the pre-v7 hard-selection/copypost paths replay exactly.  In the
+    // hard substrate the backup is the paq/zmix lengthBak/indexBak analogue.
+    // In copypost mode the same backup is injected back as a one-candidate
+    // recovery chain after the live chain has failed, so copypost
+    // marginalization and indel recovery compose instead of replacing each
+    // other.
+    reanchor: bool,
+    backup_src: isize,
+    backup_len: usize,
+    backup_distance: usize,
+    backup_patience: usize,
+    in_recovery: bool,
+    recovery_stable: usize,
     recent_distances: [usize; 4],
     recent_len: usize,
 
@@ -1832,6 +1880,13 @@ impl MatchCopyExpert {
             active_distance: 0,
             active_target_start: -1,
             active_rep: false,
+            reanchor: false,
+            backup_src: -1,
+            backup_len: 0,
+            backup_distance: 0,
+            backup_patience: 0,
+            in_recovery: false,
+            recovery_stable: 0,
             recent_distances: [0; 4],
             recent_len: 0,
             valid: false,
@@ -1872,6 +1927,167 @@ impl MatchCopyExpert {
         self.copypost_mode = copypost_mode;
         self.copypost_ablate = copypost_ablate;
         self
+    }
+
+    /// Enable T3 backup/reanchor recovery in this copy substrate.  This is a
+    /// constructor-time model-mode switch only; with the feature disabled all
+    /// additional state is inert and older bitstreams replay exactly.
+    fn set_reanchor(&mut self, enabled: bool) {
+        self.reanchor = enabled;
+    }
+
+    #[inline]
+    fn clear_backup(&mut self) {
+        self.backup_src = -1;
+        self.backup_len = 0;
+        self.backup_distance = 0;
+        self.backup_patience = 0;
+        self.in_recovery = false;
+        self.recovery_stable = 0;
+    }
+
+    #[inline]
+    fn clear_active(&mut self) {
+        self.active_src_next = -1;
+        self.active_len = 0;
+        self.active_distance = 0;
+        self.active_target_start = -1;
+        self.active_rep = false;
+    }
+
+    #[inline]
+    fn backup_active(&mut self) {
+        if self.active_src_next >= 0 && self.backup_src < 0 {
+            self.backup_src = self.active_src_next;
+            self.backup_len = self.active_len;
+            self.backup_distance = self.active_distance;
+            self.backup_patience = 0;
+        }
+    }
+
+    /// Advance the backup one source byte and probe stock,+1,-1,+2,-2 against
+    /// the just-revealed target byte.  This is the zmix indel-recovery probe
+    /// order adapted to linear causal positions.  The hit index itself must be
+    /// strictly causal (`idx < pos`), so a positive reanchor cannot alias the
+    /// target byte currently being decoded.  Patience is three consecutive
+    /// failed byte boundaries.
+    fn probe_backup(&mut self, byte: u8, pos: usize, history: &[u8]) -> Option<usize> {
+        self.backup_src += 1;
+        self.backup_len = self.backup_len.saturating_add(1);
+        let base = self.backup_src;
+        let mut hit = None;
+        for off in [0isize, 1, -1, 2, -2] {
+            let idx = base + off;
+            if idx < 0 {
+                continue;
+            }
+            let idx = idx as usize;
+            if idx < pos && idx < history.len() && history[idx] == byte {
+                hit = Some(idx);
+                break;
+            }
+        }
+        if hit.is_some() {
+            self.backup_patience = 0;
+        } else {
+            self.backup_patience += 1;
+            if self.backup_patience >= 3 {
+                self.clear_backup();
+            }
+        }
+        hit
+    }
+
+    /// Hard-selection T3 bit observer.  The first contradictory bit backups
+    /// the active source and clears it; the exact-byte hypothesis then remains
+    /// asleep for the rest of that byte.  A contradiction during recovery
+    /// abandons both the candidate and the backup.
+    fn observe_reanchor_bit(&mut self, bitpos: usize, partial: u8, bit: u8) {
+        if !self.reanchor || self.pred_byte < 0 || bitpos >= 8 {
+            return;
+        }
+        let pred = self.pred_byte as u8;
+        if bitpos != 0 && partial != (pred >> (8 - bitpos)) {
+            return;
+        }
+        let expected = (pred >> (7 - bitpos)) & 1;
+        if bit == expected {
+            return;
+        }
+        if self.in_recovery {
+            self.clear_active();
+            self.clear_backup();
+        } else {
+            self.backup_active();
+            self.clear_active();
+        }
+    }
+
+    /// Copypost composition observer.  Copypost keeps alternate chain
+    /// candidates alive, so the backup is only a shadow of the selected winner
+    /// and does not disturb the live chain.  If the chain subsequently fails,
+    /// the backup is probed at byte boundaries and may return as a recovery
+    /// candidate; if a normal chain survives, it has priority over the backup.
+    fn observe_reanchor_copypost_bit(&mut self, bitpos: usize, partial: u8, bit: u8) {
+        if !self.reanchor || self.pred_byte < 0 || bitpos >= 8 {
+            return;
+        }
+        let pred = self.pred_byte as u8;
+        if bitpos != 0 && partial != (pred >> (8 - bitpos)) {
+            return;
+        }
+        let expected = (pred >> (7 - bitpos)) & 1;
+        if bit != expected && !self.in_recovery {
+            self.backup_active();
+        }
+    }
+
+    /// Install a successful backup probe as a one-candidate copypost recovery
+    /// chain.  The hit byte itself has just been revealed, so continuation
+    /// starts one source byte later.  The distance is recomputed from the
+    /// reanchored source and therefore can differ by the indel shift.
+    fn inject_copypost_recovery(&mut self, idx: usize, pos: usize) {
+        let distance = pos.saturating_sub(idx);
+        let len = self.backup_len;
+        let mut cand = CopyCandidate::empty();
+        cand.next = idx + 1;
+        cand.distance = distance;
+        cand.back = len.saturating_sub(self.order);
+        cand.len = len;
+        cand.chain_rank = 0;
+        cand.hard_rank = 0;
+        cand.pi_q12 = 4096;
+        cand.alive = true;
+        self.candidates[0] = cand;
+        self.candidate_count = 1;
+        self.copypost_active = true;
+        self.pending_posterior = None;
+
+        self.active_src_next = (idx + 1) as isize;
+        self.active_len = len;
+        self.active_distance = distance;
+        self.active_target_start = pos as isize;
+        self.active_rep = self.have_recent_distance(distance);
+        self.in_recovery = true;
+        self.recovery_stable = 0;
+        self.stat_activations += 1;
+    }
+
+    #[inline]
+    fn note_failed_copy_distance(&mut self) {
+        let len = if self.backup_src >= 0 {
+            self.backup_len
+        } else {
+            self.active_len
+        };
+        let distance = if self.backup_src >= 0 {
+            self.backup_distance
+        } else {
+            self.active_distance
+        };
+        if len >= self.order + 2 {
+            self.note_distance(distance);
+        }
     }
 
     #[inline]
@@ -2257,6 +2473,7 @@ impl MatchCopyExpert {
                 self.train_posterior_bit_row(row, bitpos, partial, bit);
             }
         }
+        self.observe_reanchor_copypost_bit(bitpos, partial, bit);
     }
 
     fn activate_copypost_chain(&mut self, key: u64, pos: usize, history: &[u8]) -> bool {
@@ -2426,7 +2643,16 @@ impl MatchCopyExpert {
             margin
         };
         let hctx = hazard_context(wc.len, wc.distance, effective_margin, self.fail_ema_q12);
-        let hazard = self.hazard_probability(base, hctx);
+        let mut hazard = self.hazard_probability(base, hctx);
+        if self.reanchor && self.in_recovery && self.recovery_stable < 3 {
+            // The hard T3 path scales the exact-byte recovery confidence as
+            // 0.5+(r-0.5)*3/4 for MINLEN_RM=3.  In copypost the hazard mass is
+            // the corresponding copy-continuation confidence, so apply the
+            // same centering in integer Q12.  Rust's truncating signed
+            // division is part of this deterministic format rule.
+            let centered = hazard as i32 - 2048;
+            hazard = (2048 + centered * 3 / 4).clamp(1, 4096) as u32;
+        }
         self.hazard_last_context = hctx;
         self.hazard_last_q12 = hazard;
         self.margin_last_q12 = effective_margin;
@@ -2435,11 +2661,16 @@ impl MatchCopyExpert {
         self.pred_byte = wc.byte as i32;
         self.pred_distance = wc.distance;
         self.pred_len = wc.len;
+        self.active_src_next = wc.next as isize;
         self.active_len = wc.len;
         self.active_distance = wc.distance;
         self.active_rep = self.have_recent_distance(wc.distance);
         self.byte_confidence = if self.copypost_mode == COPYPOST_SIMPLE {
-            self.confidence(wc.len)
+            let mut confidence = self.confidence(wc.len);
+            if self.reanchor && self.in_recovery && self.recovery_stable < 3 {
+                confidence = 0.5 + (confidence - 0.5) * 0.75;
+            }
+            confidence
         } else {
             hazard as f64 / 4096.0
         };
@@ -2672,7 +2903,7 @@ impl MatchCopyExpert {
         out
     }
 
-    fn update_copypost(&mut self, byte: u8, pos: usize) {
+    fn update_copypost(&mut self, byte: u8, pos: usize, history: &[u8]) {
         let mut correct_mask = 0u8;
         let mut any_correct = false;
         for i in 0..self.candidate_count {
@@ -2702,6 +2933,15 @@ impl MatchCopyExpert {
         self.pending_posterior = None;
 
         if any_correct {
+            if self.reanchor && self.in_recovery {
+                self.recovery_stable += 1;
+                if self.recovery_stable >= 3 {
+                    // MINLEN_RM=3: after three stable recovered bytes the copy
+                    // is normal again and the backup is purged.  The copypost
+                    // candidate itself continues as an ordinary chain member.
+                    self.clear_backup();
+                }
+            }
             let mut mass = 0u32;
             for i in 0..self.candidate_count {
                 if correct_mask & (1 << i) != 0 {
@@ -2739,15 +2979,33 @@ impl MatchCopyExpert {
             self.candidate_count = write;
             self.copypost_active = write != 0;
         } else if self.copypost_active {
-            if self.active_len >= self.order + 2 {
-                self.note_distance(self.active_distance);
-            }
+            self.note_failed_copy_distance();
             self.candidate_count = 0;
             self.copypost_active = false;
+            self.active_src_next = -1;
             self.active_len = 0;
             self.active_distance = 0;
             self.active_target_start = -1;
             self.active_rep = false;
+            if self.reanchor && self.in_recovery {
+                // A contradiction while already in recovery abandons both the
+                // recovery candidate and the backup; it is not reprobed.
+                self.clear_backup();
+            }
+        }
+
+        if self.reanchor && self.backup_src >= 0 && !self.in_recovery {
+            // Probe at every byte boundary while a backup survives.  If a
+            // normal copypost chain is still alive, a hit merely consumes the
+            // backup: paq/zmix candidate priority prefers the normal copy over
+            // a recovery candidate.  Only an empty chain is reseeded.
+            if let Some(idx) = self.probe_backup(byte, pos, history) {
+                if self.copypost_active {
+                    self.clear_backup();
+                } else {
+                    self.inject_copypost_recovery(idx, pos);
+                }
+            }
         }
 
         if self.valid {
@@ -2760,7 +3018,15 @@ impl MatchCopyExpert {
         self.pred_byte = byte as i32;
         self.pred_distance = distance;
         self.pred_len = len;
-        self.byte_confidence = self.confidence(len);
+        let mut confidence = self.confidence(len);
+        if self.reanchor && self.in_recovery && self.recovery_stable < 3 {
+            // MINLEN_RM=3: recovery evidence is useful before the copy has
+            // re-established itself, but it is less reliable than a normal
+            // continuation.  Shrink the excess over one-half by the measured
+            // conservative 3/4 factor for the first three stable bytes.
+            confidence = 0.5 + (confidence - 0.5) * 0.75;
+        }
+        self.byte_confidence = confidence;
         self.stat_predictions += 1;
     }
 
@@ -2918,9 +3184,9 @@ impl MatchCopyExpert {
         })
     }
 
-    fn update(&mut self, byte: u8, pos: usize) {
+    fn update(&mut self, byte: u8, pos: usize, history: &[u8]) {
         if self.copypost_mode != COPYPOST_OFF {
-            self.update_copypost(byte, pos);
+            self.update_copypost(byte, pos, history);
             return;
         }
         if self.pred_byte >= 0 {
@@ -2930,17 +3196,40 @@ impl MatchCopyExpert {
                     self.active_src_next += 1;
                     self.active_len += 1;
                     self.stat_max_len = self.stat_max_len.max(self.active_len);
+                    if self.reanchor && self.in_recovery {
+                        self.recovery_stable += 1;
+                        if self.recovery_stable >= 3 {
+                            // MINLEN_RM=3: after three stable recovered bytes
+                            // the copy is normal again and the backup is purged.
+                            self.clear_backup();
+                        }
+                    }
                 }
             } else {
                 self.stat_mismatch += 1;
-                if self.active_len >= self.order + 2 {
-                    self.note_distance(self.active_distance);
+                self.note_failed_copy_distance();
+                self.clear_active();
+            }
+        }
+
+        if self.reanchor && self.backup_src >= 0 && !self.in_recovery {
+            if let Some(idx) = self.probe_backup(byte, pos, history) {
+                if self.active_src_next < 0 {
+                    // `idx` corresponds to the just-revealed target byte, so
+                    // the next prediction starts one byte later.  The effective
+                    // reanchored distance can differ by the indel shift.
+                    self.active_src_next = (idx + 1) as isize;
+                    self.active_len = self.backup_len;
+                    self.active_distance = pos.saturating_sub(idx);
+                    self.active_target_start = pos as isize;
+                    self.active_rep = self.have_recent_distance(self.active_distance);
+                    self.in_recovery = true;
+                    self.recovery_stable = 0;
+                } else {
+                    // paq/zmix candidate priority prefers an already normal
+                    // match over a recovery candidate.
+                    self.clear_backup();
                 }
-                self.active_src_next = -1;
-                self.active_len = 0;
-                self.active_distance = 0;
-                self.active_target_start = -1;
-                self.active_rep = false;
             }
         }
 
@@ -3009,6 +3298,10 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         WORDIND_BIGRAM,
         DBLIND_C,
         WIKI_STEM_CUR,
+        CM2_SPARSE8_CONF,
+        CM2_PPMD_CONF,
+        CM2_COPY_CONF,
+        43,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -3034,13 +3327,16 @@ fn match_substrate_with_copypost(
     ways: usize,
     copypost_mode: u8,
     copypost_ablate: u8,
+    reanchor: bool,
 ) -> MatchCopyExpert {
     let base = if diet2 {
         match_substrate(order, true)
     } else {
         MatchCopyExpert::with_level_options(order, backward_cap, ways)
     };
-    base.with_copypost(copypost_mode, copypost_ablate)
+    let mut out = base.with_copypost(copypost_mode, copypost_ablate);
+    out.set_reanchor(reanchor);
+    out
 }
 
 #[inline]
@@ -3093,6 +3389,7 @@ pub struct DirectFixedPointByteMixer {
     text: Option<TextByteExperts>,
     wiki: Option<WikiCtxExperts>,
     bit_sse: Option<BitSse>,
+    cm2_confidence: bool,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -3191,6 +3488,11 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(WORDIND_BIGRAM, 0);
         logit_mixer.set_initial_input_weight(DBLIND_C, 0);
         logit_mixer.set_initial_input_weight(WIKI_STEM_CUR, 0);
+        logit_mixer.set_initial_input_weight(CM2_SPARSE8_CONF, 0);
+        logit_mixer.set_initial_input_weight(CM2_PPMD_CONF, 0);
+        logit_mixer.set_initial_input_weight(CM2_COPY_CONF, 0);
+        // Slot 43 is reserved and remains zero-input in every format.
+        logit_mixer.set_initial_input_weight(43, 0);
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -3236,6 +3538,7 @@ impl DirectFixedPointByteMixer {
                     features.match_ways,
                     features.copypost_mode,
                     features.copypost_ablate,
+                    features.reanchor,
                 )
             }),
             short_match_model: (features.match_model && features.match_orders & 1 != 0).then(
@@ -3247,6 +3550,7 @@ impl DirectFixedPointByteMixer {
                         features.match_ways,
                         features.copypost_mode,
                         features.copypost_ablate,
+                        features.reanchor,
                     )
                 },
             ),
@@ -3258,6 +3562,7 @@ impl DirectFixedPointByteMixer {
                     features.match_ways,
                     features.copypost_mode,
                     features.copypost_ablate,
+                    features.reanchor,
                 )
             }),
             align4: features
@@ -3290,6 +3595,7 @@ impl DirectFixedPointByteMixer {
             } else {
                 None
             },
+            cm2_confidence: features.cm2_confidence,
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -3438,15 +3744,24 @@ impl DirectFixedPointByteMixer {
                 out[SPARSE4] += c4 as f64 / bm.sparse4.den;
             }
         }
-        if !ppmd_active && diet.use_table8() {
-            out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
+        if diet.use_table8() {
+            let mut sparse8_mass = bm.sparse8.base_coeff * backoff_mass;
             if bm.sparse8.slot >= 0 {
                 let c8 = match path {
                     Some(PathRange::Full) => self.path8.full,
                     Some(PathRange::HighChild(depth)) => self.path8.high[depth],
                     None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
                 };
-                out[SPARSE8] += c8 as f64 / bm.sparse8.den;
+                sparse8_mass += c8 as f64 / bm.sparse8.den;
+            }
+            if !ppmd_active {
+                out[SPARSE8] = sparse8_mass;
+            }
+            if self.cm2_confidence && bm.sparse8.n >= 3 {
+                // In PPMD streams the primary sparse8 input remains deliberately
+                // subordinated at zero.  This is a separate uncertainty-gated
+                // probe of the underlying order-8 count evidence.
+                out[CM2_SPARSE8_CONF] = sparse8_mass;
             }
         }
         if !ppmd_active && diet.use_table16() {
@@ -3519,6 +3834,24 @@ impl DirectFixedPointByteMixer {
                 out[MATCH_REP] = self.parent[MATCH_REP] * p1;
                 out[MATCH_ALIGN] = self.parent[MATCH_ALIGN] * p1;
                 out[MATCH_FAR] = self.parent[MATCH_FAR] * p1;
+            }
+        }
+        if self.cm2_confidence {
+            if let Some(ppmd) = self.ppmd.as_ref() {
+                // Only duplicate cascade evidence after orders >=4 consume a
+                // meaningful fraction of the unit cascade mass; below that the
+                // distribution is mostly low-order/backoff smoothing.
+                if ppmd.high_order_mass() >= 0.25 {
+                    out[CM2_PPMD_CONF] = out[PPMD];
+                }
+            }
+            if let Some(mm) = self.match_model.as_ref() {
+                // Order-8 length twenty is approximately the 0.90 point on the
+                // rational byte-copy confidence ramp.  Immature copy hypotheses
+                // remain visible only through the primary input.
+                if mm.pred_byte >= 0 && mm.active_len >= MATCH_ORDER + 12 {
+                    out[CM2_COPY_CONF] = out[MATCH_COPY];
+                }
             }
         }
         if let Some(mm) = self.short_match_model.as_ref() {
@@ -3741,7 +4074,7 @@ impl DirectFixedPointByteMixer {
             self.path3 = sparse_count_path(&bo.table3, bo.slot3, byte);
             self.path4 = sparse_count_path(&bm.table4, bo.slot4, byte);
             let ppmd_active = self.ppmd.is_some();
-            self.path8 = if ppmd_active {
+            self.path8 = if ppmd_active && !self.cm2_confidence {
                 SparsePathCounts::zero()
             } else {
                 sparse_count_path(&bm.table8, bm.sparse8.slot, byte)
@@ -3868,6 +4201,14 @@ impl DirectFixedPointByteMixer {
                 let q = quantize_f64_ratio_p12(self.one[e], self.parent[e]);
                 inputs[e] = self.stretch[q as usize];
             }
+        }
+        if self.cm2_confidence {
+            // Secondary inputs are half-scale duplicates of mature primary
+            // evidence.  Halving keeps them confidence-shaped side information
+            // rather than simply doubling already trained primary logits.
+            inputs[CM2_SPARSE8_CONF] >>= 1;
+            inputs[CM2_PPMD_CONF] >>= 1;
+            inputs[CM2_COPY_CONF] >>= 1;
         }
         // Force sleeping dynamic experts to exact zero.  Their mass tree still
         // uses one half at unobserved nodes, preserving coherent probabilities
@@ -4175,20 +4516,35 @@ impl DirectFixedPointByteMixer {
         if let Some(wiki) = self.wiki.as_mut() {
             wiki.update_bit(bit);
         }
-        if self.copypost_enabled {
-            // Copy posterior training consumes the just-revealed bit while
+        {
+            // Copy-bit observers consume the just-revealed bit while
             // `partial_byte` still contains only the previously revealed
             // prefix.  Encoder and decoder preserve this exact ordering.
             let bitpos = self.bitpos;
             let partial = self.partial_byte;
-            if let Some(mm) = self.match_model.as_mut() {
-                mm.observe_copypost_bit(bitpos, partial, bit);
-            }
-            if let Some(mm) = self.short_match_model.as_mut() {
-                mm.observe_copypost_bit(bitpos, partial, bit);
-            }
-            if let Some(mm) = self.mid_match_model.as_mut() {
-                mm.observe_copypost_bit(bitpos, partial, bit);
+            if self.copypost_enabled {
+                if let Some(mm) = self.match_model.as_mut() {
+                    mm.observe_copypost_bit(bitpos, partial, bit);
+                }
+                if let Some(mm) = self.short_match_model.as_mut() {
+                    mm.observe_copypost_bit(bitpos, partial, bit);
+                }
+                if let Some(mm) = self.mid_match_model.as_mut() {
+                    mm.observe_copypost_bit(bitpos, partial, bit);
+                }
+            } else {
+                // Hard-selection reanchor is feature-gated internally; with
+                // T3 off these calls return immediately and older streams are
+                // replayed exactly.
+                if let Some(mm) = self.match_model.as_mut() {
+                    mm.observe_reanchor_bit(bitpos, partial, bit);
+                }
+                if let Some(mm) = self.short_match_model.as_mut() {
+                    mm.observe_reanchor_bit(bitpos, partial, bit);
+                }
+                if let Some(mm) = self.mid_match_model.as_mut() {
+                    mm.observe_reanchor_bit(bitpos, partial, bit);
+                }
             }
         }
         if let Some(wm) = self.wmatch_cur.as_mut() {
@@ -4306,14 +4662,15 @@ impl DirectFixedPointByteMixer {
                     self.byte_mixer.update_statistics(byte);
                 }
             }
+            let copy_history = &self.history;
             if let Some(mm) = self.match_model.as_mut() {
-                mm.update(byte, pos_before);
+                mm.update(byte, pos_before, copy_history);
             }
             if let Some(mm) = self.short_match_model.as_mut() {
-                mm.update(byte, pos_before);
+                mm.update(byte, pos_before, copy_history);
             }
             if let Some(mm) = self.mid_match_model.as_mut() {
-                mm.update(byte, pos_before);
+                mm.update(byte, pos_before, copy_history);
             }
             // Crown2 byte-boundary state advances after the byte is fully
             // revealed, in the same order on encoder and decoder: first the
@@ -4674,6 +5031,70 @@ mod tests {
                     assert_eq!(enc, enc2, "crown2 determinism crown2={crown2} ppmd={ppmd}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reanchor_small_roundtrips() {
+        let mut indel = Vec::new();
+        for _ in 0..12 {
+            indel.extend_from_slice(b"abcabcabcabc");
+        }
+        indel.extend_from_slice(b"XYZ");
+        for _ in 0..12 {
+            indel.extend_from_slice(b"abcabcabcabc");
+        }
+        for data in [
+            &b""[..],
+            &b"abcabcabcxyzabcabcabcabcabcxyzabcabcabc"[..],
+            &indel[..],
+            &[7u8; 300][..],
+        ] {
+            for use_copypost in [false, true] {
+                let mut features = FixedFeatureOptions::grand_diet2();
+                if use_copypost {
+                    features.copypost_mode = COPYPOST_FULL;
+                    features.copypost_ablate = CP_AB_NO_EVIDENCE;
+                }
+                features.reanchor = true;
+                let enc =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, true, features)
+                        .0;
+                let dec = adaptive_decode_fixed_direct_with_feature_options(
+                    &enc,
+                    data.len(),
+                    true,
+                    features,
+                );
+                assert_eq!(dec, data, "reanchor roundtrip copypost={use_copypost}");
+                let enc2 =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, true, features)
+                        .0;
+                assert_eq!(enc, enc2, "reanchor determinism copypost={use_copypost}");
+            }
+        }
+    }
+
+    #[test]
+    fn cm2_confidence_small_roundtrips() {
+        for data in [
+            &b""[..],
+            &b"A"[..],
+            &b"hello world hello world hello world"[..],
+            &[7u8; 300][..],
+        ] {
+            let mut features = FixedFeatureOptions::grand_diet2();
+            features.copypost_mode = COPYPOST_FULL;
+            features.copypost_ablate = CP_AB_NO_EVIDENCE;
+            features.cm2_confidence = true;
+            let enc =
+                adaptive_encode_fixed_direct_with_report_feature_options(data, true, features).0;
+            let dec =
+                adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
+            assert_eq!(dec, data);
+            let enc2 =
+                adaptive_encode_fixed_direct_with_report_feature_options(data, true, features).0;
+            assert_eq!(enc, enc2);
         }
     }
 

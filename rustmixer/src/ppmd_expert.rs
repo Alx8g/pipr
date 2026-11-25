@@ -176,6 +176,7 @@ pub struct PpmdExpert {
     pub hi_lanes: Vec<HiOrderLane>,
     hist: [u8; 32],
     dist: [f64; 256],
+    high_order_mass: f64,
     prep_c8: u64,
     prep_pos: usize,
 }
@@ -234,6 +235,7 @@ impl PpmdExpert {
             hi_lanes,
             hist: [0u8; 32],
             dist: [0.0; 256],
+            high_order_mass: 0.0,
             prep_c8: 0,
             prep_pos: 0,
         }
@@ -242,6 +244,14 @@ impl PpmdExpert {
     #[inline]
     pub fn dist(&self) -> &[f64; 256] {
         &self.dist
+    }
+
+    /// Fraction of unit cascade mass consumed by orders four and above before
+    /// low-order backoff begins.  This is causal evidence-strength metadata
+    /// used only by the CM2 confidence secondary input.
+    #[inline]
+    pub fn high_order_mass(&self) -> f64 {
+        self.high_order_mass
     }
 
     /// Compute the cascade predictive distribution for the next byte.
@@ -280,9 +290,13 @@ impl PpmdExpert {
         cascade_sparse_level(&mut self.table6, c8 & MASK6, pos >= 6, &mut dist, &mut mass);
         cascade_sparse_level(&mut self.table5, c8 & MASK5, pos >= 5, &mut dist, &mut mass);
 
-        // Shared low orders: 4 (sparse), 3 (backoff-owned sparse), 2 (dense
-        // lazy rows), 1 (backoff-owned dense rows), 0 (shared order-zero).
+        // Order 4 is the last high-order cascade level.  Capture the consumed
+        // unit mass before order-3/backoff smoothing begins; the CM2 confidence
+        // input uses this as its maturity gate.
         cascade_sparse_level(&mut bm.table4, contexts.3, pos >= 4, &mut dist, &mut mass);
+        self.high_order_mass = 1.0 - mass;
+        // Shared low orders: 3 (backoff-owned sparse), 2 (dense lazy rows),
+        // 1 (backoff-owned dense rows), 0 (shared order-zero).
         cascade_sparse_level(
             &mut bm.backoff.table3,
             contexts.2,
