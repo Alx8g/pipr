@@ -1,10 +1,10 @@
 use std::env;
 use std::fs;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
@@ -80,28 +80,40 @@ const FLAG_PPMD: u16 = 1 << 14;
 //   byte  8      byte8 registry above; bit 0x80 is mandatory because byte9
 //                is physically present in this container generation
 //   byte  9      byte9 registry above (all v5..v7 bits, possibly zero)
-//   byte 10      grand-v8 feature byte, registry below
-//   bytes 11..15 plaintext length, 40-bit big-endian
+//   byte 10      grand-v8+ feature byte, registry below
+//   bytes 11..15 arithmetic-decoded length, 40-bit big-endian
+//                (final plaintext length when byte10 PP41 is clear;
+//                transformed PP41 bundle length when it is set)
 //
-// byte10 (grand-v8 feature byte):
+// byte10 (grand-v8+ registry feature byte):
 //        0x01 PPMD-confidence-conditioned final-mixer rows,
 //        0x02 SparseMatchModel-lite masked matches 0xDF+0x0F,
 //        0x04 RecordModel-lite adaptive-period columnar experts,
-//        0x08..0x40 unallocated, reject on decode,
+//        0x08 PP41 reversible preprocessing container layer (grand-v9).
+//            Unlike the model bits, this is try-both selection metadata: the
+//            encoder sets it only when the transformed candidate is emitted;
+//            when clear, bytes 11..15 are the plaintext length and the stream
+//            is the exact raw-model candidate.  When set, bytes 11..15 are
+//            the arithmetic-decoded PP41 bundle length and decode must invert
+//            that self-describing bundle before producing plaintext.
+//        0x10..0x40 unallocated, reject on decode,
 //        0x80 reserved as a future chained-extension escape.  If ever used,
 //        extension bytes will follow the fixed 16-byte base header before the
-//        arithmetic payload; the plaintext length remains in bytes 11..15.
-//        No v8 encoder emits 0x80 and this decoder rejects it, so unknown
-//        future streams fail loudly instead of being misparsed.
+//        arithmetic payload; the arithmetic-decoded length remains in bytes
+//        11..15.  No v8/v9 encoder emits 0x80 and this decoder rejects it, so
+//        unknown future streams fail loudly instead of being misparsed.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes and adding zero per-file overhead.
-// The resulting 1 TiB-1 plaintext limit is far beyond the benchmark scale and
-// far beyond what the deliberately unbounded canonical match history can
-// practically address; legacy unescaped and byte9-escaped streams retain their
-// original 56/48-bit length interpretation exactly.  When no byte10 feature is
-// enabled the encoder continues to write the older byte9-escaped version-3
-// container, preserving bit-exact v5/v6/v7 compatibility streams.
+// The resulting 1 TiB-1 arithmetic-decoded-length limit is far beyond the
+// benchmark scale and far beyond what the deliberately unbounded canonical
+// match history can practically address; legacy unescaped and byte9-escaped
+// streams retain their original 56/48-bit length interpretation exactly.  When
+// no byte10 feature is enabled the encoder continues to write the older
+// byte9-escaped version-3 container, preserving bit-exact v5/v6/v7
+// compatibility streams.  PP41 is deliberately allocated here rather than in
+// byte9 because byte9 bits 0x40/0x80 already mean grand-v7 reanchor/CM2:
+// setting byte10 0x08 never reinterprets a pre-v9 stream.
 //
 // EXT_DIET2 resolves the p33/grand-v3 bit-14 collision.  The byte8 0x80 escape
 // was reserved-and-rejected in every valid grand-v4 stream, so using it could
@@ -122,8 +134,9 @@ const EXT5_CM2CONF: u8 = 0x80;
 const EXTV8_CONFROWS_PPMD: u8 = 0x01;
 const EXTV8_SPARSEMATCH: u8 = 0x02;
 const EXTV8_RECORD: u8 = 0x04;
+const EXTV8_PREPROC: u8 = 0x08;
 const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
-const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD;
+const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD | EXTV8_PREPROC;
 const EXT5_KNOWN: u8 = EXT5_COPYPOST
     | EXT5_PRECOND
     | EXT5_TEXTPRIOR
@@ -152,26 +165,31 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--preproc|--no-preproc] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
-Default files are self-describing grand-v8 streams: canonical grand-v7 plus
-PPMD-confidence-conditioned mixer rows and SparseMatchModel-lite masked
-matches.  RecordModel-lite is wired but default-off as a binary-domain
-specialist.  The version-5 registry container is emitted whenever a byte10
-feature is enabled.  In that container byte8 bit 0x80 remains the
-byte9-present marker, byte9 carries the v5..v7 registry, byte10 carries the
-grand-v8 registry, and bytes 11..15 a 40-bit length.  Use --no-confrows-ppmd
---no-sparsematch --no-record for exact grand-v7; with all byte10 features
-off, unextended and byte9-escaped grand-v7/v6/v5/v4/v3/v2/legacy streams
-decode exactly.  Use --no-reanchor
---no-cm2conf for exact grand-v6; adding --no-infomass --no-wikictx
---no-decay95 --no-sse-cascade reproduces exact grand-v5; adding --copypost
-off --no-precond reproduces exact grand-v4; --no-crown2 --no-diet2 reproduces
-grand-v3; adding --no-ppmd reproduces grand-v2.  --level 1..9 selects the
-legacy speed/ratio ladder exactly (level 9 is grand-v2, not the v7 default).
---match-window N is a non-canonical experiment accepted only with --raw;
-windowed raw encode/decode invocations must use the same N.";
+Default files are self-describing grand-v9 streams: the canonical grand-v8
+model plus the PP41 try-both preprocessing layer.  The encoder compresses the
+raw input and the cap-512 identifier-substitution bundle, then emits the
+smaller self-describing form (ties select raw).  RecordModel-lite remains
+wired but default-off as a binary-domain specialist.  The version-5 registry
+container is emitted whenever a byte10 feature is enabled.  In that container
+byte8 bit 0x80 remains the byte9-present marker, byte9 carries the v5..v7
+registry, byte10 carries the v8+ registry, and bytes 11..15 a 40-bit
+arithmetic-decoded length.  When byte10 bit 0x08 is set that length is the
+PP41 bundle length; otherwise it is the final plaintext length.  Use
+--no-preproc for exact grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
+--no-record reproduces exact grand-v7; with all byte10 features off,
+unextended and byte9-escaped grand-v7/v6/v5/v4/v3/v2/legacy streams decode
+exactly.  Use --no-reanchor --no-cm2conf for exact grand-v6; adding
+--no-infomass --no-wikictx --no-decay95 --no-sse-cascade reproduces exact
+grand-v5; adding --copypost off --no-precond reproduces exact grand-v4;
+--no-crown2 --no-diet2 reproduces grand-v3; adding --no-ppmd reproduces
+grand-v2.  --level 1..9 selects the legacy speed/ratio ladder exactly (level
+9 is grand-v2, not the v8 default) and implicitly disables preprocessing.
+--raw research streams do not use preprocessing because they are not
+self-describing.  --match-window N is a non-canonical experiment accepted only
+with --raw; windowed raw encode/decode invocations must use the same N.";
 
 struct Args {
     mode: String,
@@ -185,6 +203,7 @@ struct Args {
     level: Option<u8>,
     auto_text_prior: bool,
     text_prior_explicit: bool,
+    preproc: bool,
 }
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
@@ -318,6 +337,12 @@ fn parse_args() -> Result<Args, String> {
     let mut level = None;
     let mut auto_text_prior = false;
     let mut text_prior_explicit = false;
+    // PP41 is encode-side try-both selection, so enabling it by default is
+    // regression-free in compressed size.  Exact-compatibility modes below
+    // explicitly clear it when their purpose is reproduction of an older
+    // container family.
+    let mut preproc = true;
+    let mut preproc_explicit = false;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -495,6 +520,14 @@ fn parse_args() -> Result<Args, String> {
             "--no-sparsematch" => features.sparsematch = false,
             "--record" => features.record = true,
             "--no-record" => features.record = false,
+            "--preproc" => {
+                preproc = true;
+                preproc_explicit = true;
+            }
+            "--no-preproc" => {
+                preproc = false;
+                preproc_explicit = false;
+            }
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -504,6 +537,7 @@ fn parse_args() -> Result<Args, String> {
                 zoo32 = lz;
                 features = lf;
                 level = Some(parsed);
+                preproc = false;
             }
             "--diet" => {
                 let value = it.next().ok_or("--diet requires a value")?;
@@ -514,11 +548,13 @@ fn parse_args() -> Result<Args, String> {
                 features = FixedFeatureOptions::legacy();
                 zoo32 = true;
                 level = None;
+                preproc = false;
             }
             "--grand" => {
                 features = FixedFeatureOptions::grand_diet2();
                 zoo32 = true;
                 level = None;
+                preproc = false;
             }
             "--length" => {
                 let value = it.next().ok_or("--length requires a value")?;
@@ -554,6 +590,12 @@ fn parse_args() -> Result<Args, String> {
                     .into(),
             );
         }
+        if preproc_explicit {
+            return Err(
+                "--level selects the exact legacy container ladder and cannot be combined with --preproc"
+                    .into(),
+            );
+        }
     }
     Ok(Args {
         mode: positional[0].clone(),
@@ -567,6 +609,7 @@ fn parse_args() -> Result<Args, String> {
         level,
         auto_text_prior,
         text_prior_explicit,
+        preproc,
     })
 }
 
@@ -661,12 +704,28 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
     })
 }
 
+#[cfg(test)]
 fn header_bytes(
     len: usize,
     zoo32: bool,
     features: FixedFeatureOptions,
     level: Option<u8>,
 ) -> Result<[u8; HEADER_LEN], String> {
+    header_bytes_with_preproc(len, zoo32, features, level, false)
+}
+
+fn header_bytes_with_preproc(
+    len: usize,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    level: Option<u8>,
+    preproc: bool,
+) -> Result<[u8; HEADER_LEN], String> {
+    if preproc && level.is_some() {
+        return Err(
+            "PP41 preprocessing is not representable in the legacy numeric level namespace".into(),
+        );
+    }
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
     let mut ext5 = 0u8;
@@ -739,6 +798,9 @@ fn header_bytes(
     if features.record {
         extv8 |= EXTV8_RECORD;
     }
+    if preproc {
+        extv8 |= EXTV8_PREPROC;
+    }
     if ext5 != 0 || extv8 != 0 {
         // In the version-5 registry container byte9 is physically present even
         // when every v5..v7 feature bit is zero, so the historical byte9-present
@@ -761,13 +823,14 @@ fn header_bytes(
         // escape, byte 9 is the v5 extension byte and bytes 10..15 are a
         // 48-bit length.  A byte10 feature instead selects the version-5
         // registry container, whose byte10 feature registry is followed by a
-        // 40-bit length in bytes 11..15.  Inputs at each representability
-        // boundary are rejected.
+        // 40-bit arithmetic-decoded length in bytes 11..15.  With PP41 that is
+        // the transformed bundle length; otherwise it is the plaintext length.
+        // Inputs at each representability boundary are rejected.
         let v5_more = extended & EXT_V5_MORE != 0;
         if extv8 != 0 {
             if len >= (1usize << 40) {
                 return Err(
-                    "input length does not fit in the version-5 registry 40-bit length field"
+                    "arithmetic-decoded length does not fit in the version-5 registry 40-bit length field"
                         .into(),
                 );
             }
@@ -863,7 +926,7 @@ fn apply_ext5_features(x5: u8, features: &mut FixedFeatureOptions) -> Result<(),
 
 fn parse_header_bytes(
     header: &[u8; HEADER_LEN],
-) -> Result<(usize, bool, FixedFeatureOptions), String> {
+) -> Result<(usize, bool, FixedFeatureOptions, bool), String> {
     if &header[..4] != MAGIC {
         return Err("compressed file does not start with the PIPR magic".into());
     }
@@ -953,7 +1016,7 @@ fn parse_header_bytes(
             }
             let n64 = u64::from_be_bytes(lenbytes);
             let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-            return Ok((n, zoo32, features));
+            return Ok((n, zoo32, features, false));
         }
         (VERSION_REGISTRY, CODEC_FIXED_GRAND) => {
             let flags = byte6 as u16 | ((byte7 as u16) << 8);
@@ -985,17 +1048,18 @@ fn parse_header_bytes(
             }
             if xv8 & !EXTV8_KNOWN != 0 {
                 return Err(format!(
-                    "unsupported grand-v8 byte10 feature byte 0x{xv8:02x}"
+                    "unsupported grand-v8+ byte10 feature byte 0x{xv8:02x}"
                 ));
             }
             features.confrows_ppmd = xv8 & EXTV8_CONFROWS_PPMD != 0;
             features.sparsematch = xv8 & EXTV8_SPARSEMATCH != 0;
             features.record = xv8 & EXTV8_RECORD != 0;
+            let preproc = xv8 & EXTV8_PREPROC != 0;
             let mut lenbytes = [0u8; 8];
             lenbytes[3..].copy_from_slice(&header[11..HEADER_LEN]);
             let n64 = u64::from_be_bytes(lenbytes);
             let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-            return Ok((n, zoo32, features));
+            return Ok((n, zoo32, features, preproc));
         }
         (_, _) => {
             return Err(format!(
@@ -1008,7 +1072,7 @@ fn parse_header_bytes(
     lenbytes.copy_from_slice(&header[8..HEADER_LEN]);
     let n64 = u64::from_be_bytes(lenbytes);
     let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-    Ok((n, zoo32, features))
+    Ok((n, zoo32, features, false))
 }
 
 fn feature_string(features: FixedFeatureOptions) -> String {
@@ -1157,6 +1221,90 @@ fn paths_may_alias(input: &str, output: &str) -> bool {
     false
 }
 
+/// RAII cleanup for try-both side files.  The final container is written only
+/// after both compressed candidates exist, so a failed encode never leaves a
+/// truncated output; temporary candidates are removed on every normal error
+/// path as well as success.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn byte_len(&self) -> io::Result<usize> {
+        let len = fs::metadata(&self.path)?.len();
+        usize::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "temporary file length does not fit in usize",
+            )
+        })
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn create_temp_file(output_path: &str, label: &str) -> Result<(File, TempFileGuard), String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100u128 {
+        let path = PathBuf::from(format!(
+            "{}.pipr-tmp-{}-{}-{}",
+            output_path,
+            label,
+            std::process::id(),
+            nonce + attempt
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, TempFileGuard { path })),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "cannot create temporary {} candidate {}: {err}",
+                    label,
+                    path.display()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "cannot allocate a unique temporary {} candidate path near {}",
+        label, output_path
+    ))
+}
+
+fn encode_candidate_to_temp<R: Read>(
+    input: R,
+    output_path: &str,
+    label: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    history_len_hint: Option<usize>,
+) -> Result<(TempFileGuard, usize, usize, String), String> {
+    let (file, guard) = create_temp_file(output_path, label)?;
+    let (input_bytes, report) = adaptive_encode_stream_with_feature_options_and_window(
+        input,
+        file,
+        zoo32,
+        features,
+        None,
+        history_len_hint,
+    )
+    .map_err(|e| format!("streaming encode failed for temporary {label} candidate: {e}"))?;
+    let payload_len = guard.byte_len().map_err(|e| {
+        format!(
+            "cannot stat temporary {label} candidate {}: {e}",
+            guard.path.display()
+        )
+    })?;
+    Ok((guard, input_bytes, payload_len, report))
+}
+
 fn run() -> Result<(), String> {
     let mut args = parse_args()?;
     if args.history_window.is_some() && !args.raw {
@@ -1208,61 +1356,221 @@ fn run() -> Result<(), String> {
                 Box::new(input)
             };
 
-            let mut output = File::create(&args.output)
-                .map_err(|e| format!("cannot create {}: {e}", args.output))?;
             let header_len = if args.raw { 0 } else { HEADER_LEN };
-            if !args.raw {
-                let header = header_bytes(expected_len, args.zoo32, args.features, args.level)?;
+            if !args.raw && args.preproc {
+                // PP41 selection is deliberately exhaustive rather than heuristic:
+                // both representations are compressed and the smaller one is
+                // emitted.  A tie selects raw.  Consequently preprocessing can
+                // never regress compressed size relative to the same model
+                // without preprocessing; its cost is encoder time, temporary
+                // I/O, and the global transform memory only.  Validate the
+                // model feature encoding before paying for either candidate.
+                let _ = header_bytes_with_preproc(
+                    expected_len,
+                    args.zoo32,
+                    args.features,
+                    args.level,
+                    false,
+                )?;
+                let started = Instant::now();
+                let (raw_guard, input_bytes, raw_payload_len, raw_report) =
+                    encode_candidate_to_temp(
+                        input_stream,
+                        &args.output,
+                        "raw",
+                        args.zoo32,
+                        args.features,
+                        Some(expected_len),
+                    )?;
+                if input_bytes != expected_len {
+                    return Err(format!(
+                        "input {} changed while encoding: stat length {} but streamed {} bytes",
+                        args.input, expected_len, input_bytes
+                    ));
+                }
+
+                // The identifier transform is a global two-pass dictionary
+                // transform, so it is the one non-streaming part of the PP41
+                // encode path.  The input snapshot is dropped before the
+                // second arithmetic encode, and the bundle itself is spooled
+                // to a temporary file before compression.
+                let data = fs::read(&args.input)
+                    .map_err(|e| format!("cannot reread {} for PP41 transform: {e}", args.input))?;
+                if data.len() != expected_len {
+                    return Err(format!(
+                        "input {} changed while encoding: stat length {} but reread {} bytes",
+                        args.input,
+                        expected_len,
+                        data.len()
+                    ));
+                }
+                let bundle = pipr::preproc::transform_ident512(&data)
+                    .map_err(|e| format!("PP41 forward transform failed: {e}"))?;
+                let bundle_len = bundle.len();
+                drop(data);
+                let (mut bundle_file, bundle_guard) = create_temp_file(&args.output, "bundle")?;
+                bundle_file
+                    .write_all(&bundle)
+                    .map_err(|e| format!("cannot write temporary PP41 bundle: {e}"))?;
+                drop(bundle_file);
+                drop(bundle);
+                let bundle_input = File::open(&bundle_guard.path).map_err(|e| {
+                    format!(
+                        "cannot reopen temporary PP41 bundle {}: {e}",
+                        bundle_guard.path.display()
+                    )
+                })?;
+                let (pp_guard, pp_input_bytes, pp_payload_len, pp_report) =
+                    encode_candidate_to_temp(
+                        bundle_input,
+                        &args.output,
+                        "pp41",
+                        args.zoo32,
+                        args.features,
+                        Some(bundle_len),
+                    )?;
+                if pp_input_bytes != bundle_len {
+                    return Err(format!(
+                        "internal PP41 bundle streaming mismatch: expected {bundle_len} but streamed {pp_input_bytes} bytes"
+                    ));
+                }
+
+                let use_preproc = pp_payload_len < raw_payload_len;
+                let (payload_len, arithmetic_len, mixer_report, selected_path, preproc_label) =
+                    if use_preproc {
+                        (
+                            pp_payload_len,
+                            bundle_len,
+                            pp_report,
+                            &pp_guard.path,
+                            "pp41",
+                        )
+                    } else {
+                        (
+                            raw_payload_len,
+                            expected_len,
+                            raw_report,
+                            &raw_guard.path,
+                            "raw-selected",
+                        )
+                    };
+                let header = header_bytes_with_preproc(
+                    arithmetic_len,
+                    args.zoo32,
+                    args.features,
+                    args.level,
+                    use_preproc,
+                )?;
+                let mut output = File::create(&args.output)
+                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
                 output
                     .write_all(&header)
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;
-            }
-            let started = Instant::now();
-            let (input_bytes, mixer_report) =
-                adaptive_encode_stream_with_feature_options_and_window(
-                    input_stream,
-                    output,
+                let mut selected = File::open(selected_path).map_err(|e| {
+                    format!(
+                        "cannot reopen selected compressed candidate {}: {e}",
+                        selected_path.display()
+                    )
+                })?;
+                let copied = io::copy(&mut selected, &mut output)
+                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                if copied != payload_len as u64 {
+                    return Err(format!(
+                        "selected compressed candidate changed while copying: expected {payload_len} bytes, copied {copied}"
+                    ));
+                }
+                output
+                    .flush()
+                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                let elapsed = started.elapsed().as_secs_f64();
+                let output_len = HEADER_LEN + payload_len;
+                eprintln!(
+                    "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    codec_label(args.features),
                     args.zoo32,
-                    args.features,
-                    args.history_window,
-                    input_meta.is_file().then_some(expected_len),
+                    feature_string(args.features),
+                    args.raw,
+                    preproc_label,
+                    output_len,
+                    payload_len,
+                    raw_payload_len,
+                    bundle_len,
+                    pp_payload_len,
+                    if input_bytes == 0 {
+                        0.0
+                    } else {
+                        8.0 * output_len as f64 / input_bytes as f64
+                    },
+                    elapsed,
+                    if elapsed > 0.0 {
+                        input_bytes as f64 / elapsed / 1_000_000.0
+                    } else {
+                        0.0
+                    },
+                );
+                eprintln!("mixer_memory {}", mixer_report);
+            } else {
+                let mut output = File::create(&args.output)
+                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                if !args.raw {
+                    let header = header_bytes_with_preproc(
+                        expected_len,
+                        args.zoo32,
+                        args.features,
+                        args.level,
+                        false,
+                    )?;
+                    output
+                        .write_all(&header)
+                        .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                }
+                let started = Instant::now();
+                let (input_bytes, mixer_report) =
+                    adaptive_encode_stream_with_feature_options_and_window(
+                        input_stream,
+                        output,
+                        args.zoo32,
+                        args.features,
+                        args.history_window,
+                        input_meta.is_file().then_some(expected_len),
+                    )
+                    .map_err(|e| format!("streaming encode failed for {}: {e}", args.output))?;
+                if input_meta.is_file() && input_bytes != expected_len {
+                    return Err(format!(
+                        "input {} changed while encoding: stat length {} but streamed {} bytes",
+                        args.input, expected_len, input_bytes
+                    ));
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let output_len = usize::try_from(
+                    fs::metadata(&args.output)
+                        .map_err(|e| format!("cannot stat {}: {e}", args.output))?
+                        .len(),
                 )
-                .map_err(|e| format!("streaming encode failed for {}: {e}", args.output))?;
-            if input_meta.is_file() && input_bytes != expected_len {
-                return Err(format!(
-                    "input {} changed while encoding: stat length {} but streamed {} bytes",
-                    args.input, expected_len, input_bytes
-                ));
+                .map_err(|_| "compressed length does not fit in usize")?;
+                let payload_len = output_len.saturating_sub(header_len);
+                eprintln!(
+                    "codec={} zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    codec_label(args.features),
+                    args.zoo32,
+                    feature_string(args.features),
+                    args.raw,
+                    output_len,
+                    payload_len,
+                    if input_bytes == 0 {
+                        0.0
+                    } else {
+                        8.0 * output_len as f64 / input_bytes as f64
+                    },
+                    elapsed,
+                    if elapsed > 0.0 {
+                        input_bytes as f64 / elapsed / 1_000_000.0
+                    } else {
+                        0.0
+                    },
+                );
+                eprintln!("mixer_memory {}", mixer_report);
             }
-            let elapsed = started.elapsed().as_secs_f64();
-            let output_len = usize::try_from(
-                fs::metadata(&args.output)
-                    .map_err(|e| format!("cannot stat {}: {e}", args.output))?
-                    .len(),
-            )
-            .map_err(|_| "compressed length does not fit in usize")?;
-            let payload_len = output_len.saturating_sub(header_len);
-            eprintln!(
-                "codec={} zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
-                codec_label(args.features),
-                args.zoo32,
-                feature_string(args.features),
-                args.raw,
-                output_len,
-                payload_len,
-                if input_bytes == 0 {
-                    0.0
-                } else {
-                    8.0 * output_len as f64 / input_bytes as f64
-                },
-                elapsed,
-                if elapsed > 0.0 {
-                    input_bytes as f64 / elapsed / 1_000_000.0
-                } else {
-                    0.0
-                },
-            );
-            eprintln!("mixer_memory {}", mixer_report);
         }
         "d" => {
             let input_meta = fs::metadata(&args.input)
@@ -1271,9 +1579,9 @@ fn run() -> Result<(), String> {
                 File::open(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
             let input_len = usize::try_from(input_meta.len())
                 .map_err(|_| "compressed length does not fit in usize")?;
-            let (length, zoo32, features, payload_len) = if args.raw {
+            let (length, zoo32, features, payload_len, preproc_container) = if args.raw {
                 let n = args.length.ok_or("raw decoding requires --length N")?;
-                (n, args.zoo32, args.features, input_len)
+                (n, args.zoo32, args.features, input_len, false)
             } else {
                 let mut header = [0u8; HEADER_LEN];
                 input.read_exact(&mut header).map_err(|e| {
@@ -1282,32 +1590,67 @@ fn run() -> Result<(), String> {
                         args.input
                     )
                 })?;
-                let (n, zoo32, features) = parse_header_bytes(&header)?;
-                (n, zoo32, features, input_len.saturating_sub(HEADER_LEN))
+                let (n, zoo32, features, preproc) = parse_header_bytes(&header)?;
+                (
+                    n,
+                    zoo32,
+                    features,
+                    input_len.saturating_sub(HEADER_LEN),
+                    preproc,
+                )
             };
-            let output = File::create(&args.output)
-                .map_err(|e| format!("cannot create {}: {e}", args.output))?;
             let started = Instant::now();
-            adaptive_decode_stream_with_feature_options_and_window(
-                input,
-                length,
-                zoo32,
-                features,
-                output,
-                args.history_window,
-                Some(length),
-            )
-            .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+            let decoded_len = if preproc_container {
+                // The PP41 bundle places its dictionary after the transformed
+                // main stream, so inversion cannot start before arithmetic
+                // decoding finishes.  Keep the arithmetic decoder itself
+                // streaming, buffer only the decoded bundle, and create the
+                // output only after the inverse has been fully validated.
+                let mut bundle = Vec::with_capacity(length.min(64 * 1024 * 1024));
+                adaptive_decode_stream_with_feature_options_and_window(
+                    input,
+                    length,
+                    zoo32,
+                    features,
+                    &mut bundle,
+                    args.history_window,
+                    Some(length),
+                )
+                .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+                let decoded = pipr::preproc::inverse_bundle(&bundle)
+                    .map_err(|e| format!("PP41 inverse transform failed: {e}"))?;
+                let mut output = File::create(&args.output)
+                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                output
+                    .write_all(&decoded)
+                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                decoded.len()
+            } else {
+                let output = File::create(&args.output)
+                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                adaptive_decode_stream_with_feature_options_and_window(
+                    input,
+                    length,
+                    zoo32,
+                    features,
+                    output,
+                    args.history_window,
+                    Some(length),
+                )
+                .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+                length
+            };
             let elapsed = started.elapsed().as_secs_f64();
             eprintln!(
-                "decoded={} compressed_payload={} zoo32={} {} seconds={:.3} mbps={:.3}",
-                length,
+                "decoded={} compressed_payload={} zoo32={} {} preproc={} seconds={:.3} mbps={:.3}",
+                decoded_len,
                 payload_len,
                 zoo32,
                 feature_string(features),
+                preproc_container,
                 elapsed,
                 if elapsed > 0.0 {
-                    length as f64 / elapsed / 1_000_000.0
+                    decoded_len as f64 / elapsed / 1_000_000.0
                 } else {
                     0.0
                 },
@@ -1354,9 +1697,10 @@ mod tests {
         );
         assert_eq!(header[9], EXT5_COPYPOST | EXT5_PRECOND);
         assert_eq!(&header[10..16], &(123_456u64).to_be_bytes()[2..]);
-        let (len, zoo32, decoded) = parse_header_bytes(&header).expect("parse v5 header");
+        let (len, zoo32, decoded, preproc) = parse_header_bytes(&header).expect("parse v5 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
+        assert!(!preproc);
         assert_eq!(decoded.copypost_mode, COPYPOST_FULL);
         assert_eq!(decoded.copypost_ablate, CP_AB_NO_EVIDENCE);
         assert!(decoded.preconditioner);
@@ -1376,7 +1720,8 @@ mod tests {
             header[9],
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_INFOMASS | EXT5_WIKICTX | EXT5_SSEGEOM
         );
-        let (_, _, decoded) = parse_header_bytes(&header).expect("parse v6 header");
+        let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v6 header");
+        assert!(!preproc);
         assert_eq!(decoded.info_mass, INFOMASS_PRESET36);
         assert_eq!(decoded.wiki_mask, WIKI_ALL);
         assert!(decoded.count_decay95);
@@ -1401,7 +1746,8 @@ mod tests {
         );
         assert_eq!(header[8] & EXT_V5_MORE, 0);
         assert_eq!(&header[9..16], &(123_456u64).to_be_bytes()[1..]);
-        let (len, _, decoded) = parse_header_bytes(&header).expect("parse v4 header");
+        let (len, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v4 header");
+        assert!(!preproc);
         assert_eq!(len, 123_456);
         assert_eq!(decoded.copypost_mode, COPYPOST_OFF);
         assert!(!decoded.preconditioner);
@@ -1427,7 +1773,8 @@ mod tests {
             header[9],
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
         );
-        let (_, _, decoded) = parse_header_bytes(&header).expect("parse v7 header");
+        let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v7 header");
+        assert!(!preproc);
         assert!(decoded.reanchor);
         assert!(decoded.cm2_confidence);
     }
@@ -1453,12 +1800,59 @@ mod tests {
             EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD
         );
         assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
-        let (len, zoo32, decoded) = parse_header_bytes(&header).expect("parse v8 header");
+        let (len, zoo32, decoded, preproc) = parse_header_bytes(&header).expect("parse v8 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
+        assert!(!preproc);
         assert!(decoded.confrows_ppmd);
         assert!(decoded.sparsematch);
         assert!(decoded.record);
+    }
+
+    #[test]
+    fn pp41_byte10_header_roundtrip_carries_container_bit_not_model_state() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        let header =
+            header_bytes_with_preproc(123_456, true, features, None, true).expect("pp41 header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_eq!(header[5], CODEC_FIXED_GRAND);
+        assert_eq!(
+            header[9],
+            EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
+        );
+        assert_eq!(
+            header[10],
+            EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_PREPROC
+        );
+        assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
+        let (len, zoo32, decoded, preproc) =
+            parse_header_bytes(&header).expect("parse pp41 header");
+        assert_eq!(len, 123_456);
+        assert!(zoo32);
+        assert!(preproc);
+        assert!(decoded.confrows_ppmd);
+        assert!(decoded.sparsematch);
+        assert!(!decoded.record);
+        assert!(header_bytes_with_preproc(8, true, features, Some(9), true).is_err());
+    }
+
+    #[test]
+    fn pp41_bit_alone_selects_version5_registry_container() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        let header =
+            header_bytes_with_preproc(8, true, features, None, true).expect("pp41-only header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_eq!(header[10], EXTV8_PREPROC);
+        let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse pp41-only");
+        assert!(preproc);
+        assert!(!decoded.confrows_ppmd);
+        assert!(!decoded.sparsematch);
     }
 
     #[test]
@@ -1466,7 +1860,7 @@ mod tests {
         let mut features = v5_features();
         features.confrows_ppmd = true;
         let header = header_bytes(8, true, features, None).expect("v8 header");
-        for badbit in [0x08, 0x40, EXTV8_FUTURE_ESCAPE] {
+        for badbit in [0x10, 0x40, EXTV8_FUTURE_ESCAPE] {
             let mut bad = header;
             bad[10] |= badbit;
             assert!(
@@ -1492,7 +1886,7 @@ mod tests {
         features.confrows_ppmd = true;
         let max = (1usize << 40) - 1;
         let header = header_bytes(max, true, features, None).expect("max v8 length");
-        let (len, _, _) = parse_header_bytes(&header).expect("parse max v8 length");
+        let (len, _, _, _) = parse_header_bytes(&header).expect("parse max v8 length");
         assert_eq!(len, max);
         assert!(header_bytes(1usize << 40, true, features, None).is_err());
     }

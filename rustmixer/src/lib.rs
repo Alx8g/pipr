@@ -18,6 +18,7 @@ pub mod history;
 pub mod mixer;
 pub mod ppmd_expert;
 pub mod precond;
+pub mod preproc;
 pub mod quant;
 pub mod record_experts;
 pub mod simd;
