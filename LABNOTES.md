@@ -218,3 +218,12 @@ per-position steps at larger row batches and from CPU-coding at small batch.
   and `cmp` exited 0.  The two encoders were run concurrently, so this also
   shows that GPU scheduling contention does not alter the produced bitstream.
 
+
+| matcher-1m | completed | pure-Python PAQ/cmix-style adaptive byte-expert mixer, arithmetic coded with total 8192 | 1,048,576 | 154,839 | 0 | 154,839 | 1.181 | 82.6s encode | matcher.py; ideal mixture cost 1.213 bits/byte; model-only 13,039 B/s in 80.4s, arithmetic-coded pass 12,694 B/s; zstd-19 same slice 159,061 bytes (1.214 bits/byte); final weights concentrated in sparse16 (0.862); RSS about 163MB; repetitive Lean-like synthetic roundtrip 347 bytes for 4,160 input bytes (0.667 bits/byte); strict >50kB/s mixer speed target not met |
+
+### matcher.py mixer notes
+
+- `matcher.py` is dependency-light (numpy plus `codec.py`) and keeps exact four-/eight-byte context keys; 16-/32-byte contexts use deterministic polynomial rolling-hash fingerprints modulo 2^64.
+- Exact-match experts (orders 4/8/16/32), sparse continuation-count experts (orders 2/4/8/16), and a Jelinek-Mercer order-1..4 backoff expert are combined with exponentiated weights and a small weight floor.  Order 2 uses a dense perfect-index count table shared by the sparse and backoff components; higher sparse orders use fixed-size open-addressed tables.
+- The mixer validates causal adaptive decoding by feeding only already-decoded bytes back into the model.  `matcher_test.py` passes 7/7 tests, including bitwise determinism and exact arithmetic-codec roundtrips.
+- Compression on the first 1MiB beat the zstd slice baseline, but throughput did not meet the requested >50kB/s target.  Profiling shows the remaining cost is Python-level per-byte expert preparation/probing/count updates rather than the arithmetic codec itself.
