@@ -1,5 +1,7 @@
 use std::env;
 use std::fs;
+use std::fs::File;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -195,29 +197,29 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
     })
 }
 
-fn write_header(
-    out: &mut Vec<u8>,
+fn header_bytes(
     len: usize,
     zoo32: bool,
     features: FixedFeatureOptions,
-) -> Result<(), String> {
-    out.extend_from_slice(MAGIC);
+) -> Result<[u8; HEADER_LEN], String> {
+    let mut out = [0u8; HEADER_LEN];
+    out[..4].copy_from_slice(MAGIC);
     if features.any() {
-        out.push(VERSION_GRAND);
-        out.push(CODEC_FIXED_GRAND);
+        out[4] = VERSION_GRAND;
+        out[5] = CODEC_FIXED_GRAND;
         let flags = feature_flags(zoo32, features)?;
-        out.push(flags as u8);
-        out.push((flags >> 8) as u8);
+        out[6] = flags as u8;
+        out[7] = (flags >> 8) as u8;
     } else {
         // Bit-for-bit the final-merge container header.  In particular the
         // variant/extension byte is zero and the payload is the legacy model.
-        out.push(VERSION_LEGACY);
-        out.push(CODEC_FIXED_DIRECT);
-        out.push(if zoo32 { FLAG_ZOO32 as u8 } else { 0 });
-        out.push(0);
+        out[4] = VERSION_LEGACY;
+        out[5] = CODEC_FIXED_DIRECT;
+        out[6] = if zoo32 { FLAG_ZOO32 as u8 } else { 0 };
+        out[7] = 0;
     }
-    out.extend_from_slice(&(len as u64).to_be_bytes());
-    Ok(())
+    out[8..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes());
+    Ok(out)
 }
 
 fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &[u8]), String> {
@@ -231,7 +233,7 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
     let codec = filebytes[5];
     let byte6 = filebytes[6];
     let byte7 = filebytes[7];
-    let mut zoo32 = false;
+    let zoo32: bool;
     let mut features = FixedFeatureOptions::legacy();
 
     match (version, codec) {
@@ -312,24 +314,32 @@ fn run() -> Result<(), String> {
                 args.features,
             );
             let elapsed = started.elapsed().as_secs_f64();
-            let mut filebytes = Vec::new();
+            let header_len = if args.raw { 0 } else { HEADER_LEN };
+            let output_len = payload.len() + header_len;
+            // Write the small header and arithmetic payload directly as large
+            // blocks rather than copying the payload into a second container.
+            let mut output = File::create(&args.output)
+                .map_err(|e| format!("cannot create {}: {e}", args.output))?;
             if !args.raw {
-                write_header(&mut filebytes, data.len(), args.zoo32, args.features)?;
+                let header = header_bytes(data.len(), args.zoo32, args.features)?;
+                output
+                    .write_all(&header)
+                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             }
-            filebytes.extend_from_slice(&payload);
-            fs::write(&args.output, &filebytes)
+            output
+                .write_all(&payload)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
                 "codec=grandv2 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                 args.zoo32,
                 feature_string(args.features),
                 args.raw,
-                filebytes.len(),
+                output_len,
                 payload.len(),
                 if data.is_empty() {
                     0.0
                 } else {
-                    8.0 * filebytes.len() as f64 / data.len() as f64
+                    8.0 * output_len as f64 / data.len() as f64
                 },
                 elapsed,
                 if elapsed > 0.0 {
@@ -353,7 +363,10 @@ fn run() -> Result<(), String> {
             let decoded =
                 adaptive_decode_fixed_direct_with_feature_options(payload, length, zoo32, features);
             let elapsed = started.elapsed().as_secs_f64();
-            fs::write(&args.output, &decoded)
+            let mut output = File::create(&args.output)
+                .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+            output
+                .write_all(&decoded)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
                 "decoded={} compressed_payload={} zoo32={} {} seconds={:.3} mbps={:.3}",
