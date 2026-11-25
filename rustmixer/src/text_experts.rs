@@ -220,6 +220,27 @@ pub struct TextByteExperts {
     last_byte: u8,
     have_last: bool,
 
+    // CAPSTATE-lite lexical microstate.  `last_upper` is a saturated count of
+    // positions since the last ASCII uppercase byte, with zero meaning that
+    // the immediately preceding complete byte was uppercase.  The per-word
+    // uppercase mask is the capitalization bitplane of the current token.
+    // The per-word accumulators classify the partially read current
+    // word as lower/capitalized/all-caps/mixed; `prev_cap_state` snapshots the
+    // same class when the last word completed.  This state is causal and is
+    // feature-gated: with CAPSTATE off none of it enters any context key.
+    cap_enabled: bool,
+    last_upper: u8,
+    prev_upper: bool,
+    prev2_upper: bool,
+    cur_upper_mask: u32,
+    cur_upper_count: u8,
+    cur_alpha_count: u8,
+    cur_first_upper: bool,
+    prev_cap_state: u8,
+    cap_key: u64,
+    cap_active: bool,
+    pub cap_indirect_bits: BinaryContextTable,
+
     // cmix nestModel-style expression state.  ic is an additive bracket hash,
     // pc/qc are punctuation/markup hashes, vc is a 3-bit character-class
     // history, and bc is a runaway guard for long punctuation-free stretches.
@@ -319,6 +340,16 @@ impl TextByteExperts {
     /// bit-history table only.  Continuation-table byte experts keep their
     /// canonical count31 behavior in the measured v6 passenger.
     pub fn with_diet_decay(mask: u8, diet2: bool, decay95: bool) -> Self {
+        Self::with_diet_decay_cap(mask, diet2, decay95, false)
+    }
+
+    /// CAPSTATE-enabled form.  The lexical byte experts and their masks are
+    /// unchanged when `capstate` is false; when true, causal cap microstate
+    /// keys one sleeping indirect bit table.  Folding that state into the
+    /// legacy byte-continuation keys was implemented and measured, but is
+    /// intentionally not part of the production bit format because it erased
+    /// the benefit (see LINECAP_RESULTS.md).
+    pub fn with_diet_decay_cap(mask: u8, diet2: bool, decay95: bool, capstate: bool) -> Self {
         let shift = if diet2 { 1 } else { 0 };
         let slots = move |full: usize| full >> shift;
         Self {
@@ -329,6 +360,18 @@ impl TextByteExperts {
             gap_len: 0,
             last_byte: 0,
             have_last: false,
+            cap_enabled: capstate,
+            last_upper: 63,
+            prev_upper: false,
+            prev2_upper: false,
+            cur_upper_mask: 0,
+            cur_upper_count: 0,
+            cur_alpha_count: 0,
+            cur_first_upper: false,
+            prev_cap_state: 0,
+            cap_key: 0,
+            cap_active: false,
+            cap_indirect_bits: BinaryContextTable::new(1 << 17, 2),
             nest_ic: 0,
             nest_pc: 0,
             nest_qc: 0,
@@ -377,16 +420,85 @@ impl TextByteExperts {
         }
     }
 
+    /// Packed CAPSTATE microstate used as extra key bits.  Classes are tiny
+    /// and saturating by design: lastUpper 0/1/2-3/4-7/8-15/16-31/32+, the
+    /// low eight bits of the current-token uppercase mask, paq's mayBeCaps
+    /// (two immediately preceding uppercase bytes), and previous/current word
+    /// capitalization classes.  The value is causal at byte boundaries.
+    #[inline]
+    fn cap_bits(&self) -> u64 {
+        let lu_class = match self.last_upper {
+            0 => 0u64,
+            1 => 1,
+            2..=3 => 2,
+            4..=7 => 3,
+            8..=15 => 4,
+            16..=31 => 5,
+            _ => 6,
+        };
+        let cur_state = self.cap_class(
+            self.cur_len,
+            self.cur_alpha_count,
+            self.cur_upper_count,
+            self.cur_first_upper,
+        );
+        // The lite uppercase mask is the capitalization bitplane of the
+        // current token (bit position = token position for the first 32
+        // bytes), not cmix's much broader last-32-bytes mask.  This keeps the
+        // indirect key small and avoids fragmenting contexts on unrelated
+        // uppercase bytes before the current word.
+        lu_class
+            | (((self.cur_upper_mask & 0xff) as u64) << 3)
+            | (((self.prev_upper && self.prev2_upper) as u64) << 11)
+            | ((self.prev_cap_state as u64) << 12)
+            | ((cur_state as u64) << 15)
+    }
+
+    /// Word capitalization class: 0 none/outside, 1 lower, 2 Capitalized,
+    /// 3 ALLCAPS, 4 mixed.  Digits/nonletters inside a token do not count as
+    /// uppercase evidence but also do not invalidate an all-caps alphabetic
+    /// core.
+    #[inline]
+    fn cap_class(&self, len: u32, alpha_count: u8, upper_count: u8, first_upper: bool) -> u8 {
+        if len == 0 {
+            0
+        } else if upper_count == 0 {
+            1
+        } else if first_upper && upper_count == 1 {
+            2
+        } else if alpha_count != 0 && upper_count == alpha_count {
+            3
+        } else {
+            4
+        }
+    }
+
+    /// Per-bit input for the CAPSTATE indirect context
+    /// (current-word hash, length class, cap microstate).  The table uses the
+    /// same sleeping exact-key bit histograms as the other indirect text
+    /// experts; first-use contexts train without emitting input.  Its 2^18-slot
+    /// two-way geometry is intentionally smaller than the canonical text
+    /// indirect table but large enough for high-cardinality lexical keys.
+    pub fn cap_input(&mut self, bitctx: u8) -> Option<u16> {
+        let context = self.cap_key | 0xCA957A7E00000000u64;
+        self.cap_indirect_bits
+            .prepare(context, self.cap_active, bitctx);
+        self.cap_indirect_bits.prediction_q12()
+    }
+
     /// Compute all next-byte lexical contexts.  Must be called before the
     /// first bit of the byte, while the lexical state still describes only the
     /// already-coded prefix.
     pub fn prepare_byte(&mut self) {
         let cur_active = self.use_cur && self.cur_len >= 2;
-        let cur_key = combine2(
-            self.cur_hash,
-            self.cur_len.min(63) as u64,
-            0xA57E11D00A57E11,
-        );
+        let capbits = if self.cap_enabled { self.cap_bits() } else { 0 };
+        // CAPSTATE deliberately does not fork the legacy byte-continuation
+        // keys.  Full and four-bit gated folds were implemented and measured;
+        // both cost far more than they returned because capitalization is
+        // already implicit in the revealed prefix bits.  The causal cap state
+        // is therefore carried only by the separate sleeping indirect lane.
+        let cur_len_feature = self.cur_len.min(63) as u64;
+        let cur_key = combine2(self.cur_hash, cur_len_feature, 0xA57E11D00A57E11);
         self.cur.prepare(cur_key, cur_active, &mut self.table_cur);
 
         let boundary = self.cur_len == 0 && self.have_last;
@@ -404,14 +516,30 @@ impl TextByteExperts {
             .prepare(bigram_key, bigram_active, &mut self.table_bigram);
 
         let curprev_active = self.use_curprev && self.cur_len >= 2 && self.prev1 != 0;
-        let curprev_key = combine3(
-            self.cur_hash,
-            self.prev1,
-            self.cur_len.min(63) as u64,
-            0xD00DF00D00D00D,
-        );
+        let curprev_key = combine3(self.cur_hash, self.prev1, cur_len_feature, 0xD00DF00D00D00D);
         self.curprev
             .prepare(curprev_key, curprev_active, &mut self.table_curprev);
+
+        // CAPSTATE indirect key: the lowercase-folded current token supplies
+        // identity, while length and capitalization state restore the erased
+        // lexical microstate.  It activates as soon as a partial token exists;
+        // the table itself remains sleeping until a bit node has evidence.
+        let len_class = match self.cur_len {
+            0 => 0u64,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4..=5 => 4,
+            6..=9 => 5,
+            10..=17 => 6,
+            _ => 7,
+        };
+        self.cap_key = combine3(self.cur_hash, len_class, capbits, 0xCA957A7E0CA957A7u64);
+        // Active inside partial words.  Boundary-only positions intentionally
+        // stay asleep: without cmix's sentence/segment machine they are too
+        // heterogeneous, and the measured lite family is aimed at the strong
+        // lowercase-vs-Capitalized-vs-ALLCAPS continuation evidence instead.
+        self.cap_active = self.cap_enabled && self.cur_len != 0 && self.cur_hash != 0;
 
         // Expression/nesting context: PAQ's additive bracket/punctuation state
         // quantized with the recent character-class run.  This is deliberately
@@ -476,6 +604,9 @@ impl TextByteExperts {
     pub fn update_indirect_bit(&mut self, bit: u8) {
         if self.indirect_bits.is_active() {
             self.indirect_bits.update(bit);
+        }
+        if self.cap_enabled {
+            self.cap_indirect_bits.update(bit);
         }
     }
 
@@ -609,11 +740,60 @@ impl TextByteExperts {
         self.indirect_context = self.indirect_map[self.indirect_ctx1 as usize] as u32;
         self.byte_pos = self.byte_pos.wrapping_add(1);
 
+        // CAPSTATE updates are part of the causal lexical transition.  The
+        // global uppercase distance/mask observes every byte; the per-word
+        // accumulators classify a token while it is being read and are
+        // snapshotted into previous-word state at the same boundary that
+        // shifts cur_hash into prev1 above.  This ordering is identical in
+        // encoder and decoder and is invisible whenever cap_enabled is false.
+        let is_upper = byte.is_ascii_uppercase();
+        if self.cap_enabled {
+            if is_upper {
+                self.last_upper = 0;
+            } else {
+                self.last_upper = self.last_upper.saturating_add(1).min(63);
+            }
+            self.prev2_upper = self.prev_upper;
+            self.prev_upper = is_upper;
+        }
+
         if is_word_byte(byte) {
+            if self.cap_enabled {
+                if self.cur_len == 0 {
+                    self.cur_upper_mask = 0;
+                    self.cur_upper_count = 0;
+                    self.cur_alpha_count = 0;
+                    self.cur_first_upper = false;
+                }
+                if self.cur_len < 32 {
+                    self.cur_upper_mask = (self.cur_upper_mask << 1) | u32::from(is_upper);
+                }
+                if is_upper {
+                    self.cur_upper_count = self.cur_upper_count.saturating_add(1);
+                    if self.cur_len == 0 {
+                        self.cur_first_upper = true;
+                    }
+                }
+                if byte.is_ascii_alphabetic() {
+                    self.cur_alpha_count = self.cur_alpha_count.saturating_add(1);
+                }
+            }
             self.cur_hash = update_word_hash(self.cur_hash, word_byte(byte));
             self.cur_len = (self.cur_len + 1).min(255);
         } else {
             if self.cur_len != 0 {
+                if self.cap_enabled {
+                    self.prev_cap_state = self.cap_class(
+                        self.cur_len,
+                        self.cur_alpha_count,
+                        self.cur_upper_count,
+                        self.cur_first_upper,
+                    );
+                    self.cur_upper_mask = 0;
+                    self.cur_upper_count = 0;
+                    self.cur_alpha_count = 0;
+                    self.cur_first_upper = false;
+                }
                 self.prev2 = self.prev1;
                 self.prev1 = self.cur_hash;
                 self.cur_hash = 0;
@@ -647,7 +827,8 @@ impl TextByteExperts {
             self.table_tag.fixed_memory_bytes(),
             self.table_tag.overflow_entry_count(),
             self.table_tag.max_overflow_count(),
-            self.indirect_bits.memory_bytes() + self.indirect_map.len() * 2,
+            self.indirect_bits.memory_bytes() + self.indirect_map.len() * 2
+                + if self.cap_enabled { self.cap_indirect_bits.memory_bytes() } else { 0 },
         )
     }
 }

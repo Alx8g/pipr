@@ -98,27 +98,34 @@ const FLAG_PPMD: u16 = 1 << 14;
 //
 // byte10 0x08 is unlike the model bits: it is try-both selection metadata.
 // When it is clear, bytes 11..15 are the plaintext length and the stream is
-// the exact raw-model candidate (unless chained E8E9 selection says otherwise).
-// When it is set, bytes 11..15 are the arithmetic-decoded PP41 bundle length
-// and decode must invert that self-describing bundle before producing plaintext.
+// the exact raw-model candidate (unless chained E8E9/STORE selection says
+// otherwise).  When it is set, bytes 11..15 are the arithmetic-decoded PP41
+// bundle length and decode must invert that self-describing bundle before
+// producing plaintext.
 //
 // byte16 (the first chained-extension byte, physically at zero-based offset 16
-// when byte10 bit 0x80 is set) is allocated as follows:
+// when byte10 bit 0x80 is set) is the grand-v12 registry:
 //        0x01 p82 substitution-shadow copy continuation, canonical conservative
 //            mode only;
 //        0x02 p87 causal DMC/copy-conflict gate, valid only together with the
 //            byte10 DMC bit and the canonical copypost-full model;
 //        0x04 p79/grand-v11 E8E9 x86 branch preprocessing selection metadata.
 //            This is a preprocessing selection bit, not model state.  It is
-//            mutually exclusive with byte10 PP41 selection and is length-
-//            preserving, so bytes 11..15 remain the plaintext length when it
-//            is selected.  PP41 and E8E9 are independent try-both candidates,
-//            never chained transforms;
+//            mutually exclusive with byte10 PP41 and byte16 STORE selection and
+//            is length-preserving, so bytes 11..15 remain the plaintext length;
+//        0x08 LINECAP passenger umbrella: LINEMODEL-lite plus CAPSTATE-lite;
+//        0x10 GAPXWORD passenger umbrella: GAPJOINT-lite plus XWORD-lite;
+//        0x20 XMLTYPE passenger umbrella: XMLATTR2 plus TYPESTREAM2-lite;
+//        0x40 STORE selection metadata.  STORE is mutually exclusive with PP41
+//            and E8E9; bytes 11..15 are plaintext length and the payload is
+//            exactly that many literal bytes with no arithmetic coder/model;
 //        0x80 reserved as a further-chain marker and rejected here.
-// All other byte16 bits are reserved-zero.  The chained byte follows the fixed
-// 16-byte base header before the arithmetic payload; the arithmetic-decoded
-// length remains in bytes 11..15.  No pre-p82 encoder emits byte10 0x80, so
-// old streams cannot be reinterpreted.
+// The three text bits are passenger umbrellas because the branch-local
+// subfeature allocations collided (0x04/0x08, and two independent claims to
+// 0x10/0x20).  Partial subfeature combinations remain raw-research-only.
+// The chained byte follows the fixed 16-byte base header before the payload;
+// the decoded/stored length remains in bytes 11..15.  No pre-p82 encoder emits
+// byte10 0x80, so old streams cannot be reinterpreted.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes; the optional chained byte is
@@ -158,20 +165,35 @@ const EXTV8_DMC: u8 = 0x20;
 const EXTV8_NUMERIC: u8 = 0x40;
 const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
 // First chained-extension byte, physically immediately after the fixed
-// 16-byte VERSION_REGISTRY header when byte10 bit 0x80 is set.  This is the
-// deliberate coordination mechanism because byte10 bits 0x01..0x40 are
-// already allocated and 0x80 is the reserved escape.
+// 16-byte VERSION_REGISTRY header when byte10 bit 0x80 is set.  grand-v12
+// uses passenger-umbrella bits for the three text families: the independent
+// branch-local sub-bit allocations collided with one another and with E8E9,
+// while the composition unit being integrated (and measured pairwise) is the
+// passenger family.  STORE and E8E9 are representation-selection metadata,
+// not model features.  Bit 0x80 remains reserved for a future chain and is
+// rejected by this decoder.
 const EXTC_SUBSHADOW: u8 = 0x01;
 const EXTC_DMC_COPY_GATE: u8 = 0x02;
 const EXTC_E8E9: u8 = 0x04;
+const EXTC_LINECAP: u8 = 0x08;
+const EXTC_GAPXWORD: u8 = 0x10;
+const EXTC_XMLTYPE: u8 = 0x20;
+const EXTC_STORE: u8 = 0x40;
 const EXTC_MORE: u8 = 0x80;
-const EXTC_KNOWN: u8 = EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE | EXTC_E8E9;
+const EXTC_KNOWN: u8 = EXTC_SUBSHADOW
+    | EXTC_DMC_COPY_GATE
+    | EXTC_E8E9
+    | EXTC_LINECAP
+    | EXTC_GAPXWORD
+    | EXTC_XMLTYPE
+    | EXTC_STORE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreprocContainer {
     None,
     Pp41,
     E8e9,
+    Store,
 }
 
 impl PreprocContainer {
@@ -180,6 +202,7 @@ impl PreprocContainer {
             PreprocContainer::None => "raw-selected",
             PreprocContainer::Pp41 => "pp41",
             PreprocContainer::E8e9 => "e8e9",
+            PreprocContainer::Store => "store",
         }
     }
 }
@@ -220,7 +243,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v11 streams: canonical grand-v10
@@ -412,7 +435,10 @@ fn parse_args() -> Result<Args, String> {
     // both survive the same gate with scaling-positive prior evidence.
     features.confrows_ppmd = true;
     features.sparsematch = true;
-    features.record = false;
+    // grand-v12/SPECIALON: the sleeping record and numeric specialists are
+    // canonical always-on inputs.  Their bit-invariant sleep discipline was
+    // measured regression-free on text while supplying large structured-data wins.
+    features.record = true;
     // grand-v10 candidate passengers.  Pos2lite restores the binary positional
     // mechanism in packed 1.31MiB form; DMC attacks copy-wrong tails.  Both are
     // self-describing independently so ablations can disable either one.
@@ -424,8 +450,15 @@ fn parse_args() -> Result<Args, String> {
     // canonical container; ablations can disable either independently.
     features.subshadow = SUBSHADOW_CANONICAL;
     features.dmc_copy_gate = true;
-    features.numeric_lms = false;
-    features.numeric_hand = false;
+    features.numeric_lms = true;
+    features.numeric_hand = true;
+    // grand-v12 text passengers, integrated as umbrella feature families.
+    features.linemodel = true;
+    features.capstate = true;
+    features.gapjoint = true;
+    features.xword = true;
+    features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+    features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
     let mut length = None;
     let mut history_window = None;
     let mut level = None;
@@ -666,6 +699,46 @@ fn parse_args() -> Result<Args, String> {
             "--no-numeric-lms" => features.numeric_lms = false,
             "--numeric-hand" => features.numeric_hand = true,
             "--no-numeric-hand" => features.numeric_hand = false,
+            "--linemodel" => features.linemodel = true,
+            "--no-linemodel" => features.linemodel = false,
+            "--capstate" => features.capstate = true,
+            "--no-capstate" => features.capstate = false,
+            "--linecap" => {
+                features.linemodel = true;
+                features.capstate = true;
+            }
+            "--no-linecap" => {
+                features.linemodel = false;
+                features.capstate = false;
+            }
+            "--gapjoint" => features.gapjoint = true,
+            "--no-gapjoint" => features.gapjoint = false,
+            "--xword" => features.xword = true,
+            "--no-xword" => features.xword = false,
+            "--gapxword" => {
+                features.gapjoint = true;
+                features.xword = true;
+            }
+            "--no-gapxword" => {
+                features.gapjoint = false;
+                features.xword = false;
+            }
+            "--xmlattr" | "--xmlattr2" => {
+                features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL
+            }
+            "--no-xmlattr" | "--no-xmlattr2" => features.xmlattr_mask = 0,
+            "--typestream" | "--typestream2" => {
+                features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL
+            }
+            "--no-typestream" | "--no-typestream2" => features.typestream_mask = 0,
+            "--xmltype" => {
+                features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+                features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+            }
+            "--no-xmltype" => {
+                features.xmlattr_mask = 0;
+                features.typestream_mask = 0;
+            }
             "--costdiag" => costdiag = true,
             "--preproc" => {
                 preproc = true;
@@ -860,13 +933,52 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         dmc_copy_gate: false,
         numeric_lms: false,
         numeric_hand: false,
+        linemodel: false,
+        capstate: false,
+        gapjoint: false,
+        xword: false,
+        xmlattr_mask: 0,
+        typestream_mask: 0,
     })
+}
+
+fn validate_text_passenger_registry(features: FixedFeatureOptions) -> Result<(), String> {
+    if features.linemodel != features.capstate {
+        return Err(
+            "partial LINECAP subfeature combinations are raw-research-only; containers use the byte16 0x08 LINEMODEL+CAPSTATE umbrella"
+                .into(),
+        );
+    }
+    if features.gapjoint != features.xword {
+        return Err(
+            "partial GAPXWORD subfeature combinations are raw-research-only; containers use the byte16 0x10 GAPJOINT+XWORD umbrella"
+                .into(),
+        );
+    }
+    let xmlattr_on = features.xmlattr_mask == pipr::wikictx_experts::XMLATTR2_ALL;
+    let typestream_on = features.typestream_mask == pipr::wikictx_experts::TYPESTREAM2_ALL;
+    if (features.xmlattr_mask != 0 && !xmlattr_on)
+        || (features.typestream_mask != 0 && !typestream_on)
+    {
+        return Err(
+            "partial XMLATTR2/TYPESTREAM2 masks are raw-research-only; containers use only the canonical full families"
+                .into(),
+        );
+    }
+    if xmlattr_on != typestream_on {
+        return Err(
+            "XMLATTR2 without TYPESTREAM2 (or vice versa) is raw-research-only; containers use the byte16 0x20 XMLTYPE umbrella"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn chained_extension_bytes(
     features: FixedFeatureOptions,
     preproc: PreprocContainer,
 ) -> Result<Vec<u8>, String> {
+    validate_text_passenger_registry(features)?;
     let mut x = 0u8;
     if features.subshadow == SUBSHADOW_CANONICAL {
         x |= EXTC_SUBSHADOW;
@@ -879,17 +991,32 @@ fn chained_extension_bytes(
     if features.dmc_copy_gate {
         x |= EXTC_DMC_COPY_GATE;
     }
-    if preproc == PreprocContainer::E8e9 {
-        x |= EXTC_E8E9;
+    if features.linemodel && features.capstate {
+        x |= EXTC_LINECAP;
+    }
+    if features.gapjoint && features.xword {
+        x |= EXTC_GAPXWORD;
+    }
+    if features.xmlattr_mask == pipr::wikictx_experts::XMLATTR2_ALL
+        && features.typestream_mask == pipr::wikictx_experts::TYPESTREAM2_ALL
+    {
+        x |= EXTC_XMLTYPE;
+    }
+    match preproc {
+        PreprocContainer::E8e9 => x |= EXTC_E8E9,
+        PreprocContainer::Store => x |= EXTC_STORE,
+        PreprocContainer::None | PreprocContainer::Pp41 => {}
     }
     Ok(if x == 0 { Vec::new() } else { vec![x] })
 }
 
-/// Apply the first chained byte to model features.  The return value is true
-/// when the byte also selects the length-preserving E8E9 preprocessing
-/// candidate; unlike subshadow/dmcgate, that bit is container metadata rather
-/// than model state.
-fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Result<bool, String> {
+/// Apply the first chained byte to model features and return any chained
+/// representation selection.  PP41 selection remains in byte10; E8E9 and STORE
+/// are mutually exclusive chained metadata bits rather than model state.
+fn apply_chained_extension_byte(
+    x: u8,
+    features: &mut FixedFeatureOptions,
+) -> Result<PreprocContainer, String> {
     if x == 0 {
         return Err("byte10 chained-extension escape with an empty extension byte".into());
     }
@@ -901,17 +1028,40 @@ fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Re
     if x & !EXTC_KNOWN != 0 {
         return Err(format!("unsupported chained extension byte 0x{x:02x}"));
     }
+    if x & EXTC_E8E9 != 0 && x & EXTC_STORE != 0 {
+        return Err(format!(
+            "conflicting chained preprocessing selections in byte16 0x{x:02x}"
+        ));
+    }
     if x & EXTC_SUBSHADOW != 0 {
         features.subshadow = SUBSHADOW_CANONICAL;
     }
     if x & EXTC_DMC_COPY_GATE != 0 {
         features.dmc_copy_gate = true;
     }
+    if x & EXTC_LINECAP != 0 {
+        features.linemodel = true;
+        features.capstate = true;
+    }
+    if x & EXTC_GAPXWORD != 0 {
+        features.gapjoint = true;
+        features.xword = true;
+    }
+    if x & EXTC_XMLTYPE != 0 {
+        features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+        features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+    }
     validate_dmc_copy_gate(features)?;
     if features.subshadow == SUBSHADOW_CANONICAL && features.copypost_mode != COPYPOST_FULL {
         return Err("substitution-shadow containers require canonical full copypost".into());
     }
-    Ok(x & EXTC_E8E9 != 0)
+    Ok(if x & EXTC_E8E9 != 0 {
+        PreprocContainer::E8e9
+    } else if x & EXTC_STORE != 0 {
+        PreprocContainer::Store
+    } else {
+        PreprocContainer::None
+    })
 }
 
 fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
@@ -1050,12 +1200,15 @@ fn header_bytes_with_preproc(
     match preproc {
         PreprocContainer::None => {}
         PreprocContainer::Pp41 => extv8 |= EXTV8_PP41,
-        // E8E9 has no free byte10 bit in the canonical v10 registry.  It is
-        // therefore selection metadata in chained byte16 bit 0x04, with byte10
-        // 0x80 marking that the chained byte physically exists.
-        PreprocContainer::E8e9 => extv8 |= EXTV8_FUTURE_ESCAPE,
+        // E8E9 and STORE have no free byte10 bits in the canonical v10
+        // registry.  They are selection metadata in chained byte16 bits
+        // 0x04/0x40, with byte10 0x80 marking that the chained byte exists.
+        PreprocContainer::E8e9 | PreprocContainer::Store => {}
     }
     let has_chained_bits = !chained_extension_bytes(features, preproc)?.is_empty();
+    if has_chained_bits {
+        extv8 |= EXTV8_FUTURE_ESCAPE;
+    }
     if (extv8 & EXTV8_FUTURE_ESCAPE != 0) != has_chained_bits {
         return Err("internal chained-extension registry inconsistency".into());
     }
@@ -1354,7 +1507,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1384,6 +1537,12 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.dmc_node_bits,
         features.numeric_lms,
         features.numeric_hand,
+        features.linemodel,
+        features.capstate,
+        features.gapjoint,
+        features.xword,
+        features.xmlattr_mask,
+        features.typestream_mask,
         features.diet_profile.name(),
         features.match_orders,
         features.match_backward_cap,
@@ -1410,8 +1569,30 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.dmc
         || features.numeric_lms
         || features.numeric_hand
+        || features.linemodel
+        || features.capstate
+        || features.gapjoint
+        || features.xword
+        || features.xmlattr_mask != 0
+        || features.typestream_mask != 0
     {
-        if features.numeric_lms || features.numeric_hand {
+        if features.linemodel
+            && features.capstate
+            && features.gapjoint
+            && features.xword
+            && features.xmlattr_mask != 0
+            && features.typestream_mask != 0
+        {
+            "grandv12"
+        } else if features.linemodel
+            || features.capstate
+            || features.gapjoint
+            || features.xword
+            || features.xmlattr_mask != 0
+            || features.typestream_mask != 0
+        {
+            "grandv12-ablated"
+        } else if features.numeric_lms || features.numeric_hand {
             if features.subshadow != SUBSHADOW_OFF || features.dmc_copy_gate {
                 "grandv11+numeric"
             } else {
@@ -1848,7 +2029,10 @@ fn run() -> Result<(), String> {
                 let base_chain_present =
                     args.features.subshadow != SUBSHADOW_OFF || args.features.dmc_copy_gate;
                 let chain_overhead = |preproc: PreprocContainer| -> usize {
-                    usize::from(base_chain_present || preproc == PreprocContainer::E8e9)
+                    usize::from(
+                        base_chain_present
+                            || matches!(preproc, PreprocContainer::E8e9 | PreprocContainer::Store),
+                    )
                 };
                 let mut selection = PreprocContainer::None;
                 let mut best_container_len = raw_payload_len + chain_overhead(selection);
@@ -1861,21 +2045,41 @@ fn run() -> Result<(), String> {
                     let e8_container_len = e8_payload_len + chain_overhead(PreprocContainer::E8e9);
                     if e8_container_len < best_container_len {
                         selection = PreprocContainer::E8e9;
+                        best_container_len = e8_container_len;
                     }
                 }
+                // STORE is the strict container-level robustness fallback: it is
+                // selected only when the literal container is smaller than every
+                // arithmetic-coded candidate.  Ties never select STORE.
+                let store_container_len = expected_len + chain_overhead(PreprocContainer::Store);
+                if store_container_len < best_container_len {
+                    selection = PreprocContainer::Store;
+                }
                 let (payload_len, arithmetic_len, mixer_report, selected_path) = match selection {
-                    PreprocContainer::Pp41 => {
-                        (pp_payload_len, bundle_len, pp_report, &pp_guard.path)
-                    }
+                    PreprocContainer::Pp41 => (
+                        pp_payload_len,
+                        bundle_len,
+                        pp_report,
+                        pp_guard.path.as_path(),
+                    ),
                     PreprocContainer::E8e9 => {
                         let (guard, e8_len, report) = e8e9_candidate
                             .as_ref()
                             .expect("selected E8E9 candidate must have been compressed");
-                        (*e8_len, expected_len, report.clone(), &guard.path)
+                        (*e8_len, expected_len, report.clone(), guard.path.as_path())
                     }
-                    PreprocContainer::None => {
-                        (raw_payload_len, expected_len, raw_report, &raw_guard.path)
-                    }
+                    PreprocContainer::Store => (
+                        expected_len,
+                        expected_len,
+                        raw_report.clone(),
+                        Path::new(&args.input),
+                    ),
+                    PreprocContainer::None => (
+                        raw_payload_len,
+                        expected_len,
+                        raw_report,
+                        raw_guard.path.as_path(),
+                    ),
                 };
                 let header = header_bytes_with_preproc(
                     arithmetic_len,
@@ -2049,14 +2253,15 @@ fn run() -> Result<(), String> {
                             args.input
                         )
                     })?;
-                    let chained_e8e9 = apply_chained_extension_byte(x[0], &mut features)?;
-                    if chained_e8e9 {
+                    let chained_preproc = apply_chained_extension_byte(x[0], &mut features)?;
+                    if chained_preproc != PreprocContainer::None {
                         if preproc == PreprocContainer::Pp41 {
                             return Err(
-                                "conflicting preprocessing selection bits PP41 and E8E9".into()
+                                "conflicting preprocessing selection bits PP41 and chained E8E9/STORE"
+                                    .into(),
                             );
                         }
-                        preproc = PreprocContainer::E8e9;
+                        preproc = chained_preproc;
                     }
                     prefix_len += 1;
                 }
@@ -2117,6 +2322,24 @@ fn run() -> Result<(), String> {
                     inverse_writer.finish().map_err(|e| {
                         format!("cannot finish E8E9 inverse output {}: {e}", args.output)
                     })?;
+                    length
+                }
+                PreprocContainer::Store => {
+                    let mut output = File::create(&args.output)
+                        .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                    let mut limited = input.take(length as u64);
+                    let copied = io::copy(&mut limited, &mut output).map_err(|e| {
+                        format!("cannot copy STORE payload to {}: {e}", args.output)
+                    })?;
+                    if copied != length as u64 {
+                        return Err(format!(
+                            "truncated STORE payload in {}: expected {length} bytes, got {copied}",
+                            args.input
+                        ));
+                    }
+                    output
+                        .flush()
+                        .map_err(|e| format!("cannot write {}: {e}", args.output))?;
                     length
                 }
                 PreprocContainer::None => {
@@ -2382,13 +2605,15 @@ mod tests {
         assert!(decoded.numeric_lms);
         assert!(decoded.numeric_hand);
 
-        apply_chained_extension_byte(EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE, &mut decoded)
-            .expect("apply combined chained byte");
+        assert_eq!(
+            apply_chained_extension_byte(EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE, &mut decoded)
+                .expect("apply combined chained byte"),
+            PreprocContainer::None
+        );
         assert_eq!(decoded.subshadow, SUBSHADOW_CANONICAL);
         assert!(decoded.dmc_copy_gate);
         assert!(apply_chained_extension_byte(0, &mut decoded).is_err());
         assert!(apply_chained_extension_byte(EXTC_MORE, &mut decoded).is_err());
-        assert!(apply_chained_extension_byte(0x40, &mut decoded).is_err());
 
         let mut both = features;
         both.subshadow = SUBSHADOW_CANONICAL;
@@ -2443,7 +2668,10 @@ mod tests {
         assert_eq!(preproc, PreprocContainer::None);
         assert!(decoded.confrows_ppmd);
         assert!(decoded.sparsematch);
-        assert!(apply_chained_extension_byte(EXTC_E8E9, &mut decoded).unwrap());
+        assert_eq!(
+            apply_chained_extension_byte(EXTC_E8E9, &mut decoded).unwrap(),
+            PreprocContainer::E8e9
+        );
         assert_eq!(decoded.subshadow, SUBSHADOW_OFF);
         assert!(!decoded.dmc_copy_gate);
 
@@ -2455,6 +2683,82 @@ mod tests {
         assert_eq!(
             chained_extension_bytes(v11, PreprocContainer::E8e9).unwrap(),
             vec![EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE | EXTC_E8E9]
+        );
+    }
+
+    #[test]
+    fn grandv12_text_passengers_use_umbrella_chained_bits() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.linemodel = true;
+        features.capstate = true;
+        features.gapjoint = true;
+        features.xword = true;
+        features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+        features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::None).unwrap(),
+            vec![EXTC_LINECAP | EXTC_GAPXWORD | EXTC_XMLTYPE]
+        );
+        let header = header_bytes(123_456, true, features, None).expect("v12 text header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        let (_, _, mut decoded, _) = parse_header_bytes(&header).expect("parse fixed base");
+        assert!(!decoded.linemodel);
+        assert!(!decoded.capstate);
+        assert!(!decoded.gapjoint);
+        assert!(!decoded.xword);
+        assert_eq!(decoded.xmlattr_mask, 0);
+        assert_eq!(decoded.typestream_mask, 0);
+        assert_eq!(
+            apply_chained_extension_byte(EXTC_LINECAP | EXTC_GAPXWORD | EXTC_XMLTYPE, &mut decoded)
+                .expect("text byte16"),
+            PreprocContainer::None
+        );
+        assert!(decoded.linemodel && decoded.capstate);
+        assert!(decoded.gapjoint && decoded.xword);
+        assert_eq!(decoded.xmlattr_mask, pipr::wikictx_experts::XMLATTR2_ALL);
+        assert_eq!(
+            decoded.typestream_mask,
+            pipr::wikictx_experts::TYPESTREAM2_ALL
+        );
+
+        let mut partial = features;
+        partial.capstate = false;
+        assert!(chained_extension_bytes(partial, PreprocContainer::None).is_err());
+        let mut partial_xml = features;
+        partial_xml.typestream_mask = 0;
+        assert!(chained_extension_bytes(partial_xml, PreprocContainer::None).is_err());
+    }
+
+    #[test]
+    fn store_selection_is_chained_literal_metadata() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        let header =
+            header_bytes_with_preproc(123_456, true, features, None, PreprocContainer::Store)
+                .expect("store header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_eq!(header[10] & EXTV8_PP41, 0);
+        assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::Store).unwrap(),
+            vec![EXTC_STORE]
+        );
+        let (len, _, mut decoded, preproc) = parse_header_bytes(&header).expect("parse store base");
+        assert_eq!(len, 123_456);
+        assert_eq!(preproc, PreprocContainer::None);
+        assert_eq!(
+            apply_chained_extension_byte(EXTC_STORE, &mut decoded).unwrap(),
+            PreprocContainer::Store
+        );
+        assert!(
+            apply_chained_extension_byte(EXTC_STORE | EXTC_E8E9, &mut decoded).is_err(),
+            "STORE and E8E9 are mutually exclusive"
         );
     }
 

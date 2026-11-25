@@ -22,7 +22,9 @@ use crate::crown2_experts::{
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
 use crate::dmc_experts::DmcForestLite;
+use crate::gapxword_experts::GapXWordExperts;
 use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
+use crate::linecap_experts::LineModelLite;
 use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
 use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
@@ -72,7 +74,13 @@ use std::sync::OnceLock;
 /// order-8/order-4/order-6 shadows plus a zero pairing firebreak.  These are
 /// exact zeros unless the chained-container substitution-shadow feature is
 /// enabled, so every pre-p82 stream remains bit-invisible.
-pub const MIXER_INPUTS: usize = 72;
+///
+/// grand-v12 appends the three text passengers in pair-preserving blocks:
+/// LINECAP at 72..=79, GAPXWORD at 80..=87, and XMLTYPE at 88..=95.  The
+/// branch-local experimental allocations began at 68/76/76 respectively;
+/// the canonical integration remaps them densely after subshadow while
+/// preserving each block's internal even/odd pairing exactly.
+pub const MIXER_INPUTS: usize = 96;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -213,12 +221,13 @@ pub const SPARSE_0F: usize = 47;
 
 /// Number of leading mixer lanes that can carry byte-interval mass.  Slots
 /// 0..=42 are the memory-diet/copy/CM2 interval inputs; slot 43 is the exact
-/// zero pairing firebreak.  Every slot from 44 onward is a direct per-bit
-/// evidence input (record, sparse-match, DMC, or numeric), so its parent mass
-/// is statically zero in `masses_in_range_impl`.  Evaluating interval ratios
-/// only through slot 43 is therefore exact and avoids a large block of dead
-/// divisions introduced by the grand-v10 widening.
-const INTERVAL_RATIO_INPUTS: usize = 44;
+/// zero pairing firebreak.  grand-v12's GAPXWORD byte-continuation experts
+/// live at 80..=87, so the interval array must extend through that block.
+/// Slots 44..=79 are direct per-bit evidence or firebreak lanes and remain
+/// statically zero here; evaluating their dead ratios is a conservative
+/// speed cost, not a model difference.  XMLTYPE lanes at 88..=95 are direct
+/// per-bit inputs and deliberately stay outside this array.
+const INTERVAL_RATIO_INPUTS: usize = 88;
 
 /// p74 experimental DMC forest inputs.  They are exactly zero unless byte10
 /// bit 0x20 is enabled; slot 51 remains an unused zero so the four-input
@@ -263,6 +272,46 @@ pub const SHADOW_COPY: usize = 68;
 pub const SHADOW_SHORT: usize = 69;
 pub const SHADOW_MID: usize = 70;
 pub const SHADOW_ZERO_PAD: usize = 71;
+
+/// grand-v12 LINEMODEL-lite lanes, remapped from p84's branch-local 68..=73
+/// to the first free pair-preserving block after subshadow.  Disabled streams
+/// supply exact zero inputs and are bit-invisible.  Slot 79 is the pairing
+/// firebreak for CAPSTATE's single lane.
+pub const LINE_COL_ABOVE_CLASS: usize = 72;
+pub const LINE_COL_ABOVE_PREVCLASS: usize = 73;
+pub const LINE_MATCH_ABOVE: usize = 74;
+pub const LINE_LEN_COL_FIRST: usize = 75;
+pub const LINE_XML_INDENT: usize = 76;
+pub const LINE_PREVHASH_COL: usize = 77;
+/// p84 CAPSTATE-lite indirect lane.  The final branch deliberately does not
+/// fold capstate into WORD_CUR/WORD_CURPREV (that experiment regressed); this
+/// independent sleeping lane is the only capitalization mixer input.
+pub const CAP_CUR_IND: usize = 78;
+pub const LINECAP_ZERO_PAD: usize = 79;
+
+/// grand-v12 GAPJOINT/XWORD lanes, remapped as a whole block from p88's
+/// branch-local 76..=83.  The +4 shift preserves pairwise accumulator parity
+/// after the LINECAP block.  Slots 83 and 87 are explicit zero firebreaks.
+pub const GAP_CUR_LAST: usize = 80;
+pub const GAP_GAP_PREV_LAST: usize = 81;
+pub const GAP_JOINT_LEN: usize = 82;
+pub const GAP_ZERO_PAD: usize = 83;
+pub const XWORD_LINK: usize = 84;
+pub const XWORD_HEADING: usize = 85;
+pub const XWORD_EMPH: usize = 86;
+pub const XWORD_ZERO_PAD: usize = 87;
+
+/// grand-v12 XMLATTR2/TYPESTREAM2 lanes, remapped as a whole block from
+/// p97's branch-local 76..=83.  The +12 shift preserves pair parity after
+/// the LINECAP and GAPXWORD blocks.
+pub const XMLATTR2_STATE_IN: usize = 88;
+pub const XMLATTR2_ATTR_IN: usize = 89;
+pub const XMLATTR2_PARENT_IN: usize = 90;
+pub const XMLATTR2_CONTENT_IN: usize = 91;
+pub const TYPESTREAM2_STEM_IN: usize = 92;
+pub const TYPESTREAM2_TYPESEQ_IN: usize = 93;
+pub const TYPESTREAM2_SENTENCE_IN: usize = 94;
+pub const TYPESTREAM2_PARAGRAPH_IN: usize = 95;
 
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
@@ -413,6 +462,24 @@ pub struct FixedFeatureOptions {
     /// p73 hand-coded numeric/record-row extrapolations, ResidualMap evidence
     /// pairs in slots 58..=67.  Default-off specialist.
     pub numeric_hand: bool,
+    /// p84 LINEMODEL-lite causal line/column indirect experts, canonical
+    /// grand-v12 slots 72..=77.  Off preserves every pre-v12 stream exactly.
+    pub linemodel: bool,
+    /// p84 CAPSTATE-lite capitalization microstate indirect lane at slot 78.
+    /// Off preserves every pre-v12 stream exactly.
+    pub capstate: bool,
+    /// R-TEXTGAP T3 GAPJOINT-lite exact word x last-byte x separator-token
+    /// byte-continuation experts at grand-v12 slots 80..=82.
+    pub gapjoint: bool,
+    /// R-TEXTGAP T4 XWORD wiki link/heading/emphasis lexical-capture experts
+    /// at grand-v12 slots 84..=86.
+    pub xword: bool,
+    /// p97 XML attribute/parent/content/parser-transition refinement mask.
+    /// Zero off; XMLATTR2_ALL is the canonical self-describing nonzero form.
+    pub xmlattr_mask: u8,
+    /// p97 TYPESTREAM2-lite stem/type/sentence/paragraph stream mask.
+    /// Zero off; TYPESTREAM2_ALL is the canonical self-describing nonzero form.
+    pub typestream_mask: u8,
 }
 
 impl FixedFeatureOptions {
@@ -452,6 +519,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -491,6 +564,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -532,6 +611,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -572,6 +657,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -612,6 +703,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -653,6 +750,12 @@ impl FixedFeatureOptions {
             dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
+            linemodel: false,
+            capstate: false,
+            gapjoint: false,
+            xword: false,
+            xmlattr_mask: 0,
+            typestream_mask: 0,
         }
     }
 
@@ -688,6 +791,14 @@ impl FixedFeatureOptions {
             || self.sparsematch
             || self.dmc
             || self.dmc_copy_gate
+            || self.numeric_lms
+            || self.numeric_hand
+            || self.linemodel
+            || self.capstate
+            || self.gapjoint
+            || self.xword
+            || self.xmlattr_mask != 0
+            || self.typestream_mask != 0
     }
 }
 
@@ -4120,6 +4231,30 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         SHADOW_SHORT,
         SHADOW_MID,
         SHADOW_ZERO_PAD,
+        LINE_COL_ABOVE_CLASS,
+        LINE_COL_ABOVE_PREVCLASS,
+        LINE_MATCH_ABOVE,
+        LINE_LEN_COL_FIRST,
+        LINE_XML_INDENT,
+        LINE_PREVHASH_COL,
+        CAP_CUR_IND,
+        LINECAP_ZERO_PAD,
+        GAP_CUR_LAST,
+        GAP_GAP_PREV_LAST,
+        GAP_JOINT_LEN,
+        GAP_ZERO_PAD,
+        XWORD_LINK,
+        XWORD_HEADING,
+        XWORD_EMPH,
+        XWORD_ZERO_PAD,
+        XMLATTR2_STATE_IN,
+        XMLATTR2_ATTR_IN,
+        XMLATTR2_PARENT_IN,
+        XMLATTR2_CONTENT_IN,
+        TYPESTREAM2_STEM_IN,
+        TYPESTREAM2_TYPESEQ_IN,
+        TYPESTREAM2_SENTENCE_IN,
+        TYPESTREAM2_PARAGRAPH_IN,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -4234,6 +4369,13 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     // unless at least one numeric family is enabled; disabled family contexts
     // are skipped inside the model and their slots remain exact zeros.
     numeric: Option<NumericModel>,
+    // p84 causal line/column indirect experts.  CAPSTATE lives inside
+    // TextByteExperts because it keys the pre-existing lexical state rather
+    // than duplicating it.
+    linemodel: Option<LineModelLite>,
+    // p88 GAPJOINT/XWORD lexical-capture byte experts.  These feed the
+    // grand-v12-remapped slots 80..=87 and are absent when both families off.
+    gapxword: Option<GapXWordExperts>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -4415,6 +4557,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in SHADOW_COPY..=SHADOW_ZERO_PAD {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        for slot in LINE_COL_ABOVE_CLASS..=LINECAP_ZERO_PAD {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
+        for slot in GAP_CUR_LAST..=XWORD_ZERO_PAD {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
+        for slot in XMLATTR2_STATE_IN..=TYPESTREAM2_PARAGRAPH_IN {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -4522,14 +4673,24 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                     (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4))
                 }
             },
-            text: (features.text_mask != 0).then(|| {
-                TextByteExperts::with_diet_decay(
+            text: (features.text_mask != 0 || features.capstate).then(|| {
+                TextByteExperts::with_diet_decay_cap(
                     features.text_mask,
                     features.diet2,
                     features.count_decay95,
+                    features.capstate,
                 )
             }),
-            wiki: (features.wiki_mask != 0).then(|| WikiCtxExperts::new(features.wiki_mask)),
+            wiki: (features.wiki_mask != 0
+                || features.xmlattr_mask != 0
+                || features.typestream_mask != 0)
+                .then(|| {
+                    WikiCtxExperts::new_with_extensions(
+                        features.wiki_mask,
+                        features.xmlattr_mask,
+                        features.typestream_mask,
+                    )
+                }),
             bit_sse: if features.sse {
                 Some(BitSse::with_variant(
                     features.sse_variant,
@@ -4556,6 +4717,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             dmc_copy_gate_bits: 0,
             numeric: (features.numeric_lms || features.numeric_hand)
                 .then(|| NumericModel::new(features.numeric_lms, features.numeric_hand)),
+            linemodel: features.linemodel.then(LineModelLite::new),
+            gapxword: (features.gapjoint || features.xword)
+                .then(|| GapXWordExperts::new(features.gapjoint, features.xword)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -5060,6 +5224,35 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 hi,
             );
         }
+        if let Some(gx) = self.gapxword.as_ref() {
+            out[GAP_CUR_LAST] = GapXWordExperts::mass(
+                &gx.gap_cur_last,
+                &gx.table_gap_cur_last,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[GAP_GAP_PREV_LAST] = GapXWordExperts::mass(
+                &gx.gap_gap_prev_last,
+                &gx.table_gap_gap_prev_last,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[GAP_JOINT_LEN] = GapXWordExperts::mass(
+                &gx.gap_joint_len,
+                &gx.table_gap_joint_len,
+                backoff_mass,
+                lo,
+                hi,
+            );
+            out[XWORD_LINK] =
+                GapXWordExperts::mass(&gx.x_link, &gx.table_x_link, backoff_mass, lo, hi);
+            out[XWORD_HEADING] =
+                GapXWordExperts::mass(&gx.x_heading, &gx.table_x_heading, backoff_mass, lo, hi);
+            out[XWORD_EMPH] =
+                GapXWordExperts::mass(&gx.x_emph, &gx.table_x_emph, backoff_mass, lo, hi);
+        }
         if let Some(ext) = self.external.as_ref() {
             out[EXTERNAL] = ext[lo..hi].iter().sum();
         }
@@ -5508,6 +5701,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(wiki) = self.wiki.as_mut() {
             wiki.prepare_byte();
         }
+        if let Some(gx) = self.gapxword.as_mut() {
+            gx.prepare_byte();
+        }
         if let Some(mm) = self.match_model.as_mut() {
             let key = self.byte_mixer.contexts().4;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
@@ -5527,6 +5723,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
+        if let Some(line) = self.linemodel.as_mut() {
+            line.prepare_byte(self.byte_mixer.position());
+        }
         self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
@@ -5555,6 +5754,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(wiki) = self.wiki.as_mut() {
             wiki.prepare_byte();
         }
+        if let Some(gx) = self.gapxword.as_mut() {
+            gx.prepare_byte();
+        }
         if let Some(mm) = self.match_model.as_mut() {
             // contexts().4 is the exact trailing eight bytes.  prepare_keys_only
             // has already established the same causal context ordering as the
@@ -5578,6 +5780,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         self.prepare_pos2_rows();
         self.prepare_v8_structure();
         self.prepare_p74_dmc();
+        if let Some(line) = self.linemodel.as_mut() {
+            line.prepare_byte(self.byte_mixer.position());
+        }
         self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
         self.lo = 0;
@@ -5722,6 +5927,30 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if let Some(q) = wiki.stem_prev_input(bitctx8) {
                 inputs[WIKI_STEM_PREV] = self.stretch[q as usize];
             }
+            if let Some(q) = wiki.xml_state_input(bitctx8) {
+                inputs[XMLATTR2_STATE_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.xml_attr_input(bitctx8) {
+                inputs[XMLATTR2_ATTR_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.xml_parent_input(bitctx8) {
+                inputs[XMLATTR2_PARENT_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.xml_content_input(bitctx8) {
+                inputs[XMLATTR2_CONTENT_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.ts_stem_input(bitctx8) {
+                inputs[TYPESTREAM2_STEM_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.ts_typeseq_input(bitctx8) {
+                inputs[TYPESTREAM2_TYPESEQ_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.ts_sentence_input(bitctx8) {
+                inputs[TYPESTREAM2_SENTENCE_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.ts_paragraph_input(bitctx8) {
+                inputs[TYPESTREAM2_PARAGRAPH_IN] = self.stretch[q as usize];
+            }
         }
         // Crown2 double-indirect and sparse-word indirect contexts are the
         // same kind of per-bit binary experts as the p26 indirect input.
@@ -5827,6 +6056,33 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 let slot = NUMERIC_LMS1_A + c * 2;
                 inputs[slot] = a;
                 inputs[slot + 1] = b;
+            }
+        }
+        // p84 line/column indirect bit-history inputs.  Each table is
+        // sleeping until its exact bit-node context has trained evidence.
+        if let Some(line) = self.linemodel.as_mut() {
+            for (ctx, slot) in [
+                LINE_COL_ABOVE_CLASS,
+                LINE_COL_ABOVE_PREVCLASS,
+                LINE_MATCH_ABOVE,
+                LINE_LEN_COL_FIRST,
+                LINE_XML_INDENT,
+                LINE_PREVHASH_COL,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(q) = line.input(ctx, bitctx8) {
+                    inputs[slot] = self.stretch[q as usize];
+                }
+            }
+        }
+        // CAPSTATE's additional indirect lane.  The capitalization bits in
+        // WORD_CUR/WORD_CURPREV were already folded into those byte-expert
+        // keys during prepare_byte and need no extra mixer input.
+        if let Some(text) = self.text.as_mut() {
+            if let Some(q) = text.cap_input(bitctx8) {
+                inputs[CAP_CUR_IND] = self.stretch[q as usize];
             }
         }
 
@@ -6064,6 +6320,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(wiki) = self.wiki.as_mut() {
             wiki.update_bit(bit);
         }
+        if let Some(line) = self.linemodel.as_mut() {
+            line.update_bit(bit);
+        }
         {
             // Copy-bit observers consume the just-revealed bit while
             // `partial_byte` still contains only the previously revealed
@@ -6196,6 +6455,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if let Some(wiki) = self.wiki.as_mut() {
                 wiki.update_byte(byte);
             }
+            if let Some(gx) = self.gapxword.as_mut() {
+                gx.update_byte(byte);
+            }
             if let Some(ppmd) = self.ppmd.as_mut() {
                 // Owned order-5/6/7 and rolling order-10/12 tables are updated
                 // for every revealed byte.  Shared tables still obey the
@@ -6262,6 +6524,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             // detector consume the fully revealed byte after all prediction uses.
             if let Some(num) = self.numeric.as_mut() {
                 num.update_byte(byte, pos_before);
+            }
+            if let Some(line) = self.linemodel.as_mut() {
+                line.update_byte(byte, pos_before);
             }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
@@ -6404,6 +6669,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(wiki) = self.wiki.as_ref() {
             out.push_str(&format!(" wikictx={}B", wiki.memory_bytes()));
         }
+        if let Some(gx) = self.gapxword.as_ref() {
+            out.push_str(" ");
+            out.push_str(&gx.memory_report());
+        }
         if let Some(sse) = self.bit_sse.as_ref() {
             out.push_str(&format!(" bitsse={}B", sse.memory_bytes()));
         }
@@ -6472,6 +6741,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(num) = self.numeric.as_ref() {
             out.push_str(" ");
             out.push_str(&num.report());
+        }
+        if let Some(line) = self.linemodel.as_ref() {
+            out.push_str(" ");
+            out.push_str(&line.report());
         }
         if self.cost_tracking {
             out.push_str(&format!(
@@ -7187,6 +7460,48 @@ mod tests {
             streamed_payload, batch,
             "grand-v10 pos2+numeric streaming=batch"
         );
+    }
+
+    #[test]
+    fn p84_linecap_roundtrips_determinism_and_streaming() {
+        let mut data = Vec::new();
+        for row in 0..120u32 {
+            data.extend_from_slice(
+                format!(
+                    "  <row id=\"{}\">Capitalized ALLCAPS lowercase</row>\n",
+                    row
+                )
+                .as_bytes(),
+            );
+            data.extend_from_slice(b"  <row id=\"next\">Capitalized ALLCAPS lowercase</row>\n");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.pos2lite = 83;
+        features.dmc = true;
+        features.linemodel = true;
+        features.capstate = true;
+        let (batch, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("linemem="));
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&batch, data.len(), true, features);
+        assert_eq!(dec, data, "p84 linecap batch roundtrip");
+        let (batch2, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert_eq!(batch, batch2, "p84 linecap encode determinism");
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch, "p84 linecap streaming=batch");
     }
 
     #[test]
