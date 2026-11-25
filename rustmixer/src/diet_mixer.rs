@@ -45,6 +45,63 @@ const SLOTS_BACKOFF3: usize = 1 << 15;
 const CAP4: usize = 2;
 const CAP_BACKOFF3: usize = 2;
 
+/// Coarse memory-diet context profiles used by speed-tiered fixeddirect
+/// streams.  The profile itself is an internal substrate choice; curated
+/// compression levels carry the self-describing metadata in the container
+/// feature word.
+///
+/// The profiles disable whole high-order sparse context families.  They do
+/// not perturb the canonical full model: `Full` is exactly the final-merge
+/// memory-diet state, with optional order-32 controlled separately by zoo32.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DietProfile {
+    /// Canonical orders: dense 1/2, sparse backoff 3/4, exact+sparse 4/8/16,
+    /// and optional sleeping sparse32qs.
+    Full = 0,
+    /// Retain exact+sparse order 4/8; drop order 16 and order 32.
+    Max8 = 1,
+    /// Retain exact+sparse order 4 and backoff order 3/4; drop order 8/16/32.
+    Max4 = 2,
+    /// Dense low-order model: zero/order1/order2 backoff only, with no sparse
+    /// continuation tables or high-order exact-match experts.
+    Low2 = 3,
+}
+
+impl DietProfile {
+    pub const fn use_table4(self) -> bool {
+        !matches!(self, Self::Low2)
+    }
+
+    pub const fn use_table8(self) -> bool {
+        matches!(self, Self::Full | Self::Max8)
+    }
+
+    pub const fn use_table16(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub const fn use_order32(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub const fn backoff_order(self) -> usize {
+        if matches!(self, Self::Low2) {
+            2
+        } else {
+            4
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Max8 => "max8",
+            Self::Max4 => "max4",
+            Self::Low2 => "low2",
+        }
+    }
+}
+
 /// Streaming byte mixer using the production memory-diet configuration.
 ///
 /// `matcher.Mixer()` remains the configurable Python reference; construct it
@@ -73,6 +130,7 @@ pub struct Mixer {
     pub(crate) sparse32qs: Sparse32QSExpert,
     pub(crate) backoff: BackoffNGramExpert,
     pub(crate) zoo32: bool,
+    pub(crate) diet_profile: DietProfile,
 
     log_weights: [f64; NEXPERTS],
     weights: [f64; NEXPERTS],
@@ -99,7 +157,12 @@ impl Mixer {
     }
 
     pub fn with_zoo32(zoo32: bool) -> Self {
+        Self::with_diet_profile(zoo32, DietProfile::Full)
+    }
+
+    pub fn with_diet_profile(zoo32: bool, diet_profile: DietProfile) -> Self {
         let initial_weight = 1.0 / NEXPERTS as f64;
+        let zoo32 = zoo32 && diet_profile.use_order32();
         Self {
             history: [0u8; 32],
             pos: 0,
@@ -124,8 +187,14 @@ impl Mixer {
             sparse8: SparseNGramExpert::new(8),
             sparse16: SparseNGramExpert::new(16),
             sparse32qs: Sparse32QSExpert::new(),
-            backoff: BackoffNGramExpert::with_options(SLOTS_BACKOFF3, CAP_BACKOFF3, COUNT_MAX_DIET),
+            backoff: BackoffNGramExpert::with_options_max_order(
+                SLOTS_BACKOFF3,
+                CAP_BACKOFF3,
+                COUNT_MAX_DIET,
+                diet_profile.backoff_order(),
+            ),
             zoo32,
+            diet_profile,
             log_weights: [0.0; NEXPERTS],
             weights: [initial_weight; NEXPERTS],
             loss: [0.0; NEXPERTS],
@@ -144,6 +213,11 @@ impl Mixer {
     #[inline]
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    #[inline]
+    pub fn diet_profile(&self) -> DietProfile {
+        self.diet_profile
     }
 
     /// Exact/fingerprint context keys for the next byte, in matcher.py order.
@@ -186,19 +260,31 @@ impl Mixer {
             &self.dense2,
             &mut self.table4,
         );
-        self.exact4
-            .prepare(contexts.3, pos, &self.history, &mut self.table4);
-        self.exact8
-            .prepare(contexts.4, pos, &self.history, &mut self.table8);
-        self.exact16
-            .prepare(contexts.5, pos, &self.history, &mut self.table16);
+        if self.diet_profile.use_table4() {
+            self.exact4
+                .prepare(contexts.3, pos, &self.history, &mut self.table4);
+        }
+        if self.diet_profile.use_table8() {
+            self.exact8
+                .prepare(contexts.4, pos, &self.history, &mut self.table8);
+        }
+        if self.diet_profile.use_table16() {
+            self.exact16
+                .prepare(contexts.5, pos, &self.history, &mut self.table16);
+        }
         self.sparse2.prepare_dense2(contexts.1, pos, &self.dense2);
-        self.sparse4
-            .prepare_sparse(contexts.3, pos, &mut self.table4);
-        self.sparse8
-            .prepare_sparse(contexts.4, pos, &mut self.table8);
-        self.sparse16
-            .prepare_sparse(contexts.5, pos, &mut self.table16);
+        if self.diet_profile.use_table4() {
+            self.sparse4
+                .prepare_sparse(contexts.3, pos, &mut self.table4);
+        }
+        if self.diet_profile.use_table8() {
+            self.sparse8
+                .prepare_sparse(contexts.4, pos, &mut self.table8);
+        }
+        if self.diet_profile.use_table16() {
+            self.sparse16
+                .prepare_sparse(contexts.5, pos, &mut self.table16);
+        }
         if let Some(table32) = &mut self.table32 {
             self.sparse32qs.prepare(contexts.6, pos, table32);
         }
@@ -480,7 +566,7 @@ impl Mixer {
             self.dense2.increment(contexts.1 as usize, byte);
         }
         if !skip_sparse {
-            if pos_before >= 4 {
+            if pos_before >= 4 && self.diet_profile.use_table4() {
                 central_table_update(
                     &mut self.table4,
                     contexts.3,
@@ -492,7 +578,7 @@ impl Mixer {
                     true,
                 );
             }
-            if pos_before >= 8 {
+            if pos_before >= 8 && self.diet_profile.use_table8() {
                 central_table_update(
                     &mut self.table8,
                     contexts.4,
@@ -504,7 +590,7 @@ impl Mixer {
                     true,
                 );
             }
-            if pos_before >= 16 {
+            if pos_before >= 16 && self.diet_profile.use_table16() {
                 central_table_update(
                     &mut self.table16,
                     contexts.5,

@@ -1429,6 +1429,7 @@ impl Sparse32QSExpert {
 /// order-1 rows and the order-3 table are owned here.
 pub struct BackoffNGramExpert {
     count_max: u8,
+    max_order: usize,
     pub(crate) count1: Vec<u8>,
     n1: Vec<u32>,
     pub table3: SparseCountTable,
@@ -1454,8 +1455,25 @@ impl BackoffNGramExpert {
     }
 
     pub fn with_options(sparse_slots: usize, sparse_cap: usize, count_max: u8) -> Self {
+        Self::with_options_max_order(sparse_slots, sparse_cap, count_max, 4)
+    }
+
+    /// Bounded-order variant used by speed-tiered fixeddirect streams.
+    ///
+    /// Orders above `max_order` are not probed or updated.  Their counts are
+    /// exactly zero in the recursive interpolation, so encoder and decoder
+    /// still share one deterministic coefficient recurrence while paying no
+    /// sparse-table work for the disabled orders.
+    pub fn with_options_max_order(
+        sparse_slots: usize,
+        sparse_cap: usize,
+        count_max: u8,
+        max_order: usize,
+    ) -> Self {
+        assert!((2..=4).contains(&max_order));
         Self {
             count_max,
+            max_order,
             count1: vec![0u8; 256 * 256],
             n1: vec![0u32; 256],
             table3: SparseCountTable::with_key_bits(sparse_slots, sparse_cap, false, 24, count_max),
@@ -1486,12 +1504,16 @@ impl BackoffNGramExpert {
 
         let n1 = if pos >= 1 { self.n1[self.k1] } else { 0 };
         let n2 = if pos >= 2 { dense2.total(self.k2) } else { 0 };
-        self.slot3 = if pos >= 3 {
+        self.slot3 = if pos >= 3 && self.max_order >= 3 {
             self.table3.probe(self.k3)
         } else {
             -1
         };
-        self.slot4 = if pos >= 4 { table4.probe(self.k4) } else { -1 };
+        self.slot4 = if pos >= 4 && self.max_order >= 4 {
+            table4.probe(self.k4)
+        } else {
+            -1
+        };
         let n3 = if self.slot3 >= 0 {
             self.table3.total(self.slot3 as usize)
         } else {
@@ -1637,7 +1659,7 @@ impl BackoffNGramExpert {
         if pos >= 1 {
             self.bump_count1(self.k1, byte);
         }
-        if pos >= 3 {
+        if pos >= 3 && self.max_order >= 3 {
             let slot = self.table3.slot_for_update(self.k3);
             self.table3.increment(slot, byte);
         }

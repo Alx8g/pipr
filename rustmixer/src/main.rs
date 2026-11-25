@@ -5,6 +5,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
     adaptive_decode_fixed_direct_with_feature_options,
     adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions,
@@ -34,6 +35,13 @@ const CONFSKIP_SHIFT: u16 = 12;
 const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
 const CONFSKIP_64_CODE: u16 = 1;
 const CONFSKIP_128_CODE: u16 = 2;
+// Bit 15 was reserved and zero in every grand-v2 stream.  It now marks an
+// explicit numeric compression level; the low fifteen bits then carry the
+// level number rather than independent feature flags.  Streams without the
+// marker retain the exact legacy/grand feature-word layout, so all pre-level
+// files decode unchanged.
+const LEVEL_FLAG: u16 = 1 << 15;
+const LEVEL_VALUE_MASK: u16 = !LEVEL_FLAG;
 const KNOWN_FLAGS: u16 = FLAG_ZOO32
     | FLAG_MATCH
     | FLAG_ALIGN4
@@ -47,7 +55,7 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, and conservative confidence-skip M64.  --legacy selects\nthe exact version-1/codec-1 final-merge bitstream.  --raw reads/writes only\nthe arithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
+const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams.  --level selects a\ncurated speed/ratio composition; reduced levels are stored in feature-word\nbit 15 plus a low-bit level number, so normal decode needs no model options.\nLevel 9 is the full grand-v2 composition and level 1 is the fastest Lean\npareto tier.  Manual grand feature compositions remain supported.  Reduced\nexperimental substrate overrides require either an exact --level or --raw;\nraw decoding also requires --length and explicitly matching model flags.";
 
 struct Args {
     mode: String,
@@ -57,6 +65,7 @@ struct Args {
     zoo32: bool,
     features: FixedFeatureOptions,
     length: Option<usize>,
+    level: Option<u8>,
 }
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
@@ -69,12 +78,91 @@ fn parse_confskip(value: &str) -> Result<u16, String> {
     }
 }
 
+fn parse_diet(value: &str) -> Result<DietProfile, String> {
+    match value {
+        "full" => Ok(DietProfile::Full),
+        "max8" => Ok(DietProfile::Max8),
+        "max4" => Ok(DietProfile::Max4),
+        "low2" => Ok(DietProfile::Low2),
+        _ => Err("--diet must be one of full, max8, max4, or low2".to_string()),
+    }
+}
+
+/// Curated compression levels.  Unlike the independent grand feature flags,
+/// these include substrate-shape choices (memory-diet depth, copy-expert
+/// orders/associativity/backward scan, and SSE lane count).  The numeric level
+/// is therefore part of the bitstream metadata.
+fn level_features(level: u8) -> Result<(bool, FixedFeatureOptions), String> {
+    if !(1..=9).contains(&level) {
+        return Err("--level must be an integer in 1..=9".into());
+    }
+    let zoo32 = true;
+    let mut f = FixedFeatureOptions::legacy();
+    f.match_model = true;
+    f.conf_skip_margin = 128;
+    match level {
+        // Fast substrate: dense order-2 memory diet plus order-4/6 copy
+        // experts, two-way match tables, and a backward-extension cap of 16.
+        1 | 2 | 3 => {
+            f.diet_profile = DietProfile::Low2;
+            f.match_orders = 3;
+            f.match_backward_cap = 16;
+            f.match_ways = 2;
+            f.sse_variant = 3;
+            f.sse = level != 1;
+            f.text_mask = if level == 3 { 1 } else { 0 };
+        }
+        // Sparse order-4 memory diet.  Level 5 adds the order-8 copy expert.
+        4 | 5 => {
+            f.diet_profile = DietProfile::Max4;
+            f.match_orders = if level == 4 { 3 } else { 7 };
+            f.match_backward_cap = 16;
+            f.match_ways = 2;
+            f.sse = true;
+            f.sse_variant = 3;
+        }
+        // Sparse order-4/8 memory diet with the canonical three-order copy set.
+        6 => {
+            f.diet_profile = DietProfile::Max8;
+            f.match_orders = 7;
+            f.match_backward_cap = 16;
+            f.match_ways = 2;
+            f.sse = true;
+            f.sse_variant = 0;
+        }
+        // Canonical full memory diet and copy substrate, without structure or
+        // text experts.  This is the fastest full-context operating point.
+        7 => {
+            f.diet_profile = DietProfile::Full;
+            f.match_orders = 7;
+            f.match_backward_cap = 64;
+            f.match_ways = 4;
+            f.sse = true;
+            f.sse_variant = 0;
+        }
+        // Full substrate plus positional/alignment experts and the dominant
+        // current-token text expert.
+        8 => {
+            f = FixedFeatureOptions::grand();
+            f.text_mask = 1;
+            f.conf_skip_margin = 128;
+        }
+        // Exact full grand-v2 default composition.
+        9 => {
+            f = FixedFeatureOptions::grand();
+        }
+        _ => unreachable!(),
+    }
+    Ok((zoo32, f))
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut raw = false;
     let mut zoo32 = true;
     let mut features = FixedFeatureOptions::grand();
     let mut length = None;
+    let mut level = None;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -83,6 +171,37 @@ fn parse_args() -> Result<Args, String> {
             "--no-zoo32" => zoo32 = false,
             "--match" => features.match_model = true,
             "--no-match" => features.match_model = false,
+            "--matchorders" => {
+                let value = it.next().ok_or("--matchorders requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--matchorders must be an integer in 0..=7")?;
+                if parsed > 7 {
+                    return Err("--matchorders must be an integer in 0..=7".into());
+                }
+                features.match_model = parsed != 0;
+                features.match_orders = parsed;
+            }
+            "--matchcap" => {
+                let value = it.next().ok_or("--matchcap requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--matchcap must be an integer in 0..=64")?;
+                if parsed > 64 {
+                    return Err("--matchcap must be an integer in 0..=64".into());
+                }
+                features.match_backward_cap = parsed;
+            }
+            "--matchways" => {
+                let value = it.next().ok_or("--matchways requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--matchways must be one of 1, 2, or 4")?;
+                if !matches!(parsed, 1 | 2 | 4) {
+                    return Err("--matchways must be one of 1, 2, or 4".into());
+                }
+                features.match_ways = parsed;
+            }
             "--align" => {
                 features.align4 = true;
                 features.align16 = true;
@@ -97,6 +216,17 @@ fn parse_args() -> Result<Args, String> {
             "--no-align16" => features.align16 = false,
             "--sse" => features.sse = true,
             "--no-sse" => features.sse = false,
+            "--ssevariant" => {
+                let value = it.next().ok_or("--ssevariant requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--ssevariant must be an integer in 0..=3")?;
+                if parsed > 3 {
+                    return Err("--ssevariant must be an integer in 0..=3".into());
+                }
+                features.sse = true;
+                features.sse_variant = parsed;
+            }
             "--no-text" => features.text_mask = 0,
             "--textmask" => {
                 let value = it.next().ok_or("--textmask requires a value")?;
@@ -113,8 +243,30 @@ fn parse_args() -> Result<Args, String> {
                 features.conf_skip_margin = parse_confskip(&value)?;
             }
             "--no-confskip" => features.conf_skip_margin = 0,
-            "--legacy" => features = FixedFeatureOptions::legacy(),
-            "--grand" => features = FixedFeatureOptions::grand(),
+            "--level" => {
+                let value = it.next().ok_or("--level requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--level must be an integer in 1..=9")?;
+                let (lz, lf) = level_features(parsed)?;
+                zoo32 = lz;
+                features = lf;
+                level = Some(parsed);
+            }
+            "--diet" => {
+                let value = it.next().ok_or("--diet requires a value")?;
+                features.diet_profile = parse_diet(&value)?;
+            }
+            "--legacy" => {
+                features = FixedFeatureOptions::legacy();
+                zoo32 = true;
+                level = None;
+            }
+            "--grand" => {
+                features = FixedFeatureOptions::grand();
+                zoo32 = true;
+                level = None;
+            }
             "--length" => {
                 let value = it.next().ok_or("--length requires a value")?;
                 length = Some(
@@ -131,6 +283,15 @@ fn parse_args() -> Result<Args, String> {
     if positional.len() != 3 || (positional[0] != "c" && positional[0] != "d") {
         return Err(USAGE.to_string());
     }
+    if let Some(lv) = level {
+        let (expect_zoo, expect_features) = level_features(lv)?;
+        if zoo32 != expect_zoo || features != expect_features {
+            return Err(
+                "--level is a self-describing curated model and cannot be combined with feature overrides; use --raw for experimental custom substrates"
+                    .into(),
+            );
+        }
+    }
     Ok(Args {
         mode: positional[0].clone(),
         input: positional[1].clone(),
@@ -139,6 +300,7 @@ fn parse_args() -> Result<Args, String> {
         zoo32,
         features,
         length,
+        level,
     })
 }
 
@@ -161,6 +323,18 @@ fn confskip_margin(code: u16) -> Result<u16, String> {
 }
 
 fn feature_flags(zoo32: bool, features: FixedFeatureOptions) -> Result<u16, String> {
+    if features.diet_profile != DietProfile::Full
+        || (features.match_model
+            && (features.match_orders != 7
+                || features.match_backward_cap != 64
+                || features.match_ways != 4))
+        || (features.sse && features.sse_variant != 0)
+    {
+        return Err(
+            "reduced substrate tuning is representable only as a numeric --level (or in --raw mode)"
+                .into(),
+        );
+    }
     let mut flags = if zoo32 { FLAG_ZOO32 } else { 0 };
     if features.match_model {
         flags |= FLAG_MATCH;
@@ -194,6 +368,11 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         sse: flags & FLAG_SSE != 0,
         text_mask: ((flags & TEXT_MASK_FLAGS) >> TEXT_SHIFT) as u8,
         conf_skip_margin: confskip_margin(conf_code)?,
+        diet_profile: DietProfile::Full,
+        match_orders: 7,
+        match_backward_cap: 64,
+        match_ways: 4,
+        sse_variant: 0,
     })
 }
 
@@ -201,13 +380,28 @@ fn header_bytes(
     len: usize,
     zoo32: bool,
     features: FixedFeatureOptions,
+    level: Option<u8>,
 ) -> Result<[u8; HEADER_LEN], String> {
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
     if features.any() {
         out[4] = VERSION_GRAND;
         out[5] = CODEC_FIXED_GRAND;
-        let flags = feature_flags(zoo32, features)?;
+        let flags = if let Some(lv) = level {
+            // Levels 7..9 use only canonical full-diet substrate choices and
+            // therefore fit the pre-existing orthogonal feature word exactly.
+            // Writing that older representation keeps level 9 bit-identical to
+            // the canonical grand-v2 default.  Levels 1..6 need the explicit
+            // numeric form because their reduced substrate shape has no
+            // orthogonal flag encoding.
+            if lv >= 7 {
+                feature_flags(zoo32, features)?
+            } else {
+                LEVEL_FLAG | lv as u16
+            }
+        } else {
+            feature_flags(zoo32, features)?
+        };
         out[6] = flags as u8;
         out[7] = (flags >> 8) as u8;
     } else {
@@ -272,8 +466,19 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
         }
         (VERSION_GRAND, CODEC_FIXED_GRAND) => {
             let flags = byte6 as u16 | ((byte7 as u16) << 8);
-            zoo32 = flags & FLAG_ZOO32 != 0;
-            features = features_from_flags(flags)?;
+            if flags & LEVEL_FLAG != 0 {
+                let level = flags & LEVEL_VALUE_MASK;
+                let level = u8::try_from(level)
+                    .ok()
+                    .filter(|&lv| (1..=9).contains(&lv))
+                    .ok_or_else(|| format!("unsupported compression level metadata {level}"))?;
+                let (lz, lf) = level_features(level)?;
+                zoo32 = lz;
+                features = lf;
+            } else {
+                zoo32 = flags & FLAG_ZOO32 != 0;
+                features = features_from_flags(flags)?;
+            }
         }
         (_, _) => {
             return Err(format!(
@@ -291,13 +496,18 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} diet={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
         features.sse,
         features.text_mask,
         features.conf_skip_margin,
+        features.diet_profile.name(),
+        features.match_orders,
+        features.match_backward_cap,
+        features.match_ways,
+        features.sse_variant,
     )
 }
 
@@ -321,7 +531,7 @@ fn run() -> Result<(), String> {
             let mut output = File::create(&args.output)
                 .map_err(|e| format!("cannot create {}: {e}", args.output))?;
             if !args.raw {
-                let header = header_bytes(data.len(), args.zoo32, args.features)?;
+                let header = header_bytes(data.len(), args.zoo32, args.features, args.level)?;
                 output
                     .write_all(&header)
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;

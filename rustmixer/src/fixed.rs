@@ -16,7 +16,7 @@
 
 use crate::coder::{ArithmeticDecoder, ArithmeticEncoder};
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
-use crate::diet_mixer::Mixer as ByteMixer;
+use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 
 /// Fixed slots in the unified paq input vector.  A zero input is neutral in
@@ -105,6 +105,25 @@ pub struct FixedFeatureOptions {
     /// Confidence margin in 12-bit probability units.  Zero disables sparse
     /// count-update skipping; 64 and 128 are the two validated margins.
     pub conf_skip_margin: u16,
+    /// Coarse memory-diet context profile.  `Full` is the canonical
+    /// final-merge/grand-v2 model; reduced profiles are internal speed-tier
+    /// substrate choices carried by numeric level metadata in normal streams.
+    pub diet_profile: DietProfile,
+    /// Causal copy-expert orders enabled when `match_model` is true:
+    /// bit 0 = order 4, bit 1 = order 6, bit 2 = order 8.  The canonical
+    /// grand-v2 value is 7.  Reduced values are speed-tier substrate choices.
+    pub match_orders: u8,
+    /// Maximum causal backward-extension bytes scored while activating a copy
+    /// candidate.  Canonical grand-v2 uses 64; smaller values are speed-tier
+    /// substrate metadata and change the model, not merely its evaluation order.
+    pub match_backward_cap: usize,
+    /// Associative ways scanned per copy-substrate bucket.  Canonical uses 4;
+    /// 1 and 2 are cheaper speed-tier variants.
+    pub match_ways: usize,
+    /// Bit-node SSE/APM postprocessor variant.  Zero is the canonical
+    /// three-resolution grand-v2 calibrator; nonzero values are lighter
+    /// speed-tier variants.  This field is meaningful only when `sse` is true.
+    pub sse_variant: u8,
 }
 
 impl FixedFeatureOptions {
@@ -116,6 +135,11 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
@@ -127,6 +151,11 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
@@ -141,6 +170,11 @@ impl FixedFeatureOptions {
             sse: true,
             text_mask: TEXT_DEFAULT,
             conf_skip_margin: 64,
+            diet_profile: DietProfile::Full,
+            match_orders: 7,
+            match_backward_cap: MATCH_BACKWARD_CAP,
+            match_ways: MATCH_WAYS,
+            sse_variant: 0,
         }
     }
 
@@ -151,6 +185,7 @@ impl FixedFeatureOptions {
             || self.sse
             || self.text_mask != 0
             || self.conf_skip_margin != 0
+            || !matches!(self.diet_profile, DietProfile::Full)
     }
 }
 
@@ -387,23 +422,32 @@ struct BitSse {
 }
 
 impl BitSse {
-    /// Canonical p21 configuration: 18/20/24 logit-bin APMs, count cap 1023,
-    /// weights 1/2/1, and a 1/16 safety blend of the direct mixer probability.
-    /// Contexts are the 255 non-root bit-tree nodes represented exactly like
-    /// paq's partial-byte c0.
-    fn new() -> Self {
-        const CONFIG: &[(usize, u32, i32)] = &[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)];
-        let apms: Vec<BitApm> = CONFIG
+    /// Construct the canonical or a lighter speed-tier calibrator.
+    ///
+    /// Variant 0 is the canonical p21 configuration: 18/20/24 logit-bin APMs,
+    /// count cap 1023, weights 1/2/1, and a 1/16 safety blend of the direct
+    /// mixer probability.  Variants 1 and 2 retain the same count dynamics and
+    /// safety blend but use fewer resolution lanes.  Variant 3 is the single
+    /// 20-bin lane without the direct-input safety blend.
+    fn with_variant(variant: u8) -> Self {
+        let (config, input_parts16): (&[(usize, u32, i32)], i32) = match variant {
+            0 => (&[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)], 1),
+            1 => (&[(20, 1023, 1)], 1),
+            2 => (&[(18, 1023, 1), (20, 1023, 1)], 1),
+            3 => (&[(20, 1023, 1)], 0),
+            _ => panic!("unsupported SSE variant"),
+        };
+        let apms: Vec<BitApm> = config
             .iter()
             .map(|&(nodes, limit, _)| BitApm::new(256, nodes, limit))
             .collect();
-        let weights: Vec<i32> = CONFIG.iter().map(|&(_, _, weight)| weight).collect();
+        let weights: Vec<i32> = config.iter().map(|&(_, _, weight)| weight).collect();
         let weight_sum = weights.iter().sum();
         Self {
             apms,
             weights,
             weight_sum,
-            input_parts16: 1,
+            input_parts16,
         }
     }
 
@@ -859,6 +903,8 @@ impl MatchWay {
 /// instead of charging the remaining bits with a stale point mass.
 struct MatchCopyExpert {
     order: usize,
+    backward_cap: usize,
+    active_ways: usize,
     ways: Vec<MatchWay>,
     victims: Vec<u8>,
 
@@ -886,13 +932,17 @@ struct MatchCopyExpert {
 }
 
 impl MatchCopyExpert {
-    fn new(order: usize) -> Self {
+    fn with_options(order: usize, backward_cap: usize, active_ways: usize) -> Self {
         assert!(matches!(
             order,
             SHORT_MATCH_ORDER | MID_MATCH_ORDER | MATCH_ORDER
         ));
+        assert!(backward_cap <= MATCH_BACKWARD_CAP);
+        assert!(matches!(active_ways, 1 | 2 | 4));
         Self {
             order,
+            backward_cap,
+            active_ways,
             ways: vec![MatchWay::empty(); MATCH_BUCKETS * MATCH_WAYS],
             victims: vec![0; MATCH_BUCKETS],
             active_src_next: -1,
@@ -924,7 +974,7 @@ impl MatchCopyExpert {
 
     fn find_way(&self, key: u64) -> Option<usize> {
         let base = Self::bucket_index(key) * MATCH_WAYS;
-        for w in 0..MATCH_WAYS {
+        for w in 0..self.active_ways {
             let idx = base + w;
             let way = &self.ways[idx];
             if way.occupied && way.key == key {
@@ -938,7 +988,7 @@ impl MatchCopyExpert {
         let bucket = Self::bucket_index(key);
         let base = bucket * MATCH_WAYS;
         let mut empty = None;
-        for w in 0..MATCH_WAYS {
+        for w in 0..self.active_ways {
             let idx = base + w;
             if self.ways[idx].occupied && self.ways[idx].key == key {
                 let way = &mut self.ways[idx];
@@ -963,7 +1013,7 @@ impl MatchCopyExpert {
             idx
         } else {
             let victim = self.victims[bucket] as usize;
-            self.victims[bucket] = ((victim + 1) & (MATCH_WAYS - 1)) as u8;
+            self.victims[bucket] = ((victim + 1) % self.active_ways) as u8;
             base + victim
         };
         let way = &mut self.ways[idx];
@@ -1039,7 +1089,7 @@ impl MatchCopyExpert {
                 continue;
             }
             let distance = current_start - cand;
-            let lim = MATCH_BACKWARD_CAP.min(cand).min(current_start);
+            let lim = self.backward_cap.min(cand).min(current_start);
             let mut back = 0usize;
             while back < lim && history[current_start - 1 - back] == history[cand - 1 - back] {
                 back += 1;
@@ -1292,7 +1342,7 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(TEXT_TAG, 0);
         logit_mixer.set_initial_input_weight(TEXT_INDIRECT16, 0);
         Self {
-            byte_mixer: ByteMixer::with_zoo32(zoo32),
+            byte_mixer: ByteMixer::with_diet_profile(zoo32, features.diet_profile),
             logit_mixer,
             stretch: make_stretch(),
             parent: [0.0; MIXER_INPUTS],
@@ -1305,15 +1355,30 @@ impl DirectFixedPointByteMixer {
             byte_prepared: false,
             external: None,
             external_required,
-            match_model: features
-                .match_model
-                .then(|| MatchCopyExpert::new(MATCH_ORDER)),
-            short_match_model: features
-                .match_model
-                .then(|| MatchCopyExpert::new(SHORT_MATCH_ORDER)),
-            mid_match_model: features
-                .match_model
-                .then(|| MatchCopyExpert::new(MID_MATCH_ORDER)),
+            match_model: (features.match_model && features.match_orders & 4 != 0)
+                .then(|| {
+                    MatchCopyExpert::with_options(
+                        MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }),
+            short_match_model: (features.match_model && features.match_orders & 1 != 0)
+                .then(|| {
+                    MatchCopyExpert::with_options(
+                        SHORT_MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }),
+            mid_match_model: (features.match_model && features.match_orders & 2 != 0)
+                .then(|| {
+                    MatchCopyExpert::with_options(
+                        MID_MATCH_ORDER,
+                        features.match_backward_cap,
+                        features.match_ways,
+                    )
+                }),
             align4: features.align4.then(|| PositionBitExpert::new(2)),
             align16: features.align16.then(|| PositionBitExpert::new(4)),
             pos4: features.align4.then(|| PositionBitExpert::phase_only(2)),
@@ -1322,7 +1387,7 @@ impl DirectFixedPointByteMixer {
             pos2_16: features.align16.then(|| Pos2BitExpert::new(4)),
             text: (features.text_mask != 0).then(|| TextByteExperts::new(features.text_mask)),
             bit_sse: if features.sse {
-                Some(BitSse::new())
+                Some(BitSse::with_variant(features.sse_variant))
             } else {
                 None
             },
@@ -1353,6 +1418,7 @@ impl DirectFixedPointByteMixer {
     ) -> [f64; MIXER_INPUTS] {
         let bm = &self.byte_mixer;
         let bo = &bm.backoff;
+        let diet = bm.diet_profile();
         let len = (hi - lo) as f64;
 
         // Zero-order prior mass.  alpha=0.25 exactly, so the numerator needs
@@ -1391,36 +1457,48 @@ impl DirectFixedPointByteMixer {
         }
 
         let mut out = [0.0f64; MIXER_INPUTS];
-        out[EXACT4] = exact_mass(&bm.exact4, backoff_mass, lo, hi);
-        out[EXACT8] = exact_mass(&bm.exact8, backoff_mass, lo, hi);
-        out[EXACT16] = exact_mass(&bm.exact16, backoff_mass, lo, hi);
+        if diet.use_table4() {
+            out[EXACT4] = exact_mass(&bm.exact4, backoff_mass, lo, hi);
+        }
+        if diet.use_table8() {
+            out[EXACT8] = exact_mass(&bm.exact8, backoff_mass, lo, hi);
+        }
+        if diet.use_table16() {
+            out[EXACT16] = exact_mass(&bm.exact16, backoff_mass, lo, hi);
+        }
 
         out[SPARSE2] = bm.sparse2.base_coeff * backoff_mass;
         if bm.sparse2.slot >= 0 {
             out[SPARSE2] += c2 as f64 / bm.sparse2.den;
         }
-        out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
-        if bm.sparse4.slot >= 0 {
-            debug_assert_eq!(bm.sparse4.slot, bo.slot4);
-            out[SPARSE4] += c4 as f64 / bm.sparse4.den;
+        if diet.use_table4() {
+            out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
+            if bm.sparse4.slot >= 0 {
+                debug_assert_eq!(bm.sparse4.slot, bo.slot4);
+                out[SPARSE4] += c4 as f64 / bm.sparse4.den;
+            }
         }
-        out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
-        if bm.sparse8.slot >= 0 {
-            let c8 = match path {
-                Some(PathRange::Full) => self.path8.full,
-                Some(PathRange::HighChild(depth)) => self.path8.high[depth],
-                None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
-            };
-            out[SPARSE8] += c8 as f64 / bm.sparse8.den;
+        if diet.use_table8() {
+            out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
+            if bm.sparse8.slot >= 0 {
+                let c8 = match path {
+                    Some(PathRange::Full) => self.path8.full,
+                    Some(PathRange::HighChild(depth)) => self.path8.high[depth],
+                    None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
+                };
+                out[SPARSE8] += c8 as f64 / bm.sparse8.den;
+            }
         }
-        out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
-        if bm.sparse16.slot >= 0 {
-            let c16 = match path {
-                Some(PathRange::Full) => self.path16.full,
-                Some(PathRange::HighChild(depth)) => self.path16.high[depth],
-                None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
-            };
-            out[SPARSE16] += c16 as f64 / bm.sparse16.den;
+        if diet.use_table16() {
+            out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
+            if bm.sparse16.slot >= 0 {
+                let c16 = match path {
+                    Some(PathRange::Full) => self.path16.full,
+                    Some(PathRange::HighChild(depth)) => self.path16.high[depth],
+                    None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
+                };
+                out[SPARSE16] += c16 as f64 / bm.sparse16.den;
+            }
         }
         if bm.zoo32 && bm.sparse32qs.participating {
             if let Some(table32) = bm.table32.as_ref() {
@@ -1941,7 +2019,10 @@ impl DirectFixedPointByteMixer {
             if let Some(mm) = self.mid_match_model.as_mut() {
                 mm.update(byte, pos_before);
             }
-            if self.match_model.is_some() {
+            if self.match_model.is_some()
+                || self.short_match_model.is_some()
+                || self.mid_match_model.is_some()
+            {
                 self.history.push(byte);
             }
             self.prev2_byte = self.prev_byte;
