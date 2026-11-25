@@ -100,6 +100,16 @@ Numeric-table compatibility probe (`/tmp/p56-work/numeric_table.bin`, 1,048,560 
 * `cargo fmt` and `git diff --check` are clean.
 * `cargo test --release`: 65 test-pass lines, zero failures, including DMC determinism/costdiag-neutrality and pos2lite+numeric streaming/batch roundtrips.
 
-## Remaining validation note
+## Final 10 MiB validation (completed)
 
-The lean10M canonical base/v10 runs were launched and are recorded under `/tmp/p75-work/scale10`; update this section with final sizes, hashes, and decode checks when those long-running encodes finish.
+| config | bytes | delta vs v9 |
+|---|---:|---:|
+| v9 feature-off control | 840,306 | — |
+| **v10 (pos2lite+DMC)** | **836,242** | **-4,064 / -0.483%** |
+
+- v10 lean10M sha256: `d3baf4fc4ca40516888d3e587840811fcc14f983527a9a26d6873b4081d750ad`
+- Control reproduced the canonical v9 anchor exactly (840,306 B).
+- Scale behavior: lean1M -631 B (-0.557%), lean10M -4,064 B (-0.483%) — positive at both scales, kill gate passed.
+- PP41 try-both remains active: byte10 bit 0x08 selection metadata present in stream.
+- DMC forest saturated at 10 MiB scale (524,288/524,288 nodes all three models; resets firing on 32/128 thresholds) — capacity-bound at scale, documented limitation.
+
