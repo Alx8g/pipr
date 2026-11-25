@@ -17,6 +17,7 @@
 use crate::coder::{ArithmeticDecoder, ArithmeticEncoder};
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::Mixer as ByteMixer;
+use crate::ppmd_expert::PpmdExpert;
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 
 /// Fixed slots in the unified paq input vector.  A zero input is neutral in
@@ -24,7 +25,8 @@ use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 /// zero), so optional sleeping experts are represented exactly by leaving
 /// their input zero.  Slots 0..=21 retain the p25 assignments exactly; the
 /// text experts are appended at 22..=28 rather than overlaid on the p25
-/// slots.  Slots 29..=31 are reserved and always zero in this format.
+/// slots.  Slot 29 is the grand-v3 PPMD escape-cascade input; slots 30..=31
+/// remain reserved and always zero in this format.
 pub const MIXER_INPUTS: usize = 32;
 const BIT_CONTEXTS: usize = 8;
 const TOTAL_SHIFT: u32 = 12;
@@ -88,6 +90,10 @@ pub const WORD_CURPREV: usize = 25;
 pub const TEXT_NEST: usize = 26;
 pub const TEXT_TAG: usize = 27;
 pub const TEXT_INDIRECT16: usize = 28;
+/// PPMD-style high-order escape-cascade byte-distribution expert.  This slot
+/// was reserved-zero in grand-v2, so placing the cascade here avoids every
+/// p25/p26/live external-slot collision while preserving the 32-input mixer.
+pub const PPMD: usize = 29;
 
 /// Optional model features in the unified fixeddirect bitstreams.
 ///
@@ -105,6 +111,8 @@ pub struct FixedFeatureOptions {
     /// Confidence margin in 12-bit probability units.  Zero disables sparse
     /// count-update skipping; 64 and 128 are the two validated margins.
     pub conf_skip_margin: u16,
+    /// PPMD-style high-order escape-cascade mixer input at slot 29.
+    pub ppmd: bool,
 }
 
 impl FixedFeatureOptions {
@@ -116,6 +124,7 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            ppmd: false,
         }
     }
 
@@ -127,12 +136,15 @@ impl FixedFeatureOptions {
             sse: false,
             text_mask: 0,
             conf_skip_margin: 0,
+            ppmd: false,
         }
     }
 
-    /// Canonical grand-v2 composition.  M64 is the conservative confidence
+    /// Canonical grand-v3 composition.  M64 is the conservative confidence
     /// margin: it was ratio-neutral-or-better on every p19 cross-file probe,
     /// whereas M128 is the more aggressive scale-optimal Lean/text variant.
+    /// The PPMD cascade is enabled here only because the grand-v3 composition
+    /// measurement showed a substantial positive interaction (GRAND_V3.md).
     pub const fn grand() -> Self {
         Self {
             match_model: true,
@@ -141,6 +153,7 @@ impl FixedFeatureOptions {
             sse: true,
             text_mask: TEXT_DEFAULT,
             conf_skip_margin: 64,
+            ppmd: true,
         }
     }
 
@@ -151,6 +164,7 @@ impl FixedFeatureOptions {
             || self.sse
             || self.text_mask != 0
             || self.conf_skip_margin != 0
+            || self.ppmd
     }
 }
 
@@ -1220,6 +1234,7 @@ pub struct DirectFixedPointByteMixer {
     byte_prepared: bool,
     external: Option<Box<[f64; 256]>>,
     external_required: bool,
+    ppmd: Option<PpmdExpert>,
     match_model: Option<MatchCopyExpert>,
     short_match_model: Option<MatchCopyExpert>,
     mid_match_model: Option<MatchCopyExpert>,
@@ -1291,6 +1306,7 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(TEXT_NEST, 0);
         logit_mixer.set_initial_input_weight(TEXT_TAG, 0);
         logit_mixer.set_initial_input_weight(TEXT_INDIRECT16, 0);
+        logit_mixer.set_initial_input_weight(PPMD, 0);
         Self {
             byte_mixer: ByteMixer::with_zoo32(zoo32),
             logit_mixer,
@@ -1305,6 +1321,7 @@ impl DirectFixedPointByteMixer {
             byte_prepared: false,
             external: None,
             external_required,
+            ppmd: features.ppmd.then(PpmdExpert::new),
             match_model: features
                 .match_model
                 .then(|| MatchCopyExpert::new(MATCH_ORDER)),
@@ -1434,6 +1451,17 @@ impl DirectFixedPointByteMixer {
             }
         }
         out[BACKOFF] = backoff_mass;
+        if let Some(ppmd) = self.ppmd.as_ref() {
+            // The cascade distribution is strictly positive and normalized.
+            // Interval mass is the ascending-order partial sum, identical on
+            // the encoder-hinted and decoder paths.
+            let dist = ppmd.dist();
+            let mut s = 0.0f64;
+            for &x in &dist[lo..hi] {
+                s += x;
+            }
+            out[PPMD] = s;
+        }
         if let Some(text) = self.text.as_ref() {
             out[WORD_CUR] = sleeping_byte_mass(&text.cur, &text.table_cur, backoff_mass, lo, hi);
             out[WORD_PREV] = sleeping_byte_mass(&text.prev, &text.table_prev, backoff_mass, lo, hi);
@@ -1593,6 +1621,9 @@ impl DirectFixedPointByteMixer {
             panic!("external-expert mixer requires set_external before every byte");
         }
         self.byte_mixer.prepare_keys_only();
+        if let Some(ppmd) = self.ppmd.as_mut() {
+            ppmd.prepare_distribution(&mut self.byte_mixer);
+        }
         {
             let bm = &self.byte_mixer;
             let bo = &bm.backoff;
@@ -1641,6 +1672,9 @@ impl DirectFixedPointByteMixer {
             panic!("external-expert mixer requires set_external before every byte");
         }
         self.byte_mixer.prepare_keys_only();
+        if let Some(ppmd) = self.ppmd.as_mut() {
+            ppmd.prepare_distribution(&mut self.byte_mixer);
+        }
         if let Some(text) = self.text.as_mut() {
             text.prepare_byte();
         }
@@ -1924,6 +1958,13 @@ impl DirectFixedPointByteMixer {
             if let Some(text) = self.text.as_mut() {
                 text.update_byte(byte);
             }
+            if let Some(ppmd) = self.ppmd.as_mut() {
+                // Owned order-5/6/7 and rolling order-10/12 tables are updated
+                // for every revealed byte.  Shared tables still obey the
+                // confidence-skip rule below; both choices are causal and are
+                // part of the grand-v3 bitstream definition.
+                ppmd.update(byte);
+            }
             let skip_sparse = self.conf_skip_margin != 0
                 && self.byte_confident
                 && self.byte_mixer.position() >= 8;
@@ -1983,11 +2024,25 @@ impl DirectFixedPointByteMixer {
         }
     }
 
+    /// Diagnostic access to the integer logit-mixer weights of one bit
+    /// position context.  This is not part of the bitstream definition.
+    pub fn logit_weights(&self, cxt: usize) -> [i16; MIXER_INPUTS] {
+        assert!(cxt < BIT_CONTEXTS);
+        let mut out = [0i16; MIXER_INPUTS];
+        let base = cxt * MIXER_INPUTS;
+        out.copy_from_slice(&self.logit_mixer.weights[base..base + MIXER_INPUTS]);
+        out
+    }
+
     /// Logical table-memory report forwarded from the memory-diet state, with
     /// diagnostic counters for the experimental binary-domain experts.  The
     /// report is stderr-side metadata only and is not represented in the stream.
     pub fn memory_report(&self) -> String {
         let mut out = self.byte_mixer.memory_report();
+        if let Some(ppmd) = self.ppmd.as_ref() {
+            out.push_str(" ");
+            out.push_str(&ppmd.memory_report());
+        }
         if let Some(mm) = self.match_model.as_ref() {
             out.push_str(" ");
             out.push_str(&mm.report());
@@ -2172,5 +2227,60 @@ mod tests {
         let a = adaptive_encode_fixed_direct(data);
         let b = adaptive_encode_fixed_direct(data);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn grand_ppmd_small_roundtrips() {
+        for data in [
+            &b""[..],
+            &b"\0"[..],
+            &b"A"[..],
+            &b"hello world hello world hello world"[..],
+            &[0, 1, 2, 3, 250, 251, 252, 253, 254, 255][..],
+            &[7u8; 300][..],
+        ] {
+            for zoo32 in [false, true] {
+                let features = FixedFeatureOptions::grand();
+                let enc = adaptive_encode_fixed_direct_with_report_feature_options(
+                    data, zoo32, features,
+                )
+                .0;
+                let dec = adaptive_decode_fixed_direct_with_feature_options(
+                    &enc,
+                    data.len(),
+                    zoo32,
+                    features,
+                );
+                assert_eq!(dec, data, "grand ppmd roundtrip zoo32={zoo32}");
+                let enc2 = adaptive_encode_fixed_direct_with_report_feature_options(
+                    data, zoo32, features,
+                )
+                .0;
+                assert_eq!(enc, enc2, "grand ppmd encode determinism zoo32={zoo32}");
+            }
+        }
+    }
+
+    #[test]
+    fn grand_ppmd_longer_pseudo_random_roundtrip() {
+        // Deterministic pseudo-random-ish bytes exercise collision and
+        // overflow paths in the owned order-5/6/7 tables and hi lanes while
+        // the full grand feature composition is active.
+        let mut data = Vec::new();
+        let mut state = 0x12345678u32;
+        for i in 0..40_000u32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 24) as u8 ^ (i % 31) as u8);
+        }
+        let features = FixedFeatureOptions::grand();
+        let (enc, _report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        let dec = adaptive_decode_fixed_direct_with_feature_options(
+            &enc,
+            data.len(),
+            true,
+            features,
+        );
+        assert_eq!(dec, data);
     }
 }

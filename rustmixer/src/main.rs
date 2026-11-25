@@ -22,7 +22,8 @@ const HEADER_LEN: usize = 16;
 // for version-2/codec-2 files.  Bits 0..3 deliberately retain the exact p25
 // zoo32/match/align meanings, so p25 streams with byte7=0 decode under the
 // unified layout.  Bits 5..11 are the p26 text ablation mask and bits 12..13
-// are the validated p19 confidence-skip margin code.
+// are the validated p19 confidence-skip margin code.  Bit 14 is the grand-v3
+// PPMD escape-cascade feature; bit 15 remains reserved-zero.
 const FLAG_ZOO32: u16 = 1 << 0;
 const FLAG_MATCH: u16 = 1 << 1;
 const FLAG_ALIGN4: u16 = 1 << 2;
@@ -34,20 +35,22 @@ const CONFSKIP_SHIFT: u16 = 12;
 const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
 const CONFSKIP_64_CODE: u16 = 1;
 const CONFSKIP_128_CODE: u16 = 2;
+const FLAG_PPMD: u16 = 1 << 14;
 const KNOWN_FLAGS: u16 = FLAG_ZOO32
     | FLAG_MATCH
     | FLAG_ALIGN4
     | FLAG_ALIGN16
     | FLAG_SSE
     | TEXT_MASK_FLAGS
-    | CONFSKIP_MASK_FLAGS;
+    | CONFSKIP_MASK_FLAGS
+    | FLAG_PPMD;
 
 // Compatibility namespace for p21's experimental version-1/codec-2 SSE-only
 // files.  New grand-v2 files are never written in that ambiguous form.
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, and conservative confidence-skip M64.  --legacy selects\nthe exact version-1/codec-1 final-merge bitstream.  --raw reads/writes only\nthe arithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
+const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v3 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, conservative confidence-skip M64, and the PPMD\nescape-cascade mixer input.  --no-ppmd reproduces the canonical grand-v2\nbitstream.  --legacy selects the exact version-1/codec-1 final-merge\nbitstream.  --raw reads/writes only the arithmetic payload; raw decoding\nrequires --length and explicitly matching model flags.";
 
 struct Args {
     mode: String,
@@ -113,6 +116,8 @@ fn parse_args() -> Result<Args, String> {
                 features.conf_skip_margin = parse_confskip(&value)?;
             }
             "--no-confskip" => features.conf_skip_margin = 0,
+            "--ppmd" => features.ppmd = true,
+            "--no-ppmd" => features.ppmd = false,
             "--legacy" => features = FixedFeatureOptions::legacy(),
             "--grand" => features = FixedFeatureOptions::grand(),
             "--length" => {
@@ -174,6 +179,9 @@ fn feature_flags(zoo32: bool, features: FixedFeatureOptions) -> Result<u16, Stri
     if features.sse {
         flags |= FLAG_SSE;
     }
+    if features.ppmd {
+        flags |= FLAG_PPMD;
+    }
     if features.text_mask > TEXT_ALL {
         return Err(format!("unrepresentable text mask {}", features.text_mask));
     }
@@ -194,6 +202,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         sse: flags & FLAG_SSE != 0,
         text_mask: ((flags & TEXT_MASK_FLAGS) >> TEXT_SHIFT) as u8,
         conf_skip_margin: confskip_margin(conf_code)?,
+        ppmd: flags & FLAG_PPMD != 0,
     })
 }
 
@@ -291,13 +300,14 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={}",
         features.match_model,
         features.align4,
         features.align16,
         features.sse,
         features.text_mask,
         features.conf_skip_margin,
+        features.ppmd,
     )
 }
 
