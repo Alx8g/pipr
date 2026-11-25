@@ -1502,4 +1502,14 @@ impl BackoffNGramExpert {
             self.table3.increment(slot, byte);
         }
     }
+
+    /// Confidence-skipping variant: retain the dense order-1 count update but
+    /// drop the sparse order-3 open-addressed table update for this byte.
+    /// The rule is part of the compressed format and is replayed identically
+    /// by encoder and decoder.
+    pub fn update_local_skip_sparse(&mut self, byte: u8, pos: usize) {
+        if pos >= 1 {
+            self.bump_count1(self.k1, byte);
+        }
+    }
 }

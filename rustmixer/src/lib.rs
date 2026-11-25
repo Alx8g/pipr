@@ -16,6 +16,7 @@ pub mod fixed;
 pub mod mixer;
 pub mod quant;
 pub mod simd;
+pub mod text_experts;
 
 pub use fixed::{
     adaptive_decode_fixed_direct, adaptive_encode_fixed_direct, DirectFixedPointByteMixer,

@@ -17,12 +17,15 @@
 use crate::coder::{ArithmeticDecoder, ArithmeticEncoder};
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::Mixer as ByteMixer;
+use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 
-/// Fixed slots in the paq input vector.  Inputs 9..15 are reserved for optional
-/// experts.  A zero input is neutral in the logit dot product and does not
-/// train (paq's training delta for t=0 is zero), so optional sleeping experts
-/// can be represented exactly by leaving their input zero.
-pub const MIXER_INPUTS: usize = 22;
+/// Fixed slots in the unified paq input vector.  A zero input is neutral in
+/// the logit dot product and does not train (paq's training delta for t=0 is
+/// zero), so optional sleeping experts are represented exactly by leaving
+/// their input zero.  Slots 0..=21 retain the p25 assignments exactly; the
+/// text experts are appended at 22..=28 rather than overlaid on the p25
+/// slots.  Slots 29..=31 are reserved and always zero in this format.
+pub const MIXER_INPUTS: usize = 32;
 const BIT_CONTEXTS: usize = 8;
 const TOTAL_SHIFT: u32 = 12;
 const TOTAL: u32 = 1 << TOTAL_SHIFT;
@@ -73,17 +76,35 @@ pub const POS2_16: usize = 20;
 /// reliable than order 4 on executable/database data.
 pub const MATCH_MID: usize = 21;
 
-/// Optional model features in the experimental fixeddirect bitstreams.
+// Unified text/structure slots.  p26 originally placed these at 9..=14 and
+// 16, colliding with the independently developed p25 match/alignment slots.
+// The grand format appends them in this compact block instead.  This is a
+// deliberate format-design break from the experimental p26 layout, while the
+// expert state machines and count arithmetic are unchanged.
+pub const WORD_CUR: usize = 22;
+pub const WORD_PREV: usize = 23;
+pub const WORD_BIGRAM: usize = 24;
+pub const WORD_CURPREV: usize = 25;
+pub const TEXT_NEST: usize = 26;
+pub const TEXT_TAG: usize = 27;
+pub const TEXT_INDIRECT16: usize = 28;
+
+/// Optional model features in the unified fixeddirect bitstreams.
 ///
-/// The default construction used by the pre-match legacy codec has all three
-/// features disabled.  Standalone codec-id-2 files enable them explicitly in
-/// header flags; the neural fixed-hybrid ABI continues to use the legacy
-/// feature set so its bitstream is unchanged.
+/// `legacy()` is the exact final-merge fixeddirect model.  The standalone
+/// grand-v2 codec normally uses `grand()`; the neural fixed-hybrid ABI
+/// continues to use the legacy feature set unless its caller explicitly
+/// requests otherwise, so the pre-integration hybrid bitstream is unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FixedFeatureOptions {
     pub match_model: bool,
     pub align4: bool,
     pub align16: bool,
+    pub sse: bool,
+    pub text_mask: u8,
+    /// Confidence margin in 12-bit probability units.  Zero disables sparse
+    /// count-update skipping; 64 and 128 are the two validated margins.
+    pub conf_skip_margin: u16,
 }
 
 impl FixedFeatureOptions {
@@ -92,6 +113,9 @@ impl FixedFeatureOptions {
             match_model: false,
             align4: false,
             align16: false,
+            sse: false,
+            text_mask: 0,
+            conf_skip_margin: 0,
         }
     }
 
@@ -100,11 +124,33 @@ impl FixedFeatureOptions {
             match_model: true,
             align4: true,
             align16: true,
+            sse: false,
+            text_mask: 0,
+            conf_skip_margin: 0,
+        }
+    }
+
+    /// Canonical grand-v2 composition.  M64 is the conservative confidence
+    /// margin: it was ratio-neutral-or-better on every p19 cross-file probe,
+    /// whereas M128 is the more aggressive scale-optimal Lean/text variant.
+    pub const fn grand() -> Self {
+        Self {
+            match_model: true,
+            align4: true,
+            align16: true,
+            sse: true,
+            text_mask: TEXT_DEFAULT,
+            conf_skip_margin: 64,
         }
     }
 
     pub const fn any(self) -> bool {
-        self.match_model || self.align4 || self.align16
+        self.match_model
+            || self.align4
+            || self.align16
+            || self.sse
+            || self.text_mask != 0
+            || self.conf_skip_margin != 0
     }
 }
 
@@ -218,9 +264,173 @@ impl PaqLogitMixer {
         self.active = false;
     }
 
+    /// Most recent raw mixer probability on the 12-bit scale.  This is the
+    /// pre-SSE probability and is part of the replayed causal state.
+    #[inline]
+    pub fn prob(&self) -> i32 {
+        self.pr
+    }
+
     #[cfg(test)]
     pub fn weights(&self) -> &[i16] {
         &self.weights
+    }
+}
+
+/// Count-dependent secondary bit-probability estimator in the style of the
+/// paq8/cmix StateMap32 APM.  Each context row contains `nodes` interpolation
+/// centers in integer stretched-probability space.  The high 22 bits of each
+/// packed u32 are the probability state and the low 10 bits are a capped count;
+/// the count automatically reduces the learning rate as evidence accumulates.
+///
+/// All arithmetic here is deterministic integer arithmetic.  The only causal
+/// inputs are the pre-calibration mixer probability and the bit-tree node
+/// (bit position plus prior MSB prefix); the revealed bit is applied after the
+/// coding decision, so decoder replay is exact.
+const fn make_apm_dt() -> [u32; 1024] {
+    let mut out = [0u32; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        out[i] = 16384u32 / (i as u32 + i as u32 + 3);
+        i += 1;
+    }
+    out
+}
+
+static APM_DT: [u32; 1024] = make_apm_dt();
+
+struct BitApm {
+    table: Vec<u32>,
+    nodes: usize,
+    limit: u32,
+    last: usize,
+    active: bool,
+}
+
+impl BitApm {
+    fn new(contexts: usize, nodes: usize, limit: u32) -> Self {
+        assert!(contexts > 0 && nodes >= 4 && nodes <= 128);
+        assert!(limit > 0 && limit < 1024);
+        let mut table = vec![0u32; contexts * nodes];
+        for c in 0..contexts {
+            for j in 0..nodes {
+                // Nodes are the centers of equal stretched-probability bins:
+                // x_j = -2048 + (j+1/2)*4096/nodes, computed with the same
+                // integer order as the cmix/paq8 24-point construction.
+                let x = (((j * 2 + 1) * 4096) / (2 * nodes)) as i32 - 2048;
+                table[c * nodes + j] = ((squash(x) as u32) << 20) + 6;
+            }
+        }
+        Self {
+            table,
+            nodes,
+            limit,
+            last: 0,
+            active: false,
+        }
+    }
+
+    /// Predict using an already stretched 12-bit probability.  `x` is in the
+    /// same integer logit units as paq's stretch table (-2048..2047).
+    #[inline]
+    fn predict(&mut self, x: i32, cxt: usize) -> i32 {
+        let scaled = (x + 2048) * (self.nodes as i32 - 1);
+        let wt = (scaled & 4095) as u32;
+        let slot = (scaled >> 12) as usize;
+        debug_assert!(slot + 1 < self.nodes);
+        let base = cxt * self.nodes + slot;
+        let a = (self.table[base] >> 13) as u64;
+        let b = (self.table[base + 1] >> 13) as u64;
+        let out = ((a * (4096 - wt) as u64 + b * wt as u64) >> 19) as i32;
+        // cmix updates only the nearest of the two interpolated centers.
+        self.last = base + ((wt >> 11) as usize);
+        self.active = true;
+        out
+    }
+
+    #[inline]
+    fn update(&mut self, y: u8) {
+        if !self.active {
+            return;
+        }
+        let idx = self.last;
+        let mut p0 = self.table[idx];
+        let n = p0 & 1023;
+        let pr = p0 >> 10;
+        if n < self.limit {
+            p0 = p0.wrapping_add(1);
+        } else {
+            p0 = (p0 & 0xfffffc00) | self.limit;
+        }
+        let target = (y as u32) << 22;
+        // dt[n] = 16384/(2n+3).  In this packed representation that makes the
+        // effective probability update asymptotically proportional to
+        // 1/(n+1.5), while retaining a small nonzero adaptation rate at the cap.
+        let dt = APM_DT[n as usize];
+        let diff = (target.wrapping_sub(pr) as i32) >> 3;
+        let delta = (diff as u32).wrapping_mul(dt);
+        p0 = p0.wrapping_add(delta & 0xfffffc00);
+        self.table[idx] = p0;
+        self.active = false;
+    }
+}
+
+/// Multi-resolution bit-tree SSE/APM postprocessor.  Coarse and fine
+/// confidence quantizations adapt independently and are averaged in linear
+/// probability space.  Using several resolutions reduces stochastic adaptation
+/// noise while retaining the long-memory count cap that is valuable at 10 MiB.
+struct BitSse {
+    apms: Vec<BitApm>,
+    weights: Vec<i32>,
+    weight_sum: i32,
+    input_parts16: i32,
+}
+
+impl BitSse {
+    /// Canonical p21 configuration: 18/20/24 logit-bin APMs, count cap 1023,
+    /// weights 1/2/1, and a 1/16 safety blend of the direct mixer probability.
+    /// Contexts are the 255 non-root bit-tree nodes represented exactly like
+    /// paq's partial-byte c0.
+    fn new() -> Self {
+        const CONFIG: &[(usize, u32, i32)] = &[
+            (18, 1023, 1),
+            (20, 1023, 2),
+            (24, 1023, 1),
+        ];
+        let apms: Vec<BitApm> = CONFIG
+            .iter()
+            .map(|&(nodes, limit, _)| BitApm::new(256, nodes, limit))
+            .collect();
+        let weights: Vec<i32> = CONFIG.iter().map(|&(_, _, weight)| weight).collect();
+        let weight_sum = weights.iter().sum();
+        Self {
+            apms,
+            weights,
+            weight_sum,
+            input_parts16: 1,
+        }
+    }
+
+    #[inline]
+    fn predict(&mut self, pr: i32, node: usize, stretch: &[i16; 4096]) -> i32 {
+        // The arithmetic coder ultimately uses 1..4094.  Clamping before the
+        // APM makes the offline/probed and online bitstreams identical and
+        // avoids spending adaptation budget on the two uncodable endpoints.
+        let pin = pr.clamp(1, 4094);
+        let x = stretch[pin as usize] as i32;
+        let mut acc = 0i32;
+        for (apm, &weight) in self.apms.iter_mut().zip(self.weights.iter()) {
+            acc += apm.predict(x, node) * weight;
+        }
+        let pavg = (acc + (self.weight_sum >> 1)) / self.weight_sum;
+        (pavg * (16 - self.input_parts16) + pin * self.input_parts16 + 8) / 16
+    }
+
+    #[inline]
+    fn update(&mut self, y: u8) {
+        for apm in self.apms.iter_mut() {
+            apm.update(y);
+        }
     }
 }
 
@@ -911,6 +1121,10 @@ pub struct DirectFixedPointByteMixer {
     pos16: Option<PositionBitExpert>,
     pos2_4: Option<Pos2BitExpert>,
     pos2_16: Option<Pos2BitExpert>,
+    text: Option<TextByteExperts>,
+    bit_sse: Option<BitSse>,
+    conf_skip_margin: u16,
+    byte_confident: bool,
     // Causal byte history exists only when the match substrate is enabled.
     // It is needed by both encoder and decoder and contains bytes before the
     // current position only; no future input bytes are visible to prepare().
@@ -956,6 +1170,13 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(POS2_4, 0);
         logit_mixer.set_initial_input_weight(POS2_16, 0);
         logit_mixer.set_initial_input_weight(MATCH_MID, 0);
+        logit_mixer.set_initial_input_weight(WORD_CUR, 0);
+        logit_mixer.set_initial_input_weight(WORD_PREV, 0);
+        logit_mixer.set_initial_input_weight(WORD_BIGRAM, 0);
+        logit_mixer.set_initial_input_weight(WORD_CURPREV, 0);
+        logit_mixer.set_initial_input_weight(TEXT_NEST, 0);
+        logit_mixer.set_initial_input_weight(TEXT_TAG, 0);
+        logit_mixer.set_initial_input_weight(TEXT_INDIRECT16, 0);
         Self {
             byte_mixer: ByteMixer::with_zoo32(zoo32),
             logit_mixer,
@@ -985,6 +1206,14 @@ impl DirectFixedPointByteMixer {
             pos16: features.align16.then(|| PositionBitExpert::phase_only(4)),
             pos2_4: features.align4.then(|| Pos2BitExpert::new(2)),
             pos2_16: features.align16.then(|| Pos2BitExpert::new(4)),
+            text: (features.text_mask != 0).then(|| TextByteExperts::new(features.text_mask)),
+            bit_sse: if features.sse {
+                Some(BitSse::new())
+            } else {
+                None
+            },
+            conf_skip_margin: features.conf_skip_margin,
+            byte_confident: true,
             history: Vec::new(),
             prev_byte: 0,
             prev2_byte: 0,
@@ -1054,6 +1283,16 @@ impl DirectFixedPointByteMixer {
             }
         }
         out[BACKOFF] = backoff_mass;
+        if let Some(text) = self.text.as_ref() {
+            out[WORD_CUR] = sleeping_byte_mass(&text.cur, &text.table_cur, backoff_mass, lo, hi);
+            out[WORD_PREV] = sleeping_byte_mass(&text.prev, &text.table_prev, backoff_mass, lo, hi);
+            out[WORD_BIGRAM] =
+                sleeping_byte_mass(&text.bigram, &text.table_bigram, backoff_mass, lo, hi);
+            out[WORD_CURPREV] =
+                sleeping_byte_mass(&text.curprev, &text.table_curprev, backoff_mass, lo, hi);
+            out[TEXT_NEST] = sleeping_byte_mass(&text.nest, &text.table_nest, backoff_mass, lo, hi);
+            out[TEXT_TAG] = sleeping_byte_mass(&text.tag, &text.table_tag, backoff_mass, lo, hi);
+        }
         if let Some(ext) = self.external.as_ref() {
             out[EXTERNAL] = ext[lo..hi].iter().sum();
         }
@@ -1187,6 +1426,9 @@ impl DirectFixedPointByteMixer {
             panic!("external-expert mixer requires set_external before every byte");
         }
         self.byte_mixer.prepare_keys_only();
+        if let Some(text) = self.text.as_mut() {
+            text.prepare_byte();
+        }
         if let Some(mm) = self.match_model.as_mut() {
             // contexts().4 is the exact trailing eight bytes.  prepare_keys_only
             // has already established the same causal context ordering as the
@@ -1209,6 +1451,7 @@ impl DirectFixedPointByteMixer {
         self.mid = 128;
         self.bitpos = 0;
         self.partial_byte = 0;
+        self.byte_confident = true;
         self.byte_prepared = true;
     }
 
@@ -1328,7 +1571,26 @@ impl DirectFixedPointByteMixer {
                 }
             }
         }
-        self.logit_mixer.predict(&inputs, self.bitpos)
+        // The indirect text context is a true per-bit binary expert rather
+        // than a byte-mass expert.  Its table emits an already quantized
+        // conditional P(bit=1); bypass the interval-ratio path exactly as in
+        // the p26 design, but keep the unified grand slot assignment.
+        if let Some(text) = self.text.as_mut() {
+            let bitctx = ((1usize << self.bitpos) | self.partial_byte as usize) as u8;
+            if let Some(q) = text.indirect_input(bitctx) {
+                inputs[TEXT_INDIRECT16] = self.stretch[q as usize];
+            }
+        }
+        let pr = self.logit_mixer.predict(&inputs, self.bitpos);
+        if let Some(sse) = self.bit_sse.as_mut() {
+            // The sentinel partial-byte form is exactly paq's c0: bit position
+            // is implicit in its highest set bit and the low bits are the prior
+            // MSB-first prefix at this byte-tree node.
+            let node = (1usize << self.bitpos) | self.partial_byte as usize;
+            sse.predict(pr, node, &self.stretch)
+        } else {
+            pr
+        }
     }
 
     /// Reveal one bit, train the integer mixer, and update byte state after
@@ -1336,7 +1598,24 @@ impl DirectFixedPointByteMixer {
     /// both encoder and decoder.
     pub fn update_bit(&mut self, bit: u8) {
         assert!(bit <= 1);
+        // Confidence-skip tracking uses the raw integer-mixer probability for
+        // the bit just coded, before any weight update.  This deliberately
+        // preserves the causal rule measured in p19 even when SSE is enabled;
+        // the interaction is explicitly part of the grand-v2 format rather
+        // than a post-hoc use of the calibrated probability.
+        if self.conf_skip_margin != 0 {
+            let pr = self.logit_mixer.prob();
+            let m = self.conf_skip_margin as i32;
+            let confident_correct = if bit == 1 { pr >= 4096 - m } else { pr <= m };
+            self.byte_confident &= confident_correct;
+        }
         self.logit_mixer.update(bit);
+        if let Some(sse) = self.bit_sse.as_mut() {
+            sse.update(bit);
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.update_indirect_bit(bit);
+        }
 
         // Bit-level positional statistics are updated immediately after the
         // bit is revealed, before the partial-byte prefix advances.  Encoder
@@ -1399,7 +1678,17 @@ impl DirectFixedPointByteMixer {
         self.bitpos += 1;
         if self.bitpos == 8 {
             let byte = self.partial_byte;
-            self.byte_mixer.update_statistics(byte);
+            if let Some(text) = self.text.as_mut() {
+                text.update_byte(byte);
+            }
+            let skip_sparse = self.conf_skip_margin != 0
+                && self.byte_confident
+                && self.byte_mixer.position() >= 8;
+            if skip_sparse {
+                self.byte_mixer.update_statistics_skip_sparse(byte);
+            } else {
+                self.byte_mixer.update_statistics(byte);
+            }
             if let Some(mm) = self.match_model.as_mut() {
                 mm.update(byte, pos_before);
             }
@@ -1487,6 +1776,13 @@ impl DirectFixedPointByteMixer {
         let q16 = self.pos2_16.as_ref().map_or(0, Pos2BitExpert::memory_bytes);
         if a4 + a16 + p4 + p16 + q4 + q16 != 0 {
             out.push_str(&format!(" alignmem={}B", a4 + a16 + p4 + p16 + q4 + q16));
+        }
+        if let Some(text) = self.text.as_ref() {
+            out.push_str(" ");
+            out.push_str(&text.memory_report());
+        }
+        if self.bit_sse.is_some() {
+            out.push_str(" bitsse=63488B");
         }
         out
     }

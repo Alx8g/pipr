@@ -7,19 +7,45 @@ use pipr::fixed::{
     adaptive_decode_fixed_direct_with_feature_options,
     adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions,
 };
+use pipr::text_experts::TEXT_ALL;
 
 const MAGIC: &[u8; 4] = b"PIPR";
 const VERSION_LEGACY: u8 = 1;
-const VERSION_MATCH_MODEL: u8 = 2;
+const VERSION_GRAND: u8 = 2;
 const CODEC_FIXED_DIRECT: u8 = 1;
-const CODEC_FIXED_MATCH: u8 = 2;
-const FLAG_ZOO32: u8 = 1;
-const FLAG_MATCH: u8 = 2;
-const FLAG_ALIGN4: u8 = 4;
-const FLAG_ALIGN16: u8 = 8;
+const CODEC_FIXED_GRAND: u8 = 2;
 const HEADER_LEN: usize = 16;
 
-const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--no-align4] [--no-align16] [--legacy] [--raw] <input> <output>\n  pipr d [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--no-align4] [--no-align16] [--legacy] [--raw --length N] <input> <output>\n\nDefault files are self-describing PIPR streams.  The default codec is version 2,\ncodec id 2: fixed-point memory-diet direct mixer plus causal order-4/6/8\nlong-range match experts and offset-mod-4/mod-16 positional bit experts.  --legacy selects\nthe version-1 codec-id-1 bitstream exactly.  --raw reads/writes only the\narithmetic payload; raw decoding requires --length and the correct model flags.\nSleeping power-of-two-quantized sparse order-32 remains enabled by default;\nuse --no-zoo32 for the memory-minimal ablation configuration.";
+// Unified 16-bit feature flag word, stored little-endian in header bytes 6..7
+// for version-2/codec-2 files.  Bits 0..3 deliberately retain the exact p25
+// zoo32/match/align meanings, so p25 streams with byte7=0 decode under the
+// unified layout.  Bits 5..11 are the p26 text ablation mask and bits 12..13
+// are the validated p19 confidence-skip margin code.
+const FLAG_ZOO32: u16 = 1 << 0;
+const FLAG_MATCH: u16 = 1 << 1;
+const FLAG_ALIGN4: u16 = 1 << 2;
+const FLAG_ALIGN16: u16 = 1 << 3;
+const FLAG_SSE: u16 = 1 << 4;
+const TEXT_SHIFT: u16 = 5;
+const TEXT_MASK_FLAGS: u16 = 0x7f << TEXT_SHIFT;
+const CONFSKIP_SHIFT: u16 = 12;
+const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
+const CONFSKIP_64_CODE: u16 = 1;
+const CONFSKIP_128_CODE: u16 = 2;
+const KNOWN_FLAGS: u16 = FLAG_ZOO32
+    | FLAG_MATCH
+    | FLAG_ALIGN4
+    | FLAG_ALIGN16
+    | FLAG_SSE
+    | TEXT_MASK_FLAGS
+    | CONFSKIP_MASK_FLAGS;
+
+// Compatibility namespace for p21's experimental version-1/codec-2 SSE-only
+// files.  New grand-v2 files are never written in that ambiguous form.
+const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
+const LEGACY_SSE_FLAG_SSE: u8 = 2;
+
+const USAGE: &str = "usage:\n  pipr c [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v2 PIPR streams: magic PIPR,\nversion 2, codec 2, a 16-bit feature word in header bytes 6..7, and an\n8-byte big-endian uncompressed length.  The default composition enables\ncausal match/alignment experts, bit-node SSE, the codelength-selected text\nexpert mask, zoo32, and conservative confidence-skip M64.  --legacy selects\nthe exact version-1/codec-1 final-merge bitstream.  --raw reads/writes only\nthe arithmetic payload; raw decoding requires --length and explicitly matching\nmodel flags.";
 
 struct Args {
     mode: String,
@@ -31,11 +57,21 @@ struct Args {
     length: Option<usize>,
 }
 
+fn parse_confskip(value: &str) -> Result<u16, String> {
+    let parsed = value
+        .parse::<u16>()
+        .map_err(|_| "--confskip must be one of 0, 64, or 128".to_string())?;
+    match parsed {
+        0 | 64 | 128 => Ok(parsed),
+        _ => Err("--confskip must be one of 0, 64, or 128".to_string()),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut raw = false;
     let mut zoo32 = true;
-    let mut features = FixedFeatureOptions::match_aligned();
+    let mut features = FixedFeatureOptions::grand();
     let mut length = None;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -57,7 +93,26 @@ fn parse_args() -> Result<Args, String> {
             "--no-align4" => features.align4 = false,
             "--align16" => features.align16 = true,
             "--no-align16" => features.align16 = false,
+            "--sse" => features.sse = true,
+            "--no-sse" => features.sse = false,
+            "--no-text" => features.text_mask = 0,
+            "--textmask" => {
+                let value = it.next().ok_or("--textmask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--textmask must be an integer in 0..=127")?;
+                if parsed > TEXT_ALL {
+                    return Err("--textmask must be an integer in 0..=127".into());
+                }
+                features.text_mask = parsed;
+            }
+            "--confskip" => {
+                let value = it.next().ok_or("--confskip requires a value")?;
+                features.conf_skip_margin = parse_confskip(&value)?;
+            }
+            "--no-confskip" => features.conf_skip_margin = 0,
             "--legacy" => features = FixedFeatureOptions::legacy(),
+            "--grand" => features = FixedFeatureOptions::grand(),
             "--length" => {
                 let value = it.next().ok_or("--length requires a value")?;
                 length = Some(
@@ -85,15 +140,25 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn write_header(out: &mut Vec<u8>, len: usize, zoo32: bool, features: FixedFeatureOptions) {
-    out.extend_from_slice(MAGIC);
-    if features.any() {
-        out.push(VERSION_MATCH_MODEL);
-        out.push(CODEC_FIXED_MATCH);
-    } else {
-        out.push(VERSION_LEGACY);
-        out.push(CODEC_FIXED_DIRECT);
+fn confskip_code(margin: u16) -> Result<u16, String> {
+    match margin {
+        0 => Ok(0),
+        64 => Ok(CONFSKIP_64_CODE),
+        128 => Ok(CONFSKIP_128_CODE),
+        _ => Err(format!("unrepresentable confidence-skip margin {margin}")),
     }
+}
+
+fn confskip_margin(code: u16) -> Result<u16, String> {
+    match code {
+        0 => Ok(0),
+        CONFSKIP_64_CODE => Ok(64),
+        CONFSKIP_128_CODE => Ok(128),
+        _ => Err(format!("reserved confidence-skip code {code}")),
+    }
+}
+
+fn feature_flags(zoo32: bool, features: FixedFeatureOptions) -> Result<u16, String> {
     let mut flags = if zoo32 { FLAG_ZOO32 } else { 0 };
     if features.match_model {
         flags |= FLAG_MATCH;
@@ -104,9 +169,55 @@ fn write_header(out: &mut Vec<u8>, len: usize, zoo32: bool, features: FixedFeatu
     if features.align16 {
         flags |= FLAG_ALIGN16;
     }
-    out.push(flags);
-    out.push(0);
+    if features.sse {
+        flags |= FLAG_SSE;
+    }
+    if features.text_mask > TEXT_ALL {
+        return Err(format!("unrepresentable text mask {}", features.text_mask));
+    }
+    flags |= (features.text_mask as u16) << TEXT_SHIFT;
+    flags |= confskip_code(features.conf_skip_margin)? << CONFSKIP_SHIFT;
+    Ok(flags)
+}
+
+fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(format!("unsupported grand codec flags 0x{flags:04x}"));
+    }
+    let conf_code = (flags & CONFSKIP_MASK_FLAGS) >> CONFSKIP_SHIFT;
+    Ok(FixedFeatureOptions {
+        match_model: flags & FLAG_MATCH != 0,
+        align4: flags & FLAG_ALIGN4 != 0,
+        align16: flags & FLAG_ALIGN16 != 0,
+        sse: flags & FLAG_SSE != 0,
+        text_mask: ((flags & TEXT_MASK_FLAGS) >> TEXT_SHIFT) as u8,
+        conf_skip_margin: confskip_margin(conf_code)?,
+    })
+}
+
+fn write_header(
+    out: &mut Vec<u8>,
+    len: usize,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+) -> Result<(), String> {
+    out.extend_from_slice(MAGIC);
+    if features.any() {
+        out.push(VERSION_GRAND);
+        out.push(CODEC_FIXED_GRAND);
+        let flags = feature_flags(zoo32, features)?;
+        out.push(flags as u8);
+        out.push((flags >> 8) as u8);
+    } else {
+        // Bit-for-bit the final-merge container header.  In particular the
+        // variant/extension byte is zero and the payload is the legacy model.
+        out.push(VERSION_LEGACY);
+        out.push(CODEC_FIXED_DIRECT);
+        out.push(if zoo32 { FLAG_ZOO32 as u8 } else { 0 });
+        out.push(0);
+    }
     out.extend_from_slice(&(len as u64).to_be_bytes());
+    Ok(())
 }
 
 fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &[u8]), String> {
@@ -118,38 +229,74 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
     }
     let version = filebytes[4];
     let codec = filebytes[5];
-    let flags = filebytes[6];
-    let features = match (version, codec) {
+    let byte6 = filebytes[6];
+    let byte7 = filebytes[7];
+    let mut zoo32 = false;
+    let mut features = FixedFeatureOptions::legacy();
+
+    match (version, codec) {
         (VERSION_LEGACY, CODEC_FIXED_DIRECT) => {
-            if flags & !FLAG_ZOO32 != 0 {
-                return Err(format!("unsupported legacy codec flags {flags}"));
+            if byte6 & !(FLAG_ZOO32 as u8) != 0 {
+                return Err(format!(
+                    "unsupported legacy codec flags {byte6}; experimental p26 text-flag files use a conflicting pre-integration slot layout and are not grand-v2 compatible"
+                ));
             }
-            FixedFeatureOptions::legacy()
+            zoo32 = byte6 & (FLAG_ZOO32 as u8) != 0;
+            if byte7 == 0 {
+                // Exact final-merge stream.
+            } else if byte7 == 7 {
+                // p19 compatibility: variant 7 was pure confidence-skip M128.
+                features.conf_skip_margin = 128;
+            } else if byte7 == 35 {
+                // p19 compatibility: variant 35 was pure confidence-skip M64.
+                features.conf_skip_margin = 64;
+            } else {
+                return Err(format!(
+                    "unsupported legacy attack-variant/reserved header byte {byte7}"
+                ));
+            }
         }
-        (VERSION_MATCH_MODEL, CODEC_FIXED_MATCH) => {
-            if flags & !(FLAG_ZOO32 | FLAG_MATCH | FLAG_ALIGN4 | FLAG_ALIGN16) != 0 {
-                return Err(format!("unsupported match-codec flags {flags}"));
+        (VERSION_LEGACY, CODEC_FIXED_GRAND) => {
+            // p21 compatibility: version-1/codec-2 meant SSE-only calibration
+            // before p25 independently reused codec id 2 for version 2.
+            if byte7 != 0 {
+                return Err("nonzero reserved byte in legacy SSE header".into());
             }
-            FixedFeatureOptions {
-                match_model: flags & FLAG_MATCH != 0,
-                align4: flags & FLAG_ALIGN4 != 0,
-                align16: flags & FLAG_ALIGN16 != 0,
+            if byte6 & !(LEGACY_SSE_FLAG_ZOO32 | LEGACY_SSE_FLAG_SSE) != 0 {
+                return Err(format!("unsupported legacy SSE codec flags {byte6}"));
             }
+            zoo32 = byte6 & LEGACY_SSE_FLAG_ZOO32 != 0;
+            features.sse = byte6 & LEGACY_SSE_FLAG_SSE != 0;
+        }
+        (VERSION_GRAND, CODEC_FIXED_GRAND) => {
+            let flags = byte6 as u16 | ((byte7 as u16) << 8);
+            zoo32 = flags & FLAG_ZOO32 != 0;
+            features = features_from_flags(flags)?;
         }
         (_, _) => {
             return Err(format!(
                 "unsupported PIPR version/codec combination {version}/{codec}"
             ))
         }
-    };
-    if filebytes[7] != 0 {
-        return Err("nonzero reserved header byte".into());
     }
+
     let mut lenbytes = [0u8; 8];
     lenbytes.copy_from_slice(&filebytes[8..HEADER_LEN]);
     let n64 = u64::from_be_bytes(lenbytes);
     let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-    Ok((n, flags & FLAG_ZOO32 != 0, features, &filebytes[16..]))
+    Ok((n, zoo32, features, &filebytes[16..]))
+}
+
+fn feature_string(features: FixedFeatureOptions) -> String {
+    format!(
+        "match={} align4={} align16={} sse={} textmask={} confskip={}",
+        features.match_model,
+        features.align4,
+        features.align16,
+        features.sse,
+        features.text_mask,
+        features.conf_skip_margin,
+    )
 }
 
 fn run() -> Result<(), String> {
@@ -167,17 +314,15 @@ fn run() -> Result<(), String> {
             let elapsed = started.elapsed().as_secs_f64();
             let mut filebytes = Vec::new();
             if !args.raw {
-                write_header(&mut filebytes, data.len(), args.zoo32, args.features);
+                write_header(&mut filebytes, data.len(), args.zoo32, args.features)?;
             }
             filebytes.extend_from_slice(&payload);
             fs::write(&args.output, &filebytes)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
-                "codec=fixeddirect zoo32={} match={} align4={} align16={} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                "codec=grandv2 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                 args.zoo32,
-                args.features.match_model,
-                args.features.align4,
-                args.features.align16,
+                feature_string(args.features),
                 args.raw,
                 filebytes.len(),
                 payload.len(),
@@ -211,13 +356,11 @@ fn run() -> Result<(), String> {
             fs::write(&args.output, &decoded)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
-                "decoded={} compressed_payload={} zoo32={} match={} align4={} align16={} seconds={:.3} mbps={:.3}",
+                "decoded={} compressed_payload={} zoo32={} {} seconds={:.3} mbps={:.3}",
                 decoded.len(),
                 payload.len(),
                 zoo32,
-                features.match_model,
-                features.align4,
-                features.align16,
+                feature_string(features),
                 elapsed,
                 if elapsed > 0.0 {
                     decoded.len() as f64 / elapsed / 1_000_000.0

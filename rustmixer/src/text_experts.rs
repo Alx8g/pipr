@@ -1,0 +1,750 @@
+//! Text-oriented context experts mined from the cmix/PAQ lineage.
+//!
+//! These are deliberately small, bounded-memory adaptations rather than a
+//! source port.  cmix keeps whitespace-delimited rolling word hashes and uses
+//! sparse combinations of recent words as contexts for indirect bit-history
+//! models (see cmix v21 `ContextManager::UpdateWords` and `Predictor::AddWord`).
+//! The experts in this file use the same causal lexical state, but store byte
+//! continuation counts so they can be evaluated as coherent byte distributions
+//! in pipr's MSB-first bit tree.
+//!
+//! Every expert is sleeping: a first-time context trains its table after the
+//! byte is revealed but contributes exactly zero mixer input on that first
+//! occurrence.  Thus a useless context family cannot hide behind the smoothed
+//! backoff distribution; it must earn nonzero mixture weight on repeated
+//! evidence.
+
+use crate::diet_experts::{mix64, SparseCountTable, SPARSE_ALPHA};
+
+/// One sleeping sparse byte-continuation expert.
+///
+/// The distribution is the same Dirichlet decomposition used by the existing
+/// sparse n-gram experts:
+///
+/// ```text
+/// P(x | context) = base_coeff * backoff(x) + count_context(x) / den
+/// ```
+///
+/// but only when the context already exists.  First-time contexts are neutral.
+pub struct SleepingByteExpert {
+    alpha: f64,
+    pub active_context: bool,
+    pub participating: bool,
+    pub key: u64,
+    pub slot: isize,
+    pub n: u32,
+    pub base_coeff: f64,
+    pub den: f64,
+}
+
+impl SleepingByteExpert {
+    pub fn new() -> Self {
+        Self {
+            alpha: SPARSE_ALPHA,
+            active_context: false,
+            participating: false,
+            key: 0,
+            slot: -1,
+            n: 0,
+            base_coeff: 1.0,
+            den: 256.0 * SPARSE_ALPHA,
+        }
+    }
+
+    pub fn prepare(&mut self, key: u64, active_context: bool, table: &mut SparseCountTable) {
+        self.active_context = active_context;
+        self.participating = false;
+        self.key = key;
+        self.slot = -1;
+        self.n = 0;
+        self.base_coeff = 1.0;
+        self.den = 256.0 * self.alpha;
+        if !active_context {
+            return;
+        }
+        let slot = table.probe(key);
+        if slot < 0 {
+            return;
+        }
+        self.slot = slot;
+        let slotu = slot as usize;
+        self.n = table.total(slotu);
+        let pseudototal = 256.0 * self.alpha;
+        self.den = self.n as f64 + pseudototal;
+        self.base_coeff = pseudototal / self.den;
+        self.participating = true;
+    }
+
+    pub fn update(&mut self, table: &mut SparseCountTable, byte: u8) {
+        if !self.active_context {
+            return;
+        }
+        let slot = table.slot_for_update(self.key);
+        table.increment(slot, byte);
+    }
+}
+
+fn sparse_count_range(table: &SparseCountTable, slot: isize, lo: usize, hi: usize) -> u32 {
+    if slot < 0 {
+        return 0;
+    }
+    let slot = slot as usize;
+    let mut sum = 0u32;
+    for r in 0..table.nentry(slot) {
+        let (b, c) = table.inline_entry(slot, r);
+        let b = b as usize;
+        if b >= lo && b < hi {
+            sum += c as u32;
+        }
+    }
+    table.for_each_overflow(slot, |b, c| {
+        let bu = b as usize;
+        if bu >= lo && bu < hi {
+            sum += c;
+        }
+    });
+    sum
+}
+
+pub fn sleeping_byte_mass(
+    expert: &SleepingByteExpert,
+    table: &SparseCountTable,
+    backoff_mass: f64,
+    lo: usize,
+    hi: usize,
+) -> f64 {
+    if !expert.participating || expert.slot < 0 {
+        return 0.0;
+    }
+    expert.base_coeff * backoff_mass
+        + sparse_count_range(table, expert.slot, lo, hi) as f64 / expert.den
+}
+
+#[inline]
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c >= 0x80
+}
+
+#[inline]
+fn word_byte(c: u8) -> u8 {
+    c.to_ascii_lowercase()
+}
+
+#[inline]
+fn update_word_hash(h: u64, c: u8) -> u64 {
+    // cmix's words_[1] recurrence is h = h * (263*32) + c.  The multiplier is
+    // odd and the u64 wrap is deterministic; final context construction uses
+    // mix64, so exact word-prefix identity is preserved up to hash width.
+    h.wrapping_mul(263 * 32).wrapping_add(c as u64)
+}
+
+#[inline]
+fn byte_class(c: u8) -> u64 {
+    if c.is_ascii_alphabetic() {
+        1
+    } else if c.is_ascii_digit() {
+        2
+    } else if c == b' ' {
+        3
+    } else if c == b'\n' || c == b'\r' || c == b'\t' {
+        4
+    } else if c == b'<' || c == b'>' || c == b'/' || c == b'=' || c == b'"' {
+        5
+    } else if c.is_ascii_punctuation() {
+        6
+    } else if c >= 0x80 {
+        7
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn combine2(a: u64, b: u64, namespace: u64) -> u64 {
+    mix64(
+        mix64(a ^ namespace)
+            .wrapping_add(b)
+            .wrapping_add(namespace.rotate_left(17)),
+    )
+}
+
+#[inline]
+fn combine3(a: u64, b: u64, c: u64, namespace: u64) -> u64 {
+    mix64(
+        mix64(a ^ namespace)
+            .wrapping_add(b.wrapping_mul(0x9E3779B97F4A7C15))
+            .wrapping_add(c.wrapping_mul(0xC2B2AE3D27D4EB4F))
+            .wrapping_add(namespace.rotate_left(23)),
+    )
+}
+
+#[inline]
+fn combine4(a: u64, b: u64, c: u64, d: u64, namespace: u64) -> u64 {
+    mix64(
+        mix64(a ^ namespace)
+            .wrapping_add(b.wrapping_mul(0x9E3779B97F4A7C15))
+            .wrapping_add(c.wrapping_mul(0xC2B2AE3D27D4EB4F))
+            .wrapping_add(d.wrapping_mul(0x165667B19E3779F9))
+            .wrapping_add(namespace.rotate_left(29)),
+    )
+}
+
+/// Causal lexical state and bounded continuation tables for text.
+///
+/// `cur_hash` is the case-folded alphanumeric/UTF-8-byte token currently being
+/// read.  At the first non-word byte it is shifted into `prev1`, so `prev1`
+/// and `prev2` are exact hashes of the last two completed tokens.  The state
+/// is updated only after a byte has been coded, making it available bitwise
+/// identically to encoder and decoder.
+pub struct TextByteExperts {
+    cur_hash: u64,
+    prev1: u64,
+    prev2: u64,
+    cur_len: u32,
+    gap_len: u32,
+    last_byte: u8,
+    have_last: bool,
+
+    // cmix nestModel-style expression state.  ic is an additive bracket hash,
+    // pc/qc are punctuation/markup hashes, vc is a 3-bit character-class
+    // history, and bc is a runaway guard for long punctuation-free stretches.
+    nest_ic: i64,
+    nest_pc: i64,
+    nest_qc: i64,
+    nest_vc: u64,
+    nest_wc: u64,
+    nest_last_vc: u64,
+    nest_bc: u32,
+
+    // Minimal XML/wiki tag state: the tag name hash currently being read (or
+    // zero outside a tag) and the most recently closed tag name hash.
+    in_tag: bool,
+    tag_reading_name: bool,
+    tag_closing: bool,
+    tag_hash: u64,
+    tag_len: u32,
+    tag_pos: u32,
+    last_tag_hash: u64,
+    last_tag_closing: bool,
+
+    // cmix IndirectHash state for order1=2, hashsize1=8, order2=2,
+    // hashsize2=8 (one of the AddDoubleIndirect configurations).  The map is
+    // tiny (64 Ki x u16), while the bit-history table below is bounded
+    // associatively rather than cmix's multi-GiB shared map.
+    indirect_map: Vec<u16>,
+    indirect_ctx1: u32,
+    indirect_context: u32,
+    byte_pos: u64,
+    pub indirect_bits: BinaryContextTable,
+
+    pub table_cur: SparseCountTable,
+    pub table_prev: SparseCountTable,
+    pub table_bigram: SparseCountTable,
+    pub table_curprev: SparseCountTable,
+    pub table_nest: SparseCountTable,
+    pub table_tag: SparseCountTable,
+
+    pub cur: SleepingByteExpert,
+    pub prev: SleepingByteExpert,
+    pub bigram: SleepingByteExpert,
+    pub curprev: SleepingByteExpert,
+    pub nest: SleepingByteExpert,
+    pub tag: SleepingByteExpert,
+
+    use_cur: bool,
+    use_prev: bool,
+    use_bigram: bool,
+    use_curprev: bool,
+    use_nest: bool,
+    use_tag: bool,
+    use_indirect: bool,
+}
+
+pub const TEXT_WORD_CUR: u8 = 1;
+pub const TEXT_WORD_PREV: u8 = 2;
+pub const TEXT_WORD_BIGRAM: u8 = 4;
+pub const TEXT_WORD_CURPREV: u8 = 8;
+pub const TEXT_NEST: u8 = 16;
+pub const TEXT_TAG: u8 = 32;
+pub const TEXT_INDIRECT: u8 = 64;
+pub const TEXT_ALL_WORD: u8 = TEXT_WORD_CUR | TEXT_WORD_PREV | TEXT_WORD_BIGRAM | TEXT_WORD_CURPREV;
+pub const TEXT_ALL: u8 = TEXT_ALL_WORD | TEXT_NEST | TEXT_TAG | TEXT_INDIRECT;
+/// Codelength-selected default on enwik6: every implemented family except the
+/// word-bigram continuation table, which is redundant once current-word,
+/// structural, and indirect contexts are present (see CROWN_GAP.md).
+pub const TEXT_DEFAULT: u8 =
+    TEXT_WORD_CUR | TEXT_WORD_PREV | TEXT_WORD_CURPREV | TEXT_NEST | TEXT_TAG | TEXT_INDIRECT;
+
+impl TextByteExperts {
+    pub fn new(mask: u8) -> Self {
+        const COUNT_MAX_DIET: u8 = 31;
+        Self {
+            cur_hash: 0,
+            prev1: 0,
+            prev2: 0,
+            cur_len: 0,
+            gap_len: 0,
+            last_byte: 0,
+            have_last: false,
+            nest_ic: 0,
+            nest_pc: 0,
+            nest_qc: 0,
+            nest_vc: 0,
+            nest_wc: 0,
+            nest_last_vc: 0,
+            nest_bc: 0,
+            in_tag: false,
+            tag_reading_name: false,
+            tag_closing: false,
+            tag_hash: 0,
+            tag_len: 0,
+            tag_pos: 0,
+            last_tag_hash: 0,
+            last_tag_closing: false,
+            indirect_map: vec![0; 1 << 16],
+            indirect_ctx1: 0,
+            indirect_context: 0,
+            byte_pos: 0,
+            indirect_bits: BinaryContextTable::new(1 << 17, 2),
+            // The capacities mirror the memory-diet design: exact keys,
+            // saturating count31 continuations, small inline rows, deterministic
+            // overflow order and replacement.  Memory is bounded even for
+            // adversarial input.
+            table_cur: SparseCountTable::with_key_bits(1 << 17, 2, false, 64, COUNT_MAX_DIET),
+            table_prev: SparseCountTable::with_key_bits(1 << 16, 2, false, 64, COUNT_MAX_DIET),
+            table_bigram: SparseCountTable::with_key_bits(1 << 16, 1, false, 64, COUNT_MAX_DIET),
+            table_curprev: SparseCountTable::with_key_bits(1 << 17, 1, false, 64, COUNT_MAX_DIET),
+            table_nest: SparseCountTable::with_key_bits(1 << 17, 2, false, 64, COUNT_MAX_DIET),
+            table_tag: SparseCountTable::with_key_bits(1 << 16, 2, false, 64, COUNT_MAX_DIET),
+            cur: SleepingByteExpert::new(),
+            prev: SleepingByteExpert::new(),
+            bigram: SleepingByteExpert::new(),
+            curprev: SleepingByteExpert::new(),
+            nest: SleepingByteExpert::new(),
+            tag: SleepingByteExpert::new(),
+            use_cur: mask & TEXT_WORD_CUR != 0,
+            use_prev: mask & TEXT_WORD_PREV != 0,
+            use_bigram: mask & TEXT_WORD_BIGRAM != 0,
+            use_curprev: mask & TEXT_WORD_CURPREV != 0,
+            use_nest: mask & TEXT_NEST != 0,
+            use_tag: mask & TEXT_TAG != 0,
+            use_indirect: mask & TEXT_INDIRECT != 0,
+        }
+    }
+
+    /// Compute all next-byte lexical contexts.  Must be called before the
+    /// first bit of the byte, while the lexical state still describes only the
+    /// already-coded prefix.
+    pub fn prepare_byte(&mut self) {
+        let cur_active = self.use_cur && self.cur_len >= 2;
+        let cur_key = combine2(
+            self.cur_hash,
+            self.cur_len.min(63) as u64,
+            0xA57E11D00A57E11,
+        );
+        self.cur.prepare(cur_key, cur_active, &mut self.table_cur);
+
+        let boundary = self.cur_len == 0 && self.have_last;
+        let prev_active = self.use_prev && boundary && self.prev1 != 0;
+        let boundary_features = (self.last_byte as u64)
+            | ((self.gap_len.min(15) as u64) << 8)
+            | (byte_class(self.last_byte) << 12);
+        let prev_key = combine2(self.prev1, boundary_features, 0xB16A00B16A00B1);
+        self.prev
+            .prepare(prev_key, prev_active, &mut self.table_prev);
+
+        let bigram_active = self.use_bigram && boundary && self.prev1 != 0 && self.prev2 != 0;
+        let bigram_key = combine3(self.prev1, self.prev2, boundary_features, 0xC12600C12600C1);
+        self.bigram
+            .prepare(bigram_key, bigram_active, &mut self.table_bigram);
+
+        let curprev_active = self.use_curprev && self.cur_len >= 2 && self.prev1 != 0;
+        let curprev_key = combine3(
+            self.cur_hash,
+            self.prev1,
+            self.cur_len.min(63) as u64,
+            0xD00DF00D00D00D,
+        );
+        self.curprev
+            .prepare(curprev_key, curprev_active, &mut self.table_curprev);
+
+        // Expression/nesting context: PAQ's additive bracket/punctuation state
+        // quantized with the recent character-class run.  This is deliberately
+        // active even when the additive hashes are zero; the class history and
+        // zero/nonzero nesting state are themselves useful structure.
+        let nest_active = self.use_nest && self.have_last;
+        let nest_features = (self.nest_vc & 0x3_FFFF)
+            | (byte_class(self.last_byte) << 18)
+            | ((self.nest_bc.min(63) as u64) << 21);
+        let nest_key = combine4(
+            self.nest_ic as u64,
+            self.nest_pc as u64,
+            self.nest_qc as u64,
+            nest_features,
+            0xE5E1E5E1E5E1E5,
+        );
+        self.nest
+            .prepare(nest_key, nest_active, &mut self.table_nest);
+
+        // XML/wiki tag context.  Inside a tag this uses the partial tag name;
+        // in content it uses the most recently closed/opened tag name.  The
+        // feature word distinguishes inside/outside, opening/closing, coarse
+        // byte position, and local nesting state.
+        let tag_active = self.use_tag && (self.in_tag || self.last_tag_hash != 0);
+        let effective_tag = if self.in_tag {
+            self.tag_hash
+        } else {
+            self.last_tag_hash
+        };
+        let closing = if self.in_tag {
+            self.tag_closing
+        } else {
+            self.last_tag_closing
+        };
+        let tag_features = (self.in_tag as u64)
+            | ((closing as u64) << 1)
+            | ((self.tag_pos.min(255) as u64) << 2)
+            | (byte_class(self.last_byte) << 10)
+            | (((self.nest_ic as u64) & 0x3FF) << 13)
+            | ((self.nest_vc & 0x1FF) << 23);
+        let tag_key = combine3(effective_tag, tag_features, self.prev1, 0xF17E5F17E5F17E);
+        self.tag.prepare(tag_key, tag_active, &mut self.table_tag);
+    }
+
+    /// Predict the current bit from the indirect continuation-fingerprint
+    /// context.  Unlike the byte experts this is evaluated once per bit-tree
+    /// node because `bitctx` (leading-one partial byte) is part of the key.
+    pub fn indirect_input(&mut self, bitctx: u8) -> Option<u16> {
+        let active = self.use_indirect && self.byte_pos >= 4 && self.indirect_context != 0;
+        let context = (self.indirect_context as u64) | 0x1D1BEC70000u64;
+        self.indirect_bits.prepare(context, active, bitctx);
+        self.indirect_bits.prediction_q12()
+    }
+
+    pub fn update_indirect_bit(&mut self, bit: u8) {
+        self.indirect_bits.update(bit);
+    }
+
+    /// Reveal the coded byte, train all active context tables (including
+    /// first-time sleeping contexts), and advance the causal lexical state.
+    pub fn update_byte(&mut self, byte: u8) {
+        self.cur.update(&mut self.table_cur, byte);
+        self.prev.update(&mut self.table_prev, byte);
+        self.bigram.update(&mut self.table_bigram, byte);
+        self.curprev.update(&mut self.table_curprev, byte);
+        self.nest.update(&mut self.table_nest, byte);
+        self.tag.update(&mut self.table_tag, byte);
+
+        // Advance cmix nestModel-style expression state.  The additive weights
+        // are copied from paq8's nestModel; signed wrapping is deterministic
+        // and the keys use the exact two's-complement bits.
+        let lc = byte.to_ascii_lowercase();
+        let vv = if matches!(lc, b'a' | b'e' | b'i' | b'o' | b'u') {
+            1u64
+        } else if lc.is_ascii_alphabetic() {
+            2
+        } else if matches!(lc, b' ' | b'.' | b',' | b'!' | b'?' | b'\n') {
+            3
+        } else if lc.is_ascii_digit() {
+            4
+        } else if lc == b'\'' {
+            6
+        } else if byte & 32 != 0 {
+            7
+        } else {
+            0
+        };
+        self.nest_vc = ((self.nest_vc << 3) | vv) & ((1u64 << 48) - 1);
+        if vv != self.nest_last_vc {
+            self.nest_wc = ((self.nest_wc << 3) | vv) & ((1u64 << 48) - 1);
+            self.nest_last_vc = vv;
+        }
+        let was_after_lt = self.last_byte == b'<';
+        let mut matched = true;
+        match byte {
+            b' ' => self.nest_qc = 0,
+            b'(' => self.nest_ic = self.nest_ic.wrapping_add(31),
+            b')' => self.nest_ic = self.nest_ic.wrapping_sub(31),
+            b'[' => self.nest_ic = self.nest_ic.wrapping_add(11),
+            b']' => self.nest_ic = self.nest_ic.wrapping_sub(11),
+            b'<' => {
+                self.nest_ic = self.nest_ic.wrapping_add(23);
+                self.nest_qc = self.nest_qc.wrapping_add(34);
+            }
+            b'>' => {
+                self.nest_ic = self.nest_ic.wrapping_sub(23);
+                self.nest_qc /= 5;
+            }
+            b':' => self.nest_pc = 20,
+            b'{' => self.nest_ic = self.nest_ic.wrapping_add(17),
+            b'}' => self.nest_ic = self.nest_ic.wrapping_sub(17),
+            b'|' => self.nest_pc = self.nest_pc.wrapping_add(223),
+            b'"' => self.nest_pc = self.nest_pc.wrapping_add(0x40),
+            b'\'' => self.nest_pc = self.nest_pc.wrapping_add(0x42),
+            b'\n' => {
+                self.nest_pc = 0;
+                self.nest_qc = 0;
+            }
+            b'.' | b'!' | b'?' => self.nest_pc = 0,
+            b'#' => self.nest_pc = self.nest_pc.wrapping_add(0x08),
+            b'%' => self.nest_pc = self.nest_pc.wrapping_add(0x76),
+            b'$' => self.nest_pc = self.nest_pc.wrapping_add(0x45),
+            b'*' => self.nest_pc = self.nest_pc.wrapping_add(0x35),
+            b'-' => self.nest_pc = self.nest_pc.wrapping_add(0x3),
+            b'@' => self.nest_pc = self.nest_pc.wrapping_add(0x72),
+            b'&' => self.nest_qc = self.nest_qc.wrapping_add(0x12),
+            b';' => self.nest_qc /= 3,
+            b'\\' => self.nest_pc = self.nest_pc.wrapping_add(0x29),
+            b'/' => {
+                self.nest_pc = self.nest_pc.wrapping_add(0x11);
+                if was_after_lt {
+                    self.nest_qc = self.nest_qc.wrapping_add(74);
+                }
+            }
+            b'=' => self.nest_pc = self.nest_pc.wrapping_add(87),
+            _ => matched = false,
+        }
+        if matched {
+            self.nest_bc = 0;
+        } else {
+            self.nest_bc = self.nest_bc.saturating_add(1);
+        }
+        if self.nest_bc > 300 {
+            self.nest_ic = 0;
+            self.nest_pc = 0;
+            self.nest_qc = 0;
+        }
+
+        // Advance the small XML/wiki tag-name recognizer.  Only the first
+        // alphanumeric run after '<' (optionally preceded by '/') forms the
+        // name; attributes therefore do not pollute the tag identity.
+        if byte == b'<' {
+            self.in_tag = true;
+            self.tag_reading_name = true;
+            self.tag_closing = false;
+            self.tag_hash = 0;
+            self.tag_len = 0;
+            self.tag_pos = 0;
+        } else if self.in_tag {
+            self.tag_pos = self.tag_pos.saturating_add(1);
+            if self.tag_reading_name {
+                if byte.is_ascii_alphanumeric() {
+                    self.tag_hash = update_word_hash(self.tag_hash, lc);
+                    self.tag_len = (self.tag_len + 1).min(255);
+                } else if byte == b'/' && self.tag_len == 0 {
+                    self.tag_closing = true;
+                } else {
+                    self.tag_reading_name = false;
+                }
+            }
+            if byte == b'>' {
+                self.in_tag = false;
+                self.last_tag_hash = self.tag_hash;
+                self.last_tag_closing = self.tag_closing;
+            }
+        }
+
+        // Advance the indirect continuation-fingerprint state exactly in the
+        // style of cmix's IndirectHash: update the trailing byte hash stored
+        // for the outgoing order-1 context, shift the current order-1 context,
+        // then read the continuation fingerprint associated with the new one.
+        let old_ctx1 = self.indirect_ctx1 as usize;
+        let continued = (((self.indirect_context as u32) << 8) | byte as u32) & 0xFFFF;
+        self.indirect_map[old_ctx1] = continued as u16;
+        self.indirect_ctx1 = ((self.indirect_ctx1 << 8) | byte as u32) & 0xFFFF;
+        self.indirect_context = self.indirect_map[self.indirect_ctx1 as usize] as u32;
+        self.byte_pos = self.byte_pos.wrapping_add(1);
+
+        if is_word_byte(byte) {
+            self.cur_hash = update_word_hash(self.cur_hash, word_byte(byte));
+            self.cur_len = (self.cur_len + 1).min(255);
+        } else {
+            if self.cur_len != 0 {
+                self.prev2 = self.prev1;
+                self.prev1 = self.cur_hash;
+                self.cur_hash = 0;
+                self.cur_len = 0;
+                self.gap_len = 0;
+            }
+            self.gap_len = (self.gap_len + 1).min(255);
+        }
+        self.last_byte = byte;
+        self.have_last = true;
+    }
+
+    pub fn memory_report(&self) -> String {
+        format!(
+            "wordcur={}B/over{}/max{} wordprev={}B/over{}/max{} wordbigram={}B/over{}/max{} wordcurprev={}B/over{}/max{} nest={}B/over{}/max{} tag={}B/over{}/max{} indirect={}B",
+            self.table_cur.fixed_memory_bytes(),
+            self.table_cur.overflow_entry_count(),
+            self.table_cur.max_overflow_count(),
+            self.table_prev.fixed_memory_bytes(),
+            self.table_prev.overflow_entry_count(),
+            self.table_prev.max_overflow_count(),
+            self.table_bigram.fixed_memory_bytes(),
+            self.table_bigram.overflow_entry_count(),
+            self.table_bigram.max_overflow_count(),
+            self.table_curprev.fixed_memory_bytes(),
+            self.table_curprev.overflow_entry_count(),
+            self.table_curprev.max_overflow_count(),
+            self.table_nest.fixed_memory_bytes(),
+            self.table_nest.overflow_entry_count(),
+            self.table_nest.max_overflow_count(),
+            self.table_tag.fixed_memory_bytes(),
+            self.table_tag.overflow_entry_count(),
+            self.table_tag.max_overflow_count(),
+            self.indirect_bits.memory_bytes() + self.indirect_map.len() * 2,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_state_shifts_completed_words() {
+        let mut t = TextByteExperts::new(TEXT_ALL_WORD);
+        for &b in b"the cat ".iter() {
+            t.prepare_byte();
+            t.update_byte(b);
+        }
+        assert_eq!(t.cur_len, 0);
+        assert_ne!(t.prev1, 0);
+        assert_ne!(t.prev2, 0);
+    }
+
+    #[test]
+    fn sleeping_expert_first_occurrence_is_neutral() {
+        let mut table = SparseCountTable::with_key_bits(16, 1, false, 64, 31);
+        let mut x = SleepingByteExpert::new();
+        x.prepare(123, true, &mut table);
+        assert!(!x.participating);
+        x.update(&mut table, b'a');
+        x.prepare(123, true, &mut table);
+        assert!(x.participating);
+        assert_eq!(x.n, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Indirect bit-history context (cmix AddDoubleIndirect lineage)
+// ---------------------------------------------------------------------------
+
+/// Small exact-key two-way associative binary-count table.  Each entry stores
+/// a 64-bit context fingerprint and two nonstationary saturating bit counts.
+/// Unlike the byte-continuation experts above, this table is consulted once
+/// per bit-tree node; the bit position and partial byte are part of the key.
+/// This is the bounded-memory analogue of cmix's context->bit-history indirect
+/// models.
+pub struct BinaryContextTable {
+    ways: usize,
+    mask: usize,
+    keys: Vec<u64>,
+    n0: Vec<u8>,
+    n1: Vec<u8>,
+    active_context: bool,
+    participating: bool,
+    update_index: usize,
+    q12: u16,
+    pending_key: u64,
+}
+
+impl BinaryContextTable {
+    pub fn new(slots: usize, ways: usize) -> Self {
+        assert!(slots.is_power_of_two() && slots >= 16);
+        assert!(ways == 2);
+        let entries = slots * ways;
+        Self {
+            ways,
+            mask: slots - 1,
+            keys: vec![0; entries],
+            n0: vec![0; entries],
+            n1: vec![0; entries],
+            active_context: false,
+            participating: false,
+            update_index: 0,
+            q12: 0,
+            pending_key: 0,
+        }
+    }
+
+    pub fn prepare(&mut self, context: u64, active: bool, bitctx: u8) {
+        self.active_context = active;
+        self.participating = false;
+        self.q12 = 0;
+        self.update_index = 0;
+        if !active {
+            return;
+        }
+        // bitctx is the paq-style partial byte with leading one: 1 at bitpos
+        // zero, then 2..255 at later bit positions.  Force the final fingerprint
+        // nonzero so zero can represent an empty exact-key entry.
+        let key = mix64(context ^ (bitctx as u64).wrapping_mul(0xD1342543DE82EF95)) | 1;
+        let home = (mix64(key) as usize) & self.mask;
+        let mut first_empty = usize::MAX;
+        let mut found = usize::MAX;
+        for w in 0..self.ways {
+            let idx = home * self.ways + w;
+            if self.keys[idx] == key {
+                found = idx;
+                break;
+            }
+            if self.keys[idx] == 0 && first_empty == usize::MAX {
+                first_empty = idx;
+            }
+        }
+        if found != usize::MAX {
+            let n0 = self.n0[found] as u32;
+            let n1 = self.n1[found] as u32;
+            let total = n0 + n1;
+            if total != 0 {
+                // Laplace-smoothed integer probability on the arithmetic
+                // coder's 12-bit scale.  Integer arithmetic makes this part of
+                // the format independent of floating-point rounding.
+                self.q12 = (((n1 + 1) * 4095) / (total + 2)) as u16;
+                self.participating = true;
+            }
+            self.update_index = found;
+        } else if first_empty != usize::MAX {
+            self.update_index = first_empty;
+        } else {
+            // Deterministic collision replacement: way selected by a high key
+            // bit.  This is part of the bounded-memory format.  Counts are
+            // cleared because the resident key changes identity.
+            let victim_way = ((key >> 63) as usize) & 1;
+            self.update_index = home * self.ways + victim_way;
+        }
+        self.pending_key = key;
+    }
+
+    pub fn update(&mut self, bit: u8) {
+        if !self.active_context {
+            return;
+        }
+        let idx = self.update_index;
+        if self.keys[idx] != self.pending_key {
+            self.keys[idx] = self.pending_key;
+            self.n0[idx] = 0;
+            self.n1[idx] = 0;
+        }
+        let total = self.n0[idx] as u32 + self.n1[idx] as u32;
+        if total >= 31 {
+            self.n0[idx] >>= 1;
+            self.n1[idx] >>= 1;
+        }
+        if bit == 0 {
+            self.n0[idx] = self.n0[idx].saturating_add(1);
+        } else {
+            self.n1[idx] = self.n1[idx].saturating_add(1);
+        }
+    }
+
+    pub fn prediction_q12(&self) -> Option<u16> {
+        self.participating.then_some(self.q12)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.keys.len() * (8 + 1 + 1)
+    }
+}

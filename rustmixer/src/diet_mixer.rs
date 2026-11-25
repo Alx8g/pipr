@@ -445,57 +445,78 @@ impl Mixer {
     /// integer logit weights instead.  Count/table/zero-order/history updates
     /// keep exactly the same order as the memory-diet reference.
     pub fn update_statistics(&mut self, byte: u8) {
+        self.update_statistics_controlled(byte, false)
+    }
+
+    /// Count-update-skipping variant.  When `skip_sparse` is set, all sparse
+    /// open-addressed table updates (backoff order-3 and the central order
+    /// 4/8/16/32 tables, including exact-match metadata) are dropped for this
+    /// byte.  Dense order-1/order-2 counts, zero-order statistics, the history
+    /// ring, rolling hashes, and stream position still advance exactly as in
+    /// the baseline.  The skipping rule is part of the compressed format and
+    /// therefore must be replayed identically by encoder and decoder.
+    pub fn update_statistics_skip_sparse(&mut self, byte: u8) {
+        self.update_statistics_controlled(byte, true)
+    }
+
+    fn update_statistics_controlled(&mut self, byte: u8, skip_sparse: bool) {
         if !self.prepared {
             panic!("prob()/prepare_keys_only() must be called before update_statistics(byte)");
         }
         let pos_before = self.pos;
         let contexts = self.contexts_current;
 
-        self.backoff.update_local(byte, pos_before);
+        if skip_sparse {
+            self.backoff.update_local_skip_sparse(byte, pos_before);
+        } else {
+            self.backoff.update_local(byte, pos_before);
+        }
 
         if pos_before >= 2 {
             self.dense2.increment(contexts.1 as usize, byte);
         }
-        if pos_before >= 4 {
-            central_table_update(
-                &mut self.table4,
-                contexts.3,
-                4,
-                pos_before,
-                &self.history,
-                byte,
-                true,
-                true,
-            );
-        }
-        if pos_before >= 8 {
-            central_table_update(
-                &mut self.table8,
-                contexts.4,
-                8,
-                pos_before,
-                &self.history,
-                byte,
-                true,
-                true,
-            );
-        }
-        if pos_before >= 16 {
-            central_table_update(
-                &mut self.table16,
-                contexts.5,
-                16,
-                pos_before,
-                &self.history,
-                byte,
-                true,
-                true,
-            );
-        }
-        if self.zoo32 && pos_before >= 32 {
-            let table32 = self.table32.as_mut().expect("zoo32 table missing");
-            let slot = table32.slot_for_update(contexts.6);
-            table32.increment(slot, byte);
+        if !skip_sparse {
+            if pos_before >= 4 {
+                central_table_update(
+                    &mut self.table4,
+                    contexts.3,
+                    4,
+                    pos_before,
+                    &self.history,
+                    byte,
+                    true,
+                    true,
+                );
+            }
+            if pos_before >= 8 {
+                central_table_update(
+                    &mut self.table8,
+                    contexts.4,
+                    8,
+                    pos_before,
+                    &self.history,
+                    byte,
+                    true,
+                    true,
+                );
+            }
+            if pos_before >= 16 {
+                central_table_update(
+                    &mut self.table16,
+                    contexts.5,
+                    16,
+                    pos_before,
+                    &self.history,
+                    byte,
+                    true,
+                    true,
+                );
+            }
+            if self.zoo32 && pos_before >= 32 {
+                let table32 = self.table32.as_mut().expect("zoo32 table missing");
+                let slot = table32.slot_for_update(contexts.6);
+                table32.increment(slot, byte);
+            }
         }
 
         self.zero_counts[byte as usize] = self.zero_counts[byte as usize].wrapping_add(1);
