@@ -16,6 +16,9 @@ default = []
 # only, do not affect the bitstream, and are off by default so production coding
 # does not pay their branch/update cost.
 match-diagnostics = []
+# Diagnostic-only per-lane mixer activity counters.  Off by default; when on
+# they intentionally cost extra per-bit accounting and are never used for model decisions.
+lane-stats = []
 
 [profile.release]
 opt-level = 3

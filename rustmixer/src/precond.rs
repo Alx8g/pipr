@@ -11,8 +11,8 @@ pub const Q15_ONE: i64 = 32768;
 /// nearest representation of beta=0.999.
 pub const BETA_0_999_Q15: i64 = 32735;
 
-const RSQRT_LUT_BASE: usize = 256;
-const RSQRT_LUT_LEN: usize = 768;
+pub(crate) const RSQRT_LUT_BASE: usize = 256;
+pub(crate) const RSQRT_LUT_LEN: usize = 768;
 
 const fn isqrt_u64_const(x: u64) -> u64 {
     // Const inputs are n << 40 for n < 1024, whose square root is below 2^25.
@@ -44,7 +44,7 @@ const fn make_rsqrt_lut() -> [u32; RSQRT_LUT_LEN] {
     out
 }
 
-static RSQRT_LUT: [u32; RSQRT_LUT_LEN] = make_rsqrt_lut();
+pub(crate) static RSQRT_LUT: [u32; RSQRT_LUT_LEN] = make_rsqrt_lut();
 
 /// Fixed-point reciprocal square root for a variance stored in Q16 units.
 ///
@@ -80,6 +80,7 @@ pub fn rsqrt_inverse_q15(v: u64) -> u32 {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn round_shift_signed(value: i64, shift: u32) -> i64 {
     debug_assert!(shift > 0);
     let half = 1i64 << (shift - 1);
@@ -119,6 +120,7 @@ pub struct PrecondParams {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn normalized_input_for_params(params: &PrecondParams, t: i32, power: u64) -> i32 {
     if t == 0 {
         return 0;
@@ -140,9 +142,10 @@ pub(crate) fn normalized_input_for_params(params: &PrecondParams, t: i32, power:
 /// used in the paq training delta.  The early zero-power exit is exactly
 /// equivalent to a dense RMSProp decay step because zero remains zero.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn preconditioned_effective_input(
     params: &PrecondParams,
-    power_state: &mut u64,
+    power_state: &mut u32,
     t: i32,
 ) -> i32 {
     if t == 0 && *power_state == 0 {
@@ -154,9 +157,9 @@ pub(crate) fn preconditioned_effective_input(
             let one_minus = Q15_ONE - beta_q15;
             *power_state =
                 ((beta_q15 * (*power_state) as i64 + one_minus * inc as i64 + (Q15_ONE / 2)) >> 15)
-                    as u64;
+                    as u32;
             if t != 0 {
-                normalized_input_for_params(params, t, *power_state)
+                normalized_input_for_params(params, t, *power_state as u64)
             } else {
                 0
             }

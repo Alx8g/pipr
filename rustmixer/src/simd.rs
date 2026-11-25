@@ -249,6 +249,199 @@ pub fn dot_pairs_i16_q8(inputs: &[i16], weights: &[i16]) -> i32 {
     }
 }
 
+/// Exact paq input-driven weight-training loop.  Each lane computes
+/// `w = clamp(w + (((t*err*2)>>16)+1)>>1, -32768, 32767)`.  Integer lane
+/// parallelism cannot change the result; the scalar tail handles non-multiple-
+/// of-eight research mixer widths exactly.
+#[inline]
+pub fn train_update_i16(weights: &mut [i16], inputs: &[i16], err: i32) {
+    assert_eq!(weights.len(), inputs.len());
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        #[inline]
+        unsafe fn train8(w: int16x8_t, t: int16x8_t, err2: int32x4_t) -> int16x8_t {
+            let tlo = vmovl_s16(vget_low_s16(t));
+            let thi = vmovl_s16(vget_high_s16(t));
+            let one = vdupq_n_s32(1);
+            let dlo = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<16>(vmulq_s32(tlo, err2)), one));
+            let dhi = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<16>(vmulq_s32(thi, err2)), one));
+            let wlo = vmovl_s16(vget_low_s16(w));
+            let whi = vmovl_s16(vget_high_s16(w));
+            let minv = vdupq_n_s32(-32768);
+            let maxv = vdupq_n_s32(32767);
+            let clo = vminq_s32(vmaxq_s32(vaddq_s32(wlo, dlo), minv), maxv);
+            let chi = vminq_s32(vmaxq_s32(vaddq_s32(whi, dhi), minv), maxv);
+            vcombine_s16(vmovn_s32(clo), vmovn_s32(chi))
+        }
+
+        let len = weights.len();
+        let vec_len = len & !7;
+        let err2 = vdupq_n_s32(err.wrapping_mul(2));
+        for i in (0..vec_len).step_by(8) {
+            let t = vld1q_s16(inputs.as_ptr().add(i));
+            let w = vld1q_s16(weights.as_ptr().add(i));
+            vst1q_s16(weights.as_mut_ptr().add(i), train8(w, t, err2));
+        }
+        for i in vec_len..len {
+            let wt = weights[i] as i32 + ((((inputs[i] as i32 * err * 2) >> 16) + 1) >> 1);
+            weights[i] = wt.clamp(-32768, 32767) as i16;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..weights.len() {
+        let wt = weights[i] as i32 + ((((inputs[i] as i32 * err * 2) >> 16) + 1) >> 1);
+        weights[i] = wt.clamp(-32768, 32767) as i16;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn round_shift8_s32x4(v: int32x4_t) -> int32x4_t {
+    // scalar round_shift_signed: positive ties away from zero, negative uses
+    // sign-symmetric rounding.  Arithmetic-shift floor rounding is restored by
+    // bias 128 for nonnegative lanes and 127 for negative lanes.
+    let sign = vshrq_n_s32::<31>(v);
+    vshrq_n_s32::<8>(vaddq_s32(vaddq_s32(v, vdupq_n_s32(128)), sign))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn round_shift15_s32x4(v: int32x4_t) -> int32x4_t {
+    let sign = vshrq_n_s32::<31>(v);
+    vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(v, vdupq_n_s32(16384)), sign))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn precond_power_next4(power: uint32x4_t, t: int32x4_t) -> uint32x4_t {
+    // Canonical beta is 32735/32768, so the exact recurrence is algebraically
+    // p + ((33*(t^2-p)+16384)>>15).  Mixer stretch inputs are in ±2047, and
+    // power starts at zero; therefore power never exceeds 2047^2 and every
+    // intermediate here is exact in signed 32-bit arithmetic.
+    let tsq = vmulq_s32(t, t);
+    let diff = vsubq_s32(tsq, vreinterpretq_s32_u32(power));
+    let inc = vmulq_s32(diff, vdupq_n_s32(33));
+    let delta = vshrq_n_s32::<15>(vaddq_s32(inc, vdupq_n_s32(16384)));
+    vaddq_u32(power, vreinterpretq_u32_s32(delta))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn precond_rsqrt_parts4(power: uint32x4_t) -> (uint32x4_t, int32x4_t) {
+    // power+eps lies in [2^14, 2^23), so the scalar even exponent is one of
+    // 14/16/18/20/22.  NEON lane clz and variable shifts are exact integer ops.
+    let v = vaddq_u32(power, vdupq_n_u32(128 * 128));
+    let clz = vclzq_u32(v);
+    let floor_log2 = vsubq_u32(vdupq_n_u32(31), clz);
+    let even_exp = vandq_u32(floor_log2, vdupq_n_u32(!1u32));
+    let norm_shift = vsubq_s32(vdupq_n_s32(8), vreinterpretq_s32_u32(even_exp));
+    let norm = vshlq_u32(v, norm_shift);
+    let idx = vsubq_u32(norm, vdupq_n_u32(crate::precond::RSQRT_LUT_BASE as u32));
+    let half_exp = vshrq_n_u32::<1>(even_exp);
+    let right = vsubq_s32(vreinterpretq_s32_u32(half_exp), vdupq_n_s32(7));
+    (idx, right)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn gather_rsqrt_lut4(idx: uint32x4_t) -> uint32x4_t {
+    let mut lanes = [0u32; 4];
+    vst1q_u32(lanes.as_mut_ptr(), idx);
+    let base = crate::precond::RSQRT_LUT.as_ptr();
+    let mut out = vdupq_n_u32(0);
+    out = vld1q_lane_u32::<0>(base.add(lanes[0] as usize), out);
+    out = vld1q_lane_u32::<1>(base.add(lanes[1] as usize), out);
+    out = vld1q_lane_u32::<2>(base.add(lanes[2] as usize), out);
+    out = vld1q_lane_u32::<3>(base.add(lanes[3] as usize), out);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn precond_rsqrt_inv4(power: uint32x4_t) -> uint32x4_t {
+    let (idx, right) = precond_rsqrt_parts4(power);
+    let base = gather_rsqrt_lut4(idx);
+    // `(1<<right)>>1` is exactly the scalar rounding addend for right=1..4
+    // and is zero for right=0, matching the scalar no-shift branch.
+    let one_shifted = vshlq_u32(vdupq_n_u32(1), right);
+    let round = vshrq_n_u32::<1>(one_shifted);
+    vshlq_u32(vaddq_u32(base, round), vnegq_s32(right))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn precond_effective4(t: int32x4_t, inv: uint32x4_t) -> int32x4_t {
+    // Bounds make all products exact in i32: |t|<=2047 and inv<=2^20, so the
+    // first product stays just below 2^31.  Because inv is reciprocal-scaled,
+    // the rounded ratio is then only about +/-2048 and rescaling by 256 is tiny.
+    let prod = vmulq_s32(t, vreinterpretq_s32_u32(inv));
+    let ratio = round_shift8_s32x4(prod);
+    let scaled = vshlq_n_s32::<8>(ratio);
+    round_shift15_s32x4(scaled)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn train_effective8(
+    w: int16x8_t,
+    efflo: int32x4_t,
+    effhi: int32x4_t,
+    err2: int32x4_t,
+) -> int16x8_t {
+    let one = vdupq_n_s32(1);
+    let dlo = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<16>(vmulq_s32(efflo, err2)), one));
+    let dhi = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<16>(vmulq_s32(effhi, err2)), one));
+    let wlo = vmovl_s16(vget_low_s16(w));
+    let whi = vmovl_s16(vget_high_s16(w));
+    let minv = vdupq_n_s32(-32768);
+    let maxv = vdupq_n_s32(32767);
+    let clo = vminq_s32(vmaxq_s32(vaddq_s32(wlo, dlo), minv), maxv);
+    let chi = vminq_s32(vmaxq_s32(vaddq_s32(whi, dhi), minv), maxv);
+    vcombine_s16(vmovn_s32(clo), vmovn_s32(chi))
+}
+
+/// Exact canonical H2/RMSProp preconditioned mixer update for 96-lane rows.
+/// The power recurrence, exponent normalization, sign-symmetric rounding,
+/// training delta, clamp, and store are lane-parallel integer operations.  The
+/// 3KiB reciprocal-square-root LUT is gathered by scalar lane insertion because
+/// AArch64 NEON has no vector gather; every gathered value is exactly the scalar
+/// table value.  Zero inputs are evaluated harmlessly through the same lanes:
+/// their product with t remains exactly zero, and the zero/zero power recurrence
+/// remains exactly zero.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn train_update_precond_canonical_i16_u32(
+    weights: &mut [i16],
+    power: &mut [u32],
+    inputs: &[i16],
+    err: i32,
+) {
+    assert_eq!(weights.len(), inputs.len());
+    assert_eq!(power.len(), inputs.len());
+    assert_eq!(inputs.len() % 8, 0);
+    unsafe {
+        let err2 = vdupq_n_s32(err.wrapping_mul(2));
+        for i in (0..inputs.len()).step_by(8) {
+            let t8 = vld1q_s16(inputs.as_ptr().add(i));
+            let tlo = vmovl_s16(vget_low_s16(t8));
+            let thi = vmovl_s16(vget_high_s16(t8));
+            let pp = power.as_mut_ptr().add(i);
+            let nplo = precond_power_next4(vld1q_u32(pp), tlo);
+            let nphi = precond_power_next4(vld1q_u32(pp.add(4)), thi);
+            vst1q_u32(pp, nplo);
+            vst1q_u32(pp.add(4), nphi);
+            let invlo = precond_rsqrt_inv4(nplo);
+            let invhi = precond_rsqrt_inv4(nphi);
+            let efflo = precond_effective4(tlo, invlo);
+            let effhi = precond_effective4(thi, invhi);
+            let wp = weights.as_mut_ptr().add(i);
+            let w = vld1q_s16(wp);
+            vst1q_s16(wp, train_effective8(w, efflo, effhi, err2));
+        }
+    }
+}
+
 /// Add `m * (row[i] as f64 / den)` to every distribution element.  Each lane
 /// performs exactly the same IEEE division, multiplication, and addition as
 /// the scalar cascade loop.  Zero-count lanes mathematically contribute +0.0;
@@ -414,5 +607,125 @@ pub fn sum_dense_node_ranges(
             z += rowz[i];
         }
         (a, b, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixed::train_delta_for_test;
+    use crate::precond::{
+        preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
+    };
+
+    fn next_rng(x: &mut u32) -> u32 {
+        *x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *x >> 8
+    }
+
+    fn scalar_train(weights: &mut [i16], inputs: &[i16], err: i32) {
+        for i in 0..weights.len() {
+            let wt = weights[i] as i32 + train_delta_for_test(inputs[i] as i32, err);
+            weights[i] = wt.clamp(-32768, 32767) as i16;
+        }
+    }
+
+    fn canonical_params() -> PrecondParams {
+        PrecondParams {
+            rule: PrecondRule::RmsProp {
+                beta_q15: BETA_0_999_Q15,
+            },
+            ref_input_q8: 256,
+            eps_input_q8: 128,
+            denominator_mode: DenominatorMode::RsqrtLutVarianceFloor,
+        }
+    }
+
+    fn scalar_precond(weights: &mut [i16], power: &mut [u32], inputs: &[i16], err: i32) {
+        let params = canonical_params();
+        for i in 0..weights.len() {
+            let eff = preconditioned_effective_input(&params, &mut power[i], inputs[i] as i32);
+            let wt = weights[i] as i32 + train_delta_for_test(eff, err);
+            weights[i] = wt.clamp(-32768, 32767) as i16;
+        }
+    }
+
+    #[test]
+    fn dot_pairs_matches_scalar_randomized() {
+        let mut rng = 0x13579bdf;
+        for case in 0..512 {
+            let mut inputs = [0i16; 96];
+            let mut weights = [0i16; 96];
+            for i in 0..96 {
+                inputs[i] = ((next_rng(&mut rng) % 4095) as i32 - 2047) as i16;
+                weights[i] = ((next_rng(&mut rng) % 65_535) as i32 - 32767) as i16;
+            }
+            let mut reference = 0i32;
+            for i in (0..96).step_by(2) {
+                reference = reference.wrapping_add(
+                    (inputs[i] as i32 * weights[i] as i32
+                        + inputs[i + 1] as i32 * weights[i + 1] as i32)
+                        >> 8,
+                );
+            }
+            assert_eq!(
+                reference,
+                dot_pairs_i16_q8(&inputs, &weights),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn train_update_matches_scalar_randomized() {
+        let mut rng = 0x12345678;
+        for case in 0..256 {
+            let n = if case % 3 == 0 { 96 } else { 8 + (case % 11) };
+            let mut inputs = vec![0i16; n];
+            let mut w0 = vec![0i16; n];
+            for i in 0..n {
+                inputs[i] = ((next_rng(&mut rng) % 4095) as i32 - 2047) as i16;
+                if (case + i) % 7 == 0 {
+                    inputs[i] = 0;
+                }
+                w0[i] = ((next_rng(&mut rng) % 65535) as i32 - 32767) as i16;
+            }
+            let err = (next_rng(&mut rng) % 57345) as i32 - 28672;
+            let mut ws = w0.clone();
+            let mut wv = w0;
+            scalar_train(&mut ws, &inputs, err);
+            train_update_i16(&mut wv, &inputs, err);
+            assert_eq!(ws, wv, "train mismatch case {case}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn canonical_precond_update_matches_scalar_randomized() {
+        let mut rng = 0x9e3779b9;
+        for case in 0..512 {
+            let mut inputs = [0i16; 96];
+            let mut w0 = [0i16; 96];
+            let mut p0 = [0u32; 96];
+            for i in 0..96 {
+                inputs[i] = ((next_rng(&mut rng) % 4095) as i32 - 2047) as i16;
+                if (case + i) % 7 == 0 {
+                    inputs[i] = 0;
+                }
+                w0[i] = ((next_rng(&mut rng) % 65535) as i32 - 32767) as i16;
+                // Valid invariant range: power is an input-energy EMA whose
+                // inputs are stretch outputs bounded by 2047^2.
+                p0[i] = next_rng(&mut rng) % 4_190_210;
+            }
+            let err = (next_rng(&mut rng) % 57345) as i32 - 28672;
+            let mut ws = w0;
+            let mut wv = w0;
+            let mut ps = p0;
+            let mut pv = p0;
+            scalar_precond(&mut ws, &mut ps, &inputs, err);
+            train_update_precond_canonical_i16_u32(&mut wv, &mut pv, &inputs, err);
+            assert_eq!(ws, wv, "precond weights mismatch case {case}");
+            assert_eq!(ps, pv, "precond power mismatch case {case}");
+        }
     }
 }

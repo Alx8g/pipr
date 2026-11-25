@@ -27,9 +27,9 @@ use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
 use crate::linecap_experts::LineModelLite;
 use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
 use crate::ppmd_expert::PpmdExpert;
-use crate::precond::{
-    preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
-};
+#[cfg(not(target_arch = "aarch64"))]
+use crate::precond::preconditioned_effective_input;
+use crate::precond::{DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15};
 use crate::record_experts::{RecordModelLite, SparseMatchExpert};
 use crate::text_experts::{
     sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
@@ -838,9 +838,15 @@ fn make_stretch() -> [i16; 4096] {
 }
 
 #[inline]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn train_delta(t: i32, err: i32) -> i32 {
     // paq8l NOASM train(): w[i]+((t[i]*err*2>>16)+1>>1).
     (((t * err * 2) >> 16) + 1) >> 1
+}
+
+#[cfg(test)]
+pub(crate) fn train_delta_for_test(t: i32, err: i32) -> i32 {
+    train_delta(t, err)
 }
 
 /// Integer fixed-point log2(x) for a 12-bit probability mass x in 1..=4095,
@@ -949,10 +955,7 @@ impl BitMixer {
         assert_eq!(inputs.len(), self.n_inputs);
         let err = (((y as i32) << 12) - self.pr) * self.rate;
         let base = self.cxt * self.n_inputs;
-        for i in 0..self.n_inputs {
-            let wt = self.weights[base + i] as i32 + train_delta(inputs[i] as i32, err);
-            self.weights[base + i] = wt.clamp(-32768, 32767) as i16;
-        }
+        crate::simd::train_update_i16(&mut self.weights[base..base + self.n_inputs], inputs, err);
         self.active = false;
     }
 
@@ -968,9 +971,19 @@ impl BitMixer {
 /// grand-v8 confidence-row extension and therefore cannot perturb legacy streams.
 pub struct PaqLogitMixer {
     weights: [i16; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
-    /// Q16 input-power state used only when the H2 preconditioner is enabled.
-    input_power: [u64; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+    /// Integer input-power state used only when the H2 preconditioner is enabled.
+    /// Stretch inputs are bounded by 2047, so the exact EMA state is bounded by
+    /// 2047^2 and is stored in u32 rather than the original reference u64.
+    input_power: [u32; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
     preconditioner: Option<PrecondParams>,
+    #[cfg(feature = "lane-stats")]
+    lane_updates: u64,
+    #[cfg(feature = "lane-stats")]
+    lane_nonzero: [u64; MIXER_INPUTS],
+    #[cfg(feature = "lane-stats")]
+    lane_power_nonzero: [u64; MIXER_INPUTS],
+    #[cfg(feature = "lane-stats")]
+    lane_exp_bucket: [u64; 8],
     cxt: usize,
     pr: i32,
     active: bool,
@@ -982,6 +995,14 @@ impl PaqLogitMixer {
             weights: [initial_weight; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             input_power: [0; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             preconditioner: None,
+            #[cfg(feature = "lane-stats")]
+            lane_updates: 0,
+            #[cfg(feature = "lane-stats")]
+            lane_nonzero: [0; MIXER_INPUTS],
+            #[cfg(feature = "lane-stats")]
+            lane_power_nonzero: [0; MIXER_INPUTS],
+            #[cfg(feature = "lane-stats")]
+            lane_exp_bucket: [0; 8],
             cxt: 0,
             pr: 2048,
             active: false,
@@ -1024,19 +1045,7 @@ impl PaqLogitMixer {
     pub fn predict(&mut self, inputs: &[i16; MIXER_INPUTS], cxt: usize) -> i32 {
         assert!(cxt < MIXER_ROW_CONTEXTS);
         let base = cxt * MIXER_INPUTS;
-        let mut sum = 0i32;
-        let mut i = 0usize;
-        while i < MIXER_INPUTS {
-            let t0 = inputs[i] as i32;
-            let w0 = self.weights[base + i] as i32;
-            let (t1, w1) = if i + 1 < MIXER_INPUTS {
-                (inputs[i + 1] as i32, self.weights[base + i + 1] as i32)
-            } else {
-                (0, 0)
-            };
-            sum += (t0 * w0 + t1 * w1) >> 8;
-            i += 2;
-        }
+        let sum = crate::simd::dot_pairs_i16_q8(inputs, &self.weights[base..base + MIXER_INPUTS]);
         self.pr = squash(sum >> 8);
         self.cxt = cxt;
         self.active = true;
@@ -1049,16 +1058,55 @@ impl PaqLogitMixer {
         let err = (((y as i32) << 12) - self.pr) * 7;
         assert!((-32768..32768).contains(&err));
         let base = self.cxt * MIXER_INPUTS;
-        for i in 0..MIXER_INPUTS {
-            let index = base + i;
-            let input = inputs[i] as i32;
-            let effective_input = if let Some(params) = self.preconditioner {
-                preconditioned_effective_input(&params, &mut self.input_power[index], input)
-            } else {
-                input
-            };
-            let wt = self.weights[index] as i32 + train_delta(effective_input, err);
-            self.weights[index] = wt.clamp(-32768, 32767) as i16;
+        #[cfg(feature = "lane-stats")]
+        {
+            self.lane_updates += 1;
+        }
+        if self.preconditioner.is_none() {
+            crate::simd::train_update_i16(
+                &mut self.weights[base..base + MIXER_INPUTS],
+                inputs,
+                err,
+            );
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            {
+                crate::simd::train_update_precond_canonical_i16_u32(
+                    &mut self.weights[base..base + MIXER_INPUTS],
+                    &mut self.input_power[base..base + MIXER_INPUTS],
+                    inputs,
+                    err,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..MIXER_INPUTS {
+                let index = base + i;
+                let input = inputs[i] as i32;
+                let effective_input = if let Some(params) = self.preconditioner {
+                    preconditioned_effective_input(&params, &mut self.input_power[index], input)
+                } else {
+                    input
+                };
+                let wt = self.weights[index] as i32 + train_delta(effective_input, err);
+                self.weights[index] = wt.clamp(-32768, 32767) as i16;
+            }
+            #[cfg(feature = "lane-stats")]
+            for i in 0..MIXER_INPUTS {
+                let index = base + i;
+                let input = inputs[i] as i32;
+                if input != 0 {
+                    self.lane_nonzero[i] += 1;
+                    let v = self.input_power[index] + 128 * 128;
+                    if v != 0 {
+                        let floor_log2 = 31 - v.leading_zeros();
+                        let bucket = ((floor_log2.saturating_sub(14)) / 2).min(7) as usize;
+                        self.lane_exp_bucket[bucket] += 1;
+                    }
+                }
+                if self.input_power[index] != 0 {
+                    self.lane_power_nonzero[i] += 1;
+                }
+            }
         }
         self.active = false;
     }
@@ -1073,6 +1121,25 @@ impl PaqLogitMixer {
     #[cfg(test)]
     pub fn weights(&self) -> &[i16] {
         &self.weights
+    }
+}
+
+#[cfg(feature = "lane-stats")]
+impl Drop for PaqLogitMixer {
+    fn drop(&mut self) {
+        let nonzero: u64 = self.lane_nonzero.iter().sum();
+        let power_nonzero: u64 = self.lane_power_nonzero.iter().sum();
+        eprintln!(
+            "LANESTATS updates={} lane_visits={} nonzero={} ({:.2}%) power_nonzero={} ({:.2}%) exp_buckets={:?}",
+            self.lane_updates,
+            self.lane_updates * MIXER_INPUTS as u64,
+            nonzero,
+            100.0 * nonzero as f64 / (self.lane_updates.max(1) * MIXER_INPUTS as u64) as f64,
+            power_nonzero,
+            100.0 * power_nonzero as f64 / (self.lane_updates.max(1) * MIXER_INPUTS as u64) as f64,
+            self.lane_exp_bucket,
+        );
+        eprintln!("LANESTATS nonzero_by_lane={:?}", self.lane_nonzero);
     }
 }
 
