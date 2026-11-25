@@ -114,7 +114,11 @@ Final validation on the completed branch: `cargo fmt --check` passed and
 `cargo test --release` passed with 79 library tests plus 16 CLI/main tests
 (95 total, zero failures).  The measurement harness independently reproduced
 the canonical lean1m anchor exactly and every PIPRPARC decode row compared
-cmp-exactly with its original input.  An early manual nested-metadata mutation
+cmp-exactly with its original input.  Final default-mode encodes also exactly
+reproduced lean1m 111,512 bytes sha256
+`de753c7f7ce6c035c4cec670fc2d5d176584b342b8eca965ba97df0d5a0fd265` and
+enwik1m 228,209 bytes sha256
+`7437c470b6c0d5d9344f58f3ea891a34788c7a257ff0c4ca606b4ab3be9b1939`.  An early manual nested-metadata mutation
 probe during development wrote to the wrong offset and printed `BAD_ACCEPT`;
 it was superseded by exact unit coverage at `main.rs` lines 3198-3250, which
 mutates the actual length/registry bytes and rejects nonzero nested length,
