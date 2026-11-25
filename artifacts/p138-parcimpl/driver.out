@@ -1,0 +1,25 @@
+SKIP anchor-lean1m-canonical/encode
+SKIP anchor-lean1m-canonical/decode
+SKIP lean10m-canonical/encode
+SKIP lean10m-canonical/decode
+SKIP lean10m-parc-c1048576-w4/encode
+SKIP lean10m-parc-c1048576-w4/decode
+SKIP lean10m-parc-c2097152-w4/encode
+SKIP lean10m-parc-c2097152-w4/decode
+SKIP lean10m-parc-c4194304-w4/encode
+SKIP lean10m-parc-c4194304-w4/decode
+DONE enwik10m-canonical/encode wall=443.75 user=353.99 rss=209649664
+DONE enwik10m-canonical/decode wall=453.38 user=363.67 rss=209059840
+DONE enwik10m-parc-c1048576-w4/encode wall=153.83 user=336.13 rss=819953664
+DONE enwik10m-parc-c1048576-w4/decode wall=128.49 user=334.74 rss=802340864
+DONE enwik10m-parc-c2097152-w4/encode wall=143.63 user=345.03 rss=806699008
+DONE enwik10m-parc-c2097152-w4/decode wall=150.08 user=344.97 rss=808140800
+DONE enwik10m-parc-c4194304-w4/encode wall=155.46 user=336.07 rss=566771712
+DONE enwik10m-parc-c4194304-w4/decode wall=152.03 user=335.48 rss=568983552
+DONE lean1m-scale-c262144-w1/encode wall=21.57 user=21.11 rss=206716928
+DONE lean1m-scale-c262144-w1/decode wall=21.75 user=21.26 rss=235945984
+DONE lean1m-scale-c262144-w2/encode wall=11.7 user=22.14 rss=330891264
+DONE lean1m-scale-c262144-w2/decode wall=11.77 user=22.25 rss=382763008
+DONE lean1m-scale-c262144-w4/encode wall=8.46 user=24.24 rss=588611584
+DONE lean1m-scale-c262144-w4/decode wall=7.29 user=23.96 rss=588611584
+MEASUREMENT COMPLETE

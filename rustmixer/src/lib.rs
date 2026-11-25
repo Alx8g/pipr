@@ -7,6 +7,7 @@
 //! Python external-expert mixer and quantizer bitwise.
 
 pub mod balance_experts;
+pub mod chunked;
 pub mod coder;
 pub mod crown2_experts;
 pub mod diet_experts;
