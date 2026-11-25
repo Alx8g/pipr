@@ -21,12 +21,14 @@ use crate::crown2_experts::{
 };
 use crate::diet_experts::{mix64, pow2_count_weight, ExactMatchExpert, SparseCountTable};
 use crate::diet_mixer::{DietProfile, Mixer as ByteMixer};
+use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
 use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 use crate::wikictx_experts::WikiCtxExperts;
+use std::io::{self, BufReader, Read, Write};
 use std::sync::OnceLock;
 
 /// Fixed slots in the unified paq input vector.  A zero input is neutral in
@@ -1489,6 +1491,7 @@ const DIET2_MATCH_BUCKETS_LOG2: usize = 15;
 const DIET2_MATCH_WAYS: usize = 4;
 const MATCH_CHAIN: usize = 4;
 const MATCH_BACKWARD_CAP: usize = 64;
+const STREAM_IO_BUFFER: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct MatchWay {
@@ -1820,6 +1823,10 @@ struct MatchCopyExpert {
     stat_mismatch: usize,
     stat_activations: usize,
     stat_max_len: usize,
+    stat_max_distance: usize,
+    stat_max_correct_distance: usize,
+    stat_far_predictions: usize,
+    stat_far_correct: usize,
 }
 
 impl MatchCopyExpert {
@@ -1915,6 +1922,10 @@ impl MatchCopyExpert {
             stat_mismatch: 0,
             stat_activations: 0,
             stat_max_len: 0,
+            stat_max_distance: 0,
+            stat_max_correct_distance: 0,
+            stat_far_predictions: 0,
+            stat_far_correct: 0,
         }
     }
 
@@ -1971,7 +1982,12 @@ impl MatchCopyExpert {
     /// strictly causal (`idx < pos`), so a positive reanchor cannot alias the
     /// target byte currently being decoded.  Patience is three consecutive
     /// failed byte boundaries.
-    fn probe_backup(&mut self, byte: u8, pos: usize, history: &[u8]) -> Option<usize> {
+    fn probe_backup<H: ByteHistoryStorage>(
+        &mut self,
+        byte: u8,
+        pos: usize,
+        history: &H,
+    ) -> Option<usize> {
         self.backup_src += 1;
         self.backup_len = self.backup_len.saturating_add(1);
         let base = self.backup_src;
@@ -1982,7 +1998,7 @@ impl MatchCopyExpert {
                 continue;
             }
             let idx = idx as usize;
-            if idx < pos && idx < history.len() && history[idx] == byte {
+            if idx < pos && history.get(idx) == Some(byte) {
                 hit = Some(idx);
                 break;
             }
@@ -2476,7 +2492,12 @@ impl MatchCopyExpert {
         self.observe_reanchor_copypost_bit(bitpos, partial, bit);
     }
 
-    fn activate_copypost_chain(&mut self, key: u64, pos: usize, history: &[u8]) -> bool {
+    fn activate_copypost_chain<H: ByteHistoryStorage>(
+        &mut self,
+        key: u64,
+        pos: usize,
+        history: &H,
+    ) -> bool {
         let current_start = pos - self.order;
         let Some(way_index) = self.find_way(key) else {
             return false;
@@ -2491,13 +2512,16 @@ impl MatchCopyExpert {
             let distance = current_start - cand;
             let lim = self.backward_cap.min(cand).min(current_start);
             let mut back = 0usize;
-            while back < lim && history[current_start - 1 - back] == history[cand - 1 - back] {
+            while back < lim && history.bytes_eq(current_start - 1 - back, cand - 1 - back) {
                 back += 1;
             }
             let src_next = cand + self.order;
             if src_next >= pos || src_next >= history.len() {
                 continue;
             }
+            let Some(src_byte) = history.get(src_next) else {
+                continue;
+            };
             let chain_rank = count;
             let mut nc = CopyCandidate::empty();
             nc.start = cand;
@@ -2506,7 +2530,7 @@ impl MatchCopyExpert {
             nc.back = back;
             nc.len = self.order + back;
             nc.chain_rank = chain_rank;
-            nc.byte = history[src_next];
+            nc.byte = src_byte;
             nc.alive = true;
             self.candidates[count] = nc;
             count += 1;
@@ -2675,9 +2699,10 @@ impl MatchCopyExpert {
             hazard as f64 / 4096.0
         };
         self.stat_predictions += 1;
+        self.note_prediction_distance(wc.distance);
     }
 
-    fn prepare_copypost(&mut self, key: u64, pos: usize, history: &[u8]) {
+    fn prepare_copypost<H: ByteHistoryStorage>(&mut self, key: u64, pos: usize, history: &H) {
         self.valid = pos >= self.order;
         self.key = key;
         self.pred_byte = -1;
@@ -2700,9 +2725,11 @@ impl MatchCopyExpert {
             for i in 0..self.candidate_count {
                 let mut c = self.candidates[i];
                 if c.alive && c.next < pos && c.next < history.len() {
-                    c.byte = history[c.next];
-                    self.candidates[write] = c;
-                    write += 1;
+                    if let Some(byte) = history.get(c.next) {
+                        c.byte = byte;
+                        self.candidates[write] = c;
+                        write += 1;
+                    }
                 }
             }
             self.candidate_count = write;
@@ -2903,7 +2930,7 @@ impl MatchCopyExpert {
         out
     }
 
-    fn update_copypost(&mut self, byte: u8, pos: usize, history: &[u8]) {
+    fn update_copypost<H: ByteHistoryStorage>(&mut self, byte: u8, pos: usize, history: &H) {
         let mut correct_mask = 0u8;
         let mut any_correct = false;
         for i in 0..self.candidate_count {
@@ -2916,6 +2943,7 @@ impl MatchCopyExpert {
         if self.pred_byte >= 0 {
             if byte as i32 == self.pred_byte {
                 self.stat_correct += 1;
+                self.note_correct_distance(self.pred_distance);
             } else {
                 self.stat_mismatch += 1;
             }
@@ -3014,6 +3042,26 @@ impl MatchCopyExpert {
         }
     }
 
+    #[inline]
+    fn note_prediction_distance(&mut self, distance: usize) {
+        if cfg!(feature = "match-diagnostics") {
+            self.stat_max_distance = self.stat_max_distance.max(distance);
+            if distance > 65536 {
+                self.stat_far_predictions += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn note_correct_distance(&mut self, distance: usize) {
+        if cfg!(feature = "match-diagnostics") {
+            self.stat_max_correct_distance = self.stat_max_correct_distance.max(distance);
+            if distance > 65536 {
+                self.stat_far_correct += 1;
+            }
+        }
+    }
+
     fn set_prediction(&mut self, byte: u8, distance: usize, len: usize) {
         self.pred_byte = byte as i32;
         self.pred_distance = distance;
@@ -3028,9 +3076,10 @@ impl MatchCopyExpert {
         }
         self.byte_confidence = confidence;
         self.stat_predictions += 1;
+        self.note_prediction_distance(distance);
     }
 
-    fn prepare(&mut self, key: u64, pos: usize, history: &[u8]) {
+    fn prepare<H: ByteHistoryStorage>(&mut self, key: u64, pos: usize, history: &H) {
         if self.copypost_mode != COPYPOST_OFF {
             self.prepare_copypost(key, pos, history);
             return;
@@ -3049,8 +3098,10 @@ impl MatchCopyExpert {
         if self.active_src_next >= 0 {
             let src = self.active_src_next as usize;
             if src < pos && src < history.len() {
-                self.set_prediction(history[src], self.active_distance, self.active_len);
-                return;
+                if let Some(byte) = history.get(src) {
+                    self.set_prediction(byte, self.active_distance, self.active_len);
+                    return;
+                }
             }
             self.active_src_next = -1;
             self.active_len = 0;
@@ -3074,7 +3125,7 @@ impl MatchCopyExpert {
             let distance = current_start - cand;
             let lim = self.backward_cap.min(cand).min(current_start);
             let mut back = 0usize;
-            while back < lim && history[current_start - 1 - back] == history[cand - 1 - back] {
+            while back < lim && history.bytes_eq(current_start - 1 - back, cand - 1 - back) {
                 back += 1;
             }
             // Longer causal backward extension is the primary evidence.  Ties
@@ -3102,13 +3153,16 @@ impl MatchCopyExpert {
         if src_next >= pos || src_next >= history.len() {
             return;
         }
+        let Some(src_byte) = history.get(src_next) else {
+            return;
+        };
         self.active_src_next = src_next as isize;
         self.active_len = self.order + best_back;
         self.active_distance = best_distance;
         self.active_target_start = current_start as isize;
         self.active_rep = self.have_recent_distance(best_distance);
         self.stat_activations += 1;
-        self.set_prediction(history[src_next], best_distance, self.active_len);
+        self.set_prediction(src_byte, best_distance, self.active_len);
     }
 
     #[inline]
@@ -3184,7 +3238,7 @@ impl MatchCopyExpert {
         })
     }
 
-    fn update(&mut self, byte: u8, pos: usize, history: &[u8]) {
+    fn update<H: ByteHistoryStorage>(&mut self, byte: u8, pos: usize, history: &H) {
         if self.copypost_mode != COPYPOST_OFF {
             self.update_copypost(byte, pos, history);
             return;
@@ -3192,6 +3246,7 @@ impl MatchCopyExpert {
         if self.pred_byte >= 0 {
             if byte as i32 == self.pred_byte {
                 self.stat_correct += 1;
+                self.note_correct_distance(self.pred_distance);
                 if self.active_src_next >= 0 {
                     self.active_src_next += 1;
                     self.active_len += 1;
@@ -3245,20 +3300,38 @@ impl MatchCopyExpert {
     }
 
     fn report(&self) -> String {
-        format!(
-            "matchmem={}B activations={} predictions={} correct={} mismatch={} acc={:.4} maxlen={}",
-            self.memory_bytes(),
-            self.stat_activations,
-            self.stat_predictions,
-            self.stat_correct,
-            self.stat_mismatch,
-            if self.stat_predictions != 0 {
-                self.stat_correct as f64 / self.stat_predictions as f64
-            } else {
-                0.0
-            },
-            self.stat_max_len,
-        )
+        let accuracy = if self.stat_predictions != 0 {
+            self.stat_correct as f64 / self.stat_predictions as f64
+        } else {
+            0.0
+        };
+        if cfg!(feature = "match-diagnostics") {
+            format!(
+                "matchmem={}B activations={} predictions={} correct={} mismatch={} acc={:.4} maxlen={} maxdist={} maxcorrectdist={} farpred={} farcorrect={}",
+                self.memory_bytes(),
+                self.stat_activations,
+                self.stat_predictions,
+                self.stat_correct,
+                self.stat_mismatch,
+                accuracy,
+                self.stat_max_len,
+                self.stat_max_distance,
+                self.stat_max_correct_distance,
+                self.stat_far_predictions,
+                self.stat_far_correct,
+            )
+        } else {
+            format!(
+                "matchmem={}B activations={} predictions={} correct={} mismatch={} acc={:.4} maxlen={}",
+                self.memory_bytes(),
+                self.stat_activations,
+                self.stat_predictions,
+                self.stat_correct,
+                self.stat_mismatch,
+                accuracy,
+                self.stat_max_len,
+            )
+        }
     }
 }
 
@@ -3362,7 +3435,7 @@ fn position_bit_expert(
 /// the underlying memory-diet expert coefficients are fp64; every quantity
 /// entering the adaptive mixer and arithmetic coder is then quantized through
 /// paq's integer 12-bit/logit representation.
-pub struct DirectFixedPointByteMixer {
+pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     byte_mixer: ByteMixer,
     logit_mixer: PaqLogitMixer,
     stretch: [i16; 4096],
@@ -3427,13 +3500,16 @@ pub struct DirectFixedPointByteMixer {
     // Causal byte history exists only when the match substrate is enabled.
     // It is needed by both encoder and decoder and contains bytes before the
     // current position only; no future input bytes are visible to prepare().
-    history: Vec<u8>,
+    // Canonical streams use the unbounded vector-backed variant because copy
+    // distances are not format-limited; bounded windows exist only for raw,
+    // non-self-describing experiments.
+    history: H,
     prev_byte: u8,
     prev2_byte: u8,
     prev3_byte: u8,
 }
 
-impl DirectFixedPointByteMixer {
+impl DirectFixedPointByteMixer<FullByteHistory> {
     pub fn new() -> Self {
         Self::with_zoo32(false)
     }
@@ -3446,10 +3522,26 @@ impl DirectFixedPointByteMixer {
         Self::with_feature_options(zoo32, external_required, FixedFeatureOptions::legacy())
     }
 
+    /// Construct the canonical model.  Canonical copy distances are unbounded,
+    /// so this uses direct full-vector history with no runtime window-mode test.
     pub fn with_feature_options(
         zoo32: bool,
         external_required: bool,
         features: FixedFeatureOptions,
+    ) -> Self {
+        Self::with_history_storage(zoo32, external_required, features, FullByteHistory::new())
+    }
+}
+
+impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
+    /// Construct a model over caller-selected history storage.  Windowed storage
+    /// is not a canonical format mode; it is used only by the explicitly raw
+    /// experimental streaming entry points.
+    fn with_history_storage(
+        zoo32: bool,
+        external_required: bool,
+        features: FixedFeatureOptions,
+        history: H,
     ) -> Self {
         let mut logit_mixer = PaqLogitMixer::new(128);
         // New experts start at zero weight.  Because paq training depends on
@@ -3658,7 +3750,7 @@ impl DirectFixedPointByteMixer {
             path8: SparsePathCounts::zero(),
             path16: SparsePathCounts::zero(),
             path32qs: Sparse32QSPathCounts::zero(),
-            history: Vec::new(),
+            history,
             prev_byte: 0,
             prev2_byte: 0,
             prev3_byte: 0,
@@ -4755,6 +4847,20 @@ impl DirectFixedPointByteMixer {
         out
     }
 
+    /// Reserve causal history capacity when the caller knows the plaintext
+    /// length.  This is a pure allocation-layout hint: byte contents, model
+    /// updates, and the emitted bitstream are unchanged, but avoiding doubling
+    /// reallocations removes large transient copy peaks on enwik-scale inputs.
+    pub fn reserve_history(&mut self, additional: usize) {
+        if self.match_model.is_some()
+            || self.short_match_model.is_some()
+            || self.mid_match_model.is_some()
+            || self.wmatch_cur.is_some()
+        {
+            self.history.reserve(additional);
+        }
+    }
+
     /// Logical table-memory report forwarded from the memory-diet state, with
     /// diagnostic counters for the experimental binary-domain experts.  The
     /// report is stderr-side metadata only and is not represented in the stream.
@@ -4889,6 +4995,7 @@ pub fn adaptive_encode_fixed_direct_with_report_feature_options(
     features: FixedFeatureOptions,
 ) -> (Vec<u8>, String) {
     let mut model = DirectFixedPointByteMixer::with_feature_options(zoo32, false, features);
+    model.reserve_history(data.len());
     // The arithmetic payload is byte-oriented but produced bit-by-bit.  A
     // moderate up-front reserve avoids early vector reallocations without
     // changing the bitstream.
@@ -4903,6 +5010,184 @@ pub fn adaptive_encode_fixed_direct_with_report_feature_options(
     }
     let report = model.memory_report();
     (encoder.finish(), report)
+}
+
+/// Encode from a byte reader to a byte writer with bounded I/O storage.
+///
+/// The model sees exactly the same byte sequence and uses the same arithmetic
+/// state transitions as the in-memory encoder, so the produced payload bytes
+/// are bit-identical.  Only the input chunk buffer and compressed-output
+/// staging buffer are bounded; canonical match history is still unbounded by
+/// format necessity and is reported honestly in STREAMV5_RESULTS measurements.
+pub fn adaptive_encode_stream_with_feature_options<R: Read, W: Write>(
+    input: R,
+    output: W,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+) -> io::Result<(usize, String)> {
+    adaptive_encode_stream_inner(input, output, zoo32, features, FullByteHistory::new(), None)
+}
+
+/// Experimental-window form of the streaming encoder.  A `Some` window is not
+/// the canonical format and must only be used for raw streams with a matching
+/// decoder invocation.  The once-per-call branch selects a monomorphized model;
+/// canonical compression itself still compiles to direct full-vector history.
+pub fn adaptive_encode_stream_with_feature_options_and_window<R: Read, W: Write>(
+    input: R,
+    output: W,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    history_window: Option<usize>,
+    history_len_hint: Option<usize>,
+) -> io::Result<(usize, String)> {
+    match history_window {
+        None => adaptive_encode_stream_inner(
+            input,
+            output,
+            zoo32,
+            features,
+            FullByteHistory::new(),
+            history_len_hint,
+        ),
+        Some(window) => adaptive_encode_stream_inner(
+            input,
+            output,
+            zoo32,
+            features,
+            WindowByteHistory::new(window),
+            history_len_hint,
+        ),
+    }
+}
+
+fn adaptive_encode_stream_inner<H: ByteHistoryStorage, R: Read, W: Write>(
+    mut input: R,
+    output: W,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    history: H,
+    history_len_hint: Option<usize>,
+) -> io::Result<(usize, String)> {
+    let mut model =
+        DirectFixedPointByteMixer::with_history_storage(zoo32, false, features, history);
+    if let Some(n) = history_len_hint {
+        model.reserve_history(n);
+    }
+    let mut encoder = ArithmeticEncoder::streaming(TOTAL, output, STREAM_IO_BUFFER);
+    let mut buf = vec![0u8; STREAM_IO_BUFFER];
+    let mut input_bytes = 0usize;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        input_bytes += n;
+        for &byte in &buf[..n] {
+            for bitpos in 0..8 {
+                let bit = (byte >> (7 - bitpos)) & 1;
+                let p1 = coding_p12(model.bit_prob_for_encode(byte));
+                encoder.write_binary::<TOTAL_SHIFT>(p1, bit);
+                model.update_bit(bit);
+            }
+        }
+    }
+    let report = model.memory_report();
+    encoder.finish()?;
+    Ok((input_bytes, report))
+}
+
+/// Decode exactly `num_bytes` bytes from a compressed reader to a plaintext
+/// writer with bounded I/O storage.  The arithmetic bit sequence and model
+/// updates are identical to the in-memory decoder.
+pub fn adaptive_decode_stream_with_feature_options<R: Read, W: Write>(
+    input: R,
+    num_bytes: usize,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    output: W,
+) -> io::Result<()> {
+    adaptive_decode_stream_inner(
+        input,
+        num_bytes,
+        zoo32,
+        features,
+        output,
+        FullByteHistory::new(),
+        None,
+    )
+}
+
+/// Experimental-window form of the streaming decoder.  The window must match
+/// the window used by the corresponding raw encoder invocation.  As in encoding,
+/// the mode branch happens once and then uses statically dispatched history.
+pub fn adaptive_decode_stream_with_feature_options_and_window<R: Read, W: Write>(
+    input: R,
+    num_bytes: usize,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    output: W,
+    history_window: Option<usize>,
+    history_len_hint: Option<usize>,
+) -> io::Result<()> {
+    match history_window {
+        None => adaptive_decode_stream_inner(
+            input,
+            num_bytes,
+            zoo32,
+            features,
+            output,
+            FullByteHistory::new(),
+            history_len_hint,
+        ),
+        Some(window) => adaptive_decode_stream_inner(
+            input,
+            num_bytes,
+            zoo32,
+            features,
+            output,
+            WindowByteHistory::new(window),
+            history_len_hint,
+        ),
+    }
+}
+
+fn adaptive_decode_stream_inner<H: ByteHistoryStorage, R: Read, W: Write>(
+    input: R,
+    num_bytes: usize,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    mut output: W,
+    history: H,
+    history_len_hint: Option<usize>,
+) -> io::Result<()> {
+    let mut model =
+        DirectFixedPointByteMixer::with_history_storage(zoo32, false, features, history);
+    if let Some(n) = history_len_hint {
+        model.reserve_history(n);
+    }
+    let buffered = BufReader::with_capacity(STREAM_IO_BUFFER, input);
+    let mut decoder = ArithmeticDecoder::streaming(buffered, TOTAL);
+    let mut out = Vec::with_capacity(STREAM_IO_BUFFER);
+    for _ in 0..num_bytes {
+        let mut byte = 0u8;
+        for _ in 0..8 {
+            let p1 = coding_p12(model.bit_prob());
+            let bit = decoder.read_binary::<TOTAL_SHIFT>(p1);
+            byte = (byte << 1) | bit;
+            model.update_bit(bit);
+        }
+        out.push(byte);
+        if out.len() == STREAM_IO_BUFFER {
+            output.write_all(&out)?;
+            out.clear();
+        }
+    }
+    if !out.is_empty() {
+        output.write_all(&out)?;
+    }
+    output.flush()?;
+    decoder.finish_input()?;
+    Ok(())
 }
 
 /// Decode exactly `num_bytes` bytes from a fixed-point bitwise payload.
@@ -4930,6 +5215,7 @@ pub fn adaptive_decode_fixed_direct_with_feature_options(
     features: FixedFeatureOptions,
 ) -> Vec<u8> {
     let mut model = DirectFixedPointByteMixer::with_feature_options(zoo32, false, features);
+    model.reserve_history(num_bytes);
     let mut decoder = ArithmeticDecoder::new(encoded, TOTAL);
     let mut result = Vec::with_capacity(num_bytes);
     for _ in 0..num_bytes {
@@ -5145,5 +5431,117 @@ mod tests {
         let dec =
             adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
         assert_eq!(dec, data);
+    }
+
+    fn streaming_v5_features() -> FixedFeatureOptions {
+        let mut features = FixedFeatureOptions::grand_diet2();
+        features.copypost_mode = COPYPOST_FULL;
+        features.copypost_ablate = CP_AB_NO_EVIDENCE;
+        features.preconditioner = true;
+        features
+    }
+
+    #[test]
+    fn streaming_fixed_codec_matches_batch_and_roundtrips() {
+        let mut data = Vec::new();
+        for i in 0..80usize {
+            data.extend_from_slice(b"the streaming bit-exactness oracle block ");
+            data.extend_from_slice(&(i as u32).to_be_bytes());
+            data.extend_from_slice(b" -- repeated suffix repeated suffix\n");
+        }
+        for features in [
+            FixedFeatureOptions::legacy(),
+            FixedFeatureOptions::grand(),
+            streaming_v5_features(),
+        ] {
+            let (batch, _) =
+                adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+            let mut streamed_payload = Vec::new();
+            let (streamed_len, _) = adaptive_encode_stream_with_feature_options(
+                std::io::Cursor::new(&data),
+                &mut streamed_payload,
+                true,
+                features,
+            )
+            .unwrap();
+            assert_eq!(streamed_len, data.len());
+            assert_eq!(streamed_payload, batch);
+
+            let mut decoded = Vec::new();
+            adaptive_decode_stream_with_feature_options(
+                std::io::Cursor::new(&streamed_payload),
+                data.len(),
+                true,
+                features,
+                &mut decoded,
+            )
+            .unwrap();
+            assert_eq!(decoded, data);
+        }
+    }
+
+    #[test]
+    fn streaming_fixed_codec_matches_batch_with_crown2_wordmatch() {
+        let mut data = Vec::new();
+        for i in 0..60usize {
+            data.extend_from_slice(b"<article>word match continuation streaming test</article>\n");
+            data.extend_from_slice(&(i as u32).to_be_bytes());
+        }
+        let mut features = streaming_v5_features();
+        features.crown2 |= CROWN2_WORDMATCH;
+        let (batch, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch);
+        let mut decoded = Vec::new();
+        adaptive_decode_stream_with_feature_options(
+            std::io::Cursor::new(&streamed_payload),
+            data.len(),
+            true,
+            features,
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn experimental_windowed_history_raw_stream_roundtrips() {
+        let mut data = Vec::new();
+        for i in 0..40usize {
+            data.extend_from_slice(b"windowed match history experiment ");
+            data.extend_from_slice(&(i as u16).to_be_bytes());
+        }
+        let features = streaming_v5_features();
+        let window = Some(256usize);
+        let mut payload = Vec::new();
+        adaptive_encode_stream_with_feature_options_and_window(
+            std::io::Cursor::new(&data),
+            &mut payload,
+            true,
+            features,
+            window,
+            None,
+        )
+        .unwrap();
+        let mut decoded = Vec::new();
+        adaptive_decode_stream_with_feature_options_and_window(
+            std::io::Cursor::new(&payload),
+            data.len(),
+            true,
+            features,
+            &mut decoded,
+            window,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded, data);
     }
 }

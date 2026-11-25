@@ -1,14 +1,15 @@
 use std::env;
 use std::fs;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
-    adaptive_decode_fixed_direct_with_feature_options,
-    adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions, COPYPOST_FULL,
+    adaptive_decode_stream_with_feature_options_and_window,
+    adaptive_encode_stream_with_feature_options_and_window, FixedFeatureOptions, COPYPOST_FULL,
     COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3,
     CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND, CROWN2_WORDMATCH, INFOMASS_OFF,
     INFOMASS_PRESET36,
@@ -104,7 +105,7 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v7 streams: canonical grand-v6 plus
+const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--grand|--legacy] [--raw] [--match-window N] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v7 streams: canonical grand-v6 plus
 T3 copy indel/reanchor recovery and CM2 confidence-shaped secondary inputs.
 Byte8 bit 0x80 is the escaped extension marker; byte9 carries the central
 feature registry and bytes 10..15 a 48-bit length.  Unextended
@@ -113,7 +114,9 @@ grand-v4/v3/v2/legacy streams decode exactly.  Use --no-reanchor
 --no-decay95 --no-sse-cascade reproduces exact grand-v5; adding --copypost
 off --no-precond reproduces exact grand-v4; --no-crown2 --no-diet2 reproduces
 grand-v3; adding --no-ppmd reproduces grand-v2.  --level 1..9 selects the
-legacy speed/ratio ladder exactly (level 9 is grand-v2, not the v7 default).";
+legacy speed/ratio ladder exactly (level 9 is grand-v2, not the v7 default).
+--match-window N is a non-canonical experiment accepted only with --raw;
+windowed raw encode/decode invocations must use the same N.";
 
 struct Args {
     mode: String,
@@ -123,6 +126,7 @@ struct Args {
     zoo32: bool,
     features: FixedFeatureOptions,
     length: Option<usize>,
+    history_window: Option<usize>,
     level: Option<u8>,
     auto_text_prior: bool,
     text_prior_explicit: bool,
@@ -248,6 +252,7 @@ fn parse_args() -> Result<Args, String> {
     features.reanchor = true;
     features.cm2_confidence = true;
     let mut length = None;
+    let mut history_window = None;
     let mut level = None;
     let mut auto_text_prior = false;
     let mut text_prior_explicit = false;
@@ -455,6 +460,16 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| "--length must be a nonnegative integer")?,
                 );
             }
+            "--match-window" => {
+                let value = it.next().ok_or("--match-window requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--match-window must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--match-window must be a positive integer".into());
+                }
+                history_window = Some(parsed);
+            }
             "--help" | "-h" => return Err(USAGE.to_string()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}")),
             _ => positional.push(arg),
@@ -480,6 +495,7 @@ fn parse_args() -> Result<Args, String> {
         zoo32,
         features,
         length,
+        history_window,
         level,
         auto_text_prior,
         text_prior_explicit,
@@ -713,17 +729,16 @@ fn header_bytes(
     Ok(out)
 }
 
-fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &[u8]), String> {
-    if filebytes.len() < HEADER_LEN {
-        return Err("compressed file is too short for the 16-byte PIPR header".into());
-    }
-    if &filebytes[..4] != MAGIC {
+fn parse_header_bytes(
+    header: &[u8; HEADER_LEN],
+) -> Result<(usize, bool, FixedFeatureOptions), String> {
+    if &header[..4] != MAGIC {
         return Err("compressed file does not start with the PIPR magic".into());
     }
-    let version = filebytes[4];
-    let codec = filebytes[5];
-    let byte6 = filebytes[6];
-    let byte7 = filebytes[7];
+    let version = header[4];
+    let codec = header[5];
+    let byte6 = header[6];
+    let byte7 = header[7];
     let zoo32: bool;
     let mut features = FixedFeatureOptions::legacy();
 
@@ -781,7 +796,7 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
             let flags = byte6 as u16 | ((byte7 as u16) << 8);
             zoo32 = flags & FLAG_ZOO32 != 0;
             features = features_from_flags(flags)?;
-            let xbyte = filebytes[8];
+            let xbyte = header[8];
             if xbyte & !EXT_KNOWN != 0 {
                 return Err(format!(
                     "unsupported grand-v4 extended feature byte 0x{xbyte:02x}"
@@ -794,7 +809,11 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
             features.diet2 = xbyte & EXT_DIET2 != 0;
             let mut lenbytes = [0u8; 8];
             if xbyte & EXT_V5_MORE != 0 {
-                let x5 = filebytes[9];
+                // The byte8 escape makes byte9 the grand-v5 extension byte and
+                // shifts the streaming length field to bytes 10..15.  Both are
+                // inside the fixed 16-byte prefix read by the CLI, so streaming
+                // parse is exact and never buffers the arithmetic payload.
+                let x5 = header[9];
                 if x5 & !EXT5_KNOWN != 0 {
                     return Err(format!("unsupported grand-v5 extension byte 0x{x5:02x}"));
                 }
@@ -823,13 +842,13 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
                         "grand-v6 wikictx stream conflicts with crown2 word-match lanes".into(),
                     );
                 }
-                lenbytes[2..].copy_from_slice(&filebytes[10..HEADER_LEN]);
+                lenbytes[2..].copy_from_slice(&header[10..HEADER_LEN]);
             } else {
-                lenbytes[1..].copy_from_slice(&filebytes[9..HEADER_LEN]);
+                lenbytes[1..].copy_from_slice(&header[9..HEADER_LEN]);
             }
             let n64 = u64::from_be_bytes(lenbytes);
             let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-            return Ok((n, zoo32, features, &filebytes[16..]));
+            return Ok((n, zoo32, features));
         }
         (_, _) => {
             return Err(format!(
@@ -839,10 +858,10 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
     }
 
     let mut lenbytes = [0u8; 8];
-    lenbytes.copy_from_slice(&filebytes[8..HEADER_LEN]);
+    lenbytes.copy_from_slice(&header[8..HEADER_LEN]);
     let n64 = u64::from_be_bytes(lenbytes);
     let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-    Ok((n, zoo32, features, &filebytes[16..]))
+    Ok((n, zoo32, features))
 }
 
 fn feature_string(features: FixedFeatureOptions) -> String {
@@ -926,46 +945,148 @@ fn looks_like_generic_text(data: &[u8]) -> bool {
     printable * 4 >= sample.len() * 3
 }
 
+fn read_bounded_prefix<R: Read>(reader: &mut R, capacity: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(capacity);
+    let mut buf = [0u8; 4096];
+    while out.len() < capacity {
+        let want = buf.len().min(capacity - out.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
+}
+
+fn normalized_path(path: &str) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let path = Path::new(path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(path)
+    };
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(parent) = fs::canonicalize(parent) {
+            return Some(parent.join(name));
+        }
+    }
+    Some(absolute)
+}
+
+fn paths_may_alias(input: &str, output: &str) -> bool {
+    if input == output {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (normalized_path(input), normalized_path(output)) {
+        if a == b {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(input), fs::metadata(output)) {
+            // Canonical paths do not notice hard links.  Device+inode equality
+            // does, which matters because creating the output would otherwise
+            // truncate the still-unread input.
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn run() -> Result<(), String> {
     let mut args = parse_args()?;
+    if args.history_window.is_some() && !args.raw {
+        return Err(
+            "--match-window changes the model and is experimental; it requires --raw streams"
+                .into(),
+        );
+    }
+    if paths_may_alias(&args.input, &args.output) {
+        return Err("input and output must be different files when streaming".into());
+    }
     match args.mode.as_str() {
         "c" => {
-            let data =
-                fs::read(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
+            let input_meta = fs::metadata(&args.input)
+                .map_err(|e| format!("cannot stat {}: {e}", args.input))?;
+            if !args.raw && !input_meta.is_file() {
+                return Err(
+                    "self-describing container encoding requires a regular input file so its length is known; use --raw for streaming special files"
+                        .into(),
+                );
+            }
+            let expected_len = usize::try_from(input_meta.len())
+                .map_err(|_| "input length does not fit in usize")?;
+            let mut input =
+                File::open(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
+
             // Auto text-prior selection is encode-side input classification,
             // but never hidden state: the selected mode is transmitted as a
-            // v5 extension bit.  Raw streams remain explicitly flag-controlled
-            // for reproducible ablations.
+            // v5 extension bit.  Streaming reads only the fixed 4 KiB classifier
+            // prefix and then replays that prefix ahead of the remaining file;
+            // it does not buffer the input.  Raw streams remain explicitly
+            // flag-controlled for reproducible ablations.
+            let mut prefix = None;
             if !args.raw
                 && args.auto_text_prior
                 && !args.text_prior_explicit
                 && args.features.text_prior_mode == 0
-                && looks_like_generic_text(&data)
             {
-                args.features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
+                let p = read_bounded_prefix(&mut input, 4096)
+                    .map_err(|e| format!("cannot read {}: {e}", args.input))?;
+                if looks_like_generic_text(&p) {
+                    args.features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
+                }
+                prefix = Some(p);
             }
-            let started = Instant::now();
-            let (payload, mixer_report) = adaptive_encode_fixed_direct_with_report_feature_options(
-                &data,
-                args.zoo32,
-                args.features,
-            );
-            let elapsed = started.elapsed().as_secs_f64();
-            let header_len = if args.raw { 0 } else { HEADER_LEN };
-            let output_len = payload.len() + header_len;
-            // Write the small header and arithmetic payload directly as large
-            // blocks rather than copying the payload into a second container.
+            let input_stream: Box<dyn Read> = if let Some(prefix) = prefix {
+                Box::new(io::Cursor::new(prefix).chain(input))
+            } else {
+                Box::new(input)
+            };
+
             let mut output = File::create(&args.output)
                 .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+            let header_len = if args.raw { 0 } else { HEADER_LEN };
             if !args.raw {
-                let header = header_bytes(data.len(), args.zoo32, args.features, args.level)?;
+                let header = header_bytes(expected_len, args.zoo32, args.features, args.level)?;
                 output
                     .write_all(&header)
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             }
-            output
-                .write_all(&payload)
-                .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+            let started = Instant::now();
+            let (input_bytes, mixer_report) =
+                adaptive_encode_stream_with_feature_options_and_window(
+                    input_stream,
+                    output,
+                    args.zoo32,
+                    args.features,
+                    args.history_window,
+                    input_meta.is_file().then_some(expected_len),
+                )
+                .map_err(|e| format!("streaming encode failed for {}: {e}", args.output))?;
+            if input_meta.is_file() && input_bytes != expected_len {
+                return Err(format!(
+                    "input {} changed while encoding: stat length {} but streamed {} bytes",
+                    args.input, expected_len, input_bytes
+                ));
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            let output_len = usize::try_from(
+                fs::metadata(&args.output)
+                    .map_err(|e| format!("cannot stat {}: {e}", args.output))?
+                    .len(),
+            )
+            .map_err(|_| "compressed length does not fit in usize")?;
+            let payload_len = output_len.saturating_sub(header_len);
             eprintln!(
                 "codec={} zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                 codec_label(args.features),
@@ -973,15 +1094,15 @@ fn run() -> Result<(), String> {
                 feature_string(args.features),
                 args.raw,
                 output_len,
-                payload.len(),
-                if data.is_empty() {
+                payload_len,
+                if input_bytes == 0 {
                     0.0
                 } else {
-                    8.0 * output_len as f64 / data.len() as f64
+                    8.0 * output_len as f64 / input_bytes as f64
                 },
                 elapsed,
                 if elapsed > 0.0 {
-                    data.len() as f64 / elapsed / 1_000_000.0
+                    input_bytes as f64 / elapsed / 1_000_000.0
                 } else {
                     0.0
                 },
@@ -989,32 +1110,49 @@ fn run() -> Result<(), String> {
             eprintln!("mixer_memory {}", mixer_report);
         }
         "d" => {
-            let filebytes =
-                fs::read(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
-            let (length, zoo32, features, payload) = if args.raw {
+            let input_meta = fs::metadata(&args.input)
+                .map_err(|e| format!("cannot stat {}: {e}", args.input))?;
+            let mut input =
+                File::open(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
+            let input_len = usize::try_from(input_meta.len())
+                .map_err(|_| "compressed length does not fit in usize")?;
+            let (length, zoo32, features, payload_len) = if args.raw {
                 let n = args.length.ok_or("raw decoding requires --length N")?;
-                (n, args.zoo32, args.features, filebytes.as_slice())
+                (n, args.zoo32, args.features, input_len)
             } else {
-                parse_header(&filebytes)?
+                let mut header = [0u8; HEADER_LEN];
+                input.read_exact(&mut header).map_err(|e| {
+                    format!(
+                        "cannot read the 16-byte PIPR header from {}: {e}",
+                        args.input
+                    )
+                })?;
+                let (n, zoo32, features) = parse_header_bytes(&header)?;
+                (n, zoo32, features, input_len.saturating_sub(HEADER_LEN))
             };
-            let started = Instant::now();
-            let decoded =
-                adaptive_decode_fixed_direct_with_feature_options(payload, length, zoo32, features);
-            let elapsed = started.elapsed().as_secs_f64();
-            let mut output = File::create(&args.output)
+            let output = File::create(&args.output)
                 .map_err(|e| format!("cannot create {}: {e}", args.output))?;
-            output
-                .write_all(&decoded)
-                .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+            let started = Instant::now();
+            adaptive_decode_stream_with_feature_options_and_window(
+                input,
+                length,
+                zoo32,
+                features,
+                output,
+                args.history_window,
+                Some(length),
+            )
+            .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+            let elapsed = started.elapsed().as_secs_f64();
             eprintln!(
                 "decoded={} compressed_payload={} zoo32={} {} seconds={:.3} mbps={:.3}",
-                decoded.len(),
-                payload.len(),
+                length,
+                payload_len,
                 zoo32,
                 feature_string(features),
                 elapsed,
                 if elapsed > 0.0 {
-                    decoded.len() as f64 / elapsed / 1_000_000.0
+                    length as f64 / elapsed / 1_000_000.0
                 } else {
                     0.0
                 },
@@ -1060,12 +1198,10 @@ mod tests {
                 | (CROWN2_DBLIND | CROWN2_WORDIND | CROWN2_MIXER2L | CROWN2_DBLIND3)
         );
         assert_eq!(header[9], EXT5_COPYPOST | EXT5_PRECOND);
-        let mut stream = header.to_vec();
-        stream.extend_from_slice(&[0u8; 8]);
-        let (len, zoo32, decoded, payload) = parse_header(&stream).expect("parse v5 header");
+        assert_eq!(&header[10..16], &(123_456u64).to_be_bytes()[2..]);
+        let (len, zoo32, decoded) = parse_header_bytes(&header).expect("parse v5 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
-        assert_eq!(payload.len(), 8);
         assert_eq!(decoded.copypost_mode, COPYPOST_FULL);
         assert_eq!(decoded.copypost_ablate, CP_AB_NO_EVIDENCE);
         assert!(decoded.preconditioner);
@@ -1085,9 +1221,7 @@ mod tests {
             header[9],
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_INFOMASS | EXT5_WIKICTX | EXT5_SSEGEOM
         );
-        let mut stream = header.to_vec();
-        stream.extend_from_slice(&[0u8; 4]);
-        let (_, _, decoded, _) = parse_header(&stream).expect("parse v6 header");
+        let (_, _, decoded) = parse_header_bytes(&header).expect("parse v6 header");
         assert_eq!(decoded.info_mass, INFOMASS_PRESET36);
         assert_eq!(decoded.wiki_mask, WIKI_ALL);
         assert!(decoded.count_decay95);
@@ -1112,9 +1246,7 @@ mod tests {
         );
         assert_eq!(header[8] & EXT_V5_MORE, 0);
         assert_eq!(&header[9..16], &(123_456u64).to_be_bytes()[1..]);
-        let mut stream = header.to_vec();
-        stream.extend_from_slice(&[0u8; 3]);
-        let (len, _, decoded, _) = parse_header(&stream).expect("parse v4 header");
+        let (len, _, decoded) = parse_header_bytes(&header).expect("parse v4 header");
         assert_eq!(len, 123_456);
         assert_eq!(decoded.copypost_mode, COPYPOST_OFF);
         assert!(!decoded.preconditioner);
@@ -1139,9 +1271,7 @@ mod tests {
             header[9],
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
         );
-        let mut stream = header.to_vec();
-        stream.extend_from_slice(&[0u8; 2]);
-        let (_, _, decoded, _) = parse_header(&stream).expect("parse v7 header");
+        let (_, _, decoded) = parse_header_bytes(&header).expect("parse v7 header");
         assert!(decoded.reanchor);
         assert!(decoded.cm2_confidence);
     }

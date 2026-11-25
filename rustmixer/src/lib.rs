@@ -14,6 +14,7 @@ pub mod experts;
 pub mod ffi;
 pub mod ffi_fixed;
 pub mod fixed;
+pub mod history;
 pub mod mixer;
 pub mod ppmd_expert;
 pub mod precond;

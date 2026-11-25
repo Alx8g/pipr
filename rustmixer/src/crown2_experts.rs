@@ -28,6 +28,7 @@
 //! sleeping: a context with no evidence contributes exactly zero mixer input.
 
 use crate::diet_experts::mix64;
+use crate::history::ByteHistoryStorage;
 use crate::text_experts::BinaryContextTable;
 
 // ---------------------------------------------------------------------------
@@ -242,7 +243,7 @@ impl WordMatchExpert {
 
     /// Byte-boundary preparation.  `history` contains exactly the bytes at
     /// positions `< pos`; no future byte is visible here.
-    pub fn prepare(&mut self, key: Option<u64>, pos: usize, history: &[u8]) {
+    pub fn prepare<H: ByteHistoryStorage>(&mut self, key: Option<u64>, pos: usize, history: &H) {
         self.key = key.unwrap_or(0);
         self.key_active = key.is_some();
         self.bitpos = 0;
@@ -250,10 +251,12 @@ impl WordMatchExpert {
             // Continuation of a committed copy run: cmix's `++cur_match_`.
             let next = self.src as usize + 1;
             if next < pos && next < history.len() {
-                self.src = next as isize;
-                self.cur_byte = history[next];
-                self.stat_active_bytes += 1;
-                return;
+                if let Some(byte) = history.get(next) {
+                    self.src = next as isize;
+                    self.cur_byte = byte;
+                    self.stat_active_bytes += 1;
+                    return;
+                }
             }
             self.src = -1;
         }
@@ -264,9 +267,11 @@ impl WordMatchExpert {
                 if entry != 0 {
                     let src = (entry - 1) as usize;
                     if src < pos && src < history.len() {
-                        self.src = src as isize;
-                        self.cur_byte = history[src];
-                        self.stat_active_bytes += 1;
+                        if let Some(byte) = history.get(src) {
+                            self.src = src as isize;
+                            self.cur_byte = byte;
+                            self.stat_active_bytes += 1;
+                        }
                     }
                 }
             }

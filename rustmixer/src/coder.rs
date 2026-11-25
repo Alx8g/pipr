@@ -8,17 +8,32 @@
 //! the binary interval split and therefore avoids both a division and a
 //! two-entry binary search for every coded bit.
 
+use std::io::{self, Read, Write};
+
 const HALF: u32 = 1 << 31;
 const QUARTER: u32 = 1 << 30;
 const MASK: u32 = u32::MAX;
 const LOWER31: u32 = MASK >> 1;
+
+/// Byte output backend used by the arithmetic encoder.  The in-memory backend
+/// returns the payload vector at finish time; the streaming backend writes the
+/// same byte sequence incrementally and returns an I/O result instead.  All
+/// bit-order logic is shared identically through this interface.
+pub trait BitOutput {
+    type Finished;
+
+    fn write_bit(&mut self, bit: u8);
+    fn write_repeated(&mut self, bit: u8, count: u64);
+    fn write_bits_msb(&mut self, bits: u32, count: u32);
+    fn finish(self) -> Self::Finished;
+}
 
 /// MSB-first bit packer.  Bits are accumulated in the low bits of a 64-bit
 /// word in write order; when the word fills, its eight big-endian bytes are
 /// appended in one vector operation.  This keeps the exact reference bit order
 /// while reducing byte-at-a-time `Vec::push` traffic and letting pending
 /// underflow runs be written in wide chunks rather than one bit at a time.
-struct BitPacker {
+pub struct BitPacker {
     out: Vec<u8>,
     acc: u64,
     nbits: u8,
@@ -40,6 +55,10 @@ impl BitPacker {
         self.acc = 0;
         self.nbits = 0;
     }
+}
+
+impl BitOutput for BitPacker {
+    type Finished = Vec<u8>;
 
     #[inline(always)]
     fn write_bit(&mut self, bit: u8) {
@@ -117,9 +136,128 @@ impl BitPacker {
     }
 }
 
+/// Streaming form of [`BitPacker`].  It owns the output writer and drains the
+/// packed-byte vector whenever a fixed threshold is reached, preserving the
+/// exact in-memory byte order without retaining the whole compressed payload.
+/// I/O errors are sticky: hot bit-writing methods remain infallible, and the
+/// first error is returned by `finish` after the arithmetic encoder's final
+/// termination bit has been processed.
+pub struct StreamBitPacker<W: Write> {
+    writer: W,
+    packer: BitPacker,
+    flush_threshold: usize,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> StreamBitPacker<W> {
+    fn new(writer: W, buffer_capacity: usize) -> Self {
+        let flush_threshold = buffer_capacity.max(4096);
+        let mut packer = BitPacker::new();
+        packer.out = Vec::with_capacity(flush_threshold + 16);
+        Self {
+            writer,
+            packer,
+            flush_threshold,
+            error: None,
+        }
+    }
+
+    fn flush_bytes(&mut self) {
+        if self.packer.out.is_empty() {
+            return;
+        }
+        if self.error.is_some() {
+            self.packer.out.clear();
+            return;
+        }
+        let result = self.writer.write_all(&self.packer.out);
+        self.packer.out.clear();
+        if let Err(err) = result {
+            self.error = Some(err);
+        }
+    }
+
+    #[inline(always)]
+    fn flush_if_full(&mut self) {
+        if self.packer.out.len() >= self.flush_threshold {
+            self.flush_bytes();
+        }
+    }
+}
+
+impl<W: Write> BitOutput for StreamBitPacker<W> {
+    type Finished = io::Result<()>;
+
+    #[inline(always)]
+    fn write_bit(&mut self, bit: u8) {
+        self.packer.write_bit(bit);
+        self.flush_if_full();
+    }
+
+    #[inline]
+    fn write_repeated(&mut self, bit: u8, mut count: u64) {
+        debug_assert!(bit <= 1);
+        // Mirror BitPacker::write_repeated, but drain after each completed
+        // word.  Pending-underflow runs can be long; delegating the whole run
+        // before flushing would reintroduce an input-sized allocation.
+        while count != 0 {
+            let space = u64::from(64 - self.packer.nbits);
+            let take = space.min(count);
+            if take == 64 {
+                self.packer.acc = if bit != 0 { u64::MAX } else { 0 };
+            } else {
+                self.packer.acc <<= take;
+                if bit != 0 {
+                    self.packer.acc |= (1u64 << take) - 1;
+                }
+            }
+            self.packer.nbits += take as u8;
+            if self.packer.nbits == 64 {
+                self.packer.flush_word();
+                self.flush_if_full();
+            }
+            count -= take;
+        }
+        self.flush_if_full();
+    }
+
+    #[inline]
+    fn write_bits_msb(&mut self, bits: u32, count: u32) {
+        self.packer.write_bits_msb(bits, count);
+        self.flush_if_full();
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let Self {
+            mut writer,
+            packer,
+            mut error,
+            ..
+        } = self;
+        let bytes = packer.finish();
+        if error.is_none() {
+            if let Err(err) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                error = Some(err);
+            }
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Bit-input backend used by the arithmetic decoder.  The in-memory backend
+/// retains the historical slice behavior; the streaming backend reads the same
+/// bit sequence through a bounded I/O buffer.  EOF always supplies zero bits.
+pub trait BitInput {
+    fn read_bit(&mut self) -> u8;
+    fn read_bits_msb(&mut self, count: u32) -> u32;
+}
+
 /// MSB-first bit reader with a 64-bit in-memory window.  Bytes after EOF are
 /// treated as zero, matching the reference decoder's infinite-zero bit input.
-struct BitReader<'a> {
+pub struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
     bits: u64,
@@ -155,7 +293,9 @@ impl<'a> BitReader<'a> {
         // from the reference infinite-zero EOF behavior, so count all 64 bits.
         self.nbits = 64;
     }
+}
 
+impl<'a> BitInput for BitReader<'a> {
     #[inline(always)]
     fn read_bit(&mut self) -> u8 {
         if self.nbits == 0 {
@@ -198,6 +338,99 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Streaming bit reader with the same 64-bit MSB-first window semantics as
+/// [`BitReader`].  The reader itself is normally a `BufReader`, so peak input
+/// storage is the small I/O buffer plus this eight-byte window rather than the
+/// whole compressed file.  As in the reference decoder, EOF pads with zeros.
+/// Real I/O errors are sticky and reported by `finish`.
+pub struct StreamBitReader<R: Read> {
+    reader: R,
+    bits: u64,
+    nbits: u8,
+    error: Option<io::Error>,
+}
+
+impl<R: Read> StreamBitReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            bits: 0,
+            nbits: 0,
+            error: None,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        let mut bytes = [0u8; 8];
+        if self.error.is_none() {
+            let mut filled = 0usize;
+            while filled < bytes.len() {
+                match self.reader.read(&mut bytes[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        self.error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        self.bits = u64::from_be_bytes(bytes);
+        self.nbits = 64;
+    }
+
+    /// Return the first sticky I/O error, if one occurred while decoding.
+    /// EOF is not an error because the arithmetic format defines zero padding.
+    pub fn finish(self) -> io::Result<()> {
+        match self.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<R: Read> BitInput for StreamBitReader<R> {
+    #[inline(always)]
+    fn read_bit(&mut self) -> u8 {
+        if self.nbits == 0 {
+            self.refill();
+        }
+        let bit = (self.bits >> 63) as u8;
+        self.bits <<= 1;
+        self.nbits -= 1;
+        bit
+    }
+
+    /// Read up to 32 bits and return them in the low bits of the result,
+    /// first-read bit at the most-significant of those low positions.
+    #[inline]
+    fn read_bits_msb(&mut self, mut count: u32) -> u32 {
+        debug_assert!(count <= 32);
+        if count == 1 {
+            return u32::from(self.read_bit());
+        }
+        let mut result = 0u32;
+        while count != 0 {
+            if self.nbits == 0 {
+                self.refill();
+            }
+            let take = count.min(self.nbits as u32);
+            let chunk = (self.bits >> (64 - take)) as u32;
+            result = if take == 32 {
+                chunk
+            } else {
+                (result << take) | chunk
+            };
+            self.bits <<= take;
+            self.nbits -= take as u8;
+            count -= take;
+        }
+        result
+    }
+}
+
 #[inline(always)]
 fn low_bits_mask(n: u32) -> u32 {
     debug_assert!((1..=32).contains(&n));
@@ -208,28 +441,34 @@ fn low_bits_mask(n: u32) -> u32 {
     }
 }
 
+fn checked_total_shift(total: u32) -> u32 {
+    assert!(
+        total.is_power_of_two(),
+        "fast arithmetic total must be a power of two"
+    );
+    assert!(total <= (1 << 30) + 1, "frequency total out of range");
+    total.trailing_zeros()
+}
+
 /// MSB-first arithmetic encoder for cumulative frequency tables whose total is
 /// a power of two.  The state update and renormalization are integer-for-integer
 /// identical to codec.py's `_encode_fast` when called with a 32-bit state.
-pub struct ArithmeticEncoder {
+/// The bit-output backend is generic: library callers may retain the legacy
+/// in-memory payload, while the CLI uses a bounded streaming writer.
+pub struct ArithmeticEncoder<B: BitOutput = BitPacker> {
     low: u32,
     high: u32,
     pending: u64,
-    bits: BitPacker,
+    bits: B,
     total_shift: u32,
 }
 
-impl ArithmeticEncoder {
+impl ArithmeticEncoder<BitPacker> {
     pub fn new(total: u32) -> Self {
         Self::with_capacity(total, 0)
     }
 
     pub fn with_capacity(total: u32, compressed_capacity: usize) -> Self {
-        assert!(
-            total.is_power_of_two(),
-            "fast arithmetic total must be a power of two"
-        );
-        assert!(total <= (1 << 30) + 1, "frequency total out of range");
         let mut bits = BitPacker::new();
         bits.out = Vec::with_capacity(compressed_capacity);
         Self {
@@ -237,10 +476,39 @@ impl ArithmeticEncoder {
             high: MASK,
             pending: 0,
             bits,
-            total_shift: total.trailing_zeros(),
+            total_shift: checked_total_shift(total),
         }
     }
 
+    /// Finish using Nayuki's one-bit termination rule and zero-pad to a byte.
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_backend()
+    }
+}
+
+impl<W: Write> ArithmeticEncoder<StreamBitPacker<W>> {
+    /// Construct an encoder whose compressed bytes are written incrementally.
+    /// `buffer_capacity` bounds the packed-byte staging buffer; it does not
+    /// affect the emitted bit sequence.
+    pub fn streaming(total: u32, writer: W, buffer_capacity: usize) -> Self {
+        Self {
+            low: 0,
+            high: MASK,
+            pending: 0,
+            bits: StreamBitPacker::new(writer, buffer_capacity),
+            total_shift: checked_total_shift(total),
+        }
+    }
+
+    /// Finish the arithmetic stream, drain the bounded byte buffer, and flush
+    /// the underlying writer.  The produced bytes are exactly those of the
+    /// in-memory encoder's `finish()` for the same symbol sequence.
+    pub fn finish(self) -> io::Result<()> {
+        self.finish_backend()
+    }
+}
+
+impl<B: BitOutput> ArithmeticEncoder<B> {
     #[inline(always)]
     fn write_bit_with_pending(&mut self, bit: u8) {
         self.bits.write_bit(bit);
@@ -338,29 +606,27 @@ impl ArithmeticEncoder {
         self.renormalize(low, high);
     }
 
-    /// Finish using Nayuki's one-bit termination rule and zero-pad to a byte.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Append the arithmetic termination bit and delegate final byte padding
+    /// to the selected output backend.
+    fn finish_backend(mut self) -> B::Finished {
         self.bits.write_bit(1);
         self.bits.finish()
     }
 }
 
-/// MSB-first arithmetic decoder matching codec.py's `_decode_fast`.
-pub struct ArithmeticDecoder<'a> {
-    bits: BitReader<'a>,
+/// MSB-first arithmetic decoder matching codec.py's `_decode_fast`.  The input
+/// backend is generic so the CLI can stream compressed bytes rather than hold
+/// the entire payload in memory.
+pub struct ArithmeticDecoder<B: BitInput> {
+    bits: B,
     low: u32,
     high: u32,
     code: u32,
     total_shift: u32,
 }
 
-impl<'a> ArithmeticDecoder<'a> {
+impl<'a> ArithmeticDecoder<BitReader<'a>> {
     pub fn new(data: &'a [u8], total: u32) -> Self {
-        assert!(
-            total.is_power_of_two(),
-            "fast arithmetic total must be a power of two"
-        );
-        assert!(total <= (1 << 30) + 1, "frequency total out of range");
         let mut bits = BitReader::new(data);
         let code = bits.read_bits_msb(32);
         Self {
@@ -368,10 +634,34 @@ impl<'a> ArithmeticDecoder<'a> {
             low: 0,
             high: MASK,
             code,
-            total_shift: total.trailing_zeros(),
+            total_shift: checked_total_shift(total),
+        }
+    }
+}
+
+impl<R: Read> ArithmeticDecoder<StreamBitReader<R>> {
+    /// Construct a streaming arithmetic decoder.  The reader should normally
+    /// be buffered; the bit reader itself only holds one eight-byte window.
+    pub fn streaming(reader: R, total: u32) -> Self {
+        let mut bits = StreamBitReader::new(reader);
+        let code = bits.read_bits_msb(32);
+        Self {
+            bits,
+            low: 0,
+            high: MASK,
+            code,
+            total_shift: checked_total_shift(total),
         }
     }
 
+    /// Report the first compressed-input I/O error, if any.  This consumes the
+    /// decoder after the caller has produced the requested number of bytes.
+    pub fn finish_input(self) -> io::Result<()> {
+        self.bits.finish()
+    }
+}
+
+impl<B: BitInput> ArithmeticDecoder<B> {
     /// Decoder renormalization.  Unlike the encoder, most decode-side runs in
     /// the bit-tree workload have length one; measurements showed that counting
     /// and batching them cost more than it saved.  The loops therefore keep the
@@ -652,6 +942,56 @@ mod tests {
             assert_eq!(generic_dec.read(&cum) as u8, bit);
             assert_eq!(fast_dec.read_binary::<12>(p1), bit);
         }
+    }
+
+    #[test]
+    fn streaming_binary_coding_matches_memory_backend() {
+        let mut state = 0x9e3779b9u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let cases: Vec<(u32, u8)> = (0..8192)
+            .map(|i| {
+                let bit = ((next() >> 7) & 1) as u8;
+                // Frequent near-endpoint probabilities create pending-underflow
+                // runs, while the tiny streaming buffer below forces early drains.
+                let p1 = match i % 89 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4094,
+                    3 => 4095 - 1,
+                    _ => 1 + next() % 4094,
+                };
+                (p1, bit)
+            })
+            .collect();
+
+        let mut memory = ArithmeticEncoder::new(4096);
+        for &(p1, bit) in &cases {
+            memory.write_binary::<12>(p1, bit);
+        }
+        let memory_payload = memory.finish();
+
+        let mut streamed = Vec::new();
+        {
+            let mut encoder = ArithmeticEncoder::streaming(4096, &mut streamed, 17);
+            for &(p1, bit) in &cases {
+                encoder.write_binary::<12>(p1, bit);
+            }
+            encoder.finish().unwrap();
+        }
+        assert_eq!(streamed, memory_payload);
+
+        let mut memory_dec = ArithmeticDecoder::new(&memory_payload, 4096);
+        let mut stream_dec = ArithmeticDecoder::streaming(std::io::Cursor::new(&streamed), 4096);
+        for &(p1, bit) in &cases {
+            assert_eq!(memory_dec.read_binary::<12>(p1), bit);
+            assert_eq!(stream_dec.read_binary::<12>(p1), bit);
+        }
+        stream_dec.finish_input().unwrap();
     }
 
     #[test]

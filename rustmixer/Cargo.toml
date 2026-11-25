@@ -10,6 +10,13 @@ name = "pipr"
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = []
+# Optional hot-path counters used to study copy distances.  They are diagnostic
+# only, do not affect the bitstream, and are off by default so production coding
+# does not pay their branch/update cost.
+match-diagnostics = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"
