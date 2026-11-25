@@ -67,7 +67,12 @@ use std::sync::OnceLock;
 /// bit-invisible whenever the new feature is off: existing pair boundaries
 /// are unchanged, zero inputs contribute exactly zero to the integer pairwise
 /// sum, and paq's input-driven training delta is exactly zero for zero input.
-pub const MIXER_INPUTS: usize = 68;
+///
+/// p82 appends four experiment slots for substitution-shadow copy evidence:
+/// order-8/order-4/order-6 shadows plus a zero pairing firebreak.  These are
+/// exact zeros unless the chained-container substitution-shadow feature is
+/// enabled, so every pre-p82 stream remains bit-invisible.
+pub const MIXER_INPUTS: usize = 72;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -244,6 +249,16 @@ pub const NUMERIC_VLIN_B: usize = 65;
 pub const NUMERIC_WN_A: usize = 66;
 pub const NUMERIC_WN_B: usize = 67;
 
+/// p82 substitution-shadow copy evidence inputs.  These are passive,
+/// zero-initialized per-bit evidence lanes generated after an exact copypost
+/// chain contradicts.  They deliberately do not alter the canonical exact
+/// chain, posterior training, hazard state, or T3 reanchor state.  Slot 71 is
+/// an unused zero pairing firebreak.
+pub const SHADOW_COPY: usize = 68;
+pub const SHADOW_SHORT: usize = 69;
+pub const SHADOW_MID: usize = 70;
+pub const SHADOW_ZERO_PAD: usize = 71;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -264,6 +279,13 @@ pub const CP_AB_NO_POSTERIOR: u8 = 1;
 pub const CP_AB_NO_HAZARD: u8 = 2;
 pub const CP_AB_NO_EVIDENCE: u8 = 4;
 pub const CP_AB_NO_TRAIN: u8 = 8;
+
+/// p82 substitution-shadow modes.  Mode 1 is the self-describing bounded
+/// oracle experiment: at most two substitutions, a 0.45 confidence decay for
+/// the second substitution, and an oracle-measured downstream-confirmation
+/// confidence ramp.  Zero disables every shadow input exactly.
+pub const SUBSHADOW_OFF: u8 = 0;
+pub const SUBSHADOW_CANONICAL: u8 = 1;
 
 /// Crown2 extended feature bits, stored in the version-3 header's extended
 /// feature byte (header byte 8).  These are independent composable families.
@@ -349,6 +371,10 @@ pub struct FixedFeatureOptions {
     /// CM2 uncertainty-gated confidence-shaped secondary mixer inputs.
     /// Off preserves every pre-v7 stream exactly; on is signaled in byte9 bit 0x80.
     pub cm2_confidence: bool,
+    /// p82 substitution-tolerant copy-chain shadows.  Zero preserves every
+    /// pre-p82 stream exactly; canonical mode 1 is signaled through the
+    /// chained extension byte after byte10's 0x80 escape.
+    pub subshadow: u8,
     /// grand-v8 PPMD-confidence-conditioned final-mixer rows.  Off preserves
     /// every pre-v8 stream exactly; on is signaled in version-5 byte10 bit 0x01.
     pub confrows_ppmd: bool,
@@ -403,6 +429,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -440,6 +467,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -479,6 +507,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -517,6 +546,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -555,6 +585,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -594,6 +625,7 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            subshadow: SUBSHADOW_OFF,
             confrows_ppmd: false,
             record: false,
             sparsematch: false,
@@ -630,6 +662,7 @@ impl FixedFeatureOptions {
             || self.sse_variant != 0
             || self.reanchor
             || self.cm2_confidence
+            || self.subshadow != SUBSHADOW_OFF
             || self.confrows_ppmd
             || self.record
             || self.sparsematch
@@ -1883,6 +1916,17 @@ const POST_LR_REFERENCE_SHIFT: i64 = 15; // reference eta=1/512 in Q16 weights
 const POST_BIT_LR_SHIFT: i64 = POST_LR_REFERENCE_SHIFT - 1;
 const POST_WEIGHT_LIMIT: i32 = 262144; // +/-4 nats in Q16
 const COPY_EPS_Q12: u32 = 16; // 1/256 uniform floor inside q_copy
+
+// p82 oracle-bounded substitution-shadow parameterization.  The first
+// downstream byte after a substitution is deliberately weak (about 12%
+// exact-continuation mass).  Oracle conditional exact-continuation rates then
+// rise sharply with confirmations: roughly 46%, 80%, and 90%+.  A second
+// substitution multiplies whichever confirmation class applies by 0.45, and
+// tolerance stops after two substitutions.  These are model-definition
+// integers, not runtime tuning knobs.
+const SHADOW_MAX_SUBSTITUTIONS: u8 = 2;
+const SHADOW_DECAY_Q12: u32 = 1843; // round(0.45*4096)
+const SHADOW_CONFIRM_BASE_Q12: [u32; 4] = [492, 1884, 3277, 3686];
 const HAZARD_PRIOR_COUNT: u32 = 32;
 const HAZARD_DECAY_TOTAL: u16 = 256;
 const HAZARD_LEN_BUCKETS: usize = 8;
@@ -2048,6 +2092,41 @@ impl CopyCandidate {
     }
 }
 
+/// Passive downstream continuation state retained after the exact copypost
+/// chain contradicts.  `pi_q12` is the frozen copypost-relative candidate
+/// posterior at shadow entry; `scale_q12` is the substitution/confirmation
+/// confidence that this candidate's source alignment is still useful.  The
+/// product is intentionally not renormalized to one: missing confidence falls
+/// back to uniform byte noise inside the shadow evidence evaluator.
+#[derive(Clone, Copy)]
+struct ShadowCandidate {
+    next: usize,
+    distance: usize,
+    len: usize,
+    byte: u8,
+    pi_q12: u16,
+    substitutions: u8,
+    confirmations: u8,
+    scale_q12: u16,
+    alive: bool,
+}
+
+impl ShadowCandidate {
+    const fn empty() -> Self {
+        Self {
+            next: 0,
+            distance: 0,
+            len: 0,
+            byte: 0,
+            pi_q12: 0,
+            substitutions: 0,
+            confirmations: 0,
+            scale_q12: 0,
+            alive: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PosteriorTrainRow {
     features: [[i16; POST_FEATURES]; MATCH_CHAIN],
@@ -2162,6 +2241,22 @@ struct MatchCopyExpert {
     margin_last_q12: u32,
     agreement_last_q12: u32,
 
+    // p82 passive substitution-shadow state.  It is updated only after the
+    // exact chain machinery above has made its normal byte-boundary decision;
+    // therefore exact-copy posterior/hazard and T3 reanchor replay are not
+    // modified.  The lanes are zero whenever subshadow_mode is off.
+    subshadow_mode: u8,
+    shadow_candidates: [ShadowCandidate; MATCH_CHAIN],
+    shadow_count: usize,
+    shadow_active: bool,
+    shadow_pred_byte: i32,
+    stat_shadow_activations: usize,
+    stat_shadow_positions: usize,
+    stat_shadow_correct: usize,
+    stat_shadow_mismatch: usize,
+    stat_shadow_substitutions: usize,
+    stat_shadow_suppressed: usize,
+
     stat_positions: usize,
     stat_predictions: usize,
     stat_correct: usize,
@@ -2261,6 +2356,17 @@ impl MatchCopyExpert {
             fail_ema_q12: 0,
             margin_last_q12: 0,
             agreement_last_q12: 0,
+            subshadow_mode: SUBSHADOW_OFF,
+            shadow_candidates: [ShadowCandidate::empty(); MATCH_CHAIN],
+            shadow_count: 0,
+            shadow_active: false,
+            shadow_pred_byte: -1,
+            stat_shadow_activations: 0,
+            stat_shadow_positions: 0,
+            stat_shadow_correct: 0,
+            stat_shadow_mismatch: 0,
+            stat_shadow_substitutions: 0,
+            stat_shadow_suppressed: 0,
             stat_positions: 0,
             stat_predictions: 0,
             stat_correct: 0,
@@ -2290,6 +2396,233 @@ impl MatchCopyExpert {
     /// additional state is inert and older bitstreams replay exactly.
     fn set_reanchor(&mut self, enabled: bool) {
         self.reanchor = enabled;
+    }
+
+    /// Select the p82 passive substitution-shadow experiment.  Mode zero makes
+    /// every piece of shadow state inert; canonical mode one is deliberately
+    /// small and fixed so the container needs only one chained feature bit.
+    fn set_subshadow(&mut self, mode: u8) {
+        assert!(matches!(mode, SUBSHADOW_OFF | SUBSHADOW_CANONICAL));
+        self.subshadow_mode = mode;
+    }
+
+    #[inline]
+    fn clear_shadow(&mut self) {
+        self.shadow_candidates = [ShadowCandidate::empty(); MATCH_CHAIN];
+        self.shadow_count = 0;
+        self.shadow_active = false;
+        self.shadow_pred_byte = -1;
+    }
+
+    #[inline]
+    fn shadow_scale_q12(substitutions: u8, confirmations: u8) -> u32 {
+        let mut scale = SHADOW_CONFIRM_BASE_Q12[confirmations.min(3) as usize];
+        for _ in 1..substitutions {
+            scale = (scale * SHADOW_DECAY_Q12 + 2048) >> 12;
+        }
+        scale.max(1)
+    }
+
+    /// Exact-copy priority rule.  A live exact/recovery chain in the same
+    /// substrate suppresses the passive shadow input but does not erase its
+    /// state.  This is the deliberate T3/copypost composition boundary: exact
+    /// stock or +-1/+-2 reanchored evidence is trusted first, while the shadow
+    /// is reserved for the same-position substitution hypothesis that those
+    /// exact mechanisms cannot represent.
+    #[inline]
+    fn shadow_exact_active(&self) -> bool {
+        if self.copypost_mode != COPYPOST_OFF {
+            self.copypost_active
+        } else {
+            self.active_src_next >= 0
+        }
+    }
+
+    /// Convert the just-contradicted copypost chain into a passive shadow.
+    /// The contradictory source byte has now been consumed, so every retained
+    /// candidate starts one byte downstream with one substitution and zero
+    /// downstream confirmations.  This function does not touch the copypost
+    /// kill/reanchor path that follows it.
+    fn arm_shadow_from_copypost_candidates(&mut self) {
+        self.clear_shadow();
+        if self.subshadow_mode == SUBSHADOW_OFF {
+            return;
+        }
+        let mut write = 0usize;
+        for i in 0..self.candidate_count {
+            let c = self.candidates[i];
+            if !c.alive || write >= MATCH_CHAIN {
+                continue;
+            }
+            let mut sc = ShadowCandidate::empty();
+            sc.next = c.next.saturating_add(1);
+            sc.distance = c.distance;
+            sc.len = c.len.saturating_add(1);
+            sc.pi_q12 = c.pi_q12;
+            sc.substitutions = 1;
+            sc.confirmations = 0;
+            sc.scale_q12 = Self::shadow_scale_q12(1, 0) as u16;
+            sc.alive = true;
+            self.shadow_candidates[write] = sc;
+            write += 1;
+        }
+        self.shadow_count = write;
+        self.shadow_active = write != 0;
+        if self.shadow_active {
+            self.stat_shadow_activations += 1;
+        }
+    }
+
+    /// Load the causal source byte for the current target position.  A shadow
+    /// remains strictly lockstep causal: source and target both advance by one
+    /// byte, so the source byte must be strictly before `pos` in the already
+    /// revealed history on encoder and decoder alike.
+    fn prepare_shadow<H: ByteHistoryStorage>(&mut self, pos: usize, history: &H) {
+        self.shadow_pred_byte = -1;
+        if self.subshadow_mode == SUBSHADOW_OFF || !self.shadow_active {
+            return;
+        }
+        let mut write = 0usize;
+        for i in 0..self.shadow_count {
+            let mut sc = self.shadow_candidates[i];
+            if sc.alive && sc.next < pos && sc.next < history.len() {
+                if let Some(byte) = history.get(sc.next) {
+                    sc.byte = byte;
+                    self.shadow_candidates[write] = sc;
+                    write += 1;
+                }
+            }
+        }
+        self.shadow_count = write;
+        self.shadow_active = write != 0;
+        if !self.shadow_active {
+            return;
+        }
+
+        // Diagnostic byte MAP: posterior-weighted candidate mass, aggregating
+        // candidates that happen to predict the same byte.  MATCH_CHAIN is
+        // only four, so the pairwise aggregation avoids a per-byte 256-entry
+        // scratch array in the codec hot path.
+        let mut best_mass = 0u64;
+        let mut best_byte = 0u8;
+        for i in 0..self.shadow_count {
+            let ci = self.shadow_candidates[i];
+            let imass = ci.pi_q12 as u64 * ci.scale_q12 as u64;
+            let mut total = imass;
+            for j in (i + 1)..self.shadow_count {
+                let cj = self.shadow_candidates[j];
+                if cj.byte == ci.byte {
+                    total += cj.pi_q12 as u64 * cj.scale_q12 as u64;
+                }
+            }
+            if total > best_mass {
+                best_mass = total;
+                best_byte = ci.byte;
+            }
+        }
+        if best_mass != 0 {
+            self.shadow_pred_byte = best_byte as i32;
+        }
+        if self.shadow_exact_active() {
+            self.stat_shadow_suppressed += 1;
+        } else {
+            self.stat_shadow_positions += 1;
+        }
+    }
+
+    /// Marginal next-bit probability for the passive shadow in q12.  The
+    /// algebra mirrors copypost's exact byte-vs-uniform-noise conditioning,
+    /// except each candidate's mass is additionally scaled by its
+    /// substitution/confirmation class.  Once the causal prefix contradicts
+    /// every candidate's source byte, the lane sleeps for the rest of that
+    /// byte: the continuation cannot identify which substituted byte occurred.
+    fn shadow_bit_q12(&self, bitpos: usize, partial: u8) -> Option<u16> {
+        if self.subshadow_mode == SUBSHADOW_OFF
+            || !self.shadow_active
+            || self.shadow_count == 0
+            || bitpos >= 8
+            || self.shadow_exact_active()
+        {
+            return None;
+        }
+        let mut total_mass = 0u64;
+        for i in 0..self.shadow_count {
+            let c = &self.shadow_candidates[i];
+            if c.alive {
+                total_mass += c.pi_q12 as u64 * c.scale_q12 as u64;
+            }
+        }
+        if total_mass == 0 {
+            return None;
+        }
+        let total_eff = ((total_mass + 2048) / 4096).min(4096);
+        let uniform = 4096u64 - total_eff;
+        let scale = 1u64 << bitpos;
+        let mut survivors = 0usize;
+        let mut all = 0u64;
+        let mut one = 0u64;
+        for i in 0..self.shadow_count {
+            let c = &self.shadow_candidates[i];
+            if !c.alive || !Self::prefix_matches(c.byte, bitpos, partial) {
+                continue;
+            }
+            survivors += 1;
+            let mass = (c.pi_q12 as u64 * c.scale_q12 as u64) * scale;
+            all += mass;
+            if (c.byte >> (7 - bitpos)) & 1 != 0 {
+                one += mass;
+            }
+        }
+        if survivors == 0 {
+            return None;
+        }
+        let den = uniform * 4096 + all;
+        let num = uniform * 2048 + one;
+        if den == 0 {
+            return Some(2048);
+        }
+        Some((((num * 4096) + den / 2) / den).clamp(1, 4095) as u16)
+    }
+
+    /// Reveal the current byte to the shadow before the exact chain update.
+    /// Exact bytes are downstream confirmations; mismatches consume the
+    /// bounded substitution budget.  A second substitution costs another
+    /// deterministic 0.45 confidence factor; a third retires the candidate.
+    fn update_shadow(&mut self, byte: u8) {
+        if self.subshadow_mode == SUBSHADOW_OFF || !self.shadow_active {
+            return;
+        }
+        let suppressed = self.shadow_exact_active();
+        if !suppressed && self.shadow_pred_byte >= 0 {
+            if self.shadow_pred_byte == byte as i32 {
+                self.stat_shadow_correct += 1;
+            } else {
+                self.stat_shadow_mismatch += 1;
+            }
+        }
+        let mut write = 0usize;
+        for i in 0..self.shadow_count {
+            let mut sc = self.shadow_candidates[i];
+            if sc.byte == byte {
+                sc.confirmations = sc.confirmations.saturating_add(1);
+            } else {
+                sc.substitutions = sc.substitutions.saturating_add(1);
+                sc.confirmations = 0;
+                self.stat_shadow_substitutions += 1;
+            }
+            if sc.substitutions <= SHADOW_MAX_SUBSTITUTIONS {
+                sc.scale_q12 = Self::shadow_scale_q12(sc.substitutions, sc.confirmations) as u16;
+                sc.next = sc.next.saturating_add(1);
+                sc.len = sc.len.saturating_add(1);
+                self.shadow_candidates[write] = sc;
+                write += 1;
+            }
+        }
+        self.shadow_count = write;
+        self.shadow_active = write != 0;
+        if !self.shadow_active {
+            self.shadow_pred_byte = -1;
+        }
     }
 
     #[inline]
@@ -3276,6 +3609,10 @@ impl MatchCopyExpert {
     }
 
     fn update_copypost<H: ByteHistoryStorage>(&mut self, byte: u8, pos: usize, history: &H) {
+        // Passive shadows observe the byte before the exact chain's normal
+        // byte-boundary state transition.  Consequently arming a fresh shadow
+        // later in this function cannot double-count the contradiction byte.
+        self.update_shadow(byte);
         let mut correct_mask = 0u8;
         let mut any_correct = false;
         for i in 0..self.candidate_count {
@@ -3353,6 +3690,7 @@ impl MatchCopyExpert {
             self.copypost_active = write != 0;
         } else if self.copypost_active {
             self.note_failed_copy_distance();
+            self.arm_shadow_from_copypost_candidates();
             self.candidate_count = 0;
             self.copypost_active = false;
             self.active_src_next = -1;
@@ -3427,6 +3765,7 @@ impl MatchCopyExpert {
     fn prepare<H: ByteHistoryStorage>(&mut self, key: u64, pos: usize, history: &H) {
         if self.copypost_mode != COPYPOST_OFF {
             self.prepare_copypost(key, pos, history);
+            self.prepare_shadow(pos, history);
             return;
         }
         self.valid = pos >= self.order;
@@ -3639,6 +3978,18 @@ impl MatchCopyExpert {
         }
     }
 
+    fn shadow_report(&self) -> String {
+        format!(
+            "shadowact={} shadowpos={} shadowcorrect={} shadowmismatch={} shadowsubs={} shadowsupp={}",
+            self.stat_shadow_activations,
+            self.stat_shadow_positions,
+            self.stat_shadow_correct,
+            self.stat_shadow_mismatch,
+            self.stat_shadow_substitutions,
+            self.stat_shadow_suppressed,
+        )
+    }
+
     fn memory_bytes(&self) -> usize {
         // Logical fixed table bytes, excluding Vec object overhead.
         self.ways.len() * std::mem::size_of::<MatchWay>() + self.victims.len()
@@ -3744,6 +4095,10 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         NUMERIC_VLIN_B,
         NUMERIC_WN_A,
         NUMERIC_WN_B,
+        SHADOW_COPY,
+        SHADOW_SHORT,
+        SHADOW_MID,
+        SHADOW_ZERO_PAD,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -3770,6 +4125,7 @@ fn match_substrate_with_copypost(
     copypost_mode: u8,
     copypost_ablate: u8,
     reanchor: bool,
+    subshadow: u8,
 ) -> MatchCopyExpert {
     let base = if diet2 {
         match_substrate(order, true)
@@ -3778,6 +4134,7 @@ fn match_substrate_with_copypost(
     };
     let mut out = base.with_copypost(copypost_mode, copypost_ablate);
     out.set_reanchor(reanchor);
+    out.set_subshadow(subshadow);
     out
 }
 
@@ -4030,6 +4387,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in NUMERIC_LMS1_A..=NUMERIC_WN_B {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        for slot in SHADOW_COPY..=SHADOW_ZERO_PAD {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -4076,6 +4436,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                     features.copypost_mode,
                     features.copypost_ablate,
                     features.reanchor,
+                    features.subshadow,
                 )
             }),
             short_match_model: (features.match_model && features.match_orders & 1 != 0).then(
@@ -4088,6 +4449,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                         features.copypost_mode,
                         features.copypost_ablate,
                         features.reanchor,
+                        features.subshadow,
                     )
                 },
             ),
@@ -4100,6 +4462,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                     features.copypost_mode,
                     features.copypost_ablate,
                     features.reanchor,
+                    features.subshadow,
                 )
             }),
             align4: features
@@ -5380,6 +5743,40 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
         }
 
+        // p82 passive substitution-shadow evidence.  These are direct per-bit
+        // conditional-probability inputs in the same style as the indirect
+        // binary experts, rather than modifications to the canonical copypost
+        // posterior.  Exact/recovery copy activity in the same substrate
+        // suppresses the shadow inside shadow_bit_q12; neutral or asleep
+        // states are exactly zero and therefore neither mix nor train.
+        if let Some(mm) = self.match_model.as_ref() {
+            if let Some(q) = mm.shadow_bit_q12(self.bitpos, self.partial_byte) {
+                inputs[SHADOW_COPY] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+        if let Some(mm) = self.short_match_model.as_ref() {
+            if let Some(q) = mm.shadow_bit_q12(self.bitpos, self.partial_byte) {
+                inputs[SHADOW_SHORT] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+        if let Some(mm) = self.mid_match_model.as_ref() {
+            if let Some(q) = mm.shadow_bit_q12(self.bitpos, self.partial_byte) {
+                inputs[SHADOW_MID] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+        }
+
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
         // maximum byte probability in the current PPMD distribution is fixed
         // before the first bit of the byte and is therefore causal for all
@@ -5871,14 +6268,26 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(mm) = self.match_model.as_ref() {
             out.push_str(" ");
             out.push_str(&mm.report());
+            if mm.subshadow_mode != SUBSHADOW_OFF {
+                out.push_str(" ");
+                out.push_str(&mm.shadow_report());
+            }
         }
         if let Some(mm) = self.short_match_model.as_ref() {
             out.push_str(" short");
             out.push_str(&mm.report());
+            if mm.subshadow_mode != SUBSHADOW_OFF {
+                out.push_str(" short");
+                out.push_str(&mm.shadow_report());
+            }
         }
         if let Some(mm) = self.mid_match_model.as_ref() {
             out.push_str(" mid");
             out.push_str(&mm.report());
+            if mm.subshadow_mode != SUBSHADOW_OFF {
+                out.push_str(" mid");
+                out.push_str(&mm.shadow_report());
+            }
         }
         let a4 = self
             .align4
@@ -6517,6 +6926,50 @@ mod tests {
                 assert_eq!(enc, enc2, "v8 encode determinism");
             }
         }
+    }
+
+    #[test]
+    fn subshadow_roundtrips_determinism_and_reports_activity() {
+        // Repeated anchors with single-byte substitutions are the mechanism's
+        // design point: exact chains contradict, but downstream continuation
+        // remains aligned at the same position.
+        let mut data = Vec::new();
+        for i in 0..140u32 {
+            data.extend_from_slice(b"substitution shadow anchor phrase with downstream structure ");
+            data.push(if i % 5 == 0 { b'X' } else { b'a' });
+            data.extend_from_slice(b"tail-tail-tail-tail\n");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.subshadow = SUBSHADOW_CANONICAL;
+        let (batch, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("shadowact="));
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&batch, data.len(), true, features);
+        assert_eq!(dec, data, "subshadow batch roundtrip");
+        let (batch2, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert_eq!(batch, batch2, "subshadow encode determinism");
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch, "subshadow streaming=batch");
+
+        // Feature-off remains the exact pre-p82 model for the same otherwise
+        // canonical feature set, including the widened but zero-input mixer.
+        features.subshadow = SUBSHADOW_OFF;
+        let (off, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        let dec_off =
+            adaptive_decode_fixed_direct_with_feature_options(&off, data.len(), true, features);
+        assert_eq!(dec_off, data, "feature-off roundtrip");
     }
 
     #[test]

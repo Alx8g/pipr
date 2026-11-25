@@ -13,7 +13,7 @@ use pipr::fixed::{
     adaptive_encode_stream_with_feature_options_and_window_costdiag, FixedFeatureOptions,
     COPYPOST_FULL, COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND,
     CROWN2_DBLIND3, CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND,
-    CROWN2_WORDMATCH, INFOMASS_OFF, INFOMASS_PRESET36,
+    CROWN2_WORDMATCH, INFOMASS_OFF, INFOMASS_PRESET36, SUBSHADOW_CANONICAL, SUBSHADOW_OFF,
 };
 use pipr::text_experts::TEXT_ALL;
 use pipr::wikictx_experts::WIKI_ALL;
@@ -100,11 +100,15 @@ const FLAG_PPMD: u16 = 1 << 14;
 //        0x10 pos2lite-83 packed positional experts (grand-v10),
 //        0x20 reduced deterministic DMC forest, canonical 2^19-node geometry,
 //        0x40 numeric umbrella (fixed-point LMS + hand extrapolation specialists),
-//        0x80 reserved as a future chained-extension escape.  If ever used,
-//        extension bytes will follow the fixed 16-byte base header before the
-//        arithmetic payload; the arithmetic-decoded length remains in bytes
-//        11..15.  No v8/v9 encoder emits 0x80 and this decoder rejects it, so
-//        unknown future streams fail loudly instead of being misparsed.
+//        0x80 chained-extension escape (first used by p82).  When set, one or
+//            more extension bytes follow the fixed 16-byte base header before
+//            the arithmetic payload; the arithmetic-decoded length remains in
+//            bytes 11..15.  The p82 chained byte allocates 0x01 =
+//            substitution-shadow copy continuation, canonical conservative
+//            mode only.  Bit 0x80 of that byte is reserved as a further-chain
+//            marker and is rejected by this implementation; all other bits are
+//            reserved-zero.  No pre-p82 encoder emits byte10 0x80, so old
+//            streams cannot be reinterpreted.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes and adding zero per-file overhead.
@@ -142,6 +146,13 @@ const EXTV8_POS2LITE: u8 = 0x10;
 const EXTV8_DMC: u8 = 0x20;
 const EXTV8_NUMERIC: u8 = 0x40;
 const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
+// First chained-extension byte (physically immediately after the fixed
+// 16-byte VERSION_REGISTRY header when byte10 bit 0x80 is set).  This is the
+// deliberate coordination mechanism because byte10 bits 0x01..0x40 are
+// already allocated and 0x80 is the reserved escape.
+const EXTC_SUBSHADOW: u8 = 0x01;
+const EXTC_MORE: u8 = 0x80;
+const EXTC_KNOWN: u8 = EXTC_SUBSHADOW;
 const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD
     | EXTV8_SPARSEMATCH
     | EXTV8_RECORD
@@ -179,7 +190,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--subshadow|--no-subshadow] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v10 streams: canonical grand-v9 plus
@@ -540,6 +551,8 @@ fn parse_args() -> Result<Args, String> {
             "--no-reanchor" => features.reanchor = false,
             "--cm2conf" => features.cm2_confidence = true,
             "--no-cm2conf" => features.cm2_confidence = false,
+            "--subshadow" => features.subshadow = SUBSHADOW_CANONICAL,
+            "--no-subshadow" => features.subshadow = SUBSHADOW_OFF,
             "--confrows-ppmd" => features.confrows_ppmd = true,
             "--no-confrows-ppmd" => features.confrows_ppmd = false,
             "--sparsematch" => features.sparsematch = true,
@@ -769,6 +782,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         sse_variant: 0,
         reanchor: false,
         cm2_confidence: false,
+        subshadow: SUBSHADOW_OFF,
         confrows_ppmd: false,
         record: false,
         sparsematch: false,
@@ -778,6 +792,43 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         numeric_lms: false,
         numeric_hand: false,
     })
+}
+
+fn chained_extension_bytes(features: FixedFeatureOptions) -> Result<Vec<u8>, String> {
+    let mut x = 0u8;
+    if features.subshadow == SUBSHADOW_CANONICAL {
+        x |= EXTC_SUBSHADOW;
+    } else if features.subshadow != SUBSHADOW_OFF {
+        return Err(format!(
+            "substitution-shadow mode {} is raw-research-only; only canonical mode {} is container-representable",
+            features.subshadow, SUBSHADOW_CANONICAL
+        ));
+    }
+    Ok(if x == 0 { Vec::new() } else { vec![x] })
+}
+
+fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Result<(), String> {
+    if x == 0 {
+        return Err("byte10 chained-extension escape with an empty extension byte".into());
+    }
+    if x & EXTC_MORE != 0 {
+        return Err(format!(
+            "unsupported further chained extension byte 0x{x:02x}"
+        ));
+    }
+    if x & !EXTC_KNOWN != 0 {
+        return Err(format!("unsupported chained extension byte 0x{x:02x}"));
+    }
+    if x & EXTC_SUBSHADOW != 0 {
+        features.subshadow = SUBSHADOW_CANONICAL;
+    }
+    Ok(())
+}
+
+fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
+    header[4] == VERSION_REGISTRY
+        && header[5] == CODEC_FIXED_GRAND
+        && header[10] & EXTV8_FUTURE_ESCAPE != 0
 }
 
 #[cfg(test)]
@@ -893,6 +944,14 @@ fn header_bytes_with_preproc(
             return Err("single-family numeric ablations are raw-research-only; the grand-v10 container bit is the combined --numeric umbrella".into());
         }
         extv8 |= EXTV8_NUMERIC;
+    }
+    if features.subshadow == SUBSHADOW_CANONICAL {
+        if features.copypost_mode != COPYPOST_FULL {
+            return Err("substitution-shadow containers require canonical full copypost".into());
+        }
+        extv8 |= EXTV8_FUTURE_ESCAPE;
+    } else if features.subshadow != SUBSHADOW_OFF {
+        return Err("noncanonical substitution-shadow modes are raw-research-only".into());
     }
     if preproc {
         extv8 |= EXTV8_PREPROC;
@@ -1137,12 +1196,13 @@ fn parse_header_bytes(
             features.diet2 = xbyte & EXT_DIET2 != 0;
             apply_ext5_features(header[9], &mut features)?;
             let xv8 = header[10];
-            if xv8 & EXTV8_FUTURE_ESCAPE != 0 {
-                return Err(format!(
-                    "unsupported future chained extension in grand-v8 byte10 0x{xv8:02x}"
-                ));
-            }
-            if xv8 & !EXTV8_KNOWN != 0 {
+            // Byte10 0x80 means that chained extension bytes physically follow
+            // this fixed header.  They cannot fit in the 16-byte prefix, so
+            // this base parser deliberately validates only the escape marker;
+            // the streaming decoder reads/applies the chained byte before
+            // arithmetic decoding.  All non-escape byte10 bits are allocated
+            // in the central registry above.
+            if xv8 & !(EXTV8_KNOWN | EXTV8_FUTURE_ESCAPE) != 0 {
                 return Err(format!(
                     "unsupported grand-v8+ byte10 feature byte 0x{xv8:02x}"
                 ));
@@ -1186,7 +1246,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1206,6 +1266,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.sse_cascade_geometry,
         features.reanchor,
         features.cm2_confidence,
+        features.subshadow,
         features.confrows_ppmd,
         features.sparsematch,
         features.record,
@@ -1232,6 +1293,7 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.sse_cascade_geometry != 0
         || features.reanchor
         || features.cm2_confidence
+        || features.subshadow != SUBSHADOW_OFF
         || features.confrows_ppmd
         || features.sparsematch
         || features.record
@@ -1240,7 +1302,9 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.numeric_lms
         || features.numeric_hand
     {
-        if features.numeric_lms || features.numeric_hand {
+        if features.subshadow != SUBSHADOW_OFF {
+            "grandv10+subshadow"
+        } else if features.numeric_lms || features.numeric_hand {
             "grandv10+numeric"
         } else if features.pos2lite != 0 || features.dmc {
             "grandv10"
@@ -1478,7 +1542,16 @@ fn run() -> Result<(), String> {
                 Box::new(input)
             };
 
-            let header_len = if args.raw { 0 } else { HEADER_LEN };
+            let extension_bytes = if args.raw {
+                Vec::new()
+            } else {
+                chained_extension_bytes(args.features)?
+            };
+            let header_len = if args.raw {
+                0
+            } else {
+                HEADER_LEN + extension_bytes.len()
+            };
             if !args.raw && args.preproc {
                 // PP41 selection is deliberately exhaustive rather than heuristic:
                 // both representations are compressed and the smaller one is
@@ -1588,6 +1661,9 @@ fn run() -> Result<(), String> {
                 output
                     .write_all(&header)
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                output
+                    .write_all(&extension_bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
                 let mut selected = File::open(selected_path).map_err(|e| {
                     format!(
                         "cannot reopen selected compressed candidate {}: {e}",
@@ -1605,7 +1681,7 @@ fn run() -> Result<(), String> {
                     .flush()
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;
                 let elapsed = started.elapsed().as_secs_f64();
-                let output_len = HEADER_LEN + payload_len;
+                let output_len = HEADER_LEN + extension_bytes.len() + payload_len;
                 eprintln!(
                     "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                     codec_label(args.features),
@@ -1644,6 +1720,9 @@ fn run() -> Result<(), String> {
                     )?;
                     output
                         .write_all(&header)
+                        .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                    output
+                        .write_all(&extension_bytes)
                         .map_err(|e| format!("cannot write {}: {e}", args.output))?;
                 }
                 let started = Instant::now();
@@ -1713,12 +1792,24 @@ fn run() -> Result<(), String> {
                         args.input
                     )
                 })?;
-                let (n, zoo32, features, preproc) = parse_header_bytes(&header)?;
+                let (n, zoo32, mut features, preproc) = parse_header_bytes(&header)?;
+                let mut prefix_len = HEADER_LEN;
+                if header_has_chained_extension(&header) {
+                    let mut x = [0u8; 1];
+                    input.read_exact(&mut x).map_err(|e| {
+                        format!(
+                            "cannot read the chained extension byte from {}: {e}",
+                            args.input
+                        )
+                    })?;
+                    apply_chained_extension_byte(x[0], &mut features)?;
+                    prefix_len += 1;
+                }
                 (
                     n,
                     zoo32,
                     features,
-                    input_len.saturating_sub(HEADER_LEN),
+                    input_len.saturating_sub(prefix_len),
                     preproc,
                 )
             };
@@ -1979,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn grandv10_byte10_passenger_bits_roundtrip_and_future_escape_rejects() {
+    fn grandv10_byte10_passenger_bits_roundtrip_and_chained_escape() {
         let mut features = v5_features();
         features.confrows_ppmd = true;
         features.pos2lite = CANONICAL_POS2LITE_SPEC;
@@ -1998,12 +2089,26 @@ mod tests {
         assert!(decoded.numeric_lms);
         assert!(decoded.numeric_hand);
 
-        let mut bad = header;
-        bad[10] |= EXTV8_FUTURE_ESCAPE;
-        assert!(
-            parse_header_bytes(&bad).is_err(),
-            "byte10 future escape must reject"
-        );
+        let mut escaped = header;
+        escaped[10] |= EXTV8_FUTURE_ESCAPE;
+        assert!(header_has_chained_extension(&escaped));
+        let (_, _, mut chained, _) =
+            parse_header_bytes(&escaped).expect("base parse escaped header");
+        assert_eq!(chained.subshadow, SUBSHADOW_OFF);
+        apply_chained_extension_byte(EXTC_SUBSHADOW, &mut chained).expect("apply subshadow chain");
+        assert_eq!(chained.subshadow, SUBSHADOW_CANONICAL);
+        assert!(apply_chained_extension_byte(0, &mut chained).is_err());
+        assert!(apply_chained_extension_byte(EXTC_MORE, &mut chained).is_err());
+        assert!(apply_chained_extension_byte(0x40, &mut chained).is_err());
+
+        let mut sub = features;
+        sub.subshadow = SUBSHADOW_CANONICAL;
+        let sub_header =
+            header_bytes_with_preproc(8, true, sub, None, false).expect("subshadow header");
+        assert_ne!(sub_header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        assert_eq!(chained_extension_bytes(sub).unwrap(), vec![EXTC_SUBSHADOW]);
+        sub.copypost_mode = COPYPOST_OFF;
+        assert!(header_bytes_with_preproc(8, true, sub, None, false).is_err());
     }
 
     #[test]
