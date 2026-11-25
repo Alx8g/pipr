@@ -36,7 +36,7 @@ use crate::synskel_experts::{SynSkelExperts, SYNSKEL_LANES, SYNSKEL_OFF};
 use crate::text_experts::{
     sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
 };
-use crate::u16res_experts::U16ResExperts;
+use crate::u16res_experts::{U16ResExperts, XRAY2D_OFF};
 use crate::utf8_experts::{Utf8Experts, UTF8_OFF};
 use crate::wikictx_experts::WikiCtxExperts;
 use std::cell::Cell;
@@ -95,7 +95,7 @@ use std::sync::OnceLock;
 /// low/high evidence pairs.  The block starts on an even index and contributes
 /// exact zeros whenever byte17 bit 0x20 is clear or the stride-2 domain
 /// detector is asleep.
-pub const MIXER_INPUTS: usize = 116;
+pub const MIXER_INPUTS: usize = 124;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -362,6 +362,19 @@ pub const U16RES_REP_LOW_B: usize = 113;
 pub const U16RES_REP_HIGH_A: usize = 114;
 pub const U16RES_REP_HIGH_B: usize = 115;
 
+/// p145 XRAY2D sleeping raster-geometry residual evidence lanes.  These use
+/// the same paq scaled-evidence pair shape as U16RES.  The exact-width/row
+/// latch is causal and detector-gated; before latch or when byte17 bit 0x40
+/// is clear every lane is exact zero.
+pub const XRAY2D_GAP_LOW_ACT_A: usize = 116;
+pub const XRAY2D_GAP_LOW_ACT_B: usize = 117;
+pub const XRAY2D_GAP_HIGH_ACT_A: usize = 118;
+pub const XRAY2D_GAP_HIGH_ACT_B: usize = 119;
+pub const XRAY2D_GAP_LOW_FOLD_A: usize = 120;
+pub const XRAY2D_GAP_LOW_FOLD_B: usize = 121;
+pub const XRAY2D_GAP_HIGH_FOLD_A: usize = 122;
+pub const XRAY2D_GAP_HIGH_FOLD_B: usize = 123;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -536,6 +549,10 @@ pub struct FixedFeatureOptions {
     /// p134 sleeping u16 sample-domain residual experts.  Off preserves every
     /// pre-p134 stream exactly; on is signaled in chained byte17 bit 0x20.
     pub u16res: bool,
+    /// p145 sleeping raster-geometry GAP/folded residual lanes layered on the
+    /// U16RES wake lattice.  Zero preserves every pre-p145 stream exactly;
+    /// the canonical full mask is signaled in chained byte17 bit 0x40.
+    pub xray2d_mask: u8,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -603,6 +620,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -654,6 +672,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -707,6 +726,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -759,6 +779,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -811,6 +832,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -864,6 +886,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            xray2d_mask: XRAY2D_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -4764,7 +4787,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in SYNSKEL_LANE0..=UTF8_SCRIPT {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
-        for slot in U16RES_LIN_LOW_A..=U16RES_REP_HIGH_B {
+        for slot in U16RES_LIN_LOW_A..=XRAY2D_GAP_HIGH_FOLD_B {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
         if features.wiki_mask != 0 {
@@ -4928,7 +4951,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             balance: (features.balance_mask != BALANCE_OFF)
                 .then(|| BalanceExperts::new(features.balance_mask)),
             utf8: (features.utf8_mask != UTF8_OFF).then(|| Utf8Experts::new(features.utf8_mask)),
-            u16res: features.u16res.then(U16ResExperts::new),
+            u16res: features
+                .u16res
+                .then(|| U16ResExperts::with_raster_mask(features.xray2d_mask)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -6438,6 +6463,15 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             inputs[U16RES_REP_LOW_B] = pairs[2].1;
             inputs[U16RES_REP_HIGH_A] = pairs[3].0;
             inputs[U16RES_REP_HIGH_B] = pairs[3].1;
+            let rp = u16res.raster_input_pairs(self.bitpos, self.partial_byte, &self.stretch);
+            inputs[XRAY2D_GAP_LOW_ACT_A] = rp[0].0;
+            inputs[XRAY2D_GAP_LOW_ACT_B] = rp[0].1;
+            inputs[XRAY2D_GAP_HIGH_ACT_A] = rp[1].0;
+            inputs[XRAY2D_GAP_HIGH_ACT_B] = rp[1].1;
+            inputs[XRAY2D_GAP_LOW_FOLD_A] = rp[2].0;
+            inputs[XRAY2D_GAP_LOW_FOLD_B] = rp[2].1;
+            inputs[XRAY2D_GAP_HIGH_FOLD_A] = rp[3].0;
+            inputs[XRAY2D_GAP_HIGH_FOLD_B] = rp[3].1;
         }
 
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The

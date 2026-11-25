@@ -20,6 +20,7 @@ use pipr::fixed::{
 };
 use pipr::synskel_experts::{SYNSKEL_CANONICAL, SYNSKEL_OFF, SYNSKEL_RAW_MAX_MODE};
 use pipr::text_experts::TEXT_ALL;
+use pipr::u16res_experts::{XRAY2D_CANONICAL_MASK, XRAY2D_OFF};
 use pipr::utf8_experts::{UTF8_ALL, UTF8_OFF};
 use pipr::wikictx_experts::WIKI_ALL;
 
@@ -140,7 +141,7 @@ const FLAG_PPMD: u16 = 1 << 14;
 //        0x08 SSE cascade q4 heterogeneous widths 12/14/12;
 //        0x10 SSE cascade q4 uniform widths 15/15/15;
 //        0x20 p134 sleeping u16 sample-domain residual experts;
-//        0x40 reserved zero;
+//        0x40 p145 sleeping XRAY2D raster GAP/folded residual experts;
 //        0x80 reserved for a future byte18 marker and rejected here.
 // The two SSE bits are mutually exclusive generation-select metadata.  Their
 // absence with byte9 EXT5_SSEGEOM preserves the exact pre-v13 q5/15/15/15
@@ -221,13 +222,15 @@ const EXTC2_UTF8: u8 = 0x04;
 const EXTC2_SSE_Q4HETERO: u8 = 0x08;
 const EXTC2_SSE_Q4UNIFORM: u8 = 0x10;
 const EXTC2_U16RES: u8 = 0x20;
+const EXTC2_XRAY2D: u8 = 0x40;
 const EXTC2_MORE: u8 = 0x80;
 const EXTC2_KNOWN: u8 = EXTC2_SYNSKEL
     | EXTC2_BALANCE
     | EXTC2_UTF8
     | EXTC2_SSE_Q4HETERO
     | EXTC2_SSE_Q4UNIFORM
-    | EXTC2_U16RES;
+    | EXTC2_U16RES
+    | EXTC2_XRAY2D;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreprocContainer {
@@ -284,13 +287,13 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--xray2d|--no-xray2d] [--xray2d-mask N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
-Default files are self-describing grand-v13+u16res streams: the canonical
-grand-v13 composition plus sleeping u16 sample-domain residual experts, with
+Default files are self-describing grand-v13+u16res+xray2d streams: the canonical
+grand-v13 composition plus sleeping u16 sample-domain and raster residual experts, with
 independent try-both PP41 and E8E9 preprocessing candidates.  Use --no-u16res
-for the exact grand-v13 feature-off ablation.  The
+for the exact grand-v13 feature-off ablation; --no-xray2d reproduces p134 U16RES exactly.  The
 encoder compresses the raw input, the cap-512 identifier-substitution bundle,
 and (unless --no-e8e9) the length-preserving x86 E8/E9 branch-transformed
 form, then emits the smallest self-describing candidate.  Ties select raw,
@@ -567,6 +570,7 @@ fn parse_args() -> Result<Args, String> {
     // canonical in this generation; --no-u16res is the exact feature-off
     // ablation and reproduces the grand-v13 base.
     features.u16res = true;
+    features.xray2d_mask = XRAY2D_CANONICAL_MASK;
     features.sse_cascade_qbits = SSE13_QBITS;
     features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
     let mut length = None;
@@ -840,7 +844,22 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-utf8" => features.utf8_mask = UTF8_OFF,
             "--u16res" => features.u16res = true,
-            "--no-u16res" => features.u16res = false,
+            "--no-u16res" => {
+                features.u16res = false;
+                features.xray2d_mask = XRAY2D_OFF;
+            }
+            "--xray2d" => features.xray2d_mask = XRAY2D_CANONICAL_MASK,
+            "--no-xray2d" => features.xray2d_mask = XRAY2D_OFF,
+            "--xray2d-mask" => {
+                let value = it.next().ok_or("--xray2d-mask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--xray2d-mask must be an integer in 0..=15")?;
+                if parsed > XRAY2D_CANONICAL_MASK {
+                    return Err("--xray2d-mask must be an integer in 0..=15".into());
+                }
+                features.xray2d_mask = parsed;
+            }
             "--dmc-geom" => {
                 let value = it.next().ok_or("--dmc-geom requires a value")?;
                 let parsed = value
@@ -1103,6 +1122,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         balance_mask: BALANCE_OFF,
         utf8_mask: UTF8_OFF,
         u16res: false,
+        xray2d_mask: XRAY2D_OFF,
         numeric_hand: false,
         linemodel: false,
         capstate: false,
@@ -1200,6 +1220,17 @@ fn chained_extension_bytes(
     }
     if features.u16res {
         x2 |= EXTC2_U16RES;
+    }
+    if features.xray2d_mask == XRAY2D_CANONICAL_MASK {
+        x2 |= EXTC2_XRAY2D;
+    } else if features.xray2d_mask != XRAY2D_OFF {
+        return Err(format!(
+            "XRAY2D lane mask {} is raw-research-only; only canonical mask {} is container-representable",
+            features.xray2d_mask, XRAY2D_CANONICAL_MASK
+        ));
+    }
+    if features.xray2d_mask != XRAY2D_OFF && !features.u16res {
+        return Err("XRAY2D requires the U16RES wake lattice".into());
     }
     x2 |= sse13_geometry_bit(features)?;
     match preproc {
@@ -1305,6 +1336,9 @@ fn apply_second_chained_extension_byte(
     if x & EXTC2_U16RES != 0 {
         features.u16res = true;
     }
+    if x & EXTC2_XRAY2D != 0 {
+        features.xray2d_mask = XRAY2D_CANONICAL_MASK;
+    }
     if x & EXTC2_SSE_Q4HETERO != 0 {
         features.sse_cascade_qbits = SSE13_QBITS;
         features.sse_cascade_stage_bits = SSE13_HETERO_STAGE_BITS;
@@ -1317,6 +1351,9 @@ fn apply_second_chained_extension_byte(
         && !(features.count_decay95 && features.sse_cascade_geometry == 2)
     {
         return Err("byte17 SSE geometry requires canonical decay0.95 cascade geometry2".into());
+    }
+    if x & EXTC2_XRAY2D != 0 && x & EXTC2_U16RES == 0 {
+        return Err("byte17 XRAY2D requires the U16RES bit".into());
     }
     Ok(())
 }
@@ -1764,7 +1801,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} u16res={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} u16res={} xray2dmask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1800,6 +1837,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.balance_mask,
         features.utf8_mask,
         features.u16res,
+        features.xray2d_mask,
         features.numeric_lms,
         features.numeric_hand,
         features.linemodel,
@@ -1844,6 +1882,7 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.balance_mask != BALANCE_OFF
         || features.utf8_mask != UTF8_OFF
         || features.u16res
+        || features.xray2d_mask != XRAY2D_OFF
         || features.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
         || features.sse_cascade_stage_bits != SSE_CASCADE_PRESET_STAGE_BITS
     {
@@ -1852,7 +1891,9 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
             && features.utf8_mask != UTF8_OFF
             && features.sse_cascade_qbits == SSE13_QBITS
         {
-            if features.u16res {
+            if features.xray2d_mask != XRAY2D_OFF {
+                "grandv13+u16res+xray2d"
+            } else if features.u16res {
                 "grandv13+u16res"
             } else {
                 "grandv13"
@@ -3139,6 +3180,35 @@ mod tests {
         assert!(!decoded.u16res);
         apply_second_chained_extension_byte(x2, &mut decoded).expect("u16res byte17");
         assert!(decoded.u16res);
+    }
+
+    #[test]
+    fn byte17_xray2d_bit_is_self_describing_and_requires_u16res() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.synskel_mode = SYNSKEL_CANONICAL;
+        features.balance_mask = BALANCE_ALL;
+        features.utf8_mask = UTF8_ALL;
+        features.u16res = true;
+        features.xray2d_mask = XRAY2D_CANONICAL_MASK;
+        let x2 = EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8 | EXTC2_U16RES | EXTC2_XRAY2D;
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::None).unwrap(),
+            vec![EXTC_MORE, x2]
+        );
+        let (_, _, mut decoded, _) = parse_header_bytes(
+            &header_bytes(123_456, true, features, None).expect("xray2d header"),
+        )
+        .expect("parse xray2d header");
+        assert_eq!(decoded.xray2d_mask, XRAY2D_OFF);
+        apply_second_chained_extension_byte(x2, &mut decoded).expect("xray2d byte17");
+        assert_eq!(decoded.xray2d_mask, XRAY2D_CANONICAL_MASK);
+        assert!(apply_second_chained_extension_byte(EXTC2_XRAY2D, &mut decoded).is_err());
+        let mut partial = features;
+        partial.xray2d_mask = XRAY2D_CANONICAL_MASK - 1;
+        assert!(chained_extension_bytes(partial, PreprocContainer::None).is_err());
     }
 
     #[test]
