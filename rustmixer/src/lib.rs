@@ -6,6 +6,7 @@
 //! supplied through `ffi.rs` (2^24 in integrated pipr) and reproduces the
 //! Python external-expert mixer and quantizer bitwise.
 
+pub mod chunked;
 pub mod coder;
 pub mod crown2_experts;
 pub mod diet_experts;

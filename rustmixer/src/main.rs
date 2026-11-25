@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use pipr::chunked::{CandidatePolicy, ChunkPolicy, ParcDecodeOptions, ParcEncodeOptions};
 use pipr::diet_mixer::DietProfile;
 use pipr::fixed::{
     adaptive_decode_stream_with_feature_options_and_window,
@@ -243,8 +244,8 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
-  pipr d [same model options] [--raw --length N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] [--parallel [N]|--threads N] [--chunk-policy fixed|balanced|throughput] [--chunk-size N[KiB|MiB]] [--candidate-policy raw-store|filtered|exhaustive] [--parallel-memory-mib N] [--worker-memory-mib N] [--parallel-reserve-mib N] <input> <output>
+  pipr d [same model options] [--raw --length N] [--parallel [N]|--threads N] [--extract-chunk N] <input> <output>
 
 Default files are self-describing grand-v11 streams: canonical grand-v10
 plus substitution-shadow copy continuation and the causal DMC/copy-conflict
@@ -290,6 +291,15 @@ struct Args {
     preproc: bool,
     e8e9: bool,
     costdiag: bool,
+    parallel: bool,
+    parallel_threads: Option<usize>,
+    chunk_policy: ChunkPolicy,
+    chunk_size: Option<u64>,
+    candidate_policy: CandidatePolicy,
+    parallel_memory_mib: Option<u64>,
+    worker_memory_mib: Option<u64>,
+    parallel_reserve_mib: u64,
+    extract_chunk: Option<usize>,
 }
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
@@ -309,6 +319,42 @@ fn parse_copypost(value: &str) -> Result<u8, String> {
         "full" | "2" => Ok(COPYPOST_FULL),
         _ => Err("--copypost must be one of off, simple, or full".to_string()),
     }
+}
+
+fn parse_byte_size(value: &str, flag: &str) -> Result<u64, String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let multipliers: [(&str, u64); 6] = [
+        ("kib", 1024),
+        ("mib", 1024 * 1024),
+        ("gib", 1024 * 1024 * 1024),
+        ("k", 1024),
+        ("m", 1024 * 1024),
+        ("g", 1024 * 1024 * 1024),
+    ];
+    for (suffix, multiplier) in multipliers {
+        if let Some(number) = lower.strip_suffix(suffix) {
+            let parsed = number.parse::<u64>().map_err(|_| {
+                format!("{flag} must be a positive byte size, optionally suffixed KiB/MiB/GiB")
+            })?;
+            return parsed
+                .checked_mul(multiplier)
+                .filter(|&x| x != 0)
+                .ok_or_else(|| format!("{flag} byte size overflows or is zero"));
+        }
+    }
+    lower
+        .parse::<u64>()
+        .ok()
+        .filter(|&x| x != 0)
+        .ok_or_else(|| {
+            format!("{flag} must be a positive byte size, optionally suffixed KiB/MiB/GiB")
+        })
+}
+
+fn mib_to_bytes(value: u64, flag: &str) -> Result<u64, String> {
+    value
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("{flag} is too large"))
 }
 
 fn parse_diet(value: &str) -> Result<DietProfile, String> {
@@ -475,7 +521,16 @@ fn parse_args() -> Result<Args, String> {
     // exact grand-v10/PP41 reproduction while leaving PP41 active.
     let mut e8e9 = true;
     let mut costdiag = false;
-    let mut it = env::args().skip(1);
+    let mut parallel = false;
+    let mut parallel_threads = None;
+    let mut chunk_policy = ChunkPolicy::Balanced;
+    let mut chunk_size = None;
+    let mut candidate_policy = CandidatePolicy::RawStore;
+    let mut parallel_memory_mib = None;
+    let mut worker_memory_mib = None;
+    let mut parallel_reserve_mib = 0u64;
+    let mut extract_chunk = None;
+    let mut it = env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--raw" => raw = true,
@@ -740,6 +795,81 @@ fn parse_args() -> Result<Args, String> {
                 features.typestream_mask = 0;
             }
             "--costdiag" => costdiag = true,
+            "--parallel" => {
+                parallel = true;
+                // Optional positional numeric form: --parallel 4.  Use the
+                // unambiguous --threads 4 form when an input filename itself
+                // happens to be numeric.
+                if let Some(next) = it.peek() {
+                    if let Ok(n) = next.parse::<usize>() {
+                        if n == 0 {
+                            return Err("--parallel worker count must be positive".into());
+                        }
+                        parallel_threads = Some(n);
+                        it.next();
+                    }
+                }
+            }
+            "--threads" => {
+                let value = it.next().ok_or("--threads requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--threads must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--threads must be a positive integer".into());
+                }
+                parallel = true;
+                parallel_threads = Some(parsed);
+            }
+            "--chunk-policy" => {
+                let value = it.next().ok_or("--chunk-policy requires a value")?;
+                chunk_policy = ChunkPolicy::parse(&value)?;
+            }
+            "--chunk-size" => {
+                let value = it.next().ok_or("--chunk-size requires a value")?;
+                chunk_size = Some(parse_byte_size(&value, "--chunk-size")?);
+                chunk_policy = ChunkPolicy::Fixed;
+            }
+            "--candidate-policy" => {
+                let value = it.next().ok_or("--candidate-policy requires a value")?;
+                candidate_policy = CandidatePolicy::parse(&value)?;
+            }
+            "--parallel-memory-mib" => {
+                let value = it.next().ok_or("--parallel-memory-mib requires a value")?;
+                parallel_memory_mib = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--parallel-memory-mib must be a positive integer")?,
+                );
+                if parallel_memory_mib == Some(0) {
+                    return Err("--parallel-memory-mib must be positive".into());
+                }
+            }
+            "--worker-memory-mib" => {
+                let value = it.next().ok_or("--worker-memory-mib requires a value")?;
+                worker_memory_mib = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--worker-memory-mib must be a positive integer")?,
+                );
+                if worker_memory_mib == Some(0) {
+                    return Err("--worker-memory-mib must be positive".into());
+                }
+            }
+            "--parallel-reserve-mib" => {
+                let value = it.next().ok_or("--parallel-reserve-mib requires a value")?;
+                parallel_reserve_mib = value
+                    .parse::<u64>()
+                    .map_err(|_| "--parallel-reserve-mib must be a nonnegative integer")?;
+            }
+            "--extract-chunk" => {
+                let value = it.next().ok_or("--extract-chunk requires a value")?;
+                extract_chunk = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| "--extract-chunk must be a nonnegative integer")?,
+                );
+            }
             "--preproc" => {
                 preproc = true;
                 preproc_explicit = true;
@@ -797,6 +927,17 @@ fn parse_args() -> Result<Args, String> {
                 history_window = Some(parsed);
             }
             "--help" | "-h" => return Err(USAGE.to_string()),
+            _ if arg.starts_with("--parallel=") => {
+                let value = &arg["--parallel=".len()..];
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--parallel=N worker count must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--parallel=N worker count must be positive".into());
+                }
+                parallel = true;
+                parallel_threads = Some(parsed);
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}")),
             _ => positional.push(arg),
         }
@@ -820,8 +961,32 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     validate_dmc_copy_gate(&features)?;
+    let mode = positional[0].clone();
+    if parallel && raw {
+        return Err("--parallel requires self-describing canonical model metadata and is incompatible with --raw".into());
+    }
+    if parallel && history_window.is_some() {
+        return Err("--parallel is canonical-model chunking and is incompatible with experimental --match-window".into());
+    }
+    if mode == "c" && extract_chunk.is_some() {
+        return Err("--extract-chunk is a decode operation".into());
+    }
+    if mode == "d" && raw && extract_chunk.is_some() {
+        return Err("--extract-chunk applies only to self-describing PIPRPARC containers".into());
+    }
+    if mode == "c" && !parallel {
+        if chunk_size.is_some()
+            || chunk_policy != ChunkPolicy::Balanced
+            || candidate_policy != CandidatePolicy::RawStore
+        {
+            return Err(
+                "--chunk-size/--chunk-policy/--candidate-policy require opt-in --parallel encoding"
+                    .into(),
+            );
+        }
+    }
     Ok(Args {
-        mode: positional[0].clone(),
+        mode,
         input: positional[1].clone(),
         output: positional[2].clone(),
         raw,
@@ -835,6 +1000,15 @@ fn parse_args() -> Result<Args, String> {
         preproc,
         e8e9,
         costdiag,
+        parallel,
+        parallel_threads,
+        chunk_policy,
+        chunk_size,
+        candidate_policy,
+        parallel_memory_mib,
+        worker_memory_mib,
+        parallel_reserve_mib,
+        extract_chunk,
     })
 }
 
@@ -1062,6 +1236,68 @@ fn apply_chained_extension_byte(
     } else {
         PreprocContainer::None
     })
+}
+
+/// Construct the nested canonical model descriptor required by PIPRPARC:
+/// the exact canonical header byte sequence at arithmetic length zero with no
+/// whole-file preprocessing selection, followed by any chained registry bytes.
+fn canonical_length_zero_model_meta(
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    level: Option<u8>,
+) -> Result<Vec<u8>, String> {
+    let header = header_bytes_with_preproc(0, zoo32, features, level, PreprocContainer::None)?;
+    let chained = chained_extension_bytes(features, PreprocContainer::None)?;
+    let mut meta = Vec::with_capacity(HEADER_LEN + chained.len());
+    meta.extend_from_slice(&header);
+    meta.extend_from_slice(&chained);
+    Ok(meta)
+}
+
+/// Parse PIPRPARC nested model metadata with the same central registry logic
+/// as canonical decode, plus the outer format's strict length-zero and
+/// no-representation-selection rules.
+fn parse_canonical_model_meta(meta: &[u8]) -> Result<(bool, FixedFeatureOptions), String> {
+    if meta.len() < HEADER_LEN {
+        return Err(format!(
+            "PIPRPARC nested model metadata is {} bytes; canonical headers require at least {HEADER_LEN}",
+            meta.len()
+        ));
+    }
+    let mut fixed = [0u8; HEADER_LEN];
+    fixed.copy_from_slice(&meta[..HEADER_LEN]);
+    let (nested_len, zoo32, mut features, preproc) = parse_header_bytes(&fixed)
+        .map_err(|e| format!("invalid PIPRPARC nested canonical model header: {e}"))?;
+    if nested_len != 0 {
+        return Err(format!(
+            "PIPRPARC nested model metadata must have arithmetic length zero, got {nested_len}"
+        ));
+    }
+    if preproc == PreprocContainer::Pp41 {
+        return Err("PIPRPARC nested model metadata must not select whole-file PP41".into());
+    }
+    let mut pos = HEADER_LEN;
+    if header_has_chained_extension(&fixed) {
+        if pos >= meta.len() {
+            return Err("truncated PIPRPARC nested chained extension byte".into());
+        }
+        let chained_preproc = apply_chained_extension_byte(meta[pos], &mut features)
+            .map_err(|e| format!("invalid PIPRPARC nested chained registry: {e}"))?;
+        pos += 1;
+        if chained_preproc != PreprocContainer::None {
+            return Err(
+                "PIPRPARC nested model metadata must not select whole-file E8E9 or STORE".into(),
+            );
+        }
+    }
+    if pos != meta.len() {
+        return Err(format!(
+            "PIPRPARC nested model metadata has {} trailing bytes after the canonical registry chain",
+            meta.len() - pos
+        ));
+    }
+    validate_dmc_copy_gate(&features)?;
+    Ok((zoo32, features))
 }
 
 fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
@@ -1878,6 +2114,80 @@ fn run() -> Result<(), String> {
                 // preprocessing selection.
                 let _ = chained_extension_bytes(args.features, PreprocContainer::None)?;
             }
+
+            if args.parallel {
+                // PIPRPARC is an explicitly opted-in outer container.  The nested
+                // metadata is exactly the canonical registry image at arithmetic
+                // length zero; only representation selection moves to per-chunk
+                // outer-table opcodes.
+                let model_meta =
+                    canonical_length_zero_model_meta(args.zoo32, args.features, args.level)?;
+                let (meta_zoo32, meta_features) = parse_canonical_model_meta(&model_meta)?;
+                if meta_zoo32 != args.zoo32 || meta_features != args.features {
+                    return Err("internal PIPRPARC model metadata roundtrip mismatch".into());
+                }
+                let memory_budget_bytes = args
+                    .parallel_memory_mib
+                    .map(|v| mib_to_bytes(v, "--parallel-memory-mib"))
+                    .transpose()?;
+                let worker_memory_bytes = args
+                    .worker_memory_mib
+                    .map(|v| mib_to_bytes(v, "--worker-memory-mib"))
+                    .transpose()?;
+                let user_reserve_bytes =
+                    mib_to_bytes(args.parallel_reserve_mib, "--parallel-reserve-mib")?;
+                let options = ParcEncodeOptions {
+                    threads: args.parallel_threads,
+                    chunk_policy: args.chunk_policy,
+                    chunk_size: args.chunk_size,
+                    candidate_policy: args.candidate_policy,
+                    user_reserve_bytes,
+                    worker_memory_bytes,
+                    memory_budget_bytes,
+                };
+                let summary = pipr::chunked::encode_parc_container(
+                    Path::new(&args.input),
+                    Path::new(&args.output),
+                    &model_meta,
+                    args.zoo32,
+                    args.features,
+                    options,
+                )?;
+                eprintln!(
+                    "codec={} zoo32={} {} piprparc=1 chunk_class=0x{:02x} chunk_policy={} candidate_policy={} chunks={} nominal_chunk={} workers={} requested_workers={} physical_cores={} memory_cap={} repr_raw={} repr_store={} repr_e8e9={} repr_pp41={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    codec_label(args.features),
+                    args.zoo32,
+                    feature_string(args.features),
+                    summary.size_class,
+                    args.chunk_policy.label(),
+                    args.candidate_policy.label(),
+                    summary.chunk_count,
+                    summary.nominal_chunk_len,
+                    summary.worker_plan.workers,
+                    summary.worker_plan.requested,
+                    summary.worker_plan.core_cap,
+                    summary.worker_plan.memory_cap,
+                    summary.representation_counts[0],
+                    summary.representation_counts[1],
+                    summary.representation_counts[2],
+                    summary.representation_counts[3],
+                    summary.container_bytes,
+                    summary.payload_bytes,
+                    if summary.total_input_len == 0 {
+                        0.0
+                    } else {
+                        8.0 * summary.container_bytes as f64 / summary.total_input_len as f64
+                    },
+                    summary.wall_seconds,
+                    if summary.wall_seconds > 0.0 {
+                        summary.total_input_len as f64 / summary.wall_seconds / 1_000_000.0
+                    } else {
+                        0.0
+                    },
+                );
+                return Ok(());
+            }
+
             if !args.raw && args.preproc {
                 // Reversible preprocessing selection is deliberately exhaustive
                 // rather than heuristic: raw, PP41, and optionally E8E9
@@ -2243,6 +2553,72 @@ fn run() -> Result<(), String> {
                         args.input
                     )
                 })?;
+                if &header[..8] == pipr::chunked::PARC_MAGIC {
+                    // PIPRPARC is self-describing.  Decode it sequentially by
+                    // default (preserving canonical CLI behavior); --parallel/N
+                    // opts into independent worker scheduling.  --extract-chunk
+                    // uses the front table for single-chunk random access either way.
+                    let input_path = Path::new(&args.input);
+                    let output_path = Path::new(&args.output);
+                    let outer = pipr::chunked::parse_container_metadata(input_path)?;
+                    let (parc_zoo32, parc_features) =
+                        parse_canonical_model_meta(&outer.model_meta)?;
+                    let memory_budget_bytes = args
+                        .parallel_memory_mib
+                        .map(|v| mib_to_bytes(v, "--parallel-memory-mib"))
+                        .transpose()?;
+                    let worker_memory_bytes = args
+                        .worker_memory_mib
+                        .map(|v| mib_to_bytes(v, "--worker-memory-mib"))
+                        .transpose()?;
+                    let user_reserve_bytes =
+                        mib_to_bytes(args.parallel_reserve_mib, "--parallel-reserve-mib")?;
+                    let threads = if args.parallel {
+                        args.parallel_threads
+                    } else {
+                        Some(1)
+                    };
+                    let options = ParcDecodeOptions {
+                        threads,
+                        extract_chunk: args.extract_chunk,
+                        user_reserve_bytes,
+                        worker_memory_bytes,
+                        memory_budget_bytes,
+                    };
+                    let summary = pipr::chunked::decode_parc_container(
+                        input_path,
+                        output_path,
+                        parc_zoo32,
+                        parc_features,
+                        options,
+                    )?;
+                    eprintln!(
+                        "decoded={} piprparc=1 chunks={} extracted_chunk={} workers={} requested_workers={} physical_cores={} memory_cap={} seconds={:.3} mbps={:.3}",
+                        summary.decoded_len,
+                        summary.chunk_count,
+                        summary
+                            .extracted_chunk
+                            .map(|x| x as i128)
+                            .unwrap_or(-1),
+                        summary.worker_plan.workers,
+                        summary.worker_plan.requested,
+                        summary.worker_plan.core_cap,
+                        summary.worker_plan.memory_cap,
+                        summary.wall_seconds,
+                        if summary.wall_seconds > 0.0 {
+                            summary.decoded_len as f64 / summary.wall_seconds / 1_000_000.0
+                        } else {
+                            0.0
+                        },
+                    );
+                    return Ok(());
+                }
+                if args.parallel || args.extract_chunk.is_some() {
+                    return Err(
+                        "--parallel/--extract-chunk decoding requires a PIPRPARC input container"
+                            .into(),
+                    );
+                }
                 let (n, zoo32, mut features, mut preproc) = parse_header_bytes(&header)?;
                 let mut prefix_len = HEADER_LEN;
                 if header_has_chained_extension(&header) {
@@ -2781,5 +3157,86 @@ mod tests {
         let (len, _, _, _) = parse_header_bytes(&header).expect("parse max v8 length");
         assert_eq!(len, max);
         assert!(header_bytes(1usize << 40, true, features, None).is_err());
+    }
+
+    fn grandv12_like_features() -> FixedFeatureOptions {
+        let mut features = v5_features();
+        features.info_mass = INFOMASS_PRESET36;
+        features.wiki_mask = WIKI_ALL;
+        features.count_decay95 = true;
+        features.sse_cascade_geometry = 2;
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.record = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
+        features.subshadow = SUBSHADOW_CANONICAL;
+        features.dmc_copy_gate = true;
+        features.numeric_lms = true;
+        features.numeric_hand = true;
+        features.linemodel = true;
+        features.capstate = true;
+        features.gapjoint = true;
+        features.xword = true;
+        features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+        features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+        features
+    }
+
+    #[test]
+    fn parc_nested_model_metadata_is_exact_length_zero_and_representation_free() {
+        let features = grandv12_like_features();
+        let meta = canonical_length_zero_model_meta(true, features, None)
+            .expect("build grand-v12 nested metadata");
+        assert_eq!(
+            meta.len(),
+            17,
+            "grand-v12-style chained registry must be M=17"
+        );
+        let (zoo32, decoded) = parse_canonical_model_meta(&meta).expect("valid nested metadata");
+        assert!(zoo32);
+        assert_eq!(decoded, features);
+
+        let mut nonzero_len = meta.clone();
+        nonzero_len[15] = 1;
+        let err = parse_canonical_model_meta(&nonzero_len)
+            .expect_err("nonzero nested arithmetic length must reject");
+        assert!(err.contains("length zero"), "unexpected error: {err}");
+
+        let truncated = &meta[..16];
+        let err = parse_canonical_model_meta(truncated)
+            .expect_err("truncated chained registry must reject");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+
+        let mut trailing = meta.clone();
+        trailing.push(0);
+        let err = parse_canonical_model_meta(&trailing)
+            .expect_err("trailing nested metadata must reject");
+        assert!(err.contains("trailing bytes"), "unexpected error: {err}");
+
+        let mut pp41 = meta.clone();
+        pp41[10] |= EXTV8_PP41;
+        let err = parse_canonical_model_meta(&pp41).expect_err("nested PP41 selection must reject");
+        assert!(err.contains("PP41"), "unexpected error: {err}");
+
+        let mut e8e9 = meta.clone();
+        e8e9[16] |= EXTC_E8E9;
+        let err = parse_canonical_model_meta(&e8e9).expect_err("nested E8E9 selection must reject");
+        assert!(
+            err.contains("E8E9") || err.contains("STORE"),
+            "unexpected error: {err}"
+        );
+
+        let mut store = meta.clone();
+        store[16] |= EXTC_STORE;
+        let err =
+            parse_canonical_model_meta(&store).expect_err("nested STORE selection must reject");
+        assert!(
+            err.contains("E8E9") || err.contains("STORE"),
+            "unexpected error: {err}"
+        );
     }
 }
