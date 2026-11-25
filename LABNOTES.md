@@ -426,3 +426,122 @@ The full 1 MiB decode was not rerun solely to save another long serial decode: t
   `rustbridge.py` also invokes that build automatically if the shared library is absent.
 * The parallel encoder can use roughly 1.5-2 GB RSS on the canonical 1 MiB geometry because each worker owns a batch width of up to 64 KV-cached streams.  Reduce `--neural-workers` and/or `--neural-streams` on memory-constrained machines.
 * The remaining bottleneck is still exact CPU transformer evaluation.  Further large speedups would require either a bit-faithful reimplementation of torch's CPU SDPA/GEMM operation ordering or a controlled change to the bitstream contract; neither is claimed here.
+
+## final-merge capstone (`final-merge`, 2026-11-25)
+
+### Integration result
+
+`final-merge` combines the p9 memory-dieted context state, the p10 paq8l-style
+fixed-point mixer, the p5 sleeping quantized sparse32qs experiment, the p8
+quantized-prior infrastructure, and the p13 verified legacy hybrid machinery
+into one tree.  The canonical mixer-only codec is a new self-describing Rust
+`fixeddirect` bitstream (`PIPR`, version 1, codec id 1).  It is intentionally
+not compatible with the older p9/p10 proof streams or the legacy hybrid streams.
+
+The final expert configuration is exact4/8/16, sparse2/4/8/16, interpolated
+backoff orders 1..4, and default-on sleeping power-of-two-quantized sparse32qs.
+There is no exact order32 point-match expert.  Bytes are coded MSB-first as an
+eight-level binary tree.  Expert interval masses are evaluated directly on the
+coded path; conditional ratios are quantized to the 12-bit paq scale, stretched
+to integer logits, mixed by an integer logistic mixer with eight bit-position
+contexts (initial weight 128, rate 7), and arithmetic-coded at total 4096.
+The memory-diet coefficient/mass arithmetic remains deterministic IEEE-754
+`f64`; the mixing/coding/count-update portion is integer.  This caveat is part
+of the format documentation, not hidden.
+
+### Corpus measurements
+
+Canonical corpus SHA-256:
+`f4dcb46bf6336950920cf0d72455dfa2943d3e405a6fac759d91073980a36b51`.
+Complete-container measurements (fixeddirect payload is 16 bytes smaller):
+
+| input | codec | bytes | bits/byte |
+|---|---|---:|---:|
+| 1 MiB | fixeddirect final zoo32 | 135,541 | 1.034096 |
+| 1 MiB | fixeddirect `--no-zoo32` | 136,703 | 1.042961 |
+| 1 MiB | xz -9e | 155,720 | 1.188049 |
+| 1 MiB | zstd -19 | 159,061 | 1.213539 |
+| 10 MiB | fixeddirect final zoo32 | 1,127,361 | 0.860108 |
+| 10 MiB | fixeddirect `--no-zoo32` | 1,143,181 | 0.872178 |
+| 10 MiB | xz -9e | 1,184,588 | 0.903769 |
+| 10 MiB | zstd -19 | 1,215,930 | 0.927681 |
+
+Container hashes:
+
+* 1 MiB zoo32: `5013d7dbe25f11e09171f9ed3fadbbeb5e5296b6553dbc91534826e6df29b700`
+* 1 MiB no-zoo32: `a41f801d302f31ddb2801922fa6d59054ad458b371e4865754f30638f215cec3`
+* 10 MiB zoo32: `d6d8cfea8ffe15907cca61a318ac90c08b3969447c30104e8b58965943d0d002`
+* 10 MiB no-zoo32: `72ba64654dfc68be5baf1efb202c78cd0734088e1da3a64c279aacbb65c332ad`
+
+`sparse32qs` saves 1,162 bytes at 1 MiB and 15,820 bytes at 10 MiB in identical
+fixed-point memory-diet configurations.  This directly resolves the old p5/p9
+tension in favor of the sleeping quantized expert; exact order32 remains
+rejected.  At 10 MiB the final codec is 57,227 bytes smaller than xz -9e and
+88,569 bytes smaller than zstd -19 on this corpus prefix.
+
+Representative encode/decode times on the loaded development machine were about
+2.3/2.5 s at 1 MiB and 30/31 s at 10 MiB for zoo32; no-zoo32 was about 1.7/1.9
+s and 25/26 s.  These are single noisy runs, not tuned throughput claims.
+
+Logical table-memory sums from `memory_report()` were about 24.74 MiB after the
+1 MiB zoo32 encode and 33.29 MiB after 10 MiB.  These exclude process/input/
+output/allocator memory and include input-dependent overflow/full-index side
+storage, so they are measured corpus values rather than adversarial hard caps.
+
+### Correctness evidence
+
+* `cargo test --release`: 8/8 pass.
+* CLI `cmp` roundtrips passed for zoo32 and no-zoo32 on empty, one-byte, text,
+  zero-filled, ramp, 64 KiB random, and 128 KiB repetitive inputs.
+* Separate-process decode/cmp passed at both 1 MiB and 10 MiB for both zoo32
+  and no-zoo32 configurations.
+* Two independent cross-process 1 MiB encodes produced byte-identical files
+  with hash `5013d7...29b700`.
+* Python `--codec mixer` wraps the same native binary and roundtrips the PIPR
+  container.
+* `codec_test.py` + `matcher_test.py`: 17 tests pass.
+* `probe_rustbridge.py`: exact legacy-hybrid probabilities/tables rows 4,
+  steps 1000, seed 0.
+* `probe_incremental.py`: no encode/decode divergence over 4096 coded row
+  positions.
+
+### Neural hybrid hook and prior merge
+
+The p8 enhanced `weightio.py` and best artifact
+`artifacts/p8/d128_drow3e4_sc8_ref4.nzw` (279,474 bytes, mode `drow3e4`) are
+merged.  The artifact loads with the canonical seed-1234 dmodel-128 model.
+
+A new `fixed-hybrid` mode inserts the frozen neural softmax through an external
+byte-expert slot in the fixed-point mixer.  Rust owns context tables and integer
+logit mixing; Python owns transformer evaluation and arithmetic-coder ordering.
+Validation:
+
+* 512-byte batch-1 fixed-hybrid encode/decode: cmp PASS;
+* repeated independent 512-byte batch-1 encodes: byte-identical PASS;
+* 1 KiB batch-4 fixed-hybrid encode/decode: cmp PASS;
+* 16 KiB batch-4 fixed-hybrid encode/decode: cmp PASS.
+
+Fixed-hybrid stream sizes were 390 bytes at 1 KiB and 2,820 bytes at 16 KiB,
+versus 472 and 4,524 bytes for fixeddirect alone.  These stream comparisons
+exclude the 279,474-byte prior artifact; honest total accounting must include
+it.  The mode uses the serial frozen neural path and does not yet reuse p13's
+chunk-parallel fast encoder.
+
+The legacy byte-level `--codec hybrid` path remains intact: a 1 KiB batch-4
+roundtrip using the p8 artifact passed cmp, with a 216-byte stream.  It remains
+a separate legacy bitstream because byte-level categorical mixing and the new
+bit-tree format are architecturally different.
+
+### Explicit non-goals / negative transfers
+
+* Byte-level SSE/APM was not blindly ported: fixeddirect never materializes a
+  causal 256-way byte distribution before coding, so the p5 byte-mixture win
+  does not automatically transfer.  A bit-level SSE would be a new format and
+  requires separate ablation.
+* Structural experts and order64 remain rejected/absent based on prior negative
+  or near-zero evidence.
+* No corruption detection is claimed.  Arithmetic streams are not
+  self-authenticating; valid-stream roundtrip/replay is the correctness target.
+
+See `FINAL_MERGE.md` for the complete format, commands, table budgets, caveats,
+and reproduction evidence.

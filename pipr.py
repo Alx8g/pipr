@@ -30,7 +30,9 @@ import argparse
 import copy
 import multiprocessing as mp
 import os
+import subprocess
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -59,12 +61,12 @@ def resolve_args(args):
     overridden explicitly, provided the prior metadata accepts the windowing.
     """
     if args.block is None:
-        args.block = 256 if args.codec in ("mixer", "hybrid") else 64
+        args.block = 256 if args.codec in ("mixer", "hybrid", "fixed-hybrid") else 64
     if args.steps is None:
-        args.steps = 0 if args.codec in ("mixer", "hybrid") else 1
+        args.steps = 0 if args.codec in ("mixer", "hybrid", "fixed-hybrid") else 1
 
-    if args.codec == "hybrid" and not args.prior:
-        raise ValueError("hybrid mode requires --prior (the artifact bytes are part of the format accounting)")
+    if args.codec in ("hybrid", "fixed-hybrid") and not args.prior:
+        raise ValueError("hybrid modes require --prior (the artifact bytes are part of the format accounting)")
     if args.codec == "mixer" and args.prior:
         raise ValueError("mixer-only mode does not use a neural prior; omit --prior")
     if args.layers < 1 or args.dmodel < 1 or args.heads < 1:
@@ -473,75 +475,57 @@ def print_encode_accounting(args, n, outpath, elapsed):
 # ---------------------------------------------------------------------------
 
 
+def rust_mixer_binary():
+    """Return the fixed-point mixer binary, building the Rust crate if needed."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    exe = os.path.join(root, "rustmixer", "target", "release", "pipr")
+    if not os.path.exists(exe):
+        from rustbridge import build_rust_mixer
+        build_rust_mixer(verbose=False)
+    if not os.path.exists(exe):
+        raise RuntimeError("Rust fixed-point mixer binary is missing")
+    return exe
+
+
 def compress_mixer(data, outpath, args):
+    """Compress with the canonical fixed-point memory-dieted Rust mixer.
+
+    The Python driver is a thin canonical-CLI wrapper around the native codec;
+    no Python floating-point or mixer state enters the bitstream.  Files are
+    self-describing PIPR fixeddirect streams.  sparse32qs is enabled by default
+    (``--no-zoo32`` selects the memory-minimal ablation configuration).
+    """
     n = len(data)
-    seg = args.seglen
-    nsegs = (n + seg - 1) // seg
-    padded = bytearray(data) + bytearray(nsegs * seg - n)
-    fh, bitout, enc = open_encoder(outpath, n)
+    exe = rust_mixer_binary()
     t0 = time.time()
-    done = 0
-
-    for sb in range(0, nsegs, args.batch):
-        rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = [make_mixer(args, external=False) for _ in rows]
-        for t in range(0, seg, args.block):
-            blk = min(args.block, seg - t)
-            # Position-major row order exactly matches the decoder (and the
-            # neural modes), even though row mixer states are independent.
-            for j in range(blk):
-                pos = t + j
-                for k, r in enumerate(rows):
-                    mix = mixers[k]
-                    table = prob_to_cumulative(mix.prob(), total=FREQ_TOTAL)
-                    lo = r * seg
-                    sym = padded[lo + pos]
-                    if transmitted(n, r, seg, pos):
-                        enc.write(table, sym)
-                    mix.update(sym)
-                    done += 1
-        if not args.quiet and (sb // args.batch) % 4 == 0:
-            el = time.time() - t0
-            print(f"  sb {sb//args.batch}: {done/1e3:.0f} kB "
-                  f"{done/max(el,1e-9)/1e3:.1f} kB/s", flush=True)
-
-    enc.finish()
-    bitout.finish()
-    fh.close()
-    print_encode_accounting(args, n, outpath, time.time() - t0)
+    with tempfile.TemporaryDirectory(prefix="pipr-fixed-mixer-") as td:
+        inp = os.path.join(td, "input.bin")
+        with open(inp, "wb") as fh:
+            fh.write(data)
+        cmd = [exe, "c"]
+        if not args.zoo32:
+            cmd.append("--no-zoo32")
+        cmd.extend([inp, outpath])
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode:
+            sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+            raise RuntimeError(f"Rust fixed mixer encode failed with status {proc.returncode}")
+        if not args.quiet:
+            sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+    elapsed = time.time() - t0
+    print_encode_accounting(args, n, outpath, elapsed)
 
 
 def decompress_mixer(inpath, outpath, args):
-    fh, bitin, dec, n = open_decoder(inpath)
-    seg = args.seglen
-    nsegs = (n + seg - 1) // seg
-    padded = bytearray(nsegs * seg)
-    t0 = time.time()
-    done = 0
-
-    for sb in range(0, nsegs, args.batch):
-        rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = [make_mixer(args, external=False) for _ in rows]
-        for t in range(0, seg, args.block):
-            blk = min(args.block, seg - t)
-            for j in range(blk):
-                pos = t + j
-                for k, r in enumerate(rows):
-                    mix = mixers[k]
-                    table = prob_to_cumulative(mix.prob(), total=FREQ_TOTAL)
-                    sym = dec.read(table) if transmitted(n, r, seg, pos) else 0
-                    lo = r * seg
-                    padded[lo + pos] = sym
-                    mix.update(sym)
-                    done += 1
-        if not args.quiet:
-            el = time.time() - t0
-            print(f"  decode sb {sb//args.batch}: {done/1e3:.0f} kB "
-                  f"{done/max(el,1e-9)/1e3:.1f} kB/s", flush=True)
-
-    fh.close()
-    open(outpath, "wb").write(bytes(padded[:n]))
-    print(f"decoded {n} bytes in {time.time()-t0:.1f}s", file=sys.stderr)
+    """Decode a self-describing fixed-point memory-dieted Rust mixer stream."""
+    exe = rust_mixer_binary()
+    cmd = [exe, "d", inpath, outpath]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode:
+        sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+        raise RuntimeError(f"Rust fixed mixer decode failed with status {proc.returncode}")
+    if not args.quiet:
+        sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
 
 
 # ---------------------------------------------------------------------------
@@ -669,7 +653,8 @@ def compress_hybrid_fast(data, outpath, args):
 def compress_neural(data, outpath, args):
     """Compress with pure neural tables or neural-expert/mixer hybrid tables."""
     device = args.device
-    hybrid = args.codec == "hybrid"
+    hybrid = args.codec in ("hybrid", "fixed-hybrid")
+    fixed_hybrid = args.codec == "fixed-hybrid"
     model = init_model(args).to(device)
     opt = make_optimizer(model, args)
     sched = LrSchedule(args.lr, total_train_steps(len(data), args), args.lr_decay)
@@ -689,7 +674,11 @@ def compress_neural(data, outpath, args):
     loss = None
     for sb in range(0, nsegs, args.batch):
         rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = make_mixer_batch(len(rows), args) if hybrid else None
+        if fixed_hybrid:
+            from rustfixedbridge import RustFixedMixerBatch
+            mixers = RustFixedMixerBatch(len(rows), zoo32=args.zoo32)
+        else:
+            mixers = make_mixer_batch(len(rows), args) if hybrid else None
         cache_len = args.ctx + args.block + 1
         inc_cache = coding_model.init_cache(len(rows), cache_len, device=coding_device)
         inc_host = torch.empty((len(rows), 1), dtype=torch.int64)
@@ -712,7 +701,31 @@ def compress_neural(data, outpath, args):
 
                 if hybrid:
                     softmax_rows_inplace(lg, inc_logits_host, ext_probs)
-                    if hasattr(mixers, "tables_update"):
+                    if fixed_hybrid:
+                        # Fixed-point hybrid: neural softmax is one byte expert;
+                        # coding is eight MSB-first binary decisions at total 4096.
+                        # Rows remain position-major; within a position bits are
+                        # interleaved bitpos-major deterministically on both sides.
+                        mixers.set_externals(ext_probs)
+                        bitrow = np.empty(len(rows), dtype=np.uint8)
+                        syms = np.empty(len(rows), dtype=np.uint8)
+                        for k, r in enumerate(rows):
+                            syms[k] = padded[r * seg + pos]
+                        for bitpos in range(8):
+                            p1s = mixers.bit_probs()
+                            shift = 7 - bitpos
+                            for k, r in enumerate(rows):
+                                bit = int((int(syms[k]) >> shift) & 1)
+                                bitrow[k] = bit
+                                if transmitted(n, r, seg, pos):
+                                    p1 = int(p1s[k])
+                                    enc.write([4096 - p1, 4096], bit)
+                            mixers.update_bits(bitrow)
+                        for k, r in enumerate(rows):
+                            sym = int(syms[k])
+                            inc_host[k, 0] = sym
+                            done += 1
+                    elif hasattr(mixers, "tables_update"):
                         for k, r in enumerate(rows):
                             hybrid_syms[k] = padded[r * seg + pos]
                         tables = mixers.tables_update(ext_probs, hybrid_syms, FREQ_TOTAL)
@@ -775,7 +788,8 @@ def compress_neural(data, outpath, args):
 def decompress_neural(inpath, outpath, args):
     """Decode pure-neural or hybrid streams with the encoder's exact op order."""
     device = args.device
-    hybrid = args.codec == "hybrid"
+    hybrid = args.codec in ("hybrid", "fixed-hybrid")
+    fixed_hybrid = args.codec == "fixed-hybrid"
     model = init_model(args).to(device)
     opt = make_optimizer(model, args)
 
@@ -793,7 +807,11 @@ def decompress_neural(inpath, outpath, args):
     done = 0
     for sb in range(0, nsegs, args.batch):
         rows = list(range(sb, min(sb + args.batch, nsegs)))
-        mixers = make_mixer_batch(len(rows), args) if hybrid else None
+        if fixed_hybrid:
+            from rustfixedbridge import RustFixedMixerBatch
+            mixers = RustFixedMixerBatch(len(rows), zoo32=args.zoo32)
+        else:
+            mixers = make_mixer_batch(len(rows), args) if hybrid else None
         cache_len = args.ctx + args.block + 1
         inc_cache = coding_model.init_cache(len(rows), cache_len, device=coding_device)
         inc_host = torch.empty((len(rows), 1), dtype=torch.int64)
@@ -815,7 +833,29 @@ def decompress_neural(inpath, outpath, args):
 
                 if hybrid:
                     softmax_rows_inplace(lg, inc_logits_host, ext_probs)
-                    if hasattr(mixers, "tables"):
+                    if fixed_hybrid:
+                        mixers.set_externals(ext_probs)
+                        bitrow = np.empty(len(rows), dtype=np.uint8)
+                        bytevals = np.zeros(len(rows), dtype=np.uint8)
+                        for bitpos in range(8):
+                            p1s = mixers.bit_probs()
+                            shift = 7 - bitpos
+                            for k, r in enumerate(rows):
+                                if transmitted(n, r, seg, pos):
+                                    p1 = int(p1s[k])
+                                    bit = dec.read([4096 - p1, 4096])
+                                else:
+                                    bit = 0
+                                bitrow[k] = bit
+                                bytevals[k] |= np.uint8(bit << shift)
+                            mixers.update_bits(bitrow)
+                        for k, r in enumerate(rows):
+                            sym = int(bytevals[k])
+                            lo = r * seg
+                            padded[lo + pos] = sym
+                            inc_host[k, 0] = sym
+                            done += 1
+                    elif hasattr(mixers, "tables"):
                         tables = mixers.tables(ext_probs, FREQ_TOTAL)
                         for k, r in enumerate(rows):
                             sym = dec.read(tables[k]) if transmitted(n, r, seg, pos) else 0
@@ -920,7 +960,7 @@ def build_parser():
     p.add_argument("mode", choices=["c", "d"], help="c=compress, d=decompress")
     p.add_argument("inp")
     p.add_argument("out")
-    p.add_argument("--codec", choices=["neural", "mixer", "hybrid"], default="neural",
+    p.add_argument("--codec", choices=["neural", "mixer", "hybrid", "fixed-hybrid"], default="neural",
                    help="compression mode (default: neural online)")
     p.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--layers", type=int, default=4)
@@ -953,7 +993,11 @@ def build_parser():
     p.add_argument("--sparse-alpha", type=float, default=0.0005,
                    help="sparse n-gram add-alpha smoothing")
     p.add_argument("--mixer-backend", choices=["auto", "rust", "python"], default="auto",
-                   help="hybrid mixer implementation; rust is bit-compatible and default when available")
+                   help="legacy hybrid mixer implementation; rust is bit-compatible and default when available")
+    p.add_argument("--zoo32", dest="zoo32", action="store_true", default=True,
+                   help="enable sleeping sparse32qs in the fixed-point mixer (default)")
+    p.add_argument("--no-zoo32", dest="zoo32", action="store_false",
+                   help="disable sleeping sparse32qs in the fixed-point mixer")
     p.add_argument("--neural-streams", type=int, default=64,
                    help="independent frozen-hybrid chunk streams batched in one encode forward")
     p.add_argument("--neural-workers", type=int, default=4,

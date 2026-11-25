@@ -7,12 +7,19 @@
 //! Python external-expert mixer and quantizer bitwise.
 
 pub mod coder;
+pub mod diet_experts;
+pub mod diet_mixer;
 pub mod experts;
 pub mod ffi;
+pub mod ffi_fixed;
+pub mod fixed;
 pub mod mixer;
 pub mod quant;
 pub mod simd;
 
+pub use fixed::{
+    adaptive_decode_fixed_direct, adaptive_encode_fixed_direct, DirectFixedPointByteMixer,
+};
 pub use mixer::{
     adaptive_decode, adaptive_decode_with_total, adaptive_encode, adaptive_encode_with_total,
     Mixer, FREQ_TOTAL,
