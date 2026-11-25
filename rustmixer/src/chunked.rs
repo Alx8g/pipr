@@ -2323,6 +2323,33 @@ pub mod tests {
     }
 
     #[test]
+    fn exhaustive_and_filtered_candidate_policies_roundtrip_transform_capable_chunks() {
+        let mut data = Vec::new();
+        for i in 0..24 {
+            data.extend_from_slice(
+                format!("function alpha_{i} beta_{i} gamma alpha_{i}\n").as_bytes(),
+            );
+            data.push(e8e9::CALL_OPCODE);
+            data.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        for policy in [CandidatePolicy::Exhaustive, CandidatePolicy::Filtered] {
+            let mut options = fixed_encode_options(1);
+            options.chunk_size = Some(256);
+            options.candidate_policy = policy;
+            let label = match policy {
+                CandidatePolicy::Exhaustive => "cand-exhaustive",
+                CandidatePolicy::Filtered => "cand-filtered",
+                CandidatePolicy::RawStore => unreachable!(),
+            };
+            let (_input, container, _summary) = encode_test_file(label, &data, options);
+            let decoded = test_path(&format!("{label}-decoded"));
+            decode_test_file(&container, &decoded, fixed_decode_options(1))
+                .expect("decode transform-candidate container");
+            assert_eq!(fs::read(&decoded).expect("read candidate decode"), data);
+        }
+    }
+
+    #[test]
     fn corruption_in_payload_table_header_end_and_length_is_rejected() {
         let data = compressible_text(600);
         let mut options = fixed_encode_options(1);
