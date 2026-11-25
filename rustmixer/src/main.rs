@@ -46,7 +46,7 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
     | FLAG_PPMD;
 
 // Compatibility namespace for p21's experimental version-1/codec-2 SSE-only
-// files.  New grand-v2 files are never written in that ambiguous form.
+// files.  New grand-v3 files are never written in that ambiguous form.
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
@@ -340,7 +340,7 @@ fn run() -> Result<(), String> {
                 .write_all(&payload)
                 .map_err(|e| format!("cannot write {}: {e}", args.output))?;
             eprintln!(
-                "codec=grandv2 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                "codec=grandv3 zoo32={} {} raw={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                 args.zoo32,
                 feature_string(args.features),
                 args.raw,

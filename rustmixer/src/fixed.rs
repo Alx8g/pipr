@@ -35,7 +35,10 @@ const TOTAL: u32 = 1 << TOTAL_SHIFT;
 // Canonical expert slots.  The first eight are the memory-diet expert set in
 // construction order.  SPARSE32QS is optional/sleeping; EXTERNAL is the neural
 // hybrid hook.  Keeping these at fixed positions prevents optional experts
-// from changing the pairwise rounding positions of the base experts.
+// from changing the pairwise rounding positions of the base experts.  When
+// FLAG_PPMD is active, slots SPARSE4/SPARSE8/SPARSE16 are intentionally zero:
+// the escape cascade subsumes those fixed-alpha count inputs while reusing the
+// same shared tables.  They remain live in legacy/no-ppmd streams.
 pub const EXACT4: usize = 0;
 pub const EXACT8: usize = 1;
 pub const EXACT16: usize = 2;
@@ -1371,6 +1374,12 @@ impl DirectFixedPointByteMixer {
         let bm = &self.byte_mixer;
         let bo = &bm.backoff;
         let len = (hi - lo) as f64;
+        // In ppmd streams the escape cascade already blends the shared
+        // order-4/8/16 count evidence with zero-frequency escape estimation.
+        // Their old fixed-alpha direct mixer inputs are therefore suppressed
+        // as a format-level subordination rule; the tables themselves remain
+        // live for backoff, exact-match, and cascade state.
+        let ppmd_active = self.ppmd.is_some();
 
         // Zero-order prior mass.  alpha=0.25 exactly, so the numerator needs
         // only an integer count sum plus len/4.
@@ -1416,28 +1425,30 @@ impl DirectFixedPointByteMixer {
         if bm.sparse2.slot >= 0 {
             out[SPARSE2] += c2 as f64 / bm.sparse2.den;
         }
-        out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
-        if bm.sparse4.slot >= 0 {
-            debug_assert_eq!(bm.sparse4.slot, bo.slot4);
-            out[SPARSE4] += c4 as f64 / bm.sparse4.den;
-        }
-        out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
-        if bm.sparse8.slot >= 0 {
-            let c8 = match path {
-                Some(PathRange::Full) => self.path8.full,
-                Some(PathRange::HighChild(depth)) => self.path8.high[depth],
-                None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
-            };
-            out[SPARSE8] += c8 as f64 / bm.sparse8.den;
-        }
-        out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
-        if bm.sparse16.slot >= 0 {
-            let c16 = match path {
-                Some(PathRange::Full) => self.path16.full,
-                Some(PathRange::HighChild(depth)) => self.path16.high[depth],
-                None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
-            };
-            out[SPARSE16] += c16 as f64 / bm.sparse16.den;
+        if !ppmd_active {
+            out[SPARSE4] = bm.sparse4.base_coeff * backoff_mass;
+            if bm.sparse4.slot >= 0 {
+                debug_assert_eq!(bm.sparse4.slot, bo.slot4);
+                out[SPARSE4] += c4 as f64 / bm.sparse4.den;
+            }
+            out[SPARSE8] = bm.sparse8.base_coeff * backoff_mass;
+            if bm.sparse8.slot >= 0 {
+                let c8 = match path {
+                    Some(PathRange::Full) => self.path8.full,
+                    Some(PathRange::HighChild(depth)) => self.path8.high[depth],
+                    None => sparse_count_range(&bm.table8, bm.sparse8.slot, lo, hi),
+                };
+                out[SPARSE8] += c8 as f64 / bm.sparse8.den;
+            }
+            out[SPARSE16] = bm.sparse16.base_coeff * backoff_mass;
+            if bm.sparse16.slot >= 0 {
+                let c16 = match path {
+                    Some(PathRange::Full) => self.path16.full,
+                    Some(PathRange::HighChild(depth)) => self.path16.high[depth],
+                    None => sparse_count_range(&bm.table16, bm.sparse16.slot, lo, hi),
+                };
+                out[SPARSE16] += c16 as f64 / bm.sparse16.den;
+            }
         }
         if bm.zoo32 && bm.sparse32qs.participating {
             if let Some(table32) = bm.table32.as_ref() {
@@ -1629,8 +1640,17 @@ impl DirectFixedPointByteMixer {
             let bo = &bm.backoff;
             self.path3 = sparse_count_path(&bo.table3, bo.slot3, byte);
             self.path4 = sparse_count_path(&bm.table4, bo.slot4, byte);
-            self.path8 = sparse_count_path(&bm.table8, bm.sparse8.slot, byte);
-            self.path16 = sparse_count_path(&bm.table16, bm.sparse16.slot, byte);
+            let ppmd_active = self.ppmd.is_some();
+            self.path8 = if ppmd_active {
+                SparsePathCounts::zero()
+            } else {
+                sparse_count_path(&bm.table8, bm.sparse8.slot, byte)
+            };
+            self.path16 = if ppmd_active {
+                SparsePathCounts::zero()
+            } else {
+                sparse_count_path(&bm.table16, bm.sparse16.slot, byte)
+            };
             self.path32qs = if bm.zoo32 && bm.sparse32qs.participating {
                 bm.table32
                     .as_ref()
@@ -2241,10 +2261,9 @@ mod tests {
         ] {
             for zoo32 in [false, true] {
                 let features = FixedFeatureOptions::grand();
-                let enc = adaptive_encode_fixed_direct_with_report_feature_options(
-                    data, zoo32, features,
-                )
-                .0;
+                let enc =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, zoo32, features)
+                        .0;
                 let dec = adaptive_decode_fixed_direct_with_feature_options(
                     &enc,
                     data.len(),
@@ -2252,10 +2271,9 @@ mod tests {
                     features,
                 );
                 assert_eq!(dec, data, "grand ppmd roundtrip zoo32={zoo32}");
-                let enc2 = adaptive_encode_fixed_direct_with_report_feature_options(
-                    data, zoo32, features,
-                )
-                .0;
+                let enc2 =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, zoo32, features)
+                        .0;
                 assert_eq!(enc, enc2, "grand ppmd encode determinism zoo32={zoo32}");
             }
         }
@@ -2275,12 +2293,8 @@ mod tests {
         let features = FixedFeatureOptions::grand();
         let (enc, _report) =
             adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
-        let dec = adaptive_decode_fixed_direct_with_feature_options(
-            &enc,
-            data.len(),
-            true,
-            features,
-        );
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
         assert_eq!(dec, data);
     }
 }

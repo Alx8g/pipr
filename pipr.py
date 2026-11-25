@@ -505,6 +505,8 @@ def compress_mixer(data, outpath, args):
         cmd = [exe, "c"]
         if not args.zoo32:
             cmd.append("--no-zoo32")
+        if not getattr(args, "ppmd", True):
+            cmd.append("--no-ppmd")
         cmd.extend([inp, outpath])
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if proc.returncode:
@@ -994,6 +996,10 @@ def build_parser():
                    help="sparse n-gram add-alpha smoothing")
     p.add_argument("--mixer-backend", choices=["auto", "rust", "python"], default="auto",
                    help="legacy hybrid mixer implementation; rust is bit-compatible and default when available")
+    p.add_argument("--ppmd", dest="ppmd", action="store_true", default=True,
+                   help="enable the grand-v3 PPMD escape-cascade mixer input (default)")
+    p.add_argument("--no-ppmd", dest="ppmd", action="store_false",
+                   help="disable the PPMD escape-cascade mixer input")
     p.add_argument("--zoo32", dest="zoo32", action="store_true", default=True,
                    help="enable sleeping sparse32qs in the fixed-point mixer (default)")
     p.add_argument("--no-zoo32", dest="zoo32", action="store_false",

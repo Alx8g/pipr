@@ -198,15 +198,39 @@ impl PpmdExpert {
             .into_iter()
             .map(|order| HiOrderLane {
                 order,
-                table: SparseCountTable::with_key_bits(PPMD_SLOTS, PPMD_CAP, false, 64, PPMD_COUNT_MAX),
+                table: SparseCountTable::with_key_bits(
+                    PPMD_SLOTS,
+                    PPMD_CAP,
+                    false,
+                    64,
+                    PPMD_COUNT_MAX,
+                ),
                 powbase: roll_pow(order),
                 hash: 0,
             })
             .collect();
         Self {
-            table5: SparseCountTable::with_key_bits(PPMD_SLOTS, PPMD_CAP, false, 64, PPMD_COUNT_MAX),
-            table6: SparseCountTable::with_key_bits(PPMD_SLOTS, PPMD_CAP, false, 64, PPMD_COUNT_MAX),
-            table7: SparseCountTable::with_key_bits(PPMD_SLOTS, PPMD_CAP, false, 64, PPMD_COUNT_MAX),
+            table5: SparseCountTable::with_key_bits(
+                PPMD_SLOTS,
+                PPMD_CAP,
+                false,
+                64,
+                PPMD_COUNT_MAX,
+            ),
+            table6: SparseCountTable::with_key_bits(
+                PPMD_SLOTS,
+                PPMD_CAP,
+                false,
+                64,
+                PPMD_COUNT_MAX,
+            ),
+            table7: SparseCountTable::with_key_bits(
+                PPMD_SLOTS,
+                PPMD_CAP,
+                false,
+                64,
+                PPMD_COUNT_MAX,
+            ),
             hi_lanes,
             hist: [0u8; 32],
             dist: [0.0; 256],
@@ -259,7 +283,13 @@ impl PpmdExpert {
         // Shared low orders: 4 (sparse), 3 (backoff-owned sparse), 2 (dense
         // lazy rows), 1 (backoff-owned dense rows), 0 (shared order-zero).
         cascade_sparse_level(&mut bm.table4, contexts.3, pos >= 4, &mut dist, &mut mass);
-        cascade_sparse_level(&mut bm.backoff.table3, contexts.2, pos >= 3, &mut dist, &mut mass);
+        cascade_sparse_level(
+            &mut bm.backoff.table3,
+            contexts.2,
+            pos >= 3,
+            &mut dist,
+            &mut mass,
+        );
         {
             let row = bm.dense2.row_slice(contexts.1 as usize);
             cascade_dense_level_u8(row, pos >= 2, &mut dist, &mut mass);
