@@ -689,6 +689,82 @@ impl Mixer {
         self.update_statistics_controlled(byte, true)
     }
 
+    /// Canonical integer-multiplicity statistics update for information-mass
+    /// preset 36.  `count_mass` is the number of repeated continuation
+    /// observations in sparse tables and, in the measured all-tables mode,
+    /// also the dense/zero-order multiplicity.  Exact-match metadata is
+    /// weighted by the same mass: mass-zero bytes neither insert nor refresh
+    /// structural exact-match state, while mass-two bytes add two confirmations
+    /// when the prior following-byte prediction was correct.  History, rolling
+    /// hashes, and stream position always advance exactly once.
+    pub fn update_statistics_infomass(&mut self, byte: u8, count_mass: u8) {
+        if !self.prepared {
+            panic!(
+                "prob()/prepare_keys_only() must be called before update_statistics_infomass(byte)"
+            );
+        }
+        debug_assert!(count_mass <= 2);
+        let pos_before = self.pos;
+        let contexts = self.contexts_current;
+        let mass = count_mass;
+
+        self.backoff
+            .update_local_weighted(byte, pos_before, mass, mass);
+        if pos_before >= 2 {
+            for _ in 0..mass {
+                self.dense2.increment(contexts.1 as usize, byte);
+            }
+        }
+        if pos_before >= 4 && self.diet_profile.use_table4() {
+            central_table_update_infomass(&mut self.table4, contexts.3, 4, pos_before, byte, mass);
+        }
+        if pos_before >= 8 && self.diet_profile.use_table8() {
+            central_table_update_infomass(&mut self.table8, contexts.4, 8, pos_before, byte, mass);
+        }
+        if pos_before >= 16 && self.diet_profile.use_table16() {
+            central_table_update_infomass(
+                &mut self.table16,
+                contexts.5,
+                16,
+                pos_before,
+                byte,
+                mass,
+            );
+        }
+        if self.zoo32 && pos_before >= 32 && mass != 0 {
+            let table32 = self.table32.as_mut().expect("zoo32 table missing");
+            let slot = table32.slot_for_update(contexts.6);
+            for _ in 0..mass {
+                table32.increment(slot, byte);
+            }
+        }
+
+        if mass != 0 {
+            let mass32 = mass as u32;
+            self.zero_counts[byte as usize] = self.zero_counts[byte as usize].wrapping_add(mass32);
+            self.zero_terms[byte as usize] += mass32 as f64;
+            self.zero_total = self.zero_total.wrapping_add(mass32);
+        }
+
+        let oldpos = self.pos;
+        self.c8 = ((self.c8 << 8) | byte as u64) & u64::MAX;
+        let out16 = if oldpos >= 16 {
+            self.history[(oldpos - 16) & 31]
+        } else {
+            0
+        };
+        let out32 = if oldpos >= 32 {
+            self.history[(oldpos - 32) & 31]
+        } else {
+            0
+        };
+        self.history[oldpos & 31] = byte;
+        self.h16 = roll_hash(self.h16, out16, byte, ROLL_POW16);
+        self.h32 = roll_hash(self.h32, out32, byte, ROLL_POW32);
+        self.pos = oldpos + 1;
+        self.prepared = false;
+    }
+
     fn update_statistics_controlled(&mut self, byte: u8, skip_sparse: bool) {
         if !self.prepared {
             panic!("prob()/prepare_keys_only() must be called before update_statistics(byte)");
@@ -857,6 +933,42 @@ fn central_table_update(
         table.set_match_metadata(slot, (pos_before - order + 1) as u64, confirmations, byte);
     }
     if update_counts {
+        table.increment(slot, byte);
+    }
+}
+
+/// Information-mass central table update.  Continuation counts and exact-match
+/// confirmation mass both use the byte's integer multiplicity.  A zero-mass
+/// byte skips slot insertion entirely, so confident-redundant bytes neither
+/// fabricate continuation evidence nor refresh exact-match metadata.
+fn central_table_update_infomass(
+    table: &mut SparseCountTable,
+    key: u64,
+    order: usize,
+    pos_before: usize,
+    byte: u8,
+    count_mass: u8,
+) {
+    if count_mass == 0 {
+        return;
+    }
+    let slot = table.slot_for_update(key);
+    let stored_position = table.position(slot);
+    let mut good = false;
+    if stored_position != 0 {
+        let old_start = (stored_position - 1) as usize;
+        let old_following = old_start + order;
+        if old_following < pos_before {
+            good = table.next_byte(slot) == byte;
+        }
+    }
+    let confirmations = if good {
+        table.confirmations(slot).saturating_add(count_mass)
+    } else {
+        0
+    };
+    table.set_match_metadata(slot, (pos_before - order + 1) as u64, confirmations, byte);
+    for _ in 0..count_mass {
         table.increment(slot, byte);
     }
 }

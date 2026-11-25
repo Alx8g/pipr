@@ -26,6 +26,7 @@ use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
+use crate::wikictx_experts::WikiCtxExperts;
 use std::sync::OnceLock;
 
 /// Fixed slots in the unified paq input vector.  A zero input is neutral in
@@ -115,6 +116,13 @@ pub const TEXT_INDIRECT16: usize = 28;
 /// p25/p26/live external-slot collision while preserving the 32-input mixer.
 pub const PPMD: usize = 29;
 
+/// Canonical p44 information-mass preset 36: conservative mass-2
+/// multiplicity for bytes costing at least 8 bits when the causal order-4
+/// exact-match context recurs within 64 positions, weighted exact-match
+/// metadata, and all-table count multiplicity.  Zero disables the mechanism.
+pub const INFOMASS_OFF: u8 = 0;
+pub const INFOMASS_PRESET36: u8 = 36;
+
 // Crown2 slots: cmix word-match copy continuation, additional double-indirect
 // configurations, and sparse-word indirect bit-history experts.  Each family
 // is exactly zero unless its extended feature bit is enabled.  The indirect
@@ -130,6 +138,21 @@ pub const WORDIND_CUR: usize = 34;
 pub const WORDIND_PREV: usize = 35;
 pub const WORDIND_BIGRAM: usize = 36;
 pub const DBLIND_C: usize = 37;
+
+// grand-v6 wiki structural-context remapping.  The p51 experiment used
+// slots 30..=34 on a 32+5 input grand-v3 mixer, but grand-v4/v5 assigns those
+// lanes to crown2.  The canonical v4/v5 composition leaves the optional
+// word-match lanes dormant, so the five wiki inputs are reconciled as follows:
+// coarse parser -> 30 (shared with disabled WMATCH_CURPREV), fine parser ->
+// 31 (disabled WMATCH_BIGRAM), entity -> 38 (disabled WMATCH_CUR), current
+// stem -> 39 (formerly reserved), previous stem -> 15 (EXTERNAL research hook).
+// Wiki containers are mutually exclusive with crown2 word-match; the external
+// neural ABI never enables wiki, preserving exact legacy/hybrid behavior.
+pub const WIKI_PARSE_COARSE: usize = 30;
+pub const WIKI_PARSE_FINE: usize = 31;
+pub const WIKI_ENTITY: usize = 38;
+pub const WIKI_STEM_CUR: usize = 39;
+pub const WIKI_STEM_PREV: usize = 15;
 
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
@@ -204,6 +227,18 @@ pub struct FixedFeatureOptions {
     /// the measured strength-1024 p48 text prior.  Other p48 research modes are
     /// intentionally not part of the v5 integration.
     pub text_prior_mode: u8,
+    /// Information-mass preset.  Only 0 and canonical preset 36 are integrated;
+    /// nonzero replaces binary confidence skipping with the causal multiplicity rule.
+    pub info_mass: u8,
+    /// Wiki structural-context expert mask.  Only zero and composition mask 7
+    /// are representable in grand-v6 containers.
+    pub wiki_mask: u8,
+    /// Deterministic 0.95 post-update count decay for the remaining diet2
+    /// positional bit experts and the canonical text indirect bit table.
+    pub count_decay95: bool,
+    /// Experimental SSE cascade geometry: 0 off, 1=3x16bit original,
+    /// 2=3x15bit half-memory, 3=2x16bit, 4=2x15bit, 5=3x14bit.
+    pub sse_cascade_geometry: u8,
     /// Coarse memory-diet context profile used by the legacy numeric level ladder.
     pub diet_profile: DietProfile,
     /// Copy orders: bit 0=order4, bit1=order6, bit2=order8.
@@ -230,6 +265,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -253,6 +292,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -278,6 +321,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -302,6 +349,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -326,6 +377,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -351,6 +406,10 @@ impl FixedFeatureOptions {
             copypost_ablate: 0,
             preconditioner: false,
             text_prior_mode: 0,
+            info_mass: INFOMASS_OFF,
+            wiki_mask: 0,
+            count_decay95: false,
+            sse_cascade_geometry: 0,
             diet_profile: DietProfile::Full,
             match_orders: 7,
             match_backward_cap: MATCH_BACKWARD_CAP,
@@ -373,6 +432,10 @@ impl FixedFeatureOptions {
             || self.copypost_ablate != 0
             || self.preconditioner
             || self.text_prior_mode != 0
+            || self.info_mass != INFOMASS_OFF
+            || self.wiki_mask != 0
+            || self.count_decay95
+            || self.sse_cascade_geometry != 0
             || !matches!(self.diet_profile, DietProfile::Full)
             || self.match_orders != 7
             || self.match_backward_cap != MATCH_BACKWARD_CAP
@@ -420,6 +483,32 @@ fn make_stretch() -> [i16; 4096] {
 fn train_delta(t: i32, err: i32) -> i32 {
     // paq8l NOASM train(): w[i]+((t[i]*err*2>>16)+1>>1).
     (((t * err * 2) >> 16) + 1) >> 1
+}
+
+/// Integer fixed-point log2(x) for a 12-bit probability mass x in 1..=4095,
+/// returned in q12 units.  This integer recurrence is part of the v6 format.
+#[inline]
+fn log2_q12_p12(x: u32) -> u32 {
+    debug_assert!((1..4096).contains(&x));
+    let k = 31 - x.leading_zeros();
+    let mut z = ((x << 16) >> k) as u64;
+    let mut frac = 0u32;
+    for i in 1..=12u32 {
+        z = (z * z) >> 16;
+        if z >= (2u64 << 16) {
+            z >>= 1;
+            frac |= 1u32 << (12 - i);
+        }
+    }
+    k * 4096 + frac
+}
+
+/// Ideal integer cost in q12 bits for coding `bit` with 12-bit P(bit=1)=`p1`.
+#[inline]
+fn bit_cost_q12(p1: i32, bit: u8) -> u32 {
+    let p = p1.clamp(1, 4095) as u32;
+    let correct = if bit == 1 { p } else { 4096 - p };
+    12 * 4096 - log2_q12_p12(correct)
 }
 
 /// Generic small paq8l-style integer logistic mixer with runtime input and
@@ -642,9 +731,16 @@ const fn make_apm_dt() -> [u32; 1024] {
 
 static APM_DT: [u32; 1024] = make_apm_dt();
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApmGridKind {
+    UniformCenters,
+    Paq33,
+}
+
 struct BitApm {
     table: Vec<u32>,
     nodes: usize,
+    grid: ApmGridKind,
     limit: u32,
     last: usize,
     active: bool,
@@ -652,21 +748,31 @@ struct BitApm {
 
 impl BitApm {
     fn new(contexts: usize, nodes: usize, limit: u32) -> Self {
+        Self::with_grid(contexts, nodes, ApmGridKind::UniformCenters, limit)
+    }
+
+    fn with_grid(contexts: usize, nodes: usize, grid: ApmGridKind, limit: u32) -> Self {
         assert!(contexts > 0 && nodes >= 4 && nodes <= 128);
         assert!(limit > 0 && limit < 1024);
+        if grid == ApmGridKind::Paq33 {
+            assert_eq!(nodes, 33);
+        }
         let mut table = vec![0u32; contexts * nodes];
         for c in 0..contexts {
             for j in 0..nodes {
-                // Nodes are the centers of equal stretched-probability bins:
-                // x_j = -2048 + (j+1/2)*4096/nodes, computed with the same
-                // integer order as the cmix/paq8 24-point construction.
-                let x = (((j * 2 + 1) * 4096) / (2 * nodes)) as i32 - 2048;
+                let x = match grid {
+                    ApmGridKind::UniformCenters => {
+                        (((j * 2 + 1) * 4096) / (2 * nodes)) as i32 - 2048
+                    }
+                    ApmGridKind::Paq33 => -2048 + 128 * j as i32,
+                };
                 table[c * nodes + j] = ((squash(x) as u32) << 20) + 6;
             }
         }
         Self {
             table,
             nodes,
+            grid,
             limit,
             last: 0,
             active: false,
@@ -677,9 +783,12 @@ impl BitApm {
     /// same integer logit units as paq's stretch table (-2048..2047).
     #[inline]
     fn predict(&mut self, x: i32, cxt: usize) -> i32 {
-        let scaled = (x + 2048) * (self.nodes as i32 - 1);
+        let scaled = match self.grid {
+            ApmGridKind::UniformCenters => (x + 2048) * (self.nodes as i32 - 1),
+            ApmGridKind::Paq33 => (x + 2048) * 32,
+        };
         let wt = (scaled & 4095) as u32;
-        let slot = (scaled >> 12) as usize;
+        let slot = ((scaled >> 12) as usize).min(self.nodes - 2);
         debug_assert!(slot + 1 < self.nodes);
         let base = cxt * self.nodes + slot;
         let a = (self.table[base] >> 13) as u64;
@@ -718,6 +827,35 @@ impl BitApm {
     }
 }
 
+#[inline]
+fn paq_hash2(a: u8, b: u8) -> u32 {
+    let (a, b) = (a as u32, b as u32);
+    let h = a
+        .wrapping_mul(200002979)
+        .wrapping_add(b.wrapping_mul(30005491))
+        .wrapping_add(0xffff_ffffu32.wrapping_mul(50004239))
+        .wrapping_add(0xffff_ffffu32.wrapping_mul(70004807))
+        .wrapping_add(0xffff_ffffu32.wrapping_mul(110002499));
+    h ^ (h >> 9)
+        ^ (a >> 2)
+        ^ (b >> 3)
+        ^ (0xffff_ffffu32 >> 4)
+        ^ (0xffff_ffffu32 >> 5)
+        ^ (0xffff_ffffu32 >> 6)
+}
+
+#[inline]
+fn paq_hash3(a: u8, b: u8, c: u8) -> u32 {
+    let (a, b, c) = (a as u32, b as u32, c as u32);
+    let h = a
+        .wrapping_mul(200002979)
+        .wrapping_add(b.wrapping_mul(30005491))
+        .wrapping_add(c.wrapping_mul(50004239))
+        .wrapping_add(0xffff_ffffu32.wrapping_mul(70004807))
+        .wrapping_add(0xffff_ffffu32.wrapping_mul(110002499));
+    h ^ (h >> 9) ^ (a >> 2) ^ (b >> 3) ^ (c >> 4) ^ (0xffff_ffffu32 >> 5) ^ (0xffff_ffffu32 >> 6)
+}
+
 /// Multi-resolution bit-tree SSE/APM postprocessor.  Coarse and fine
 /// confidence quantizations adapt independently and are averaged in linear
 /// probability space.  Using several resolutions reduces stochastic adaptation
@@ -727,6 +865,8 @@ struct BitSse {
     weights: Vec<i32>,
     weight_sum: i32,
     input_parts16: i32,
+    cascade_apms: Vec<BitApm>,
+    cascade_bits: u8,
 }
 
 impl BitSse {
@@ -737,7 +877,7 @@ impl BitSse {
     /// mixer probability.  Variants 1 and 2 retain the same count dynamics and
     /// safety blend but use fewer resolution lanes.  Variant 3 is the single
     /// 20-bin lane without the direct-input safety blend.
-    fn with_variant(variant: u8) -> Self {
+    fn with_variant(variant: u8, cascade_geometry: u8) -> Self {
         let (config, input_parts16): (&[(usize, u32, i32)], i32) = match variant {
             0 => (&[(18, 1023, 1), (20, 1023, 2), (24, 1023, 1)], 1),
             1 => (&[(20, 1023, 1)], 1),
@@ -751,16 +891,38 @@ impl BitSse {
             .collect();
         let weights: Vec<i32> = config.iter().map(|&(_, _, weight)| weight).collect();
         let weight_sum = weights.iter().sum();
+        let (stages, cascade_bits) = match cascade_geometry {
+            0 => (0, 0),
+            1 => (3, 16),
+            2 => (3, 15),
+            3 => (2, 16),
+            4 => (2, 15),
+            5 => (3, 14),
+            _ => panic!("unsupported SSE cascade geometry"),
+        };
+        let cascade_apms = (0..stages)
+            .map(|_| BitApm::with_grid(1usize << cascade_bits, 33, ApmGridKind::Paq33, 1023))
+            .collect();
         Self {
             apms,
             weights,
             weight_sum,
             input_parts16,
+            cascade_apms,
+            cascade_bits,
         }
     }
 
     #[inline]
-    fn predict(&mut self, pr: i32, node: usize, stretch: &[i16; 4096]) -> i32 {
+    fn predict(
+        &mut self,
+        pr: i32,
+        node: usize,
+        prev_byte: u8,
+        prev2_byte: u8,
+        prev3_byte: u8,
+        stretch: &[i16; 4096],
+    ) -> i32 {
         // The arithmetic coder ultimately uses 1..4094.  Clamping before the
         // APM makes the offline/probed and online bitstreams identical and
         // avoids spending adaptation budget on the two uncodable endpoints.
@@ -771,7 +933,23 @@ impl BitSse {
             acc += apm.predict(x, node) * weight;
         }
         let pavg = (acc + (self.weight_sum >> 1)) / self.weight_sum;
-        (pavg * (16 - self.input_parts16) + pin * self.input_parts16 + 8) / 16
+        let mut pcur = (pavg * (16 - self.input_parts16) + pin * self.input_parts16 + 8) / 16;
+        if !self.cascade_apms.is_empty() {
+            let xcur = stretch[(pcur.clamp(1, 4094)) as usize] as i32;
+            let mask = (1u32 << self.cascade_bits) - 1;
+            let c1 = ((node as u32) | ((prev_byte as u32) << 8)) & mask;
+            let c2 = ((node as u32) ^ paq_hash2(prev_byte, prev2_byte)) & mask;
+            let p1 = self.cascade_apms[0].predict(xcur, c1 as usize);
+            let p2 = self.cascade_apms[1].predict(xcur, c2 as usize);
+            pcur = if self.cascade_apms.len() == 2 {
+                (p1 + 2 * p2 + 1) / 3
+            } else {
+                let c3 = ((node as u32) ^ paq_hash3(prev_byte, prev2_byte, prev3_byte)) & mask;
+                let p3 = self.cascade_apms[2].predict(xcur, c3 as usize);
+                (p1 + 2 * p2 + p3 + 2) / 4
+            };
+        }
+        pcur
     }
 
     #[inline]
@@ -779,6 +957,18 @@ impl BitSse {
         for apm in self.apms.iter_mut() {
             apm.update(y);
         }
+        for apm in self.cascade_apms.iter_mut() {
+            apm.update(y);
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.apms.iter().map(|a| a.table.len() * 4).sum::<usize>()
+            + self
+                .cascade_apms
+                .iter()
+                .map(|a| a.table.len() * 4)
+                .sum::<usize>()
     }
 }
 
@@ -996,6 +1186,9 @@ enum PosCountStore {
     // p33-diet2: one byte per bit context; low nibble n0, high nibble n1,
     // count saturation at 15 so each count exactly fits its nibble.
     Packed(Vec<u8>),
+    // v6 count-decay representation: Q8 fixed-point counts in u16 lanes.
+    // One bit observation is 256 units; exact 19/20 rounding is part of format.
+    Scaled { n0: Vec<u16>, n1: Vec<u16> },
 }
 
 struct PositionBitExpert {
@@ -1011,19 +1204,28 @@ impl PositionBitExpert {
     const COUNT_MAX_DIET2: u8 = 15;
 
     fn with_prev(shift: u32, use_prev: bool) -> Self {
-        Self::with_prev_diet(shift, use_prev, false)
+        Self::with_prev_diet(shift, use_prev, false, false)
     }
 
     fn diet2(shift: u32, use_prev: bool) -> Self {
-        Self::with_prev_diet(shift, use_prev, true)
+        Self::with_prev_diet(shift, use_prev, true, false)
     }
 
-    fn with_prev_diet(shift: u32, use_prev: bool, diet2: bool) -> Self {
+    fn decay95(shift: u32, use_prev: bool) -> Self {
+        Self::with_prev_diet(shift, use_prev, true, true)
+    }
+
+    fn with_prev_diet(shift: u32, use_prev: bool, diet2: bool, decay95: bool) -> Self {
         assert!(matches!(shift, 2 | 4));
         let phases = 1usize << shift;
         let prev_states = if use_prev { 257 } else { 1 };
         let len = phases * prev_states * Self::TREE_NODES;
-        let counts = if diet2 {
+        let counts = if decay95 {
+            PosCountStore::Scaled {
+                n0: vec![0; len],
+                n1: vec![0; len],
+            }
+        } else if diet2 {
             PosCountStore::Packed(vec![0; len])
         } else {
             PosCountStore::Lanes {
@@ -1065,6 +1267,7 @@ impl PositionBitExpert {
                 let x = v[idx] as u32;
                 (x & 15, x >> 4)
             }
+            PosCountStore::Scaled { n0, n1 } => (n0[idx] as u32, n1[idx] as u32),
         }
     }
 
@@ -1075,11 +1278,21 @@ impl PositionBitExpert {
     #[inline]
     fn bit_p1(&self, pos: usize, prev_byte: u8, bitpos: usize, partial: u8) -> Option<f64> {
         let idx = self.index(pos, prev_byte, bitpos, partial);
-        let (z, o) = self.counts_at(idx);
-        if z + o == 0 {
-            None
+        if let PosCountStore::Scaled { n0, n1 } = &self.counts {
+            let z = n0[idx] as u32;
+            let o = n1[idx] as u32;
+            if z + o == 0 {
+                None
+            } else {
+                Some((o as f64 + 128.0) / (z as f64 + o as f64 + 256.0))
+            }
         } else {
-            Some((o as f64 + 0.5) / (z as f64 + o as f64 + 1.0))
+            let (z, o) = self.counts_at(idx);
+            if z + o == 0 {
+                None
+            } else {
+                Some((o as f64 + 0.5) / (z as f64 + o as f64 + 1.0))
+            }
         }
     }
 
@@ -1113,6 +1326,16 @@ impl PositionBitExpert {
                 }
                 v[idx] = (o << 4) | z;
             }
+            PosCountStore::Scaled { n0, n1 } => {
+                if bit == 1 {
+                    n1[idx] = n1[idx].saturating_add(256);
+                } else {
+                    n0[idx] = n0[idx].saturating_add(256);
+                }
+                // Exact 0.95 post-update decay, round-to-nearest ties away.
+                n0[idx] = ((n0[idx] as u32 * 19 + 10) / 20) as u16;
+                n1[idx] = ((n1[idx] as u32 * 19 + 10) / 20) as u16;
+            }
         }
     }
 
@@ -1120,6 +1343,7 @@ impl PositionBitExpert {
         match &self.counts {
             PosCountStore::Lanes { n0, n1 } => n0.len() + n1.len(),
             PosCountStore::Packed(v) => v.len(),
+            PosCountStore::Scaled { n0, n1 } => n0.len() * 2 + n1.len() * 2,
         }
     }
 }
@@ -2753,7 +2977,7 @@ impl MatchCopyExpert {
 /// mixer: paq's uniform 128 for the memory-diet inputs and exactly zero for
 /// every optional expert input, so companion mixtures begin with the same
 /// cold-start geometry as the base mixer.
-fn init_crown2_companion_weights(m: &mut BitMixer) {
+fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
     for input in [
         MATCH_COPY,
         ALIGN4,
@@ -2784,8 +3008,12 @@ fn init_crown2_companion_weights(m: &mut BitMixer) {
         WORDIND_PREV,
         WORDIND_BIGRAM,
         DBLIND_C,
+        WIKI_STEM_CUR,
     ] {
         m.set_initial_input_weight(input, 0);
+    }
+    if wiki_active {
+        m.set_initial_input_weight(WIKI_STEM_PREV, 0);
     }
 }
 
@@ -2816,8 +3044,15 @@ fn match_substrate_with_copypost(
 }
 
 #[inline]
-fn position_bit_expert(shift: u32, use_prev: bool, diet2: bool) -> PositionBitExpert {
-    if diet2 {
+fn position_bit_expert(
+    shift: u32,
+    use_prev: bool,
+    diet2: bool,
+    decay95: bool,
+) -> PositionBitExpert {
+    if decay95 {
+        PositionBitExpert::decay95(shift, use_prev)
+    } else if diet2 {
         PositionBitExpert::diet2(shift, use_prev)
     } else {
         PositionBitExpert::with_prev(shift, use_prev)
@@ -2856,6 +3091,7 @@ pub struct DirectFixedPointByteMixer {
     pos2_4: Option<Pos2BitExpert>,
     pos2_16: Option<Pos2BitExpert>,
     text: Option<TextByteExperts>,
+    wiki: Option<WikiCtxExperts>,
     bit_sse: Option<BitSse>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
@@ -2880,6 +3116,11 @@ pub struct DirectFixedPointByteMixer {
     conf_skip_margin: u16,
     copypost_enabled: bool,
     byte_confident: bool,
+    info_mass: u8,
+    byte_confident64: bool,
+    byte_cost_q12: u32,
+    last_final_p1: i32,
+    iw_context_age64_o4: bool,
     path_valid: bool,
     path3: SparsePathCounts,
     path4: SparsePathCounts,
@@ -2892,6 +3133,7 @@ pub struct DirectFixedPointByteMixer {
     history: Vec<u8>,
     prev_byte: u8,
     prev2_byte: u8,
+    prev3_byte: u8,
 }
 
 impl DirectFixedPointByteMixer {
@@ -2948,6 +3190,13 @@ impl DirectFixedPointByteMixer {
         logit_mixer.set_initial_input_weight(WORDIND_PREV, 0);
         logit_mixer.set_initial_input_weight(WORDIND_BIGRAM, 0);
         logit_mixer.set_initial_input_weight(DBLIND_C, 0);
+        logit_mixer.set_initial_input_weight(WIKI_STEM_CUR, 0);
+        if features.wiki_mask != 0 {
+            // Slot 15 remains the external-hybrid lane when wiki is off.  In
+            // the mutually exclusive wiki composition it is a zero-initialized
+            // structural input exactly like the other p51 lanes.
+            logit_mixer.set_initial_input_weight(WIKI_STEM_PREV, 0);
+        }
         if features.preconditioner {
             logit_mixer.enable_canonical_preconditioner();
         }
@@ -2955,6 +3204,10 @@ impl DirectFixedPointByteMixer {
         let crown2_lex =
             (crown2 & (CROWN2_WORDMATCH | CROWN2_WORDIND) != 0).then(Crown2Lexical::new);
         assert!(features.text_prior_mode == 0 || features.text_prior_mode == 7);
+        assert!(matches!(
+            features.info_mass,
+            INFOMASS_OFF | INFOMASS_PRESET36
+        ));
         let mut byte_mixer =
             ByteMixer::with_profile_geometry(zoo32, features.diet_profile, features.diet2);
         if features.text_prior_mode == 7 {
@@ -3009,22 +3262,31 @@ impl DirectFixedPointByteMixer {
             }),
             align4: features
                 .align4
-                .then(|| position_bit_expert(2, true, features.diet2)),
+                .then(|| position_bit_expert(2, true, features.diet2, features.count_decay95)),
             align16: features
                 .align16
-                .then(|| position_bit_expert(4, true, features.diet2)),
+                .then(|| position_bit_expert(4, true, features.diet2, features.count_decay95)),
             pos4: features
                 .align4
-                .then(|| position_bit_expert(2, false, features.diet2)),
+                .then(|| position_bit_expert(2, false, features.diet2, features.count_decay95)),
             pos16: features
                 .align16
-                .then(|| position_bit_expert(4, false, features.diet2)),
+                .then(|| position_bit_expert(4, false, features.diet2, features.count_decay95)),
             pos2_4: (features.align4 && !features.diet2).then(|| Pos2BitExpert::new(2)),
             pos2_16: (features.align16 && !features.diet2).then(|| Pos2BitExpert::new(4)),
-            text: (features.text_mask != 0)
-                .then(|| TextByteExperts::with_diet(features.text_mask, features.diet2)),
+            text: (features.text_mask != 0).then(|| {
+                TextByteExperts::with_diet_decay(
+                    features.text_mask,
+                    features.diet2,
+                    features.count_decay95,
+                )
+            }),
+            wiki: (features.wiki_mask != 0).then(|| WikiCtxExperts::new(features.wiki_mask)),
             bit_sse: if features.sse {
-                Some(BitSse::with_variant(features.sse_variant))
+                Some(BitSse::with_variant(
+                    features.sse_variant,
+                    features.sse_cascade_geometry,
+                ))
             } else {
                 None
             },
@@ -3067,18 +3329,23 @@ impl DirectFixedPointByteMixer {
             crown2_lex,
             l0_slow: (crown2 & CROWN2_MIXER2L != 0).then(|| {
                 let mut m = BitMixer::new(MIXER_INPUTS, BIT_CONTEXTS, 128, 2);
-                init_crown2_companion_weights(&mut m);
+                init_crown2_companion_weights(&mut m, features.wiki_mask != 0);
                 m
             }),
             l0_copy: (crown2 & CROWN2_MIXER2L != 0).then(|| {
                 let mut m = BitMixer::new(MIXER_INPUTS, 2 * BIT_CONTEXTS, 128, 7);
-                init_crown2_companion_weights(&mut m);
+                init_crown2_companion_weights(&mut m, features.wiki_mask != 0);
                 m
             }),
             l1: (crown2 & CROWN2_MIXER2L != 0).then(|| BitMixer::new(3, BIT_CONTEXTS, 128, 7)),
             conf_skip_margin: features.conf_skip_margin,
             copypost_enabled: features.match_model && features.copypost_mode != COPYPOST_OFF,
             byte_confident: true,
+            info_mass: features.info_mass,
+            byte_confident64: true,
+            byte_cost_q12: 0,
+            last_final_p1: 2048,
+            iw_context_age64_o4: false,
             path_valid: false,
             path3: SparsePathCounts::zero(),
             path4: SparsePathCounts::zero(),
@@ -3088,6 +3355,7 @@ impl DirectFixedPointByteMixer {
             history: Vec::new(),
             prev_byte: 0,
             prev2_byte: 0,
+            prev3_byte: 0,
         }
     }
 
@@ -3408,6 +3676,51 @@ impl DirectFixedPointByteMixer {
         }
     }
 
+    /// Capture the causal order-4 exact-match recurrence gate used by
+    /// information-mass preset 36.  `prepare_keys_only` has already resolved
+    /// the same table slot; age is measured between context start positions.
+    fn prepare_infomass_gate(&mut self) {
+        self.iw_context_age64_o4 = false;
+        if self.info_mass == INFOMASS_OFF {
+            return;
+        }
+        let pos = self.byte_mixer.position();
+        if pos < SHORT_MATCH_ORDER || !self.byte_mixer.diet_profile().use_table4() {
+            return;
+        }
+        let slot = self.byte_mixer.exact4.slot;
+        if slot < 0 {
+            return;
+        }
+        let stored = self.byte_mixer.table4.position(slot as usize);
+        if stored == 0 {
+            return;
+        }
+        let current_start = pos - SHORT_MATCH_ORDER;
+        let previous_start = (stored - 1) as usize;
+        if previous_start <= current_start {
+            self.iw_context_age64_o4 = current_start - previous_start <= 64;
+        }
+    }
+
+    /// Final causal integer multiplicity for preset 36: mass 2 only for a
+    /// byte costing at least 8 bits whose order-4 context recurs within 64
+    /// positions; mass 0 when every bit was already correct within margin 64;
+    /// otherwise unit mass.  The first eight positions always use unit mass.
+    fn iw_count_mass(&self) -> u8 {
+        if self.info_mass == INFOMASS_OFF || self.byte_mixer.position() < MATCH_ORDER {
+            return 1;
+        }
+        let high_cost = self.byte_cost_q12 >= 8 * 4096;
+        if high_cost && self.iw_context_age64_o4 {
+            2
+        } else if self.byte_confident64 {
+            0
+        } else {
+            1
+        }
+    }
+
     /// Encoder-only preparation.  The plaintext byte is already in hand in an
     /// encoder, so all eight high-child continuation masses on its bit path
     /// can be collected in one table pass.  This is purely an evaluation-order
@@ -3418,6 +3731,7 @@ impl DirectFixedPointByteMixer {
             panic!("external-expert mixer requires set_external before every byte");
         }
         self.byte_mixer.prepare_keys_only();
+        self.prepare_infomass_gate();
         if let Some(ppmd) = self.ppmd.as_mut() {
             ppmd.prepare_distribution(&mut self.byte_mixer);
         }
@@ -3451,6 +3765,9 @@ impl DirectFixedPointByteMixer {
         if let Some(text) = self.text.as_mut() {
             text.prepare_byte();
         }
+        if let Some(wiki) = self.wiki.as_mut() {
+            wiki.prepare_byte();
+        }
         if let Some(mm) = self.match_model.as_mut() {
             let key = self.byte_mixer.contexts().4;
             mm.prepare(key, self.byte_mixer.position(), &self.history);
@@ -3471,6 +3788,8 @@ impl DirectFixedPointByteMixer {
         self.bitpos = 0;
         self.partial_byte = 0;
         self.byte_confident = true;
+        self.byte_confident64 = true;
+        self.byte_cost_q12 = 0;
         self.byte_prepared = true;
     }
 
@@ -3479,11 +3798,15 @@ impl DirectFixedPointByteMixer {
             panic!("external-expert mixer requires set_external before every byte");
         }
         self.byte_mixer.prepare_keys_only();
+        self.prepare_infomass_gate();
         if let Some(ppmd) = self.ppmd.as_mut() {
             ppmd.prepare_distribution(&mut self.byte_mixer);
         }
         if let Some(text) = self.text.as_mut() {
             text.prepare_byte();
+        }
+        if let Some(wiki) = self.wiki.as_mut() {
+            wiki.prepare_byte();
         }
         if let Some(mm) = self.match_model.as_mut() {
             // contexts().4 is the exact trailing eight bytes.  prepare_keys_only
@@ -3509,6 +3832,8 @@ impl DirectFixedPointByteMixer {
         self.bitpos = 0;
         self.partial_byte = 0;
         self.byte_confident = true;
+        self.byte_confident64 = true;
+        self.byte_cost_q12 = 0;
         self.byte_prepared = true;
     }
 
@@ -3667,9 +3992,29 @@ impl DirectFixedPointByteMixer {
                 inputs[TEXT_INDIRECT16] = self.stretch[q as usize];
             }
         }
+        // Wiki structural contexts are indirect bit-history experts in the
+        // same lineage as TEXT_INDIRECT16.  They are remapped as documented
+        // at the slot constants; sleeping contexts contribute exact zero.
+        let bitctx8 = ((1usize << self.bitpos) | self.partial_byte as usize) as u8;
+        if let Some(wiki) = self.wiki.as_mut() {
+            if let Some(q) = wiki.coarse_input(bitctx8) {
+                inputs[WIKI_PARSE_COARSE] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.fine_input(bitctx8) {
+                inputs[WIKI_PARSE_FINE] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.entity_input(bitctx8) {
+                inputs[WIKI_ENTITY] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.stem_cur_input(bitctx8) {
+                inputs[WIKI_STEM_CUR] = self.stretch[q as usize];
+            }
+            if let Some(q) = wiki.stem_prev_input(bitctx8) {
+                inputs[WIKI_STEM_PREV] = self.stretch[q as usize];
+            }
+        }
         // Crown2 double-indirect and sparse-word indirect contexts are the
         // same kind of per-bit binary experts as the p26 indirect input.
-        let bitctx8 = ((1usize << self.bitpos) | self.partial_byte as usize) as u8;
         if let Some(di) = self.dblind_a.as_mut() {
             if let Some(q) = di.input(bitctx8, 0x1D1BEC71000u64) {
                 inputs[DBLIND_A] = self.stretch[q as usize];
@@ -3719,9 +4064,9 @@ impl DirectFixedPointByteMixer {
             let copy_active = inputs[MATCH_COPY] != 0
                 || inputs[MATCH_SHORT] != 0
                 || inputs[MATCH_MID] != 0
-                || inputs[WMATCH_CUR] != 0
-                || inputs[WMATCH_CURPREV] != 0
-                || inputs[WMATCH_BIGRAM] != 0;
+                || (self.wmatch_cur.is_some() && inputs[WMATCH_CUR] != 0)
+                || (self.wmatch_curprev.is_some() && inputs[WMATCH_CURPREV] != 0)
+                || (self.wmatch_bigram.is_some() && inputs[WMATCH_BIGRAM] != 0);
             let copy_cxt = self.bitpos | ((copy_active as usize) << 3);
             let pr2 = self
                 .l0_copy
@@ -3740,15 +4085,24 @@ impl DirectFixedPointByteMixer {
         } else {
             self.logit_mixer.predict(&inputs, self.bitpos)
         };
-        if let Some(sse) = self.bit_sse.as_mut() {
+        let final_p1 = if let Some(sse) = self.bit_sse.as_mut() {
             // The sentinel partial-byte form is exactly paq's c0: bit position
             // is implicit in its highest set bit and the low bits are the prior
             // MSB-first prefix at this byte-tree node.
             let node = (1usize << self.bitpos) | self.partial_byte as usize;
-            sse.predict(pr, node, &self.stretch)
+            sse.predict(
+                pr,
+                node,
+                self.prev_byte,
+                self.prev2_byte,
+                self.prev3_byte,
+                &self.stretch,
+            )
         } else {
             pr
-        }
+        };
+        self.last_final_p1 = final_p1;
+        final_p1
     }
 
     /// Return P(next bit=1) as a 12-bit integer for the current bit position.
@@ -3773,18 +4127,34 @@ impl DirectFixedPointByteMixer {
         // preserves the causal rule measured in p19 even when SSE is enabled;
         // the interaction is explicitly part of the grand-v2 format rather
         // than a post-hoc use of the calibrated probability.
+        // The mixer2l composition uses the final pre-SSE layer-1 probability
+        // as "the raw integer-mixer probability"; the single-layer composition
+        // keeps the grand-v2 base-mixer rule.  Information-mass confidence uses
+        // exactly the same causal probability definition.
+        let raw_pr = if let Some(l1) = self.l1.as_ref() {
+            l1.prob()
+        } else {
+            self.logit_mixer.prob()
+        };
         if self.conf_skip_margin != 0 {
-            // The mixer2l composition uses the final pre-SSE layer-1
-            // probability as "the raw integer-mixer probability"; the
-            // single-layer composition keeps the grand-v2 base-mixer rule.
-            let pr = if let Some(l1) = self.l1.as_ref() {
-                l1.prob()
-            } else {
-                self.logit_mixer.prob()
-            };
             let m = self.conf_skip_margin as i32;
-            let confident_correct = if bit == 1 { pr >= 4096 - m } else { pr <= m };
+            let confident_correct = if bit == 1 {
+                raw_pr >= 4096 - m
+            } else {
+                raw_pr <= m
+            };
             self.byte_confident &= confident_correct;
+        }
+        if self.info_mass != INFOMASS_OFF {
+            let close64 = if bit == 1 {
+                raw_pr >= 4096 - 64
+            } else {
+                raw_pr <= 64
+            };
+            self.byte_confident64 &= close64;
+            self.byte_cost_q12 = self
+                .byte_cost_q12
+                .saturating_add(bit_cost_q12(self.last_final_p1, bit));
         }
         self.logit_mixer.update(bit);
         if let Some(m) = self.l0_slow.as_mut() {
@@ -3801,6 +4171,9 @@ impl DirectFixedPointByteMixer {
         }
         if let Some(text) = self.text.as_mut() {
             text.update_indirect_bit(bit);
+        }
+        if let Some(wiki) = self.wiki.as_mut() {
+            wiki.update_bit(bit);
         }
         if self.copypost_enabled {
             // Copy posterior training consumes the just-revealed bit while
@@ -3910,6 +4283,9 @@ impl DirectFixedPointByteMixer {
             if let Some(text) = self.text.as_mut() {
                 text.update_byte(byte);
             }
+            if let Some(wiki) = self.wiki.as_mut() {
+                wiki.update_byte(byte);
+            }
             if let Some(ppmd) = self.ppmd.as_mut() {
                 // Owned order-5/6/7 and rolling order-10/12 tables are updated
                 // for every revealed byte.  Shared tables still obey the
@@ -3917,13 +4293,18 @@ impl DirectFixedPointByteMixer {
                 // part of the grand-v3 bitstream definition.
                 ppmd.update(byte);
             }
-            let skip_sparse = self.conf_skip_margin != 0
-                && self.byte_confident
-                && self.byte_mixer.position() >= 8;
-            if skip_sparse {
-                self.byte_mixer.update_statistics_skip_sparse(byte);
+            if self.info_mass != INFOMASS_OFF {
+                let mass = self.iw_count_mass();
+                self.byte_mixer.update_statistics_infomass(byte, mass);
             } else {
-                self.byte_mixer.update_statistics(byte);
+                let skip_sparse = self.conf_skip_margin != 0
+                    && self.byte_confident
+                    && self.byte_mixer.position() >= 8;
+                if skip_sparse {
+                    self.byte_mixer.update_statistics_skip_sparse(byte);
+                } else {
+                    self.byte_mixer.update_statistics(byte);
+                }
             }
             if let Some(mm) = self.match_model.as_mut() {
                 mm.update(byte, pos_before);
@@ -3967,6 +4348,7 @@ impl DirectFixedPointByteMixer {
             {
                 self.history.push(byte);
             }
+            self.prev3_byte = self.prev2_byte;
             self.prev2_byte = self.prev_byte;
             self.prev_byte = byte;
             self.bitpos = 0;
@@ -4062,8 +4444,11 @@ impl DirectFixedPointByteMixer {
             out.push_str(" ");
             out.push_str(&text.memory_report());
         }
-        if self.bit_sse.is_some() {
-            out.push_str(" bitsse=63488B");
+        if let Some(wiki) = self.wiki.as_ref() {
+            out.push_str(&format!(" wikictx={}B", wiki.memory_bytes()));
+        }
+        if let Some(sse) = self.bit_sse.as_ref() {
+            out.push_str(&format!(" bitsse={}B", sse.memory_bytes()));
         }
         for wm in [
             self.wmatch_cur.as_ref(),

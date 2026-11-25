@@ -2,3 +2,6 @@ venv
 __pycache__/
 *.pyc
 rustmixer/target/
+
+# local grand-v6 validation artifacts
+benchv6/

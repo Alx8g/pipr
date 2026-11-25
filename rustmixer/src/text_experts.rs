@@ -297,6 +297,13 @@ impl TextByteExperts {
     /// repeated text contexts concentrate in a working set much smaller than
     /// the table; see DIET2_RESULTS.md.  The choice is part of the format.
     pub fn with_diet(mask: u8, diet2: bool) -> Self {
+        Self::with_diet_decay(mask, diet2, false)
+    }
+
+    /// diet2 geometry plus optional deterministic 0.95 decay for the indirect
+    /// bit-history table only.  Continuation-table byte experts keep their
+    /// canonical count31 behavior in the measured v6 passenger.
+    pub fn with_diet_decay(mask: u8, diet2: bool, decay95: bool) -> Self {
         let shift = if diet2 { 1 } else { 0 };
         let slots = move |full: usize| full >> shift;
         Self {
@@ -326,7 +333,7 @@ impl TextByteExperts {
             indirect_ctx1: 0,
             indirect_context: 0,
             byte_pos: 0,
-            indirect_bits: BinaryContextTable::new(1 << 17, 2),
+            indirect_bits: BinaryContextTable::new_with_decay(1 << 17, 2, decay95),
             // The capacities mirror the memory-diet design: exact keys,
             // saturating count31 continuations, small inline rows, deterministic
             // overflow order and replacement.  Memory is bounded even for
@@ -660,12 +667,16 @@ mod tests {
 /// per bit-tree node; the bit position and partial byte are part of the key.
 /// This is the bounded-memory analogue of cmix's context->bit-history indirect
 /// models.
+enum BinaryCountStore {
+    Compact { n0: Vec<u8>, n1: Vec<u8> },
+    Scaled { n0: Vec<u16>, n1: Vec<u16> },
+}
+
 pub struct BinaryContextTable {
     ways: usize,
     mask: usize,
     keys: Vec<u64>,
-    n0: Vec<u8>,
-    n1: Vec<u8>,
+    counts: BinaryCountStore,
     active_context: bool,
     participating: bool,
     update_index: usize,
@@ -675,15 +686,29 @@ pub struct BinaryContextTable {
 
 impl BinaryContextTable {
     pub fn new(slots: usize, ways: usize) -> Self {
+        Self::new_with_decay(slots, ways, false)
+    }
+
+    pub fn new_with_decay(slots: usize, ways: usize, decay95: bool) -> Self {
         assert!(slots.is_power_of_two() && slots >= 16);
         assert!(ways == 2);
         let entries = slots * ways;
+        let counts = if decay95 {
+            BinaryCountStore::Scaled {
+                n0: vec![0; entries],
+                n1: vec![0; entries],
+            }
+        } else {
+            BinaryCountStore::Compact {
+                n0: vec![0; entries],
+                n1: vec![0; entries],
+            }
+        };
         Self {
             ways,
             mask: slots - 1,
             keys: vec![0; entries],
-            n0: vec![0; entries],
-            n1: vec![0; entries],
+            counts,
             active_context: false,
             participating: false,
             update_index: 0,
@@ -718,15 +743,25 @@ impl BinaryContextTable {
             }
         }
         if found != usize::MAX {
-            let n0 = self.n0[found] as u32;
-            let n1 = self.n1[found] as u32;
-            let total = n0 + n1;
-            if total != 0 {
-                // Laplace-smoothed integer probability on the arithmetic
-                // coder's 12-bit scale.  Integer arithmetic makes this part of
-                // the format independent of floating-point rounding.
-                self.q12 = (((n1 + 1) * 4095) / (total + 2)) as u16;
-                self.participating = true;
+            match &self.counts {
+                BinaryCountStore::Compact { n0, n1 } => {
+                    let z = n0[found] as u32;
+                    let o = n1[found] as u32;
+                    let total = z + o;
+                    if total != 0 {
+                        self.q12 = (((o + 1) * 4095) / (total + 2)) as u16;
+                        self.participating = true;
+                    }
+                }
+                BinaryCountStore::Scaled { n0, n1 } => {
+                    let z = n0[found] as u32;
+                    let o = n1[found] as u32;
+                    let total = z + o;
+                    if total != 0 {
+                        self.q12 = (((o + 256) * 4095) / (total + 512)) as u16;
+                        self.participating = true;
+                    }
+                }
             }
             self.update_index = found;
         } else if first_empty != usize::MAX {
@@ -748,18 +783,40 @@ impl BinaryContextTable {
         let idx = self.update_index;
         if self.keys[idx] != self.pending_key {
             self.keys[idx] = self.pending_key;
-            self.n0[idx] = 0;
-            self.n1[idx] = 0;
+            match &mut self.counts {
+                BinaryCountStore::Compact { n0, n1 } => {
+                    n0[idx] = 0;
+                    n1[idx] = 0;
+                }
+                BinaryCountStore::Scaled { n0, n1 } => {
+                    n0[idx] = 0;
+                    n1[idx] = 0;
+                }
+            }
         }
-        let total = self.n0[idx] as u32 + self.n1[idx] as u32;
-        if total >= 31 {
-            self.n0[idx] >>= 1;
-            self.n1[idx] >>= 1;
-        }
-        if bit == 0 {
-            self.n0[idx] = self.n0[idx].saturating_add(1);
-        } else {
-            self.n1[idx] = self.n1[idx].saturating_add(1);
+        match &mut self.counts {
+            BinaryCountStore::Compact { n0, n1 } => {
+                let total = n0[idx] as u32 + n1[idx] as u32;
+                if total >= 31 {
+                    n0[idx] >>= 1;
+                    n1[idx] >>= 1;
+                }
+                if bit == 0 {
+                    n0[idx] = n0[idx].saturating_add(1);
+                } else {
+                    n1[idx] = n1[idx].saturating_add(1);
+                }
+            }
+            BinaryCountStore::Scaled { n0, n1 } => {
+                if bit == 0 {
+                    n0[idx] = n0[idx].saturating_add(256);
+                } else {
+                    n1[idx] = n1[idx].saturating_add(256);
+                }
+                // Exact deterministic 0.95 post-update decay in Q8 counts.
+                n0[idx] = ((n0[idx] as u32 * 19 + 10) / 20) as u16;
+                n1[idx] = ((n1[idx] as u32 * 19 + 10) / 20) as u16;
+            }
         }
     }
 
@@ -768,6 +825,10 @@ impl BinaryContextTable {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.keys.len() * (8 + 1 + 1)
+        self.keys.len() * 8
+            + match &self.counts {
+                BinaryCountStore::Compact { n0, n1 } => n0.len() + n1.len(),
+                BinaryCountStore::Scaled { n0, n1 } => n0.len() * 2 + n1.len() * 2,
+            }
     }
 }

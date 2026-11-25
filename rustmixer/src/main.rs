@@ -10,9 +10,11 @@ use pipr::fixed::{
     adaptive_decode_fixed_direct_with_feature_options,
     adaptive_encode_fixed_direct_with_report_feature_options, FixedFeatureOptions, COPYPOST_FULL,
     COPYPOST_OFF, COPYPOST_SIMPLE, CP_AB_NO_EVIDENCE, CROWN2_ALL, CROWN2_DBLIND, CROWN2_DBLIND3,
-    CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND, CROWN2_WORDMATCH,
+    CROWN2_KNOWN, CROWN2_MIXER2L, CROWN2_WMATCHBIG, CROWN2_WORDIND, CROWN2_WORDMATCH, INFOMASS_OFF,
+    INFOMASS_PRESET36,
 };
 use pipr::text_experts::TEXT_ALL;
+use pipr::wikictx_experts::WIKI_ALL;
 
 const MAGIC: &[u8; 4] = b"PIPR";
 const VERSION_LEGACY: u8 = 1;
@@ -50,7 +52,10 @@ const FLAG_PPMD: u16 = 1 << 14;
 // byte9 (grand-v5, allocated centrally): 0x01 copypost full posterior
 //        marginalization, 0x02 RMSProp-preconditioned mixer,
 //        0x04 canonical generic-text cold-start prior,
-//        0x08..0x80 reserved/rejected.
+//        0x08 information-mass preset 36 (grand-v6),
+//        0x10 wiki structural contexts mask7 (grand-v6),
+//        0x20 small-geometry SSE cascade + decay0.95 (grand-v6),
+//        0x40..0x80 reserved/rejected.
 //
 // EXT_DIET2 resolves the p33/grand-v3 bit-14 collision.  The 0x80 escape was
 // reserved-and-rejected in every valid grand-v4 stream, so using it cannot
@@ -66,7 +71,11 @@ const EXT_KNOWN: u8 = CROWN2_KNOWN | EXT_DIET2 | EXT_V5_MORE;
 const EXT5_COPYPOST: u8 = 0x01;
 const EXT5_PRECOND: u8 = 0x02;
 const EXT5_TEXTPRIOR: u8 = 0x04;
-const EXT5_KNOWN: u8 = EXT5_COPYPOST | EXT5_PRECOND | EXT5_TEXTPRIOR;
+const EXT5_INFOMASS: u8 = 0x08;
+const EXT5_WIKICTX: u8 = 0x10;
+const EXT5_SSEGEOM: u8 = 0x20;
+const EXT5_KNOWN: u8 =
+    EXT5_COPYPOST | EXT5_PRECOND | EXT5_TEXTPRIOR | EXT5_INFOMASS | EXT5_WIKICTX | EXT5_SSEGEOM;
 const CANONICAL_TEXT_PRIOR_MODE: u8 = 7;
 // Bit 15 marks the legacy numeric compression-level namespace.  Level streams
 // are always version-2 and never carry grand-v4 extended features.
@@ -86,7 +95,16 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v5 streams: grand-v4 plus canonical\ncopypost and RMSProp mixer preconditioning.  Byte8 bit 0x80 is the v5 escape;\nbyte9 carries the central v5 feature registry and bytes 10..15 a 48-bit length.\nUnextended grand-v4/v3/v2/legacy streams decode exactly.  --copypost off\n--no-precond reproduces exact grand-v4; --no-crown2 --no-diet2 reproduces\ngrand-v3; adding --no-ppmd reproduces grand-v2.  --level 1..9 selects the\nlegacy speed/ratio ladder exactly (level 9 is grand-v2, not the v5 default).";
+const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--grand|--legacy] [--raw] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v6 streams: canonical grand-v5 plus
+information mass preset 36, wiki structural contexts mask7, count decay 0.95,
+and the half-context small SSE cascade.  Byte8 bit 0x80 is the v5/v6 escape;
+byte9 carries the central feature registry and bytes 10..15 a 48-bit length.
+Unextended grand-v4/v3/v2/legacy streams decode exactly.  Use
+--no-infomass --no-wikictx --no-decay95 --no-sse-cascade for exact grand-v5;
+adding --copypost off --no-precond reproduces exact grand-v4; --no-crown2
+--no-diet2 reproduces grand-v3; adding --no-ppmd reproduces grand-v2.
+--level 1..9 selects the legacy speed/ratio ladder exactly (level 9 is
+grand-v2, not the v6 default).";
 
 struct Args {
     mode: String,
@@ -211,6 +229,10 @@ fn parse_args() -> Result<Args, String> {
     features.copypost_mode = COPYPOST_FULL;
     features.copypost_ablate = CP_AB_NO_EVIDENCE;
     features.preconditioner = true;
+    features.info_mass = INFOMASS_PRESET36;
+    features.wiki_mask = WIKI_ALL;
+    features.count_decay95 = true;
+    features.sse_cascade_geometry = 2;
     let mut length = None;
     let mut level = None;
     let mut auto_text_prior = false;
@@ -349,6 +371,39 @@ fn parse_args() -> Result<Args, String> {
             "--no-auto-text-prior" => auto_text_prior = false,
             "--precond" => features.preconditioner = true,
             "--no-precond" => features.preconditioner = false,
+            "--infomass" => {
+                let value = it.next().ok_or("--infomass requires 36")?;
+                features.info_mass = match value.as_str() {
+                    "36" | "on" | "canonical" => INFOMASS_PRESET36,
+                    "0" | "off" => INFOMASS_OFF,
+                    _ => return Err("only --infomass 36 is integrated in grand-v6".into()),
+                };
+            }
+            "--no-infomass" => features.info_mass = INFOMASS_OFF,
+            "--wikictx" => {
+                let value = it.next().ok_or("--wikictx requires 7")?;
+                features.wiki_mask = match value.as_str() {
+                    "7" | "on" | "all" => WIKI_ALL,
+                    "0" | "off" => 0,
+                    _ => {
+                        return Err("only composition --wikictx 7 is integrated in grand-v6".into())
+                    }
+                };
+            }
+            "--no-wikictx" => features.wiki_mask = 0,
+            "--decay95" => features.count_decay95 = true,
+            "--no-decay95" => features.count_decay95 = false,
+            "--sse-cascade-geom" => {
+                let value = it.next().ok_or("--sse-cascade-geom requires 1..=5")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--sse-cascade-geom requires 1..=5")?;
+                if !(1..=5).contains(&parsed) {
+                    return Err("--sse-cascade-geom requires 1..=5".into());
+                }
+                features.sse_cascade_geometry = parsed;
+            }
+            "--no-sse-cascade" => features.sse_cascade_geometry = 0,
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -487,6 +542,10 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         copypost_ablate: 0,
         preconditioner: false,
         text_prior_mode: 0,
+        info_mass: pipr::fixed::INFOMASS_OFF,
+        wiki_mask: 0,
+        count_decay95: false,
+        sse_cascade_geometry: 0,
         diet_profile: DietProfile::Full,
         match_orders: 7,
         match_backward_cap: 64,
@@ -530,6 +589,32 @@ fn header_bytes(
             "text-prior mode {} is not representable in grand-v5 containers",
             features.text_prior_mode
         ));
+    }
+    if features.info_mass == INFOMASS_PRESET36 {
+        ext5 |= EXT5_INFOMASS;
+    } else if features.info_mass != INFOMASS_OFF {
+        return Err(format!(
+            "information-mass preset {} is not representable in grand-v6 containers",
+            features.info_mass
+        ));
+    }
+    if features.wiki_mask == WIKI_ALL {
+        if features.crown2 & CROWN2_WORDMATCH != 0 {
+            return Err("wikictx slots share the crown2 word-match lanes; the mechanisms are mutually exclusive in grand-v6 containers".into());
+        }
+        ext5 |= EXT5_WIKICTX;
+    } else if features.wiki_mask != 0 {
+        return Err(format!(
+            "partial wiki mask {} is raw-research-only and not representable in grand-v6 containers",
+            features.wiki_mask
+        ));
+    }
+    if features.count_decay95 || features.sse_cascade_geometry != 0 {
+        if features.count_decay95 && features.sse_cascade_geometry == 2 {
+            ext5 |= EXT5_SSEGEOM;
+        } else {
+            return Err("only the canonical small-geometry SSE cascade plus decay0.95 is representable in grand-v6 containers; other geometries are raw research streams".into());
+        }
     }
     if ext5 != 0 {
         extended |= EXT_V5_MORE;
@@ -695,6 +780,21 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
                 if x5 & EXT5_TEXTPRIOR != 0 {
                     features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
                 }
+                if x5 & EXT5_INFOMASS != 0 {
+                    features.info_mass = INFOMASS_PRESET36;
+                }
+                if x5 & EXT5_WIKICTX != 0 {
+                    features.wiki_mask = WIKI_ALL;
+                }
+                if x5 & EXT5_SSEGEOM != 0 {
+                    features.count_decay95 = true;
+                    features.sse_cascade_geometry = 2;
+                }
+                if features.wiki_mask != 0 && features.crown2 & CROWN2_WORDMATCH != 0 {
+                    return Err(
+                        "grand-v6 wikictx stream conflicts with crown2 word-match lanes".into(),
+                    );
+                }
                 lenbytes[2..].copy_from_slice(&filebytes[10..HEADER_LEN]);
             } else {
                 lenbytes[1..].copy_from_slice(&filebytes[9..HEADER_LEN]);
@@ -719,7 +819,7 @@ fn parse_header(filebytes: &[u8]) -> Result<(usize, bool, FixedFeatureOptions, &
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -733,6 +833,10 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.copypost_ablate,
         features.preconditioner,
         features.text_prior_mode,
+        features.info_mass,
+        features.wiki_mask,
+        features.count_decay95,
+        features.sse_cascade_geometry,
         features.diet_profile.name(),
         features.match_orders,
         features.match_backward_cap,
@@ -745,8 +849,20 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
     if features.copypost_mode != COPYPOST_OFF
         || features.preconditioner
         || features.text_prior_mode != 0
+        || features.info_mass != INFOMASS_OFF
+        || features.wiki_mask != 0
+        || features.count_decay95
+        || features.sse_cascade_geometry != 0
     {
-        "grandv5"
+        if features.info_mass != INFOMASS_OFF
+            || features.wiki_mask != 0
+            || features.count_decay95
+            || features.sse_cascade_geometry != 0
+        {
+            "grandv6"
+        } else {
+            "grandv5"
+        }
     } else if features.diet2 {
         "grandv4+diet2"
     } else if features.crown2 != 0 {
@@ -920,6 +1036,36 @@ mod tests {
         assert_eq!(decoded.copypost_ablate, CP_AB_NO_EVIDENCE);
         assert!(decoded.preconditioner);
         assert_eq!(decoded.text_prior_mode, 0);
+    }
+
+    #[test]
+    fn v6_extension_header_roundtrip_carries_all_passengers() {
+        let mut features = v5_features();
+        features.info_mass = INFOMASS_PRESET36;
+        features.wiki_mask = WIKI_ALL;
+        features.count_decay95 = true;
+        features.sse_cascade_geometry = 2;
+        let header = header_bytes(123_456, true, features, None).expect("v6 header");
+        assert_eq!(header[8] & EXT_V5_MORE, EXT_V5_MORE);
+        assert_eq!(
+            header[9],
+            EXT5_COPYPOST | EXT5_PRECOND | EXT5_INFOMASS | EXT5_WIKICTX | EXT5_SSEGEOM
+        );
+        let mut stream = header.to_vec();
+        stream.extend_from_slice(&[0u8; 4]);
+        let (_, _, decoded, _) = parse_header(&stream).expect("parse v6 header");
+        assert_eq!(decoded.info_mass, INFOMASS_PRESET36);
+        assert_eq!(decoded.wiki_mask, WIKI_ALL);
+        assert!(decoded.count_decay95);
+        assert_eq!(decoded.sse_cascade_geometry, 2);
+    }
+
+    #[test]
+    fn v6_wikictx_and_crown2_wordmatch_are_mutually_exclusive() {
+        let mut features = v5_features();
+        features.wiki_mask = WIKI_ALL;
+        features.crown2 |= CROWN2_WORDMATCH;
+        assert!(header_bytes(8, true, features, None).is_err());
     }
 
     #[test]

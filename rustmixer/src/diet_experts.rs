@@ -764,6 +764,22 @@ impl SparseCountTable {
         self.overflow.max_count()
     }
 
+    /// Table occupancy normally means a nonzero continuation-count total.
+    /// Information-mass updates may deliberately create metadata-only exact
+    /// match entries whose continuation mass is zero.  Those entries are still
+    /// occupied structural state: exact-match position/confirmation metadata is
+    /// independent of the sparse continuation histogram.  Tables without match
+    /// metadata have no positions array, so this reduces exactly to the legacy
+    /// `total != 0` test there.
+    #[inline]
+    fn cell_occupied(&self, slot: usize) -> bool {
+        self.total[slot] != 0
+            || self
+                .positions
+                .as_ref()
+                .map_or(false, |positions| positions[slot] != 0)
+    }
+
     /// Enable an exact inverse probe index and occupancy bitset from table
     /// construction time.  These structures are accelerators only: every
     /// candidate key is still verified against the primary table and insertion
@@ -772,7 +788,7 @@ impl SparseCountTable {
         if self.full_index.is_none() {
             let mut index = FullIndex::new(self.slots);
             for slot in 0..self.slots {
-                if self.total[slot] != 0 {
+                if self.cell_occupied(slot) {
                     index.insert(self.keys.get(slot), slot);
                 }
             }
@@ -781,7 +797,7 @@ impl SparseCountTable {
         if self.occupied_bits.is_none() {
             let mut bits = vec![0u64; self.slots.div_ceil(64)];
             for slot in 0..self.slots {
-                if self.total[slot] != 0 {
+                if self.cell_occupied(slot) {
                     bits[slot >> 6] |= 1u64 << (slot & 63);
                 }
             }
@@ -889,7 +905,7 @@ impl SparseCountTable {
         let mut i = i0;
         loop {
             // i is always masked into the fixed table extent.
-            if unsafe { *self.total.get_unchecked(i) } == 0 {
+            if !self.cell_occupied(i) {
                 self.probe_valid = true;
                 self.probe_key = key;
                 self.probe_slot = -1;
@@ -927,7 +943,7 @@ impl SparseCountTable {
         }
         let mut index = FullIndex::new(self.slots);
         for slot in 0..self.slots {
-            if self.total[slot] != 0 {
+            if self.cell_occupied(slot) {
                 let key = self.keys.get(slot);
                 index.insert(key, slot);
             }
@@ -1676,6 +1692,24 @@ impl BackoffNGramExpert {
     pub fn update_local_skip_sparse(&mut self, byte: u8, pos: usize) {
         if pos >= 1 {
             self.bump_count1(self.k1, byte);
+        }
+    }
+
+    /// Integer-multiplicity update used by the canonical information-mass
+    /// passenger.  Repeating the ordinary increment is deliberate: rescale
+    /// boundaries and insertion order are exactly those of the same number of
+    /// successive identical observations.
+    pub fn update_local_weighted(&mut self, byte: u8, pos: usize, low_mass: u8, sparse_mass: u8) {
+        if pos >= 1 {
+            for _ in 0..low_mass {
+                self.bump_count1(self.k1, byte);
+            }
+        }
+        if pos >= 3 && sparse_mass != 0 && self.max_order >= 3 {
+            let slot = self.table3.slot_for_update(self.k3);
+            for _ in 0..sparse_mass {
+                self.table3.increment(slot, byte);
+            }
         }
     }
 }
