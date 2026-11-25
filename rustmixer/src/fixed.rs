@@ -221,12 +221,17 @@ pub const SPARSE_0F: usize = 47;
 const INTERVAL_RATIO_INPUTS: usize = 44;
 
 /// p74 experimental DMC forest inputs.  They are exactly zero unless byte10
-/// bit 0x08 is enabled; slot 51 remains an unused zero so the four-input
+/// bit 0x20 is enabled; slot 51 remains an unused zero so the four-input
 /// extension preserves pairwise accumulator boundaries.
 pub const DMC_TH32: usize = 48;
 pub const DMC_TH128: usize = 49;
 pub const DMC_TH512: usize = 50;
 pub const DMC_ZERO_PAD: usize = 51;
+
+/// Exact p83/p87 causal conflict-gate thresholds in q12 units.  These are
+/// part of the chained-extension 0x02 feature definition, not runtime tunables.
+pub const DMC_COPY_GATE_CONF_Q12: u16 = 3584;
+pub const DMC_COPY_GATE_MIN_AGREEMENT_Q12: u16 = 3072;
 
 /// p73 numeric/structured-binary ResidualMap evidence pairs, shifted past the
 /// p74 DMC block in the grand-v10 reconciliation.  Each byte-valued predictor
@@ -393,6 +398,15 @@ pub struct FixedFeatureOptions {
     /// use exactly 19 (6 MiB/model, 18 MiB/forest).  Other values are raw
     /// research geometry and are rejected in container mode.
     pub dmc_node_bits: u8,
+    /// Mechanism-verified causal DMC/copy-conflict interference gate.  When
+    /// enabled, the three DMC mixer inputs are zeroed for exactly the current
+    /// bit iff the highest-precision causal copy hypothesis has confidence
+    /// at least 3584/4096, independent candidate agreement at least
+    /// 3072/4096, and the unweighted DMC input sum opposes the copy direction.
+    /// The DMC state graphs still observe and adapt to the revealed bit; only
+    /// their mixer evidence for this bit is suppressed.  Off preserves every
+    /// pre-p87 stream exactly; on is signaled by version-5 byte10 escape 0x80 plus chained bit 0x02.
+    pub dmc_copy_gate: bool,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -435,6 +449,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -473,6 +488,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -513,6 +529,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -552,6 +569,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -591,6 +609,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -631,6 +650,7 @@ impl FixedFeatureOptions {
             sparsematch: false,
             dmc: false,
             dmc_node_bits: 19,
+            dmc_copy_gate: false,
             numeric_lms: false,
             numeric_hand: false,
         }
@@ -667,6 +687,7 @@ impl FixedFeatureOptions {
             || self.record
             || self.sparsematch
             || self.dmc
+            || self.dmc_copy_gate
     }
 }
 
@@ -4202,9 +4223,13 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     record: Option<RecordModelLite>,
     sparse_df: Option<SparseMatchExpert>,
     sparse_0f: Option<SparseMatchExpert>,
-    // p74 experimental adaptive suffix-state graphs.  This is present only in
-    // byte10-bit-0x08 streams; otherwise slots 48..50 remain exactly zero.
+    // p74 adaptive suffix-state graphs.  This is present only in
+    // byte10-bit-0x20 streams; otherwise slots 48..50 remain exactly zero.
     dmc: Option<DmcForestLite>,
+    // p87 causal DMC/copy-conflict gate (chained-extension bit 0x02).  The count is
+    // diagnostic only; the predicate itself uses solely pre-bit causal state.
+    dmc_copy_gate: bool,
+    dmc_copy_gate_bits: u64,
     // p73 numeric/structured-binary ResidualMap experts.  The object is absent
     // unless at least one numeric family is enabled; disabled family contexts
     // are skipped inside the model and their slots remain exact zeros.
@@ -4527,6 +4552,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             dmc: features
                 .dmc
                 .then(|| DmcForestLite::with_node_bits(features.dmc_node_bits as usize)),
+            dmc_copy_gate: features.dmc_copy_gate,
+            dmc_copy_gate_bits: 0,
             numeric: (features.numeric_lms || features.numeric_hand)
                 .then(|| NumericModel::new(features.numeric_lms, features.numeric_hand)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
@@ -5246,8 +5273,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
 
     /// Highest-precision active byte-order copy prediction at this bit node.
     /// Order 8 is preferred, then order 6, then order 4.  This read-only probe
-    /// is used only by encoder diagnostics; model inputs continue to use each
-    /// substrate independently exactly as before.
+    /// is used by encoder diagnostics and by the causal DMC conflict gate;
+    /// model inputs continue to use each substrate independently exactly as before.
     fn copy_regime_p1_order(&self, bitpos: usize, partial: u8) -> Option<(f64, u8)> {
         if let Some(mm) = self.match_model.as_ref() {
             if let Some(p) = mm.bit_p1(bitpos, partial) {
@@ -5262,6 +5289,41 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(mm) = self.short_match_model.as_ref() {
             if let Some(p) = mm.bit_p1(bitpos, partial) {
                 return Some((p, SHORT_MATCH_ORDER as u8));
+            }
+        }
+        None
+    }
+
+    /// Detailed form of the same highest-precision copy probe used by the
+    /// interference measurement.  The returned tuple is probability, order,
+    /// byte-copy hazard, posterior margin, and byte agreement.  All fields are
+    /// strictly causal at the current bit node; encoder and decoder compute
+    /// them from the same already-revealed prefix and model tables.
+    fn copy_regime_detailed(&self, bitpos: usize, partial: u8) -> Option<(f64, u8, u16, u16, u16)> {
+        let probe = |mm: &MatchCopyExpert, order: usize| {
+            mm.bit_p1(bitpos, partial).map(|p| {
+                (
+                    p,
+                    order as u8,
+                    mm.hazard_last_q12.min(4096) as u16,
+                    mm.margin_last_q12.min(4096) as u16,
+                    mm.agreement_last_q12.min(4096) as u16,
+                )
+            })
+        };
+        if let Some(mm) = self.match_model.as_ref() {
+            if let Some(x) = probe(mm, MATCH_ORDER) {
+                return Some(x);
+            }
+        }
+        if let Some(mm) = self.mid_match_model.as_ref() {
+            if let Some(x) = probe(mm, MID_MATCH_ORDER) {
+                return Some(x);
+            }
+        }
+        if let Some(mm) = self.short_match_model.as_ref() {
+            if let Some(x) = probe(mm, SHORT_MATCH_ORDER) {
+                return Some(x);
             }
         }
         None
@@ -5729,6 +5791,31 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 } else {
                     self.stretch[q as usize]
                 };
+            }
+        }
+        // p87 causal conflict gate, replicating exactly the p83 counterfactual:
+        // copy confidence >= 3584/4096, candidate agreement >= 3072/4096 and
+        // unweighted DMC lane-sum opposed to the copy direction.  The suppression
+        // is bit-level only: the DMC graphs are not reset or skipped and still
+        // observe the revealed bit in update_bit().
+        if self.dmc_copy_gate && self.dmc.is_some() {
+            if let Some((copy_p1, _order, _haz, _margin, agreement)) =
+                self.copy_regime_detailed(self.bitpos, self.partial_byte)
+            {
+                let copy_q = (copy_p1 * 4096.0).round().clamp(0.0, 4096.0) as i32;
+                let copy_conf = ((copy_q - 2048).abs() * 2).min(4096) as u16;
+                let dmc_sum =
+                    inputs[DMC_TH32] as i32 + inputs[DMC_TH128] as i32 + inputs[DMC_TH512] as i32;
+                let conflict = dmc_sum != 0 && ((dmc_sum > 0) != (copy_p1 > 0.5));
+                if copy_conf >= DMC_COPY_GATE_CONF_Q12
+                    && agreement >= DMC_COPY_GATE_MIN_AGREEMENT_Q12
+                    && conflict
+                {
+                    inputs[DMC_TH32] = 0;
+                    inputs[DMC_TH128] = 0;
+                    inputs[DMC_TH512] = 0;
+                    self.dmc_copy_gate_bits += 1;
+                }
             }
         }
         // p73 numeric linear-prediction evidence.  ResidualMap turns each
@@ -6379,6 +6466,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             out.push_str(" ");
             out.push_str(&dmc.report());
         }
+        if self.dmc_copy_gate {
+            out.push_str(&format!(" dmcgatebits={}", self.dmc_copy_gate_bits));
+        }
         if let Some(num) = self.numeric.as_ref() {
             out.push_str(" ");
             out.push_str(&num.report());
@@ -7020,6 +7110,43 @@ mod tests {
         assert_eq!(diag_payload, batch, "costdiag must not alter payload");
         assert!(diag_report.contains("costbits="));
         assert!(diag_report.contains("copywrong="));
+    }
+
+    #[test]
+    fn dmc_copy_gate_roundtrips_determinism_and_streaming() {
+        let mut data = Vec::new();
+        for i in 0..160u32 {
+            data.extend_from_slice(b"copy confident repeated exact suffix ");
+            data.extend_from_slice(&(i % 13).to_le_bytes());
+            data.extend_from_slice(b" while the dmc forest learns conflicting continuations\n");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.pos2lite = 83;
+        features.dmc = true;
+        features.dmc_copy_gate = true;
+        let (batch, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("dmcgatebits="));
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&batch, data.len(), true, features);
+        assert_eq!(dec, data, "dmcgate batch roundtrip");
+        let (batch2, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert_eq!(batch, batch2, "dmcgate encode determinism");
+
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch, "dmcgate streaming=batch");
     }
 
     #[test]

@@ -100,15 +100,16 @@ const FLAG_PPMD: u16 = 1 << 14;
 //        0x10 pos2lite-83 packed positional experts (grand-v10),
 //        0x20 reduced deterministic DMC forest, canonical 2^19-node geometry,
 //        0x40 numeric umbrella (fixed-point LMS + hand extrapolation specialists),
-//        0x80 chained-extension escape (first used by p82).  When set, one or
-//            more extension bytes follow the fixed 16-byte base header before
-//            the arithmetic payload; the arithmetic-decoded length remains in
-//            bytes 11..15.  The p82 chained byte allocates 0x01 =
-//            substitution-shadow copy continuation, canonical conservative
-//            mode only.  Bit 0x80 of that byte is reserved as a further-chain
-//            marker and is rejected by this implementation; all other bits are
-//            reserved-zero.  No pre-p82 encoder emits byte10 0x80, so old
-//            streams cannot be reinterpreted.
+//        0x80 chained-extension escape.  When set, one extension byte follows
+//            the fixed 16-byte base header before the arithmetic payload; the
+//            arithmetic-decoded length remains in bytes 11..15.  In the first
+//            chained byte, 0x01 is p82 substitution-shadow copy continuation
+//            (canonical conservative mode only) and 0x02 is the p87 causal
+//            DMC/copy-conflict gate.  The gate is valid only together with the
+//            DMC bit and the canonical copypost-full model.  Chained bit 0x80
+//            is reserved as a further-chain marker and is rejected by this
+//            implementation; all other bits are reserved-zero.  No pre-p82
+//            encoder emits byte10 0x80, so old streams cannot be reinterpreted.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes and adding zero per-file overhead.
@@ -146,13 +147,14 @@ const EXTV8_POS2LITE: u8 = 0x10;
 const EXTV8_DMC: u8 = 0x20;
 const EXTV8_NUMERIC: u8 = 0x40;
 const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
-// First chained-extension byte (physically immediately after the fixed
-// 16-byte VERSION_REGISTRY header when byte10 bit 0x80 is set).  This is the
+// First chained-extension byte, physically immediately after the fixed
+// 16-byte VERSION_REGISTRY header when byte10 bit 0x80 is set.  This is the
 // deliberate coordination mechanism because byte10 bits 0x01..0x40 are
 // already allocated and 0x80 is the reserved escape.
 const EXTC_SUBSHADOW: u8 = 0x01;
+const EXTC_DMC_COPY_GATE: u8 = 0x02;
 const EXTC_MORE: u8 = 0x80;
-const EXTC_KNOWN: u8 = EXTC_SUBSHADOW;
+const EXTC_KNOWN: u8 = EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE;
 const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD
     | EXTV8_SPARSEMATCH
     | EXTV8_RECORD
@@ -190,7 +192,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--subshadow|--no-subshadow] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v10 streams: canonical grand-v9 plus
@@ -203,7 +205,10 @@ container is emitted whenever a byte10 feature is enabled.  In that container
 byte8 bit 0x80 remains the byte9-present marker, byte9 carries the v5..v7
 registry, byte10 carries the v8+ registry, and bytes 11..15 a 40-bit
 arithmetic-decoded length.  When byte10 bit 0x08 is set that length is the
-PP41 bundle length; otherwise it is the final plaintext length.  Use
+PP41 bundle length; otherwise it is the final plaintext length.  The p87
+DMC/copy-conflict gate is available with --dmcgate, remains default-off, and
+is represented by byte10 chained-extension escape 0x80 plus chained byte bit
+0x02 (one extension byte before the arithmetic payload).  Use
 --no-pos2lite --no-dmc for exact grand-v9 and add --no-preproc for exact
 grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
 --no-record reproduces exact grand-v7; with all byte10 features off,
@@ -329,6 +334,24 @@ fn level_features(level: u8) -> Result<(bool, FixedFeatureOptions), String> {
         _ => unreachable!(),
     }
     Ok((zoo32, f))
+}
+
+fn validate_dmc_copy_gate(features: &FixedFeatureOptions) -> Result<(), String> {
+    if !features.dmc_copy_gate {
+        return Ok(());
+    }
+    if !features.dmc {
+        return Err("--dmcgate requires the canonical DMC forest (--dmc)".into());
+    }
+    if !features.match_model
+        || features.copypost_mode != COPYPOST_FULL
+        || features.copypost_ablate != CP_AB_NO_EVIDENCE
+    {
+        return Err(
+            "--dmcgate requires the canonical copypost-full model with --cp-ablate 4".into(),
+        );
+    }
+    Ok(())
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -579,6 +602,8 @@ fn parse_args() -> Result<Args, String> {
             "--no-pos2lite" => features.pos2lite = 0,
             "--dmc" => features.dmc = true,
             "--no-dmc" => features.dmc = false,
+            "--dmcgate" => features.dmc_copy_gate = true,
+            "--no-dmcgate" => features.dmc_copy_gate = false,
             "--dmc-geom" => {
                 let value = it.next().ok_or("--dmc-geom requires a value")?;
                 let parsed = value
@@ -680,6 +705,7 @@ fn parse_args() -> Result<Args, String> {
             );
         }
     }
+    validate_dmc_copy_gate(&features)?;
     Ok(Args {
         mode: positional[0].clone(),
         input: positional[1].clone(),
@@ -789,6 +815,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         pos2lite: 0,
         dmc: false,
         dmc_node_bits: CANONICAL_DMC_NODE_BITS,
+        dmc_copy_gate: false,
         numeric_lms: false,
         numeric_hand: false,
     })
@@ -803,6 +830,9 @@ fn chained_extension_bytes(features: FixedFeatureOptions) -> Result<Vec<u8>, Str
             "substitution-shadow mode {} is raw-research-only; only canonical mode {} is container-representable",
             features.subshadow, SUBSHADOW_CANONICAL
         ));
+    }
+    if features.dmc_copy_gate {
+        x |= EXTC_DMC_COPY_GATE;
     }
     Ok(if x == 0 { Vec::new() } else { vec![x] })
 }
@@ -822,6 +852,10 @@ fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Re
     if x & EXTC_SUBSHADOW != 0 {
         features.subshadow = SUBSHADOW_CANONICAL;
     }
+    if x & EXTC_DMC_COPY_GATE != 0 {
+        features.dmc_copy_gate = true;
+    }
+    validate_dmc_copy_gate(features)?;
     Ok(())
 }
 
@@ -853,6 +887,7 @@ fn header_bytes_with_preproc(
             "PP41 preprocessing is not representable in the legacy numeric level namespace".into(),
         );
     }
+    validate_dmc_copy_gate(&features)?;
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
     let mut ext5 = 0u8;
@@ -938,6 +973,9 @@ fn header_bytes_with_preproc(
             return Err("noncanonical DMC graph geometry is raw-research-only and not representable in grand-v10 containers".into());
         }
         extv8 |= EXTV8_DMC;
+    }
+    if features.dmc_copy_gate {
+        extv8 |= EXTV8_FUTURE_ESCAPE;
     }
     if features.numeric_lms || features.numeric_hand {
         if !(features.numeric_lms && features.numeric_hand) {
@@ -1219,6 +1257,7 @@ fn parse_header_bytes(
             if features.dmc {
                 features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
             }
+            features.dmc_copy_gate = false;
             if xv8 & EXTV8_NUMERIC != 0 {
                 features.numeric_lms = true;
                 features.numeric_hand = true;
@@ -1246,7 +1285,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1272,6 +1311,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.record,
         features.pos2lite,
         features.dmc,
+        features.dmc_copy_gate,
         features.dmc_node_bits,
         features.numeric_lms,
         features.numeric_hand,
@@ -1302,10 +1342,18 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.numeric_lms
         || features.numeric_hand
     {
-        if features.subshadow != SUBSHADOW_OFF {
+        if features.numeric_lms || features.numeric_hand {
+            if features.subshadow != SUBSHADOW_OFF || features.dmc_copy_gate {
+                "grandv10+numeric+v11passengers"
+            } else {
+                "grandv10+numeric"
+            }
+        } else if features.subshadow != SUBSHADOW_OFF && features.dmc_copy_gate {
+            "grandv10+subshadow+dmcgate"
+        } else if features.subshadow != SUBSHADOW_OFF {
             "grandv10+subshadow"
-        } else if features.numeric_lms || features.numeric_hand {
-            "grandv10+numeric"
+        } else if features.dmc_copy_gate {
+            "grandv10+dmcgate"
         } else if features.pos2lite != 0 || features.dmc {
             "grandv10"
         } else if features.confrows_ppmd || features.sparsematch || features.record {
@@ -2075,40 +2123,63 @@ mod tests {
         features.confrows_ppmd = true;
         features.pos2lite = CANONICAL_POS2LITE_SPEC;
         features.dmc = true;
+        features.dmc_copy_gate = true;
         features.numeric_lms = true;
         features.numeric_hand = true;
-        let header = header_bytes(8, true, features, None).expect("v10 header");
+        let header = header_bytes(8, true, features, None).expect("v10+dmcgate header");
         assert_eq!(
             header[10] & (EXTV8_POS2LITE | EXTV8_DMC | EXTV8_NUMERIC),
             EXTV8_POS2LITE | EXTV8_DMC | EXTV8_NUMERIC
         );
-        let (_, _, decoded, _) = parse_header_bytes(&header).expect("parse v10 header");
+        assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        assert!(header_has_chained_extension(&header));
+        assert_eq!(
+            chained_extension_bytes(features).unwrap(),
+            vec![EXTC_DMC_COPY_GATE]
+        );
+
+        let (_, _, mut decoded, _) = parse_header_bytes(&header).expect("parse v10+dmcgate header");
         assert_eq!(decoded.pos2lite, CANONICAL_POS2LITE_SPEC);
         assert!(decoded.dmc);
+        assert!(!decoded.dmc_copy_gate);
         assert_eq!(decoded.dmc_node_bits, CANONICAL_DMC_NODE_BITS);
         assert!(decoded.numeric_lms);
         assert!(decoded.numeric_hand);
 
-        let mut escaped = header;
-        escaped[10] |= EXTV8_FUTURE_ESCAPE;
-        assert!(header_has_chained_extension(&escaped));
-        let (_, _, mut chained, _) =
-            parse_header_bytes(&escaped).expect("base parse escaped header");
-        assert_eq!(chained.subshadow, SUBSHADOW_OFF);
-        apply_chained_extension_byte(EXTC_SUBSHADOW, &mut chained).expect("apply subshadow chain");
-        assert_eq!(chained.subshadow, SUBSHADOW_CANONICAL);
-        assert!(apply_chained_extension_byte(0, &mut chained).is_err());
-        assert!(apply_chained_extension_byte(EXTC_MORE, &mut chained).is_err());
-        assert!(apply_chained_extension_byte(0x40, &mut chained).is_err());
+        apply_chained_extension_byte(EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE, &mut decoded)
+            .expect("apply combined chained byte");
+        assert_eq!(decoded.subshadow, SUBSHADOW_CANONICAL);
+        assert!(decoded.dmc_copy_gate);
+        assert!(apply_chained_extension_byte(0, &mut decoded).is_err());
+        assert!(apply_chained_extension_byte(EXTC_MORE, &mut decoded).is_err());
+        assert!(apply_chained_extension_byte(0x40, &mut decoded).is_err());
 
-        let mut sub = features;
-        sub.subshadow = SUBSHADOW_CANONICAL;
-        let sub_header =
-            header_bytes_with_preproc(8, true, sub, None, false).expect("subshadow header");
-        assert_ne!(sub_header[10] & EXTV8_FUTURE_ESCAPE, 0);
-        assert_eq!(chained_extension_bytes(sub).unwrap(), vec![EXTC_SUBSHADOW]);
-        sub.copypost_mode = COPYPOST_OFF;
-        assert!(header_bytes_with_preproc(8, true, sub, None, false).is_err());
+        let mut both = features;
+        both.subshadow = SUBSHADOW_CANONICAL;
+        assert_eq!(
+            chained_extension_bytes(both).unwrap(),
+            vec![EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE]
+        );
+        let both_header =
+            header_bytes_with_preproc(8, true, both, None, false).expect("combined chained header");
+        assert_ne!(both_header[10] & EXTV8_FUTURE_ESCAPE, 0);
+
+        let mut sub_only = features;
+        sub_only.dmc_copy_gate = false;
+        sub_only.subshadow = SUBSHADOW_CANONICAL;
+        assert_eq!(
+            chained_extension_bytes(sub_only).unwrap(),
+            vec![EXTC_SUBSHADOW]
+        );
+        sub_only.copypost_mode = COPYPOST_OFF;
+        assert!(header_bytes_with_preproc(8, true, sub_only, None, false).is_err());
+
+        let mut invalid_features = features;
+        invalid_features.dmc = false;
+        assert!(
+            header_bytes(8, true, invalid_features, None).is_err(),
+            "dmcgate without the DMC forest must reject"
+        );
     }
 
     #[test]
