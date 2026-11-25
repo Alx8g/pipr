@@ -19,6 +19,7 @@ pub mod mixer;
 pub mod ppmd_expert;
 pub mod precond;
 pub mod quant;
+pub mod record_experts;
 pub mod simd;
 pub mod text_experts;
 pub mod wikictx_experts;

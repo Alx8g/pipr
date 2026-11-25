@@ -26,6 +26,7 @@ use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
     preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
+use crate::record_experts::{RecordModelLite, SparseMatchExpert};
 use crate::text_experts::{sleeping_byte_mass, TextByteExperts, TEXT_DEFAULT};
 use crate::wikictx_experts::WikiCtxExperts;
 use std::io::{self, BufReader, Read, Write};
@@ -40,21 +41,33 @@ use std::sync::OnceLock;
 /// default indirect additions occupy slots 32..=37, its optional word-match
 /// inputs use slots 30, 31, and 38 (slot 29 collided with PPMD in the
 /// experimental branch and is remapped here), slot 39 is the grand-v6 wiki
-/// current-stem lane, and slots 40..=42 are the default-off CM2 confidence
-/// secondary inputs.  Slot 43 remains reserved/zero.
+/// current-stem lane, and slots 40..=42 are the CM2 confidence secondary
+/// inputs.  Slot 43 remains reserved/zero as a compatibility firebreak.
 ///
 /// CM2 input registry (never reuse these positions in another experiment):
 /// 40 = uncertainty-gated sparse8 evidence, 41 = uncertainty-gated PPMD
 /// evidence, 42 = uncertainty-gated order-8 copy evidence, 43 = reserved.
 ///
-/// The vector is widened from 32 to 44 inputs for this composition.  This is
-/// bit-invisible for every pre-crown2 stream: the mixer layout is indexed by
-/// input position, weight initialization is uniform, zero inputs contribute
-/// exactly zero to the pairwise logit accumulation, and paq's input-driven
-/// training delta is exactly zero for a zero input, so encode/decode replay
-/// is unchanged whenever the new slots are disabled.
-pub const MIXER_INPUTS: usize = 44;
+/// grand-v8 widens the vector from 44 to 48 inputs for the paq8px binary
+/// structure passengers.  The p56 experiment originally used slots 39..=42,
+/// but grand-v7 had already allocated 39 to wiki stems and 40..=42 to CM2.
+/// The canonical v8 remapping is therefore 44/45 = record columnar/vertical
+/// and 46/47 = sparse-match 0xDF/0x0F.  This keeps the two record inputs in
+/// one pairwise accumulation pair and the two sparse inputs in the next pair,
+/// while leaving v7's slot-43 firebreak exactly zero.  Widening is
+/// bit-invisible whenever the new features are off: existing pair boundaries
+/// are unchanged, zero inputs contribute exactly zero to the integer pairwise
+/// sum, and paq's input-driven training delta is exactly zero for zero input.
+pub const MIXER_INPUTS: usize = 48;
 const BIT_CONTEXTS: usize = 8;
+/// Four causal PPMD-confidence classes for each bit-position row in the
+/// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
+/// used whenever the grand-v8 confidence-row feature is off; rows 8..31 are
+/// dormant in every pre-v8 stream.  The same row expansion is used by the
+/// base mixer in single-layer configurations and by the crown2 layer-1 mixer
+/// in the canonical two-layer composition.
+const CONFIDENCE_BINS: usize = 4;
+const MIXER_ROW_CONTEXTS: usize = BIT_CONTEXTS * CONFIDENCE_BINS;
 const TOTAL_SHIFT: u32 = 12;
 const TOTAL: u32 = 1 << TOTAL_SHIFT;
 
@@ -170,6 +183,20 @@ pub const CM2_SPARSE8_CONF: usize = 40;
 pub const CM2_PPMD_CONF: usize = 41;
 pub const CM2_COPY_CONF: usize = 42;
 
+// grand-v8 binary-structure slots, remapped from p56's experimental 39..=42
+// map because grand-v7 had already allocated those positions.  Slot 43 is
+// deliberately left reserved/zero.  RECORD_COL is the (quantized column,
+// vertical-byte high bits) bit-history expert and RECORD_VERT the
+// (record-length class, vertical byte pair) bit-history expert, both reduced
+// from paq8px's RecordModel.  SPARSE_DF and SPARSE_0F are the two
+// SparseMatchModel-lite mask configurations (0xDF case-insensitive and 0x0F
+// low-nibble, stride 1, minLen 5).  The ordering keeps related inputs inside
+// the pairwise accumulator as (44,45) and (46,47).
+pub const RECORD_COL: usize = 44;
+pub const RECORD_VERT: usize = 45;
+pub const SPARSE_DF: usize = 46;
+pub const SPARSE_0F: usize = 47;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -269,6 +296,15 @@ pub struct FixedFeatureOptions {
     /// CM2 uncertainty-gated confidence-shaped secondary mixer inputs.
     /// Off preserves every pre-v7 stream exactly; on is signaled in byte9 bit 0x80.
     pub cm2_confidence: bool,
+    /// grand-v8 PPMD-confidence-conditioned final-mixer rows.  Off preserves
+    /// every pre-v8 stream exactly; on is signaled in version-5 byte10 bit 0x01.
+    pub confrows_ppmd: bool,
+    /// grand-v8 reduced paq8px RecordModel: online fixed-record-length
+    /// detection plus two columnar bit-history mixer inputs at slots 44/45.
+    pub record: bool,
+    /// grand-v8 SparseMatchModel-lite: independent masked approximate-match
+    /// experts (0xDF/0x0F, stride 1, minLen 5) at slots 46/47.
+    pub sparsematch: bool,
 }
 
 impl FixedFeatureOptions {
@@ -298,6 +334,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -327,6 +366,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -358,6 +400,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -388,6 +433,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -418,6 +466,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -449,6 +500,9 @@ impl FixedFeatureOptions {
             sse_variant: 0,
             reanchor: false,
             cm2_confidence: false,
+            confrows_ppmd: false,
+            record: false,
+            sparsematch: false,
         }
     }
 
@@ -477,6 +531,9 @@ impl FixedFeatureOptions {
             || self.sse_variant != 0
             || self.reanchor
             || self.cm2_confidence
+            || self.confrows_ppmd
+            || self.record
+            || self.sparsematch
     }
 }
 
@@ -632,11 +689,14 @@ impl BitMixer {
     }
 }
 
-/// Direct paq8l-style integer logistic mixer with one weight vector per bit position.
+/// Direct paq8l-style integer logistic mixer with weight vectors for bit
+/// position rows plus dormant PPMD-confidence-conditioned rows.  Rows 0..7
+/// are the canonical bit-position rows; rows 8..31 are used only by the
+/// grand-v8 confidence-row extension and therefore cannot perturb legacy streams.
 pub struct PaqLogitMixer {
-    weights: [i16; BIT_CONTEXTS * MIXER_INPUTS],
+    weights: [i16; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
     /// Q16 input-power state used only when the H2 preconditioner is enabled.
-    input_power: [u64; BIT_CONTEXTS * MIXER_INPUTS],
+    input_power: [u64; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
     preconditioner: Option<PrecondParams>,
     tx: [i16; MIXER_INPUTS],
     cxt: usize,
@@ -647,8 +707,8 @@ pub struct PaqLogitMixer {
 impl PaqLogitMixer {
     pub fn new(initial_weight: i16) -> Self {
         Self {
-            weights: [initial_weight; BIT_CONTEXTS * MIXER_INPUTS],
-            input_power: [0; BIT_CONTEXTS * MIXER_INPUTS],
+            weights: [initial_weight; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+            input_power: [0; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             preconditioner: None,
             tx: [0; MIXER_INPUTS],
             cxt: 0,
@@ -657,16 +717,17 @@ impl PaqLogitMixer {
         }
     }
 
-    /// Set one expert input's initial weight in all eight bit-position
-    /// contexts.  This is only meaningful before the first prediction.  New
-    /// optional experts use zero initial weights: a zero weight contributes
-    /// nothing, yet paq's input-driven update can still grow it when the
-    /// expert supplies non-neutral evidence.  Legacy disabled slots supply an
-    /// exactly zero input, so their initial weight is bit-invisible.
+    /// Set one expert input's initial weight in every mixer row, including
+    /// dormant confidence rows.  This is only meaningful before the first
+    /// prediction.  New optional experts use zero initial weights: a zero
+    /// weight contributes nothing, yet paq's input-driven update can still
+    /// grow it when the expert supplies non-neutral evidence.  Legacy disabled
+    /// slots supply an exactly zero input, so their initial weight is
+    /// bit-invisible.
     pub fn set_initial_input_weight(&mut self, input: usize, weight: i16) {
         assert!(input < MIXER_INPUTS);
-        for bitpos in 0..BIT_CONTEXTS {
-            self.weights[bitpos * MIXER_INPUTS + input] = weight;
+        for row in 0..MIXER_ROW_CONTEXTS {
+            self.weights[row * MIXER_INPUTS + input] = weight;
         }
     }
 
@@ -690,7 +751,7 @@ impl PaqLogitMixer {
     }
 
     pub fn predict(&mut self, inputs: &[i16; MIXER_INPUTS], cxt: usize) -> i32 {
-        assert!(cxt < BIT_CONTEXTS);
+        assert!(cxt < MIXER_ROW_CONTEXTS);
         self.tx.copy_from_slice(inputs);
         let base = cxt * MIXER_INPUTS;
         let mut sum = 0i32;
@@ -3375,6 +3436,10 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         CM2_PPMD_CONF,
         CM2_COPY_CONF,
         43,
+        RECORD_COL,
+        RECORD_VERT,
+        SPARSE_DF,
+        SPARSE_0F,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -3463,6 +3528,19 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     wiki: Option<WikiCtxExperts>,
     bit_sse: Option<BitSse>,
     cm2_confidence: bool,
+    // grand-v8 PPMD-confidence-row state.  The PPMD byte distribution cannot
+    // change inside a byte, so its confidence bin is cached at bitpos zero;
+    // this is a speed optimization, not a model difference.  The counts are
+    // diagnostics only and never influence prediction or adaptation.
+    confrows_ppmd: bool,
+    ppmd_conf_bin: usize,
+    confbin_counts: [u64; CONFIDENCE_BINS],
+    // grand-v8 experimental-then-integrated binary-structure experts.  When
+    // their feature bits are off these objects are absent and slots 44..=47
+    // contribute exactly zero in every pre-v8-compatible stream.
+    record: Option<RecordModelLite>,
+    sparse_df: Option<SparseMatchExpert>,
+    sparse_0f: Option<SparseMatchExpert>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -3585,6 +3663,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         logit_mixer.set_initial_input_weight(CM2_COPY_CONF, 0);
         // Slot 43 is reserved and remains zero-input in every format.
         logit_mixer.set_initial_input_weight(43, 0);
+        logit_mixer.set_initial_input_weight(RECORD_COL, 0);
+        logit_mixer.set_initial_input_weight(RECORD_VERT, 0);
+        logit_mixer.set_initial_input_weight(SPARSE_DF, 0);
+        logit_mixer.set_initial_input_weight(SPARSE_0F, 0);
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -3688,6 +3770,16 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 None
             },
             cm2_confidence: features.cm2_confidence,
+            confrows_ppmd: features.confrows_ppmd,
+            ppmd_conf_bin: 0,
+            confbin_counts: [0; CONFIDENCE_BINS],
+            record: features.record.then(RecordModelLite::new),
+            sparse_df: features
+                .sparsematch
+                .then(|| SparseMatchExpert::new(0xDF, 5, 16)),
+            sparse_0f: features
+                .sparsematch
+                .then(|| SparseMatchExpert::new(0x0F, 5, 16)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -3735,7 +3827,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 init_crown2_companion_weights(&mut m, features.wiki_mask != 0);
                 m
             }),
-            l1: (crown2 & CROWN2_MIXER2L != 0).then(|| BitMixer::new(3, BIT_CONTEXTS, 128, 7)),
+            l1: (crown2 & CROWN2_MIXER2L != 0)
+                .then(|| BitMixer::new(3, MIXER_ROW_CONTEXTS, 128, 7)),
             conf_skip_margin: features.conf_skip_margin,
             copypost_enabled: features.match_model && features.copypost_mode != COPYPOST_OFF,
             byte_confident: true,
@@ -4146,6 +4239,27 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
     }
 
+    /// Byte-boundary preparation for the grand-v8 binary-structure experts.
+    /// The record model derives its columnar contexts from detector state that
+    /// only ever describes bytes before `pos`; the sparse-match experts hash
+    /// the masked trailing bytes and probe the position table in exactly the
+    /// same order on encoder and decoder.
+    fn prepare_v8_structure(&mut self) {
+        if self.record.is_none() && self.sparse_df.is_none() && self.sparse_0f.is_none() {
+            return;
+        }
+        let pos = self.byte_mixer.position();
+        if let Some(rec) = self.record.as_mut() {
+            rec.prepare(pos);
+        }
+        if let Some(sm) = self.sparse_df.as_mut() {
+            sm.prepare(pos, &self.history);
+        }
+        if let Some(sm) = self.sparse_0f.as_mut() {
+            sm.prepare(pos, &self.history);
+        }
+    }
+
     /// Encoder-only preparation.  The plaintext byte is already in hand in an
     /// encoder, so all eight high-child continuation masses on its bit path
     /// can be collected in one table pass.  This is purely an evaluation-order
@@ -4206,6 +4320,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
         self.prepare_crown2();
+        self.prepare_v8_structure();
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
         self.size = 256;
@@ -4250,6 +4365,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             mm.prepare(key, self.byte_mixer.position(), &self.history);
         }
         self.prepare_crown2();
+        self.prepare_v8_structure();
         self.parent = self.masses_in_range(0, 256);
         self.lo = 0;
         self.size = 256;
@@ -4480,6 +4596,65 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 }
             }
         }
+        // grand-v8 record-model columnar experts are per-bit binary experts in
+        // exactly the indirect-expert style: their tables emit a quantized
+        // conditional P(bit=1), and a context with no evidence contributes an
+        // exactly zero mixer input.  The sparse-match experts emit direct
+        // logit-domain confidence evidence in paq's additive-input units;
+        // their inactive state is exactly zero as well.
+        if let Some(rec) = self.record.as_mut() {
+            if let Some(q) = rec.col_input(bitctx8) {
+                inputs[RECORD_COL] = self.stretch[q as usize];
+            }
+            if let Some(q) = rec.vert_input(bitctx8) {
+                inputs[RECORD_VERT] = self.stretch[q as usize];
+            }
+        }
+        if let Some(sm) = self.sparse_df.as_ref() {
+            inputs[SPARSE_DF] = sm.input(self.bitpos);
+        }
+        if let Some(sm) = self.sparse_0f.as_ref() {
+            inputs[SPARSE_0F] = sm.input(self.bitpos);
+        }
+
+        // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
+        // maximum byte probability in the current PPMD distribution is fixed
+        // before the first bit of the byte and is therefore causal for all
+        // eight bit positions.  Rows 0..7 remain the exact legacy rows; only
+        // nonzero confidence bins select rows 8..31.
+        let conf_bin = if self.confrows_ppmd {
+            if self.bitpos == 0 {
+                self.ppmd_conf_bin = if let Some(ppmd) = self.ppmd.as_ref() {
+                    let mut pmax = 0.0f64;
+                    for &x in ppmd.dist().iter() {
+                        if x > pmax {
+                            pmax = x;
+                        }
+                    }
+                    if pmax < 0.5 {
+                        0
+                    } else if pmax < 0.75 {
+                        1
+                    } else if pmax < 0.9 {
+                        2
+                    } else {
+                        3
+                    }
+                } else {
+                    0
+                };
+            }
+            self.ppmd_conf_bin
+        } else {
+            0
+        };
+        let final_row = if self.confrows_ppmd {
+            self.confbin_counts[conf_bin] += 1;
+            self.bitpos + BIT_CONTEXTS * conf_bin
+        } else {
+            self.bitpos
+        };
+
         let pr = if self.l1.is_some() {
             // crown2 multi-layer mixing.  The base mixer predicts exactly as
             // in the single-layer format; two companion layer-0 mixtures see
@@ -4514,9 +4689,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             self.l1
                 .as_mut()
                 .expect("mixer2l second layer")
-                .predict(&lin, self.bitpos)
+                .predict(&lin, final_row)
         } else {
-            self.logit_mixer.predict(&inputs, self.bitpos)
+            self.logit_mixer.predict(&inputs, final_row)
         };
         let final_p1 = if let Some(sse) = self.bit_sse.as_mut() {
             // The sentinel partial-byte form is exactly paq's c0: bit position
@@ -4706,6 +4881,21 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             );
         }
 
+        // grand-v8 per-bit updates.  The record tables train the bit-tree
+        // node prepared during this bit's input computation.  The sparse-match
+        // kill rule examines the bit just revealed at position self.bitpos
+        // before the prefix advances, exactly reproducing paq's prefix-kill
+        // timing relative to the next bit's input.
+        if let Some(rec) = self.record.as_mut() {
+            rec.update_bit(bit);
+        }
+        if let Some(sm) = self.sparse_df.as_mut() {
+            sm.update_bit(bit, self.bitpos);
+        }
+        if let Some(sm) = self.sparse_0f.as_mut() {
+            sm.update_bit(bit, self.bitpos);
+        }
+
         self.partial_byte = (self.partial_byte << 1) | bit;
         let half = self.size >> 1;
         if bit == 1 {
@@ -4790,10 +4980,18 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             if let Some(lex) = self.crown2_lex.as_mut() {
                 lex.update_byte(byte);
             }
+            // The record detector consumes the fully revealed byte at its
+            // exact position after every other byte-boundary reader, before
+            // the next byte's prepare re-derives columnar contexts from it.
+            if let Some(rec) = self.record.as_mut() {
+                rec.update_byte(byte, pos_before);
+            }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
                 || self.mid_match_model.is_some()
                 || self.wmatch_cur.is_some()
+                || self.sparse_df.is_some()
+                || self.sparse_0f.is_some()
             {
                 self.history.push(byte);
             }
@@ -4947,6 +5145,26 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         .sum();
         if wordind_mem != 0 {
             out.push_str(&format!(" wordindmem={}B", wordind_mem));
+        }
+        if self.confrows_ppmd {
+            out.push_str(&format!(
+                " confbins={}/{}/{}/{}",
+                self.confbin_counts[0],
+                self.confbin_counts[1],
+                self.confbin_counts[2],
+                self.confbin_counts[3]
+            ));
+        }
+        if let Some(rec) = self.record.as_ref() {
+            out.push_str(" ");
+            out.push_str(&rec.report());
+        }
+        for sm in [self.sparse_df.as_ref(), self.sparse_0f.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            out.push_str(" ");
+            out.push_str(&sm.report());
         }
         out
     }
@@ -5385,6 +5603,89 @@ mod tests {
     }
 
     #[test]
+    fn v8_passenger_small_roundtrips_and_determinism() {
+        let mut table = Vec::new();
+        for i in 0..600u32 {
+            table.extend_from_slice(&(i % 17).to_le_bytes());
+            table.extend_from_slice(&(i.wrapping_mul(37) % 251).to_le_bytes());
+            table.extend_from_slice(b"fixed-record-row");
+        }
+        let text = b"Mixed CASE mixed case Mixed CASE fixed fixed fixed fixed";
+        for data in [&table[..], &text[..], &b""[..]] {
+            for (confrows, record, sparsematch) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, true, true),
+            ] {
+                let mut features = FixedFeatureOptions::grand_diet2();
+                features.copypost_mode = COPYPOST_FULL;
+                features.copypost_ablate = CP_AB_NO_EVIDENCE;
+                features.preconditioner = true;
+                features.reanchor = true;
+                features.cm2_confidence = true;
+                features.confrows_ppmd = confrows;
+                features.record = record;
+                features.sparsematch = sparsematch;
+                let enc =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, true, features)
+                        .0;
+                let dec = adaptive_decode_fixed_direct_with_feature_options(
+                    &enc,
+                    data.len(),
+                    true,
+                    features,
+                );
+                assert_eq!(
+                    dec, data,
+                    "v8 roundtrip confrows={confrows} record={record} sparse={sparsematch}"
+                );
+                let enc2 =
+                    adaptive_encode_fixed_direct_with_report_feature_options(data, true, features)
+                        .0;
+                assert_eq!(enc, enc2, "v8 encode determinism");
+            }
+        }
+    }
+
+    #[test]
+    fn v8_sparse_record_streaming_matches_batch() {
+        let mut data = Vec::new();
+        for i in 0..120u32 {
+            data.extend_from_slice(b"CaseInsensitive caseinsensitive prefix ");
+            data.extend_from_slice(&(i % 23).to_le_bytes());
+            data.extend_from_slice(b" rowtail rowtail\n");
+        }
+        let mut features = streaming_v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.record = true;
+        features.sparsematch = true;
+        let (batch, _) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        let mut streamed_payload = Vec::new();
+        adaptive_encode_stream_with_feature_options(
+            std::io::Cursor::new(&data),
+            &mut streamed_payload,
+            true,
+            features,
+        )
+        .unwrap();
+        assert_eq!(streamed_payload, batch);
+        let mut decoded = Vec::new();
+        adaptive_decode_stream_with_feature_options(
+            std::io::Cursor::new(&streamed_payload),
+            data.len(),
+            true,
+            features,
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
     fn grand_ppmd_small_roundtrips() {
         for data in [
             &b""[..],
@@ -5519,7 +5820,16 @@ mod tests {
             data.extend_from_slice(b"windowed match history experiment ");
             data.extend_from_slice(&(i as u16).to_be_bytes());
         }
-        let features = streaming_v5_features();
+        let mut features = streaming_v5_features();
+        // Window eviction is raw-research-only, but the grand-v8 sparse-match
+        // experts consume history through the same absolute-position trait as
+        // the copy substrate.  Enable every v8 passenger here so evicted-slot
+        // replay is symmetrically covered rather than implicitly assuming a
+        // full vector.  Record does not read history directly, but exercising
+        // it in the same stream guards its byte-position accounting.
+        features.confrows_ppmd = true;
+        features.record = true;
+        features.sparsematch = true;
         let window = Some(256usize);
         let mut payload = Vec::new();
         adaptive_encode_stream_with_feature_options_and_window(

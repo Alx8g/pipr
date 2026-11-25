@@ -21,6 +21,11 @@ const MAGIC: &[u8; 4] = b"PIPR";
 const VERSION_LEGACY: u8 = 1;
 const VERSION_GRAND: u8 = 2;
 const VERSION_CROWN2: u8 = 3;
+// Wire container version 5: the fixed-layout extension-registry container
+// introduced for grand-v8.  Wire version 4 is deliberately unassigned:
+// grand-v4 itself remained wire version 3, so allocating 4 now would suggest
+// a historical layout that never existed.
+const VERSION_REGISTRY: u8 = 5;
 const CODEC_FIXED_DIRECT: u8 = 1;
 const CODEC_FIXED_GRAND: u8 = 2;
 const HEADER_LEN: usize = 16;
@@ -43,30 +48,66 @@ const CONFSKIP_MASK_FLAGS: u16 = 0x3 << CONFSKIP_SHIFT;
 const CONFSKIP_64_CODE: u16 = 1;
 const CONFSKIP_128_CODE: u16 = 2;
 const FLAG_PPMD: u16 = 1 << 14;
-// CENTRAL VERSION-3 EXTENSION REGISTRY.  Byte 8 is the original grand-v4
-// extension byte; byte 9 is present only when byte8 bit 0x80 is set.
-// All extension bits must be allocated here, never in branch-local headers.
+// CENTRAL EXTENSION REGISTRY.  All extension bits must be allocated here,
+// never in branch-local headers.  The registry has three generations:
 //
-// byte8: 0x01 crown2 wordmatch, 0x02 crown2 dblind, 0x04 crown2 wordind,
+// byte8 (version-3 original extension byte):
+//        0x01 crown2 wordmatch, 0x02 crown2 dblind, 0x04 crown2 wordind,
 //        0x08 crown2 mixer2l, 0x10 crown2 dblind3, 0x20 big wordmatch,
 //        0x40 diet2 geometry (EXT_DIET2), 0x80 grand-v5 extension escape.
-// byte9 (grand-v5, allocated centrally): 0x01 copypost full posterior
-//        marginalization, 0x02 RMSProp-preconditioned mixer,
+// byte9 (grand-v5..v7 feature byte, present in version-3 only when byte8
+//        bit 0x80 is set): 0x01 copypost full posterior marginalization,
+//        0x02 RMSProp-preconditioned mixer,
 //        0x04 canonical generic-text cold-start prior,
 //        0x08 information-mass preset 36 (grand-v6),
 //        0x10 wiki structural contexts mask7 (grand-v6),
 //        0x20 small-geometry SSE cascade + decay0.95 (grand-v6),
 //        0x40 T3 copy indel/reanchor recovery (grand-v7),
-//        0x80 CM2 confidence-shaped secondary inputs (grand-v7 candidate).
+//        0x80 CM2 confidence-shaped secondary inputs (grand-v7).
 //
-// EXT_DIET2 resolves the p33/grand-v3 bit-14 collision.  The 0x80 escape was
-// reserved-and-rejected in every valid grand-v4 stream, so using it cannot
-// collide with existing anchors.  When present, byte9 is the v5 extension byte
-// and bytes 10..15 carry a 48-bit big-endian length; otherwise bytes 9..15
-// retain the grand-v4 56-bit length.  Codec id 3 is deliberately not used by
-// grand-v5: p45-precond and p42-PIPC both experimentally claimed it, so the
-// canonical resolution is that codec3 remains reserved for the future hardened
-// PIPC container line and v5 features live in this registry instead.
+// byte9 is now FULL.  It cannot be chained by reusing one of its bits or the
+// all-ones value as an escape: every bit is already meaningful and the
+// all-bits-set combination is representable by the v7 encoder (the optional
+// text prior is orthogonal to the other seven features).  Any such "escape"
+// would reinterpret a valid pre-v8 stream.  grand-v8 therefore uses a new
+// wire container, VERSION_REGISTRY=5, rather than an ambiguous byte9 escape.
+//
+// VERSION_REGISTRY fixed 16-byte layout:
+//   bytes 0..3   magic "PIPR"
+//   byte  4      wire version 5
+//   byte  5      codec id 2 (fixed-grand model family)
+//   bytes 6..7   unchanged little-endian grand feature word
+//   byte  8      byte8 registry above; bit 0x80 is mandatory because byte9
+//                is physically present in this container generation
+//   byte  9      byte9 registry above (all v5..v7 bits, possibly zero)
+//   byte 10      grand-v8 feature byte, registry below
+//   bytes 11..15 plaintext length, 40-bit big-endian
+//
+// byte10 (grand-v8 feature byte):
+//        0x01 PPMD-confidence-conditioned final-mixer rows,
+//        0x02 SparseMatchModel-lite masked matches 0xDF+0x0F,
+//        0x04 RecordModel-lite adaptive-period columnar experts,
+//        0x08..0x40 unallocated, reject on decode,
+//        0x80 reserved as a future chained-extension escape.  If ever used,
+//        extension bytes will follow the fixed 16-byte base header before the
+//        arithmetic payload; the plaintext length remains in bytes 11..15.
+//        No v8 encoder emits 0x80 and this decoder rejects it, so unknown
+//        future streams fail loudly instead of being misparsed.
+//
+// The version-5 container spends eight length bits to make room for byte10
+// while keeping the fixed header at 16 bytes and adding zero per-file overhead.
+// The resulting 1 TiB-1 plaintext limit is far beyond the benchmark scale and
+// far beyond what the deliberately unbounded canonical match history can
+// practically address; legacy unescaped and byte9-escaped streams retain their
+// original 56/48-bit length interpretation exactly.  When no byte10 feature is
+// enabled the encoder continues to write the older byte9-escaped version-3
+// container, preserving bit-exact v5/v6/v7 compatibility streams.
+//
+// EXT_DIET2 resolves the p33/grand-v3 bit-14 collision.  The byte8 0x80 escape
+// was reserved-and-rejected in every valid grand-v4 stream, so using it could
+// not collide with existing anchors.  Codec id 3 is deliberately not used by
+// the registry line: p45-precond and p42-PIPC both experimentally claimed it,
+// so codec3 remains reserved for the future hardened PIPC container line.
 const EXT_DIET2: u8 = 0x40;
 const EXT_V5_MORE: u8 = 0x80;
 const EXT_KNOWN: u8 = CROWN2_KNOWN | EXT_DIET2 | EXT_V5_MORE;
@@ -78,6 +119,11 @@ const EXT5_WIKICTX: u8 = 0x10;
 const EXT5_SSEGEOM: u8 = 0x20;
 const EXT5_REANCHOR: u8 = 0x40;
 const EXT5_CM2CONF: u8 = 0x80;
+const EXTV8_CONFROWS_PPMD: u8 = 0x01;
+const EXTV8_SPARSEMATCH: u8 = 0x02;
+const EXTV8_RECORD: u8 = 0x04;
+const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
+const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD;
 const EXT5_KNOWN: u8 = EXT5_COPYPOST
     | EXT5_PRECOND
     | EXT5_TEXTPRIOR
@@ -105,11 +151,20 @@ const KNOWN_FLAGS: u16 = FLAG_ZOO32
 const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
-const USAGE: &str = "usage:\n  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--grand|--legacy] [--raw] [--match-window N] <input> <output>\n  pipr d [same model options] [--raw --length N] <input> <output>\n\nDefault files are self-describing grand-v7 streams: canonical grand-v6 plus
-T3 copy indel/reanchor recovery and CM2 confidence-shaped secondary inputs.
-Byte8 bit 0x80 is the escaped extension marker; byte9 carries the central
-feature registry and bytes 10..15 a 48-bit length.  Unextended
-grand-v4/v3/v2/legacy streams decode exactly.  Use --no-reanchor
+const USAGE: &str = "usage:
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr d [same model options] [--raw --length N] <input> <output>
+
+Default files are self-describing grand-v8 streams: canonical grand-v7 plus
+PPMD-confidence-conditioned mixer rows and SparseMatchModel-lite masked
+matches.  RecordModel-lite is wired but default-off as a binary-domain
+specialist.  The version-5 registry container is emitted whenever a byte10
+feature is enabled.  In that container byte8 bit 0x80 remains the
+byte9-present marker, byte9 carries the v5..v7 registry, byte10 carries the
+grand-v8 registry, and bytes 11..15 a 40-bit length.  Use --no-confrows-ppmd
+--no-sparsematch --no-record for exact grand-v7; with all byte10 features
+off, unextended and byte9-escaped grand-v7/v6/v5/v4/v3/v2/legacy streams
+decode exactly.  Use --no-reanchor
 --no-cm2conf for exact grand-v6; adding --no-infomass --no-wikictx
 --no-decay95 --no-sse-cascade reproduces exact grand-v5; adding --copypost
 off --no-precond reproduces exact grand-v4; --no-crown2 --no-diet2 reproduces
@@ -251,6 +306,13 @@ fn parse_args() -> Result<Args, String> {
     // increments on the full v6 composition.
     features.reanchor = true;
     features.cm2_confidence = true;
+    // grand-v8's measured ratio passengers.  Record remains default-off: its
+    // in-composition Lean increment is below the 150 B kill gate and its value
+    // is concentrated in fixed-record binary data, while confrows and sparsematch
+    // both survive the same gate with scaling-positive prior evidence.
+    features.confrows_ppmd = true;
+    features.sparsematch = true;
+    features.record = false;
     let mut length = None;
     let mut history_window = None;
     let mut level = None;
@@ -427,6 +489,12 @@ fn parse_args() -> Result<Args, String> {
             "--no-reanchor" => features.reanchor = false,
             "--cm2conf" => features.cm2_confidence = true,
             "--no-cm2conf" => features.cm2_confidence = false,
+            "--confrows-ppmd" => features.confrows_ppmd = true,
+            "--no-confrows-ppmd" => features.confrows_ppmd = false,
+            "--sparsematch" => features.sparsematch = true,
+            "--no-sparsematch" => features.sparsematch = false,
+            "--record" => features.record = true,
+            "--no-record" => features.record = false,
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -587,6 +655,9 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         sse_variant: 0,
         reanchor: false,
         cm2_confidence: false,
+        confrows_ppmd: false,
+        record: false,
+        sparsematch: false,
     })
 }
 
@@ -658,7 +729,20 @@ fn header_bytes(
     if features.cm2_confidence {
         ext5 |= EXT5_CM2CONF;
     }
-    if ext5 != 0 {
+    let mut extv8 = 0u8;
+    if features.confrows_ppmd {
+        extv8 |= EXTV8_CONFROWS_PPMD;
+    }
+    if features.sparsematch {
+        extv8 |= EXTV8_SPARSEMATCH;
+    }
+    if features.record {
+        extv8 |= EXTV8_RECORD;
+    }
+    if ext5 != 0 || extv8 != 0 {
+        // In the version-5 registry container byte9 is physically present even
+        // when every v5..v7 feature bit is zero, so the historical byte9-present
+        // marker is mandatory there as well as in the older escaped form.
         extended |= EXT_V5_MORE;
     }
     if extended != 0 {
@@ -675,22 +759,40 @@ fn header_bytes(
         // feature word, byte 8 is the extended feature byte.  Without the v5
         // escape, bytes 9..15 are the grand-v4 56-bit length.  With the v5
         // escape, byte 9 is the v5 extension byte and bytes 10..15 are a
-        // 48-bit length.  Inputs at the representability boundary are rejected.
+        // 48-bit length.  A byte10 feature instead selects the version-5
+        // registry container, whose byte10 feature registry is followed by a
+        // 40-bit length in bytes 11..15.  Inputs at each representability
+        // boundary are rejected.
         let v5_more = extended & EXT_V5_MORE != 0;
-        if v5_more {
+        if extv8 != 0 {
+            if len >= (1usize << 40) {
+                return Err(
+                    "input length does not fit in the version-5 registry 40-bit length field"
+                        .into(),
+                );
+            }
+        } else if v5_more {
             if len >= (1usize << 48) {
                 return Err("input length does not fit in the v5 48-bit length field".into());
             }
         } else if len >= (1usize << 56) {
             return Err("input length does not fit in the version-3 56-bit length field".into());
         }
-        out[4] = VERSION_CROWN2;
+        out[4] = if extv8 != 0 {
+            VERSION_REGISTRY
+        } else {
+            VERSION_CROWN2
+        };
         out[5] = CODEC_FIXED_GRAND;
         let flags = feature_flags(zoo32, features)?;
         out[6] = flags as u8;
         out[7] = (flags >> 8) as u8;
         out[8] = extended;
-        if v5_more {
+        if extv8 != 0 {
+            out[9] = ext5;
+            out[10] = extv8;
+            out[11..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[3..]);
+        } else if v5_more {
             out[9] = ext5;
             out[10..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes()[2..]);
         } else {
@@ -727,6 +829,36 @@ fn header_bytes(
         out[8..HEADER_LEN].copy_from_slice(&(len as u64).to_be_bytes());
     }
     Ok(out)
+}
+
+fn apply_ext5_features(x5: u8, features: &mut FixedFeatureOptions) -> Result<(), String> {
+    if x5 & !EXT5_KNOWN != 0 {
+        return Err(format!("unsupported grand-v5 extension byte 0x{x5:02x}"));
+    }
+    if x5 & EXT5_COPYPOST != 0 {
+        features.copypost_mode = COPYPOST_FULL;
+        features.copypost_ablate = CP_AB_NO_EVIDENCE;
+    }
+    features.preconditioner = x5 & EXT5_PRECOND != 0;
+    if x5 & EXT5_TEXTPRIOR != 0 {
+        features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
+    }
+    if x5 & EXT5_INFOMASS != 0 {
+        features.info_mass = INFOMASS_PRESET36;
+    }
+    if x5 & EXT5_WIKICTX != 0 {
+        features.wiki_mask = WIKI_ALL;
+    }
+    if x5 & EXT5_SSEGEOM != 0 {
+        features.count_decay95 = true;
+        features.sse_cascade_geometry = 2;
+    }
+    features.reanchor = x5 & EXT5_REANCHOR != 0;
+    features.cm2_confidence = x5 & EXT5_CM2CONF != 0;
+    if features.wiki_mask != 0 && features.crown2 & CROWN2_WORDMATCH != 0 {
+        return Err("grand-v6 wikictx stream conflicts with crown2 word-match lanes".into());
+    }
+    Ok(())
 }
 
 fn parse_header_bytes(
@@ -814,38 +946,53 @@ fn parse_header_bytes(
                 // inside the fixed 16-byte prefix read by the CLI, so streaming
                 // parse is exact and never buffers the arithmetic payload.
                 let x5 = header[9];
-                if x5 & !EXT5_KNOWN != 0 {
-                    return Err(format!("unsupported grand-v5 extension byte 0x{x5:02x}"));
-                }
-                if x5 & EXT5_COPYPOST != 0 {
-                    features.copypost_mode = COPYPOST_FULL;
-                    features.copypost_ablate = CP_AB_NO_EVIDENCE;
-                }
-                features.preconditioner = x5 & EXT5_PRECOND != 0;
-                if x5 & EXT5_TEXTPRIOR != 0 {
-                    features.text_prior_mode = CANONICAL_TEXT_PRIOR_MODE;
-                }
-                if x5 & EXT5_INFOMASS != 0 {
-                    features.info_mass = INFOMASS_PRESET36;
-                }
-                if x5 & EXT5_WIKICTX != 0 {
-                    features.wiki_mask = WIKI_ALL;
-                }
-                if x5 & EXT5_SSEGEOM != 0 {
-                    features.count_decay95 = true;
-                    features.sse_cascade_geometry = 2;
-                }
-                features.reanchor = x5 & EXT5_REANCHOR != 0;
-                features.cm2_confidence = x5 & EXT5_CM2CONF != 0;
-                if features.wiki_mask != 0 && features.crown2 & CROWN2_WORDMATCH != 0 {
-                    return Err(
-                        "grand-v6 wikictx stream conflicts with crown2 word-match lanes".into(),
-                    );
-                }
+                apply_ext5_features(x5, &mut features)?;
                 lenbytes[2..].copy_from_slice(&header[10..HEADER_LEN]);
             } else {
                 lenbytes[1..].copy_from_slice(&header[9..HEADER_LEN]);
             }
+            let n64 = u64::from_be_bytes(lenbytes);
+            let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
+            return Ok((n, zoo32, features));
+        }
+        (VERSION_REGISTRY, CODEC_FIXED_GRAND) => {
+            let flags = byte6 as u16 | ((byte7 as u16) << 8);
+            zoo32 = flags & FLAG_ZOO32 != 0;
+            features = features_from_flags(flags)?;
+            let xbyte = header[8];
+            if xbyte & !EXT_KNOWN != 0 {
+                return Err(format!(
+                    "unsupported version-5 byte8 feature byte 0x{xbyte:02x}"
+                ));
+            }
+            if xbyte & EXT_V5_MORE == 0 {
+                return Err(
+                    "version-5 registry container missing the mandatory byte9-present marker"
+                        .into(),
+                );
+            }
+            if xbyte & CROWN2_WMATCHBIG != 0 && xbyte & CROWN2_WORDMATCH == 0 {
+                return Err("extended bit 0x20 without word-match bit 0x01".into());
+            }
+            features.crown2 = xbyte & CROWN2_KNOWN;
+            features.diet2 = xbyte & EXT_DIET2 != 0;
+            apply_ext5_features(header[9], &mut features)?;
+            let xv8 = header[10];
+            if xv8 & EXTV8_FUTURE_ESCAPE != 0 {
+                return Err(format!(
+                    "unsupported future chained extension in grand-v8 byte10 0x{xv8:02x}"
+                ));
+            }
+            if xv8 & !EXTV8_KNOWN != 0 {
+                return Err(format!(
+                    "unsupported grand-v8 byte10 feature byte 0x{xv8:02x}"
+                ));
+            }
+            features.confrows_ppmd = xv8 & EXTV8_CONFROWS_PPMD != 0;
+            features.sparsematch = xv8 & EXTV8_SPARSEMATCH != 0;
+            features.record = xv8 & EXTV8_RECORD != 0;
+            let mut lenbytes = [0u8; 8];
+            lenbytes[3..].copy_from_slice(&header[11..HEADER_LEN]);
             let n64 = u64::from_be_bytes(lenbytes);
             let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
             return Ok((n, zoo32, features));
@@ -866,7 +1013,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} confrows_ppmd={} sparsematch={} record={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -886,6 +1033,9 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.sse_cascade_geometry,
         features.reanchor,
         features.cm2_confidence,
+        features.confrows_ppmd,
+        features.sparsematch,
+        features.record,
         features.diet_profile.name(),
         features.match_orders,
         features.match_backward_cap,
@@ -904,8 +1054,13 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.sse_cascade_geometry != 0
         || features.reanchor
         || features.cm2_confidence
+        || features.confrows_ppmd
+        || features.sparsematch
+        || features.record
     {
-        if features.reanchor || features.cm2_confidence {
+        if features.confrows_ppmd || features.sparsematch || features.record {
+            "grandv8"
+        } else if features.reanchor || features.cm2_confidence {
             "grandv7"
         } else if features.info_mass != INFOMASS_OFF
             || features.wiki_mask != 0
@@ -1267,6 +1422,7 @@ mod tests {
         features.reanchor = true;
         features.cm2_confidence = true;
         let header = header_bytes(123_456, true, features, None).expect("v7 header");
+        assert_eq!(header[4], VERSION_CROWN2);
         assert_eq!(
             header[9],
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
@@ -1274,5 +1430,70 @@ mod tests {
         let (_, _, decoded) = parse_header_bytes(&header).expect("parse v7 header");
         assert!(decoded.reanchor);
         assert!(decoded.cm2_confidence);
+    }
+
+    #[test]
+    fn v8_registry_header_roundtrip_uses_version5_byte10_and_40bit_length() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.record = true;
+        let header = header_bytes(123_456, true, features, None).expect("v8 header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_eq!(header[5], CODEC_FIXED_GRAND);
+        assert_eq!(header[8] & EXT_V5_MORE, EXT_V5_MORE);
+        assert_eq!(
+            header[9],
+            EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
+        );
+        assert_eq!(
+            header[10],
+            EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_RECORD
+        );
+        assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
+        let (len, zoo32, decoded) = parse_header_bytes(&header).expect("parse v8 header");
+        assert_eq!(len, 123_456);
+        assert!(zoo32);
+        assert!(decoded.confrows_ppmd);
+        assert!(decoded.sparsematch);
+        assert!(decoded.record);
+    }
+
+    #[test]
+    fn v8_byte10_unknown_and_future_escape_bits_reject() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        let header = header_bytes(8, true, features, None).expect("v8 header");
+        for badbit in [0x08, 0x40, EXTV8_FUTURE_ESCAPE] {
+            let mut bad = header;
+            bad[10] |= badbit;
+            assert!(
+                parse_header_bytes(&bad).is_err(),
+                "byte10 bad bit 0x{badbit:02x} must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn v8_absent_byte10_features_retain_legacy_v7_wire_version() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        let header = header_bytes(8, true, features, None).expect("v7 header");
+        assert_eq!(header[4], VERSION_CROWN2);
+        assert_ne!(header[4], VERSION_REGISTRY);
+    }
+
+    #[test]
+    fn v8_registry_length_boundary_is_40_bits() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        let max = (1usize << 40) - 1;
+        let header = header_bytes(max, true, features, None).expect("max v8 length");
+        let (len, _, _) = parse_header_bytes(&header).expect("parse max v8 length");
+        assert_eq!(len, max);
+        assert!(header_bytes(1usize << 40, true, features, None).is_err());
     }
 }
