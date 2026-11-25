@@ -243,7 +243,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--cand-threads 1|2|3] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride 1|2|4|8] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--cand-threads 1|2|3] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v11 streams: canonical grand-v10
@@ -627,6 +627,19 @@ fn parse_args() -> Result<Args, String> {
             "--no-auto-text-prior" => auto_text_prior = false,
             "--precond" => features.preconditioner = true,
             "--no-precond" => features.preconditioner = false,
+            "--precond-stride" => {
+                let value = it.next().ok_or("--precond-stride requires 1, 2, 4, or 8")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--precond-stride requires 1, 2, 4, or 8")?;
+                if !matches!(parsed, 1 | 2 | 4 | 8) {
+                    return Err("--precond-stride requires 1, 2, 4, or 8".into());
+                }
+                features.precond_stride = parsed;
+                if parsed != 1 {
+                    features.preconditioner = true;
+                }
+            }
             "--infomass" => {
                 let value = it.next().ok_or("--infomass requires 36")?;
                 features.info_mass = match value.as_str() {
@@ -940,6 +953,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         copypost_mode: COPYPOST_OFF,
         copypost_ablate: 0,
         preconditioner: false,
+        precond_stride: 1,
         text_prior_mode: 0,
         info_mass: pipr::fixed::INFOMASS_OFF,
         wiki_mask: 0,
@@ -1123,6 +1137,12 @@ fn header_bytes_with_preproc(
         );
     }
     validate_dmc_copy_gate(&features)?;
+    if features.precond_stride != 1 {
+        return Err(
+            "--precond-stride 2/4/8 is a raw-research operating point on this branch; use --raw for encode and decode with matching flags"
+                .into(),
+        );
+    }
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
     let mut ext5 = 0u8;
@@ -1536,7 +1556,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} precondstride={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1549,6 +1569,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.copypost_mode,
         features.copypost_ablate,
         features.preconditioner,
+        features.precond_stride,
         features.text_prior_mode,
         features.info_mass,
         features.wiki_mask,
@@ -1583,6 +1604,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
 fn codec_label(features: FixedFeatureOptions) -> &'static str {
     if features.copypost_mode != COPYPOST_OFF
         || features.preconditioner
+        || features.precond_stride != 1
         || features.text_prior_mode != 0
         || features.info_mass != INFOMASS_OFF
         || features.wiki_mask != 0

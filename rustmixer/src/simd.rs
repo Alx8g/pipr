@@ -297,23 +297,6 @@ pub fn train_update_i16(weights: &mut [i16], inputs: &[i16], err: i32) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn round_shift8_s32x4(v: int32x4_t) -> int32x4_t {
-    // scalar round_shift_signed: positive ties away from zero, negative uses
-    // sign-symmetric rounding.  Arithmetic-shift floor rounding is restored by
-    // bias 128 for nonnegative lanes and 127 for negative lanes.
-    let sign = vshrq_n_s32::<31>(v);
-    vshrq_n_s32::<8>(vaddq_s32(vaddq_s32(v, vdupq_n_s32(128)), sign))
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn round_shift15_s32x4(v: int32x4_t) -> int32x4_t {
-    let sign = vshrq_n_s32::<31>(v);
-    vshrq_n_s32::<15>(vaddq_s32(vaddq_s32(v, vdupq_n_s32(16384)), sign))
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
 unsafe fn precond_power_next4(power: uint32x4_t, t: int32x4_t) -> uint32x4_t {
     // Canonical beta is 32735/32768, so the exact recurrence is algebraically
     // p + ((33*(t^2-p)+16384)>>15).  Mixer stretch inputs are in ±2047, and
@@ -373,12 +356,22 @@ unsafe fn precond_rsqrt_inv4(power: uint32x4_t) -> uint32x4_t {
 #[inline]
 unsafe fn precond_effective4(t: int32x4_t, inv: uint32x4_t) -> int32x4_t {
     // Bounds make all products exact in i32: |t|<=2047 and inv<=2^20, so the
-    // first product stays just below 2^31.  Because inv is reciprocal-scaled,
-    // the rounded ratio is then only about +/-2048 and rescaling by 256 is tiny.
+    // product stays just below 2^31.  For the canonical reference magnitude 256
+    // the scalar nested rounding chain collapses exactly to sign-symmetric
+    // `(abs(t*inv)+16512)>>15`; the negative-lane bias correction is one less,
+    // exactly as in round_shift_signed.  This is integer algebra, not an
+    // approximation, and removes one complete rounding/rescale stage per lane.
     let prod = vmulq_s32(t, vreinterpretq_s32_u32(inv));
-    let ratio = round_shift8_s32x4(prod);
-    let scaled = vshlq_n_s32::<8>(ratio);
-    round_shift15_s32x4(scaled)
+    // The collapsed offset is 128 larger than an exact half, so unlike the
+    // ordinary round_shift_signed case it cannot be represented by one biased
+    // arithmetic shift for negative lanes.  Evaluate the sign-symmetric form
+    // explicitly: abs, positive rounding shift, then reapply the sign.  The
+    // product cannot be i32::MIN in the canonical invariant range.
+    let sign = vshrq_n_s32::<31>(prod);
+    let abs = vsubq_s32(veorq_s32(prod, sign), sign);
+    let mag = vshrq_n_u32::<15>(vaddq_u32(vreinterpretq_u32_s32(abs), vdupq_n_u32(16_512)));
+    let mag_signed = vreinterpretq_s32_u32(mag);
+    vsubq_s32(veorq_s32(mag_signed, sign), sign)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -424,11 +417,32 @@ pub fn train_update_precond_canonical_i16_u32(
         let err2 = vdupq_n_s32(err.wrapping_mul(2));
         for i in (0..inputs.len()).step_by(8) {
             let t8 = vld1q_s16(inputs.as_ptr().add(i));
+            // A chunk with eight exactly-zero inputs can affect only the power
+            // recurrence.  If all eight power values have already decayed to the
+            // proven integer fixed-point range (<=496), the recurrence is an
+            // exact no-op and the entire chunk can be skipped.  If some power is
+            // live, update power without doing reciprocal/training work.  This
+            // chunk-level form preserves vector throughput and avoids the scalar
+            // lane-walk overhead of fine-grained skipping.
+            let has_input = vmaxvq_s16(t8) != 0 || vminvq_s16(t8) != 0;
             let tlo = vmovl_s16(vget_low_s16(t8));
             let thi = vmovl_s16(vget_high_s16(t8));
             let pp = power.as_mut_ptr().add(i);
-            let nplo = precond_power_next4(vld1q_u32(pp), tlo);
-            let nphi = precond_power_next4(vld1q_u32(pp.add(4)), thi);
+            let plo = vld1q_u32(pp);
+            let phi = vld1q_u32(pp.add(4));
+            if !has_input {
+                let pmax = vmaxvq_u32(vmaxq_u32(plo, phi));
+                if pmax <= 496 {
+                    continue;
+                }
+                let nplo = precond_power_next4(plo, tlo);
+                let nphi = precond_power_next4(phi, thi);
+                vst1q_u32(pp, nplo);
+                vst1q_u32(pp.add(4), nphi);
+                continue;
+            }
+            let nplo = precond_power_next4(plo, tlo);
+            let nphi = precond_power_next4(phi, thi);
             vst1q_u32(pp, nplo);
             vst1q_u32(pp.add(4), nphi);
             let invlo = precond_rsqrt_inv4(nplo);
@@ -436,6 +450,82 @@ pub fn train_update_precond_canonical_i16_u32(
             let efflo = precond_effective4(tlo, invlo);
             let effhi = precond_effective4(thi, invhi);
             let wp = weights.as_mut_ptr().add(i);
+            let w = vld1q_s16(wp);
+            vst1q_s16(wp, train_effective8(w, efflo, effhi, err2));
+        }
+    }
+}
+
+/// Exact reduced-frequency preconditioned training used by the raw stride
+/// research modes.  On a refresh visit this performs the canonical power/rsqrt
+/// recurrence and additionally stores the exact inverse denominators.  On a
+/// non-refresh visit power state is untouched and the cached inverse is used.
+/// Fully zero-input chunks are exact no-ops on non-refresh visits.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn train_update_precond_stride_i16_u32(
+    weights: &mut [i16],
+    power: &mut [u32],
+    inv_cache: &mut [u32],
+    inputs: &[i16],
+    err: i32,
+    refresh: bool,
+) {
+    assert_eq!(weights.len(), inputs.len());
+    assert_eq!(power.len(), inputs.len());
+    assert_eq!(inv_cache.len(), inputs.len());
+    assert_eq!(inputs.len() % 8, 0);
+    unsafe {
+        let err2 = vdupq_n_s32(err.wrapping_mul(2));
+        for i in (0..inputs.len()).step_by(8) {
+            let t8 = vld1q_s16(inputs.as_ptr().add(i));
+            let has_input = vmaxvq_s16(t8) != 0 || vminvq_s16(t8) != 0;
+            if !refresh && !has_input {
+                continue;
+            }
+            let tlo = vmovl_s16(vget_low_s16(t8));
+            let thi = vmovl_s16(vget_high_s16(t8));
+            let wp = weights.as_mut_ptr().add(i);
+            if !refresh {
+                let ip = inv_cache.as_ptr().add(i);
+                let invlo = vld1q_u32(ip);
+                let invhi = vld1q_u32(ip.add(4));
+                let efflo = precond_effective4(tlo, invlo);
+                let effhi = precond_effective4(thi, invhi);
+                let w = vld1q_s16(wp);
+                vst1q_s16(wp, train_effective8(w, efflo, effhi, err2));
+                continue;
+            }
+            let pp = power.as_mut_ptr().add(i);
+            let plo = vld1q_u32(pp);
+            let phi = vld1q_u32(pp.add(4));
+            if !has_input {
+                let pmax = vmaxvq_u32(vmaxq_u32(plo, phi));
+                if pmax <= 496 {
+                    continue;
+                }
+                let nplo = precond_power_next4(plo, tlo);
+                let nphi = precond_power_next4(phi, thi);
+                vst1q_u32(pp, nplo);
+                vst1q_u32(pp.add(4), nphi);
+                let invlo = precond_rsqrt_inv4(nplo);
+                let invhi = precond_rsqrt_inv4(nphi);
+                let cp = inv_cache.as_mut_ptr().add(i);
+                vst1q_u32(cp, invlo);
+                vst1q_u32(cp.add(4), invhi);
+                continue;
+            }
+            let nplo = precond_power_next4(plo, tlo);
+            let nphi = precond_power_next4(phi, thi);
+            vst1q_u32(pp, nplo);
+            vst1q_u32(pp.add(4), nphi);
+            let invlo = precond_rsqrt_inv4(nplo);
+            let invhi = precond_rsqrt_inv4(nphi);
+            let cp = inv_cache.as_mut_ptr().add(i);
+            vst1q_u32(cp, invlo);
+            vst1q_u32(cp.add(4), invhi);
+            let efflo = precond_effective4(tlo, invlo);
+            let effhi = precond_effective4(thi, invhi);
             let w = vld1q_s16(wp);
             vst1q_s16(wp, train_effective8(w, efflo, effhi, err2));
         }
@@ -697,6 +787,32 @@ mod tests {
             train_update_i16(&mut wv, &inputs, err);
             assert_eq!(ws, wv, "train mismatch case {case}");
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn canonical_precond_zero_input_chunks_match_scalar_decay() {
+        let inputs = [0i16; 96];
+        let mut w0 = [0i16; 96];
+        let mut p0 = [0u32; 96];
+        let mut rng = 0x243f6a88;
+        for i in 0..96 {
+            w0[i] = ((next_rng(&mut rng) % 65535) as i32 - 32767) as i16;
+            p0[i] = (next_rng(&mut rng) % 4_194_304) as u32;
+        }
+        // Force some chunks wholly into the exact fixed-point no-op range.
+        for i in 0..16 {
+            p0[i] = (next_rng(&mut rng) % 497) as u32;
+        }
+        let err = 23221;
+        let mut ws = w0;
+        let mut ps = p0;
+        let mut wv = w0;
+        let mut pv = p0;
+        scalar_precond(&mut ws, &mut ps, &inputs, err);
+        train_update_precond_canonical_i16_u32(&mut wv, &mut pv, &inputs, err);
+        assert_eq!(ws, wv);
+        assert_eq!(ps, pv);
     }
 
     #[test]

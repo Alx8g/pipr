@@ -247,6 +247,9 @@ pub struct Mixer {
     // is bit-invisible and removes a conversion/addition pass per byte.
     zero_terms: [f64; 256],
     pub(crate) zero_total: u32,
+    // Exact number of nonzero order-zero continuation bins, maintained at
+    // the same causal update points as the counts.
+    pub(crate) zero_distinct: u32,
 
     contexts_current: (u64, u64, u64, u64, u64, u64, u64),
     prepared: bool,
@@ -329,6 +332,7 @@ impl Mixer {
             zero_counts: [0; 256],
             zero_terms: [ZERO_ALPHA; 256],
             zero_total: 0,
+            zero_distinct: 0,
             contexts_current: (0, 0, 0, 0, 0, 0, 0),
             prepared: false,
         }
@@ -343,11 +347,35 @@ impl Mixer {
     /// finding explicitly.
     pub fn install_zero_text_prior(&mut self, strength: u32) {
         let (counts, total) = scaled_generic_text_prior(strength);
+        let mut distinct = 0u32;
         for b in 0..256 {
             self.zero_counts[b] = counts[b];
             self.zero_terms[b] = counts[b] as f64 + ZERO_ALPHA;
+            if counts[b] != 0 {
+                distinct += 1;
+            }
         }
         self.zero_total = total;
+        self.zero_distinct = distinct;
+    }
+
+    #[inline]
+    fn bump_zero_order(&mut self, byte: u8, mass: u8) {
+        if mass == 0 {
+            return;
+        }
+        let idx = byte as usize;
+        let mass32 = mass as u32;
+        let before = self.zero_counts[idx];
+        let after = before.wrapping_add(mass32);
+        self.zero_counts[idx] = after;
+        self.zero_terms[idx] += mass32 as f64;
+        self.zero_total = self.zero_total.wrapping_add(mass32);
+        if before == 0 && after != 0 {
+            self.zero_distinct += 1;
+        } else if before != 0 && after == 0 {
+            self.zero_distinct -= 1;
+        }
     }
 
     #[inline]
@@ -643,9 +671,7 @@ impl Mixer {
 
         // Reveal the byte to the shared order-zero prior only after all expert
         // probabilities and exponentiated-weight losses have been evaluated.
-        self.zero_counts[byte as usize] = self.zero_counts[byte as usize].wrapping_add(1);
-        self.zero_terms[byte as usize] += 1.0;
-        self.zero_total = self.zero_total.wrapping_add(1);
+        self.bump_zero_order(byte, 1);
 
         // Append the byte and roll all context windows forward by one byte.
         let oldpos = self.pos;
@@ -739,12 +765,7 @@ impl Mixer {
             }
         }
 
-        if mass != 0 {
-            let mass32 = mass as u32;
-            self.zero_counts[byte as usize] = self.zero_counts[byte as usize].wrapping_add(mass32);
-            self.zero_terms[byte as usize] += mass32 as f64;
-            self.zero_total = self.zero_total.wrapping_add(mass32);
-        }
+        self.bump_zero_order(byte, mass);
 
         let oldpos = self.pos;
         self.c8 = ((self.c8 << 8) | byte as u64) & u64::MAX;
@@ -825,9 +846,7 @@ impl Mixer {
             }
         }
 
-        self.zero_counts[byte as usize] = self.zero_counts[byte as usize].wrapping_add(1);
-        self.zero_terms[byte as usize] += 1.0;
-        self.zero_total = self.zero_total.wrapping_add(1);
+        self.bump_zero_order(byte, 1);
 
         let oldpos = self.pos;
         self.c8 = ((self.c8 << 8) | byte as u64) & u64::MAX;

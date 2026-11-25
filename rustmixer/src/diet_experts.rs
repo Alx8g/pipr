@@ -39,6 +39,9 @@ pub struct DenseOrder2Counts {
     // Contiguous row arena, row-major [materialized_rows][256].
     rows: Vec<u8>,
     row_total: Vec<u16>,
+    // Exact nonzero continuation-bin count per materialized row.  Derived
+    // metadata maintained at increment/rescale/victim-clear time.
+    row_nonzero: Vec<u16>,
     // Bounded circular replacement metadata.  Owner contexts fit in u16
     // because the perfect-index order-2 context itself is sixteen bits.
     row_owner: Vec<u16>,
@@ -68,6 +71,7 @@ impl DenseOrder2Counts {
             row_index: vec![NO_ROW; 65536],
             rows: Vec::new(),
             row_total: Vec::new(),
+            row_nonzero: Vec::new(),
             row_owner: Vec::new(),
             row_limit,
             next_victim: 0,
@@ -96,6 +100,16 @@ impl DenseOrder2Counts {
     }
 
     #[inline]
+    pub fn distinct(&self, context: usize) -> u32 {
+        let row = self.row_index[context];
+        if row == NO_ROW {
+            0
+        } else {
+            self.row_nonzero[row as usize] as u32
+        }
+    }
+
+    #[inline]
     pub fn allocated_rows(&self) -> usize {
         self.row_total.len()
     }
@@ -106,6 +120,7 @@ impl DenseOrder2Counts {
         self.row_index.len() * 2
             + self.rows.len()
             + self.row_total.len() * 2
+            + self.row_nonzero.len() * 2
             + self.row_owner.len() * 2
     }
 
@@ -118,6 +133,7 @@ impl DenseOrder2Counts {
                 self.row_index[context] = row;
                 self.rows.resize(self.rows.len() + 256, 0);
                 self.row_total.push(0);
+                self.row_nonzero.push(0);
                 self.row_owner.push(context as u16);
             } else {
                 // Deterministic circular replacement.  The victim row storage
@@ -131,6 +147,7 @@ impl DenseOrder2Counts {
                 let base = victim << 8;
                 self.rows[base..base + 256].fill(0);
                 self.row_total[victim] = 0;
+                self.row_nonzero[victim] = 0;
                 self.row_owner[victim] = context as u16;
                 self.row_index[context] = victim as u16;
                 self.next_victim = (self.next_victim + 1) % self.row_limit;
@@ -142,11 +159,19 @@ impl DenseOrder2Counts {
         let idx = base + byte as usize;
         if self.rows[idx] == self.count_max {
             let mut sum = 0u32;
+            let mut nonzero = 0u16;
             for x in &mut self.rows[base..base + 256] {
                 *x >>= 1;
                 sum += *x as u32;
+                if *x != 0 {
+                    nonzero += 1;
+                }
             }
             self.row_total[rowi] = sum as u16;
+            self.row_nonzero[rowi] = nonzero;
+        }
+        if self.rows[idx] == 0 {
+            self.row_nonzero[rowi] += 1;
         }
         self.rows[idx] = self.rows[idx].wrapping_add(1);
         self.row_total[rowi] = self.row_total[rowi].wrapping_add(1);
@@ -1532,6 +1557,8 @@ pub struct BackoffNGramExpert {
     max_order: usize,
     pub(crate) count1: Vec<u8>,
     n1: Vec<u32>,
+    // Exact nonzero-bin count for each order-1 row.
+    d1: Vec<u16>,
     pub table3: SparseCountTable,
     pub k1: usize,
     pub k2: usize,
@@ -1576,6 +1603,7 @@ impl BackoffNGramExpert {
             max_order,
             count1: vec![0u8; 256 * 256],
             n1: vec![0u32; 256],
+            d1: vec![0u16; 256],
             table3: SparseCountTable::with_key_bits(sparse_slots, sparse_cap, false, 24, count_max),
             k1: 0,
             k2: 0,
@@ -1738,16 +1766,34 @@ impl BackoffNGramExpert {
         p
     }
 
+    #[inline]
+    pub fn order1_total(&self, context: usize) -> u32 {
+        self.n1[context]
+    }
+
+    #[inline]
+    pub fn order1_distinct(&self, context: usize) -> u32 {
+        self.d1[context] as u32
+    }
+
     fn bump_count1(&mut self, context: usize, byte: u8) {
         let base = context << 8;
         let idx = base + byte as usize;
         if self.count1[idx] == self.count_max {
             let mut sum = 0u32;
+            let mut nonzero = 0u16;
             for x in &mut self.count1[base..base + 256] {
                 *x >>= 1;
                 sum += *x as u32;
+                if *x != 0 {
+                    nonzero += 1;
+                }
             }
             self.n1[context] = sum;
+            self.d1[context] = nonzero;
+        }
+        if self.count1[idx] == 0 {
+            self.d1[context] += 1;
         }
         self.count1[idx] = self.count1[idx].wrapping_add(1);
         self.n1[context] = self.n1[context].wrapping_add(1);
