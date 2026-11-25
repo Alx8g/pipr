@@ -86,30 +86,39 @@ const FLAG_PPMD: u16 = 1 << 14;
 //                (final plaintext length when byte10 PP41 is clear;
 //                transformed PP41 bundle length when it is set)
 //
-// byte10 (grand-v8+ registry feature byte):
-//        0x01 PPMD-confidence-conditioned final-mixer rows,
+// byte10 (grand-v8+ registry feature byte), canonical allocations:
+//        0x01 PPMD-confidence-conditioned final-mixer rows (confrows),
 //        0x02 SparseMatchModel-lite masked matches 0xDF+0x0F,
 //        0x04 RecordModel-lite adaptive-period columnar experts,
-//        0x08 PP41 reversible preprocessing container layer (grand-v9).
-//            Unlike the model bits, this is try-both selection metadata: the
-//            encoder sets it only when the transformed candidate is emitted;
-//            when clear, bytes 11..15 are the plaintext length and the stream
-//            is the exact raw-model candidate.  When set, bytes 11..15 are
-//            the arithmetic-decoded PP41 bundle length and decode must invert
-//            that self-describing bundle before producing plaintext.
+//        0x08 PP41 reversible preprocessing selection metadata (grand-v9),
 //        0x10 pos2lite-83 packed positional experts (grand-v10),
 //        0x20 reduced deterministic DMC forest, canonical 2^19-node geometry,
 //        0x40 numeric umbrella (fixed-point LMS + hand extrapolation specialists),
-//        0x80 chained-extension escape.  When set, one extension byte follows
-//            the fixed 16-byte base header before the arithmetic payload; the
-//            arithmetic-decoded length remains in bytes 11..15.  In the first
-//            chained byte, 0x01 is p82 substitution-shadow copy continuation
-//            (canonical conservative mode only) and 0x02 is the p87 causal
-//            DMC/copy-conflict gate.  The gate is valid only together with the
-//            DMC bit and the canonical copypost-full model.  Chained bit 0x80
-//            is reserved as a further-chain marker and is rejected by this
-//            implementation; all other bits are reserved-zero.  No pre-p82
-//            encoder emits byte10 0x80, so old streams cannot be reinterpreted.
+//        0x80 chained-extension escape.
+//
+// byte10 0x08 is unlike the model bits: it is try-both selection metadata.
+// When it is clear, bytes 11..15 are the plaintext length and the stream is
+// the exact raw-model candidate (unless chained E8E9 selection says otherwise).
+// When it is set, bytes 11..15 are the arithmetic-decoded PP41 bundle length
+// and decode must invert that self-describing bundle before producing plaintext.
+//
+// byte16 (the first chained-extension byte, physically at zero-based offset 16
+// when byte10 bit 0x80 is set) is allocated as follows:
+//        0x01 p82 substitution-shadow copy continuation, canonical conservative
+//            mode only;
+//        0x02 p87 causal DMC/copy-conflict gate, valid only together with the
+//            byte10 DMC bit and the canonical copypost-full model;
+//        0x04 p79/grand-v11 E8E9 x86 branch preprocessing selection metadata.
+//            This is a preprocessing selection bit, not model state.  It is
+//            mutually exclusive with byte10 PP41 selection and is length-
+//            preserving, so bytes 11..15 remain the plaintext length when it
+//            is selected.  PP41 and E8E9 are independent try-both candidates,
+//            never chained transforms;
+//        0x80 reserved as a further-chain marker and rejected here.
+// All other byte16 bits are reserved-zero.  The chained byte follows the fixed
+// 16-byte base header before the arithmetic payload; the arithmetic-decoded
+// length remains in bytes 11..15.  No pre-p82 encoder emits byte10 0x80, so
+// old streams cannot be reinterpreted.
 //
 // The version-5 container spends eight length bits to make room for byte10
 // while keeping the fixed header at 16 bytes and adding zero per-file overhead.
@@ -142,7 +151,7 @@ const EXT5_CM2CONF: u8 = 0x80;
 const EXTV8_CONFROWS_PPMD: u8 = 0x01;
 const EXTV8_SPARSEMATCH: u8 = 0x02;
 const EXTV8_RECORD: u8 = 0x04;
-const EXTV8_PREPROC: u8 = 0x08;
+const EXTV8_PP41: u8 = 0x08;
 const EXTV8_POS2LITE: u8 = 0x10;
 const EXTV8_DMC: u8 = 0x20;
 const EXTV8_NUMERIC: u8 = 0x40;
@@ -153,12 +162,30 @@ const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
 // already allocated and 0x80 is the reserved escape.
 const EXTC_SUBSHADOW: u8 = 0x01;
 const EXTC_DMC_COPY_GATE: u8 = 0x02;
+const EXTC_E8E9: u8 = 0x04;
 const EXTC_MORE: u8 = 0x80;
-const EXTC_KNOWN: u8 = EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE;
+const EXTC_KNOWN: u8 = EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE | EXTC_E8E9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreprocContainer {
+    None,
+    Pp41,
+    E8e9,
+}
+
+impl PreprocContainer {
+    fn label(self) -> &'static str {
+        match self {
+            PreprocContainer::None => "raw-selected",
+            PreprocContainer::Pp41 => "pp41",
+            PreprocContainer::E8e9 => "e8e9",
+        }
+    }
+}
 const EXTV8_KNOWN: u8 = EXTV8_CONFROWS_PPMD
     | EXTV8_SPARSEMATCH
     | EXTV8_RECORD
-    | EXTV8_PREPROC
+    | EXTV8_PP41
     | EXTV8_POS2LITE
     | EXTV8_DMC
     | EXTV8_NUMERIC;
@@ -192,25 +219,26 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
-Default files are self-describing grand-v10 streams: canonical grand-v9 plus
-pos2lite-83 and the canonical DMC forest, with the PP41 try-both preprocessing layer.  The encoder compresses the
-raw input and the cap-512 identifier-substitution bundle, then emits the
-smaller self-describing form (ties select raw).  RecordModel-lite remains
-wired but default-off as a binary-domain specialist, as are the p73 numeric
-families.  The version-5 registry
-container is emitted whenever a byte10 feature is enabled.  In that container
-byte8 bit 0x80 remains the byte9-present marker, byte9 carries the v5..v7
-registry, byte10 carries the v8+ registry, and bytes 11..15 a 40-bit
-arithmetic-decoded length.  When byte10 bit 0x08 is set that length is the
-PP41 bundle length; otherwise it is the final plaintext length.  The p87
-DMC/copy-conflict gate is available with --dmcgate, remains default-off, and
-is represented by byte10 chained-extension escape 0x80 plus chained byte bit
-0x02 (one extension byte before the arithmetic payload).  Use
---no-pos2lite --no-dmc for exact grand-v9 and add --no-preproc for exact
-grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
+Default files are self-describing grand-v11 streams: canonical grand-v10
+plus substitution-shadow copy continuation and the causal DMC/copy-conflict
+gate, with independent try-both PP41 and E8E9 preprocessing candidates.  The
+encoder compresses the raw input, the cap-512 identifier-substitution bundle,
+and (unless --no-e8e9) the length-preserving x86 E8/E9 branch-transformed
+form, then emits the smallest self-describing candidate.  Ties select raw,
+then PP41.  RecordModel-lite remains wired but default-off as a binary-domain
+specialist, as are the p73 numeric families.  The version-5 registry container
+is emitted whenever a byte10 feature is enabled.  In that container byte8 bit
+0x80 remains the byte9-present marker, byte9 carries the v5..v7 registry,
+byte10 carries the v8+ registry, and bytes 11..15 a 40-bit arithmetic-decoded
+length.  When byte10 bit 0x08 is set that length is the PP41 bundle length;
+otherwise it is the final plaintext length (E8E9 is length-preserving).  The
+first chained byte at physical offset 16 carries 0x01 subshadow, 0x02 dmcgate,
+and 0x04 E8E9 selection.  Use --no-subshadow --no-dmcgate --no-e8e9 for exact
+grand-v10; add --no-pos2lite --no-dmc for exact grand-v9 and add --no-preproc
+for exact grand-v8.  Adding --no-confrows-ppmd --no-sparsematch
 --no-record reproduces exact grand-v7; with all byte10 features off,
 unextended and byte9-escaped grand-v7/v6/v5/v4/v3/v2/legacy streams decode
 exactly.  Use --no-reanchor --no-cm2conf for exact grand-v6; adding
@@ -236,6 +264,7 @@ struct Args {
     auto_text_prior: bool,
     text_prior_explicit: bool,
     preproc: bool,
+    e8e9: bool,
     costdiag: bool,
 }
 
@@ -389,6 +418,11 @@ fn parse_args() -> Result<Args, String> {
     features.pos2lite = CANONICAL_POS2LITE_SPEC;
     features.dmc = true;
     features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
+    // grand-v11's validated copy/DMC passengers.  Both are chained-byte
+    // features and therefore cost exactly one shared metadata byte in every
+    // canonical container; ablations can disable either independently.
+    features.subshadow = SUBSHADOW_CANONICAL;
+    features.dmc_copy_gate = true;
     features.numeric_lms = false;
     features.numeric_hand = false;
     let mut length = None;
@@ -402,6 +436,10 @@ fn parse_args() -> Result<Args, String> {
     // container family.
     let mut preproc = true;
     let mut preproc_explicit = false;
+    // E8E9 is a second independent preprocessing candidate inside the same
+    // regression-free try-both framework.  It can be disabled separately for
+    // exact grand-v10/PP41 reproduction while leaving PP41 active.
+    let mut e8e9 = true;
     let mut costdiag = false;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -636,6 +674,8 @@ fn parse_args() -> Result<Args, String> {
                 preproc = false;
                 preproc_explicit = false;
             }
+            "--e8e9" => e8e9 = true,
+            "--no-e8e9" => e8e9 = false,
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -719,6 +759,7 @@ fn parse_args() -> Result<Args, String> {
         auto_text_prior,
         text_prior_explicit,
         preproc,
+        e8e9,
         costdiag,
     })
 }
@@ -821,7 +862,10 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
     })
 }
 
-fn chained_extension_bytes(features: FixedFeatureOptions) -> Result<Vec<u8>, String> {
+fn chained_extension_bytes(
+    features: FixedFeatureOptions,
+    preproc: PreprocContainer,
+) -> Result<Vec<u8>, String> {
     let mut x = 0u8;
     if features.subshadow == SUBSHADOW_CANONICAL {
         x |= EXTC_SUBSHADOW;
@@ -834,10 +878,17 @@ fn chained_extension_bytes(features: FixedFeatureOptions) -> Result<Vec<u8>, Str
     if features.dmc_copy_gate {
         x |= EXTC_DMC_COPY_GATE;
     }
+    if preproc == PreprocContainer::E8e9 {
+        x |= EXTC_E8E9;
+    }
     Ok(if x == 0 { Vec::new() } else { vec![x] })
 }
 
-fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Result<(), String> {
+/// Apply the first chained byte to model features.  The return value is true
+/// when the byte also selects the length-preserving E8E9 preprocessing
+/// candidate; unlike subshadow/dmcgate, that bit is container metadata rather
+/// than model state.
+fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Result<bool, String> {
     if x == 0 {
         return Err("byte10 chained-extension escape with an empty extension byte".into());
     }
@@ -856,7 +907,10 @@ fn apply_chained_extension_byte(x: u8, features: &mut FixedFeatureOptions) -> Re
         features.dmc_copy_gate = true;
     }
     validate_dmc_copy_gate(features)?;
-    Ok(())
+    if features.subshadow == SUBSHADOW_CANONICAL && features.copypost_mode != COPYPOST_FULL {
+        return Err("substitution-shadow containers require canonical full copypost".into());
+    }
+    Ok(x & EXTC_E8E9 != 0)
 }
 
 fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
@@ -872,7 +926,7 @@ fn header_bytes(
     features: FixedFeatureOptions,
     level: Option<u8>,
 ) -> Result<[u8; HEADER_LEN], String> {
-    header_bytes_with_preproc(len, zoo32, features, level, false)
+    header_bytes_with_preproc(len, zoo32, features, level, PreprocContainer::None)
 }
 
 fn header_bytes_with_preproc(
@@ -880,11 +934,12 @@ fn header_bytes_with_preproc(
     zoo32: bool,
     features: FixedFeatureOptions,
     level: Option<u8>,
-    preproc: bool,
+    preproc: PreprocContainer,
 ) -> Result<[u8; HEADER_LEN], String> {
-    if preproc && level.is_some() {
+    if preproc != PreprocContainer::None && level.is_some() {
         return Err(
-            "PP41 preprocessing is not representable in the legacy numeric level namespace".into(),
+            "reversible preprocessing is not representable in the legacy numeric level namespace"
+                .into(),
         );
     }
     validate_dmc_copy_gate(&features)?;
@@ -991,8 +1046,17 @@ fn header_bytes_with_preproc(
     } else if features.subshadow != SUBSHADOW_OFF {
         return Err("noncanonical substitution-shadow modes are raw-research-only".into());
     }
-    if preproc {
-        extv8 |= EXTV8_PREPROC;
+    match preproc {
+        PreprocContainer::None => {}
+        PreprocContainer::Pp41 => extv8 |= EXTV8_PP41,
+        // E8E9 has no free byte10 bit in the canonical v10 registry.  It is
+        // therefore selection metadata in chained byte16 bit 0x04, with byte10
+        // 0x80 marking that the chained byte physically exists.
+        PreprocContainer::E8e9 => extv8 |= EXTV8_FUTURE_ESCAPE,
+    }
+    let has_chained_bits = !chained_extension_bytes(features, preproc)?.is_empty();
+    if (extv8 & EXTV8_FUTURE_ESCAPE != 0) != has_chained_bits {
+        return Err("internal chained-extension registry inconsistency".into());
     }
     if ext5 != 0 || extv8 != 0 {
         // In the version-5 registry container byte9 is physically present even
@@ -1119,7 +1183,7 @@ fn apply_ext5_features(x5: u8, features: &mut FixedFeatureOptions) -> Result<(),
 
 fn parse_header_bytes(
     header: &[u8; HEADER_LEN],
-) -> Result<(usize, bool, FixedFeatureOptions, bool), String> {
+) -> Result<(usize, bool, FixedFeatureOptions, PreprocContainer), String> {
     if &header[..4] != MAGIC {
         return Err("compressed file does not start with the PIPR magic".into());
     }
@@ -1209,7 +1273,7 @@ fn parse_header_bytes(
             }
             let n64 = u64::from_be_bytes(lenbytes);
             let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-            return Ok((n, zoo32, features, false));
+            return Ok((n, zoo32, features, PreprocContainer::None));
         }
         (VERSION_REGISTRY, CODEC_FIXED_GRAND) => {
             let flags = byte6 as u16 | ((byte7 as u16) << 8);
@@ -1262,7 +1326,11 @@ fn parse_header_bytes(
                 features.numeric_lms = true;
                 features.numeric_hand = true;
             }
-            let preproc = xv8 & EXTV8_PREPROC != 0;
+            let preproc = if xv8 & EXTV8_PP41 != 0 {
+                PreprocContainer::Pp41
+            } else {
+                PreprocContainer::None
+            };
             let mut lenbytes = [0u8; 8];
             lenbytes[3..].copy_from_slice(&header[11..HEADER_LEN]);
             let n64 = u64::from_be_bytes(lenbytes);
@@ -1280,7 +1348,7 @@ fn parse_header_bytes(
     lenbytes.copy_from_slice(&header[8..HEADER_LEN]);
     let n64 = u64::from_be_bytes(lenbytes);
     let n = usize::try_from(n64).map_err(|_| "compressed length does not fit in usize")?;
-    Ok((n, zoo32, features, false))
+    Ok((n, zoo32, features, PreprocContainer::None))
 }
 
 fn feature_string(features: FixedFeatureOptions) -> String {
@@ -1344,16 +1412,16 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
     {
         if features.numeric_lms || features.numeric_hand {
             if features.subshadow != SUBSHADOW_OFF || features.dmc_copy_gate {
-                "grandv10+numeric+v11passengers"
+                "grandv11+numeric"
             } else {
                 "grandv10+numeric"
             }
         } else if features.subshadow != SUBSHADOW_OFF && features.dmc_copy_gate {
-            "grandv10+subshadow+dmcgate"
+            "grandv11"
         } else if features.subshadow != SUBSHADOW_OFF {
-            "grandv10+subshadow"
+            "grandv11-no-dmcgate"
         } else if features.dmc_copy_gate {
-            "grandv10+dmcgate"
+            "grandv11-no-subshadow"
         } else if features.pos2lite != 0 || features.dmc {
             "grandv10"
         } else if features.confrows_ppmd || features.sparsematch || features.record {
@@ -1539,6 +1607,37 @@ fn encode_candidate_to_temp<R: Read>(
     Ok((guard, input_bytes, payload_len, report))
 }
 
+/// Streaming byte equality used by the E8E9 candidate deduplication
+/// optimization.  If the length-preserving transform is byte-identity on an
+/// input, compressing it again would be a bit-exact duplicate of the raw
+/// candidate; skipping that duplicate is encode-time-only and cannot change
+/// selection because ties prefer raw.
+fn files_have_same_bytes(a: &str, b: &Path) -> Result<bool, String> {
+    let meta_a = fs::metadata(a).map_err(|e| format!("cannot stat {a}: {e}"))?;
+    let meta_b = fs::metadata(b).map_err(|e| format!("cannot stat {}: {e}", b.display()))?;
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a).map_err(|e| format!("cannot reopen {a}: {e}"))?;
+    let mut fb = File::open(b).map_err(|e| format!("cannot reopen {}: {e}", b.display()))?;
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = fa
+            .read(&mut ba)
+            .map_err(|e| format!("cannot compare {a}: {e}"))?;
+        let nb = fb
+            .read(&mut bb)
+            .map_err(|e| format!("cannot compare {}: {e}", b.display()))?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let mut args = parse_args()?;
     if args.history_window.is_some() && !args.raw {
@@ -1590,30 +1689,29 @@ fn run() -> Result<(), String> {
                 Box::new(input)
             };
 
-            let extension_bytes = if args.raw {
-                Vec::new()
-            } else {
-                chained_extension_bytes(args.features)?
-            };
-            let header_len = if args.raw {
-                0
-            } else {
-                HEADER_LEN + extension_bytes.len()
-            };
+            if !args.raw {
+                // Validate the model-half of the chained registry before paying
+                // for any arithmetic candidate.  The final byte can additionally
+                // carry E8E9 selection metadata and is therefore recomputed after
+                // preprocessing selection.
+                let _ = chained_extension_bytes(args.features, PreprocContainer::None)?;
+            }
             if !args.raw && args.preproc {
-                // PP41 selection is deliberately exhaustive rather than heuristic:
-                // both representations are compressed and the smaller one is
-                // emitted.  A tie selects raw.  Consequently preprocessing can
-                // never regress compressed size relative to the same model
-                // without preprocessing; its cost is encoder time, temporary
-                // I/O, and the global transform memory only.  Validate the
-                // model feature encoding before paying for either candidate.
+                // Reversible preprocessing selection is deliberately exhaustive
+                // rather than heuristic: raw, PP41, and optionally E8E9
+                // representations are independent candidates and the smallest
+                // arithmetic payload is emitted.  Ties select raw, then PP41,
+                // preserving the incumbent canonical stream in tie domains.
+                // Consequently preprocessing can never regress compressed size
+                // relative to the same model without preprocessing; its cost is
+                // encoder time, temporary I/O, and transform memory only.
+                // Validate the model feature encoding before paying for any candidate.
                 let _ = header_bytes_with_preproc(
                     expected_len,
                     args.zoo32,
                     args.features,
                     args.level,
-                    false,
+                    PreprocContainer::None,
                 )?;
                 let started = Instant::now();
                 let (raw_guard, input_bytes, raw_payload_len, raw_report) =
@@ -1678,32 +1776,99 @@ fn run() -> Result<(), String> {
                     ));
                 }
 
-                let use_preproc = pp_payload_len < raw_payload_len;
-                let (payload_len, arithmetic_len, mixer_report, selected_path, preproc_label) =
-                    if use_preproc {
-                        (
-                            pp_payload_len,
-                            bundle_len,
-                            pp_report,
-                            &pp_guard.path,
-                            "pp41",
-                        )
+                // E8E9 is length-preserving and needs only a four-byte lookahead.
+                // Build the transformed plaintext as a spooled temporary stream,
+                // then compress that temporary exactly like the other candidates.
+                // If the transform is byte-identity, the candidate would be a
+                // bit-exact duplicate of raw and is not compressed again; using
+                // raw's measured length here cannot alter selection because ties
+                // prefer raw.  This saves a full large-file encode on text inputs
+                // with zero effective x86 branch hits without changing the wire.
+                let mut e8e9_payload_len = None;
+                let mut e8e9_candidate: Option<(TempFileGuard, usize, String)> = None;
+                let mut _e8e9_transformed_guard: Option<TempFileGuard> = None;
+                if args.e8e9 {
+                    let e8_input = File::open(&args.input).map_err(|e| {
+                        format!("cannot reopen {} for E8E9 transform: {e}", args.input)
+                    })?;
+                    let (mut e8_data_file, e8_data_guard) =
+                        create_temp_file(&args.output, "e8e9-input")?;
+                    let e8_copied = pipr::e8e9::copy_transformed(
+                        e8_input,
+                        &mut e8_data_file,
+                        pipr::e8e9::Direction::Forward,
+                    )
+                    .map_err(|e| format!("E8E9 forward transform failed: {e}"))?;
+                    if e8_copied != expected_len as u64 {
+                        return Err(format!(
+                            "input {} changed while encoding: stat length {} but E8E9 transformed {} bytes",
+                            args.input, expected_len, e8_copied
+                        ));
+                    }
+                    drop(e8_data_file);
+                    if files_have_same_bytes(&args.input, &e8_data_guard.path)? {
+                        e8e9_payload_len = Some(raw_payload_len);
                     } else {
-                        (
-                            raw_payload_len,
-                            expected_len,
-                            raw_report,
-                            &raw_guard.path,
-                            "raw-selected",
-                        )
-                    };
+                        let e8_transformed_input =
+                            File::open(&e8_data_guard.path).map_err(|e| {
+                                format!(
+                                    "cannot reopen temporary E8E9 input {}: {e}",
+                                    e8_data_guard.path.display()
+                                )
+                            })?;
+                        let (e8_guard, e8_input_bytes, e8_payload_len, e8_report) =
+                            encode_candidate_to_temp(
+                                e8_transformed_input,
+                                &args.output,
+                                "e8e9",
+                                args.zoo32,
+                                args.features,
+                                Some(expected_len),
+                            )?;
+                        if e8_input_bytes != expected_len {
+                            return Err(format!(
+                                "internal E8E9 streaming mismatch: expected {expected_len} but streamed {e8_input_bytes} bytes"
+                            ));
+                        }
+                        e8e9_payload_len = Some(e8_payload_len);
+                        e8e9_candidate = Some((e8_guard, e8_payload_len, e8_report));
+                    }
+                    _e8e9_transformed_guard = Some(e8_data_guard);
+                }
+
+                let mut selection = PreprocContainer::None;
+                let mut best_payload_len = raw_payload_len;
+                if pp_payload_len < best_payload_len {
+                    selection = PreprocContainer::Pp41;
+                    best_payload_len = pp_payload_len;
+                }
+                if let Some(e8_payload_len) = e8e9_payload_len {
+                    if e8_payload_len < best_payload_len {
+                        selection = PreprocContainer::E8e9;
+                    }
+                }
+                let (payload_len, arithmetic_len, mixer_report, selected_path) = match selection {
+                    PreprocContainer::Pp41 => {
+                        (pp_payload_len, bundle_len, pp_report, &pp_guard.path)
+                    }
+                    PreprocContainer::E8e9 => {
+                        let (guard, e8_len, report) = e8e9_candidate
+                            .as_ref()
+                            .expect("selected E8E9 candidate must have been compressed");
+                        (*e8_len, expected_len, report.clone(), &guard.path)
+                    }
+                    PreprocContainer::None => {
+                        (raw_payload_len, expected_len, raw_report, &raw_guard.path)
+                    }
+                };
                 let header = header_bytes_with_preproc(
                     arithmetic_len,
                     args.zoo32,
                     args.features,
                     args.level,
-                    use_preproc,
+                    selection,
                 )?;
+                let extension_bytes = chained_extension_bytes(args.features, selection)?;
                 let mut output = File::create(&args.output)
                     .map_err(|e| format!("cannot create {}: {e}", args.output))?;
                 output
@@ -1730,18 +1895,20 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("cannot write {}: {e}", args.output))?;
                 let elapsed = started.elapsed().as_secs_f64();
                 let output_len = HEADER_LEN + extension_bytes.len() + payload_len;
+                let e8e9_payload_log = e8e9_payload_len.map(|v| v as i128).unwrap_or(-1);
                 eprintln!(
-                    "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} e8e9_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                     codec_label(args.features),
                     args.zoo32,
                     feature_string(args.features),
                     args.raw,
-                    preproc_label,
+                    selection.label(),
                     output_len,
                     payload_len,
                     raw_payload_len,
                     bundle_len,
                     pp_payload_len,
+                    e8e9_payload_log,
                     if input_bytes == 0 {
                         0.0
                     } else {
@@ -1756,6 +1923,16 @@ fn run() -> Result<(), String> {
                 );
                 eprintln!("mixer_memory {}", mixer_report);
             } else {
+                let extension_bytes = if args.raw {
+                    Vec::new()
+                } else {
+                    chained_extension_bytes(args.features, PreprocContainer::None)?
+                };
+                let header_len = if args.raw {
+                    0
+                } else {
+                    HEADER_LEN + extension_bytes.len()
+                };
                 let mut output = File::create(&args.output)
                     .map_err(|e| format!("cannot create {}: {e}", args.output))?;
                 if !args.raw {
@@ -1764,7 +1941,7 @@ fn run() -> Result<(), String> {
                         args.zoo32,
                         args.features,
                         args.level,
-                        false,
+                        PreprocContainer::None,
                     )?;
                     output
                         .write_all(&header)
@@ -1831,7 +2008,13 @@ fn run() -> Result<(), String> {
                 .map_err(|_| "compressed length does not fit in usize")?;
             let (length, zoo32, features, payload_len, preproc_container) = if args.raw {
                 let n = args.length.ok_or("raw decoding requires --length N")?;
-                (n, args.zoo32, args.features, input_len, false)
+                (
+                    n,
+                    args.zoo32,
+                    args.features,
+                    input_len,
+                    PreprocContainer::None,
+                )
             } else {
                 let mut header = [0u8; HEADER_LEN];
                 input.read_exact(&mut header).map_err(|e| {
@@ -1840,7 +2023,7 @@ fn run() -> Result<(), String> {
                         args.input
                     )
                 })?;
-                let (n, zoo32, mut features, preproc) = parse_header_bytes(&header)?;
+                let (n, zoo32, mut features, mut preproc) = parse_header_bytes(&header)?;
                 let mut prefix_len = HEADER_LEN;
                 if header_has_chained_extension(&header) {
                     let mut x = [0u8; 1];
@@ -1850,7 +2033,15 @@ fn run() -> Result<(), String> {
                             args.input
                         )
                     })?;
-                    apply_chained_extension_byte(x[0], &mut features)?;
+                    let chained_e8e9 = apply_chained_extension_byte(x[0], &mut features)?;
+                    if chained_e8e9 {
+                        if preproc == PreprocContainer::Pp41 {
+                            return Err(
+                                "conflicting preprocessing selection bits PP41 and E8E9".into()
+                            );
+                        }
+                        preproc = PreprocContainer::E8e9;
+                    }
                     prefix_len += 1;
                 }
                 (
@@ -1862,45 +2053,71 @@ fn run() -> Result<(), String> {
                 )
             };
             let started = Instant::now();
-            let decoded_len = if preproc_container {
-                // The PP41 bundle places its dictionary after the transformed
-                // main stream, so inversion cannot start before arithmetic
-                // decoding finishes.  Keep the arithmetic decoder itself
-                // streaming, buffer only the decoded bundle, and create the
-                // output only after the inverse has been fully validated.
-                let mut bundle = Vec::with_capacity(length.min(64 * 1024 * 1024));
-                adaptive_decode_stream_with_feature_options_and_window(
-                    input,
-                    length,
-                    zoo32,
-                    features,
-                    &mut bundle,
-                    args.history_window,
-                    Some(length),
-                )
-                .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
-                let decoded = pipr::preproc::inverse_bundle(&bundle)
-                    .map_err(|e| format!("PP41 inverse transform failed: {e}"))?;
-                let mut output = File::create(&args.output)
-                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
-                output
-                    .write_all(&decoded)
-                    .map_err(|e| format!("cannot write {}: {e}", args.output))?;
-                decoded.len()
-            } else {
-                let output = File::create(&args.output)
-                    .map_err(|e| format!("cannot create {}: {e}", args.output))?;
-                adaptive_decode_stream_with_feature_options_and_window(
-                    input,
-                    length,
-                    zoo32,
-                    features,
-                    output,
-                    args.history_window,
-                    Some(length),
-                )
-                .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
-                length
+            let decoded_len = match preproc_container {
+                PreprocContainer::Pp41 => {
+                    // The PP41 bundle places its dictionary after the transformed
+                    // main stream, so inversion cannot start before arithmetic
+                    // decoding finishes.  Keep the arithmetic decoder itself
+                    // streaming, buffer only the decoded bundle, and create the
+                    // output only after the inverse has been fully validated.
+                    let mut bundle = Vec::with_capacity(length.min(64 * 1024 * 1024));
+                    adaptive_decode_stream_with_feature_options_and_window(
+                        input,
+                        length,
+                        zoo32,
+                        features,
+                        &mut bundle,
+                        args.history_window,
+                        Some(length),
+                    )
+                    .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+                    let decoded = pipr::preproc::inverse_bundle(&bundle)
+                        .map_err(|e| format!("PP41 inverse transform failed: {e}"))?;
+                    let mut output = File::create(&args.output)
+                        .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                    output
+                        .write_all(&decoded)
+                        .map_err(|e| format!("cannot write {}: {e}", args.output))?;
+                    decoded.len()
+                }
+                PreprocContainer::E8e9 => {
+                    // E8E9 is length-preserving, total, and needs only a four-byte
+                    // lookahead.  Unlike PP41 there is no malformed bundle state,
+                    // so inverse transformation can stream directly to the output.
+                    let output = File::create(&args.output)
+                        .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                    let mut inverse_writer =
+                        pipr::e8e9::TransformWriter::new(output, pipr::e8e9::Direction::Inverse);
+                    adaptive_decode_stream_with_feature_options_and_window(
+                        input,
+                        length,
+                        zoo32,
+                        features,
+                        &mut inverse_writer,
+                        args.history_window,
+                        Some(length),
+                    )
+                    .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+                    inverse_writer.finish().map_err(|e| {
+                        format!("cannot finish E8E9 inverse output {}: {e}", args.output)
+                    })?;
+                    length
+                }
+                PreprocContainer::None => {
+                    let output = File::create(&args.output)
+                        .map_err(|e| format!("cannot create {}: {e}", args.output))?;
+                    adaptive_decode_stream_with_feature_options_and_window(
+                        input,
+                        length,
+                        zoo32,
+                        features,
+                        output,
+                        args.history_window,
+                        Some(length),
+                    )
+                    .map_err(|e| format!("streaming decode failed for {}: {e}", args.output))?;
+                    length
+                }
             };
             let elapsed = started.elapsed().as_secs_f64();
             eprintln!(
@@ -1909,7 +2126,7 @@ fn run() -> Result<(), String> {
                 payload_len,
                 zoo32,
                 feature_string(features),
-                preproc_container,
+                preproc_container.label(),
                 elapsed,
                 if elapsed > 0.0 {
                     decoded_len as f64 / elapsed / 1_000_000.0
@@ -1962,7 +2179,7 @@ mod tests {
         let (len, zoo32, decoded, preproc) = parse_header_bytes(&header).expect("parse v5 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
-        assert!(!preproc);
+        assert_eq!(preproc, PreprocContainer::None);
         assert_eq!(decoded.copypost_mode, COPYPOST_FULL);
         assert_eq!(decoded.copypost_ablate, CP_AB_NO_EVIDENCE);
         assert!(decoded.preconditioner);
@@ -1983,7 +2200,7 @@ mod tests {
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_INFOMASS | EXT5_WIKICTX | EXT5_SSEGEOM
         );
         let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v6 header");
-        assert!(!preproc);
+        assert_eq!(preproc, PreprocContainer::None);
         assert_eq!(decoded.info_mass, INFOMASS_PRESET36);
         assert_eq!(decoded.wiki_mask, WIKI_ALL);
         assert!(decoded.count_decay95);
@@ -2009,7 +2226,7 @@ mod tests {
         assert_eq!(header[8] & EXT_V5_MORE, 0);
         assert_eq!(&header[9..16], &(123_456u64).to_be_bytes()[1..]);
         let (len, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v4 header");
-        assert!(!preproc);
+        assert_eq!(preproc, PreprocContainer::None);
         assert_eq!(len, 123_456);
         assert_eq!(decoded.copypost_mode, COPYPOST_OFF);
         assert!(!decoded.preconditioner);
@@ -2036,7 +2253,7 @@ mod tests {
             EXT5_COPYPOST | EXT5_PRECOND | EXT5_REANCHOR | EXT5_CM2CONF
         );
         let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse v7 header");
-        assert!(!preproc);
+        assert_eq!(preproc, PreprocContainer::None);
         assert!(decoded.reanchor);
         assert!(decoded.cm2_confidence);
     }
@@ -2065,7 +2282,7 @@ mod tests {
         let (len, zoo32, decoded, preproc) = parse_header_bytes(&header).expect("parse v8 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
-        assert!(!preproc);
+        assert_eq!(preproc, PreprocContainer::None);
         assert!(decoded.confrows_ppmd);
         assert!(decoded.sparsematch);
         assert!(decoded.record);
@@ -2079,7 +2296,8 @@ mod tests {
         features.confrows_ppmd = true;
         features.sparsematch = true;
         let header =
-            header_bytes_with_preproc(123_456, true, features, None, true).expect("pp41 header");
+            header_bytes_with_preproc(123_456, true, features, None, PreprocContainer::Pp41)
+                .expect("pp41 header");
         assert_eq!(header[4], VERSION_REGISTRY);
         assert_eq!(header[5], CODEC_FIXED_GRAND);
         assert_eq!(
@@ -2088,18 +2306,20 @@ mod tests {
         );
         assert_eq!(
             header[10],
-            EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_PREPROC
+            EXTV8_CONFROWS_PPMD | EXTV8_SPARSEMATCH | EXTV8_PP41
         );
         assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
         let (len, zoo32, decoded, preproc) =
             parse_header_bytes(&header).expect("parse pp41 header");
         assert_eq!(len, 123_456);
         assert!(zoo32);
-        assert!(preproc);
+        assert_eq!(preproc, PreprocContainer::Pp41);
         assert!(decoded.confrows_ppmd);
         assert!(decoded.sparsematch);
         assert!(!decoded.record);
-        assert!(header_bytes_with_preproc(8, true, features, Some(9), true).is_err());
+        assert!(
+            header_bytes_with_preproc(8, true, features, Some(9), PreprocContainer::Pp41).is_err()
+        );
     }
 
     #[test]
@@ -2107,12 +2327,12 @@ mod tests {
         let mut features = v5_features();
         features.reanchor = true;
         features.cm2_confidence = true;
-        let header =
-            header_bytes_with_preproc(8, true, features, None, true).expect("pp41-only header");
+        let header = header_bytes_with_preproc(8, true, features, None, PreprocContainer::Pp41)
+            .expect("pp41-only header");
         assert_eq!(header[4], VERSION_REGISTRY);
-        assert_eq!(header[10], EXTV8_PREPROC);
+        assert_eq!(header[10], EXTV8_PP41);
         let (_, _, decoded, preproc) = parse_header_bytes(&header).expect("parse pp41-only");
-        assert!(preproc);
+        assert_eq!(preproc, PreprocContainer::Pp41);
         assert!(!decoded.confrows_ppmd);
         assert!(!decoded.sparsematch);
     }
@@ -2134,7 +2354,7 @@ mod tests {
         assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
         assert!(header_has_chained_extension(&header));
         assert_eq!(
-            chained_extension_bytes(features).unwrap(),
+            chained_extension_bytes(features, PreprocContainer::None).unwrap(),
             vec![EXTC_DMC_COPY_GATE]
         );
 
@@ -2157,28 +2377,68 @@ mod tests {
         let mut both = features;
         both.subshadow = SUBSHADOW_CANONICAL;
         assert_eq!(
-            chained_extension_bytes(both).unwrap(),
+            chained_extension_bytes(both, PreprocContainer::None).unwrap(),
             vec![EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE]
         );
-        let both_header =
-            header_bytes_with_preproc(8, true, both, None, false).expect("combined chained header");
+        let both_header = header_bytes_with_preproc(8, true, both, None, PreprocContainer::None)
+            .expect("combined chained header");
         assert_ne!(both_header[10] & EXTV8_FUTURE_ESCAPE, 0);
 
         let mut sub_only = features;
         sub_only.dmc_copy_gate = false;
         sub_only.subshadow = SUBSHADOW_CANONICAL;
         assert_eq!(
-            chained_extension_bytes(sub_only).unwrap(),
+            chained_extension_bytes(sub_only, PreprocContainer::None).unwrap(),
             vec![EXTC_SUBSHADOW]
         );
         sub_only.copypost_mode = COPYPOST_OFF;
-        assert!(header_bytes_with_preproc(8, true, sub_only, None, false).is_err());
+        assert!(
+            header_bytes_with_preproc(8, true, sub_only, None, PreprocContainer::None).is_err()
+        );
 
         let mut invalid_features = features;
         invalid_features.dmc = false;
         assert!(
             header_bytes(8, true, invalid_features, None).is_err(),
             "dmcgate without the DMC forest must reject"
+        );
+    }
+
+    #[test]
+    fn e8e9_selection_is_chained_byte_metadata_not_a_model_feature() {
+        let mut features = v5_features();
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        let header =
+            header_bytes_with_preproc(123_456, true, features, None, PreprocContainer::E8e9)
+                .expect("e8e9 header");
+        assert_eq!(header[4], VERSION_REGISTRY);
+        assert_eq!(header[10] & EXTV8_PP41, 0);
+        assert_ne!(header[10] & EXTV8_FUTURE_ESCAPE, 0);
+        assert_eq!(&header[11..16], &(123_456u64).to_be_bytes()[3..]);
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::E8e9).unwrap(),
+            vec![EXTC_E8E9]
+        );
+        let (len, _, mut decoded, preproc) = parse_header_bytes(&header).expect("parse e8e9 base");
+        assert_eq!(len, 123_456);
+        assert_eq!(preproc, PreprocContainer::None);
+        assert!(decoded.confrows_ppmd);
+        assert!(decoded.sparsematch);
+        assert!(apply_chained_extension_byte(EXTC_E8E9, &mut decoded).unwrap());
+        assert_eq!(decoded.subshadow, SUBSHADOW_OFF);
+        assert!(!decoded.dmc_copy_gate);
+
+        let mut v11 = features;
+        v11.pos2lite = CANONICAL_POS2LITE_SPEC;
+        v11.dmc = true;
+        v11.subshadow = SUBSHADOW_CANONICAL;
+        v11.dmc_copy_gate = true;
+        assert_eq!(
+            chained_extension_bytes(v11, PreprocContainer::E8e9).unwrap(),
+            vec![EXTC_SUBSHADOW | EXTC_DMC_COPY_GATE | EXTC_E8E9]
         );
     }
 

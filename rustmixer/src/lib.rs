@@ -11,6 +11,7 @@ pub mod crown2_experts;
 pub mod diet_experts;
 pub mod diet_mixer;
 pub mod dmc_experts;
+pub mod e8e9;
 pub mod experts;
 pub mod ffi;
 pub mod ffi_fixed;
