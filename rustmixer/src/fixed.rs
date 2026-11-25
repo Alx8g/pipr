@@ -26,6 +26,7 @@ use crate::dmc_experts::DmcForestLite;
 use crate::gapxword_experts::GapXWordExperts;
 use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
 use crate::linecap_experts::LineModelLite;
+use crate::numcol_experts::{NumColExperts, NUMCOL_OFF};
 use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
 use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
@@ -95,7 +96,13 @@ use std::sync::OnceLock;
 /// low/high evidence pairs.  The block starts on an even index and contributes
 /// exact zeros whenever byte17 bit 0x20 is clear or the stride-2 domain
 /// detector is asleep.
-pub const MIXER_INPUTS: usize = 116;
+///
+/// p144 appends NUMCOL as a six-lane block at 116..=121: replication,
+/// vertical-progression, and carry exact-key tables interleaved with direct
+/// byte-valued evidence.  The block preserves pair parity and contributes exact
+/// zeros whenever byte17 bit 0x40 is clear or the numeric fixed-column detector
+/// is asleep.
+pub const MIXER_INPUTS: usize = 122;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -362,6 +369,17 @@ pub const U16RES_REP_LOW_B: usize = 113;
 pub const U16RES_REP_HIGH_A: usize = 114;
 pub const U16RES_REP_HIGH_B: usize = 115;
 
+/// p144 sleeping numeric fixed-column cross-column lanes.  The six-lane
+/// block starts on an even boundary and is exact zero before the strict
+/// exact-replication+progression detector wakes: replication, vertical
+/// progression, and carry each contribute exact-key plus direct evidence.
+pub const NUMCOL_REP_TABLE: usize = 116;
+pub const NUMCOL_REP_DIRECT: usize = 117;
+pub const NUMCOL_VPROG_TABLE: usize = 118;
+pub const NUMCOL_VPROG_DIRECT: usize = 119;
+pub const NUMCOL_CARRY_TABLE: usize = 120;
+pub const NUMCOL_CARRY_DIRECT: usize = 121;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -536,6 +554,10 @@ pub struct FixedFeatureOptions {
     /// p134 sleeping u16 sample-domain residual experts.  Off preserves every
     /// pre-p134 stream exactly; on is signaled in chained byte17 bit 0x20.
     pub u16res: bool,
+    /// p144 sleeping numeric fixed-column cross-column experts.  Zero
+    /// preserves every pre-p144 stream exactly; canonical mask 15 is signaled
+    /// in chained byte17 bit 0x40.  Partial masks are raw-research ablations.
+    pub numcol_mask: u8,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -603,6 +625,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -654,6 +677,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -707,6 +731,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -759,6 +784,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -811,6 +837,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -864,6 +891,7 @@ impl FixedFeatureOptions {
             balance_mask: BALANCE_OFF,
             utf8_mask: UTF8_OFF,
             u16res: false,
+            numcol_mask: NUMCOL_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -915,6 +943,7 @@ impl FixedFeatureOptions {
             || self.balance_mask != BALANCE_OFF
             || self.utf8_mask != UTF8_OFF
             || self.u16res
+            || self.numcol_mask != NUMCOL_OFF
             || self.numeric_lms
             || self.numeric_hand
             || self.linemodel
@@ -1039,8 +1068,8 @@ impl BitMixer {
         assert!(cxt < self.n_contexts);
         let base = cxt * self.n_inputs;
         let sum = if self.n_inputs == MIXER_INPUTS {
-            // The crown2 layer-0 companions have canonical-width rows (68
-            // lanes in grand-v10).  LLVM cannot prove that length through the
+            // The crown2 layer-0 companions have canonical-width rows.  LLVM
+            // cannot prove that length through the
             // Vec-backed generic mixer and leaves the dot product scalar; the
             // NEON helper performs the same integer pair/shift accumulation
             // eight lanes at a time, with a scalar exact tail.
@@ -4571,6 +4600,10 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     // feature-off at slots 108..=115; the stride-2 detector keeps inputs zero
     // until the u16 high-byte parity signature is causally established.
     u16res: Option<U16ResExperts>,
+    // p144 sleeping numeric fixed-column family.  Absence is exact
+    // feature-off at slots 116..=121; the strict cross-column detector keeps
+    // inputs zero until exact replication and progression evidence coincide.
+    numcol: Option<NumColExperts>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -4767,6 +4800,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in U16RES_LIN_LOW_A..=U16RES_REP_HIGH_B {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        for slot in NUMCOL_REP_TABLE..=NUMCOL_CARRY_DIRECT {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -4929,6 +4965,8 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 .then(|| BalanceExperts::new(features.balance_mask)),
             utf8: (features.utf8_mask != UTF8_OFF).then(|| Utf8Experts::new(features.utf8_mask)),
             u16res: features.u16res.then(U16ResExperts::new),
+            numcol: (features.numcol_mask != NUMCOL_OFF)
+                .then(|| NumColExperts::new(features.numcol_mask)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -5947,6 +5985,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(u16res) = self.u16res.as_mut() {
             u16res.prepare(self.byte_mixer.position());
         }
+        if let Some(numcol) = self.numcol.as_mut() {
+            numcol.prepare(self.byte_mixer.position());
+        }
         self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
@@ -6015,6 +6056,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
         if let Some(u16res) = self.u16res.as_mut() {
             u16res.prepare(self.byte_mixer.position());
+        }
+        if let Some(numcol) = self.numcol.as_mut() {
+            numcol.prepare(self.byte_mixer.position());
         }
         self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
@@ -6440,6 +6484,40 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             inputs[U16RES_REP_HIGH_B] = pairs[3].1;
         }
 
+        // p144 numeric fixed-column cross-column evidence.  The table lanes
+        // use exact-key sleeping-first-use BinaryContextTables; the direct
+        // replication lane is independently confidence-shaped.  All four are
+        // exact zero when the family is absent or its strict detector sleeps.
+        if let Some(numcol) = self.numcol.as_mut() {
+            if let Some(q) = numcol.rep_table_input(self.bitpos, self.partial_byte, bitctx8) {
+                inputs[NUMCOL_REP_TABLE] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            inputs[NUMCOL_REP_DIRECT] =
+                numcol.rep_direct_input(self.bitpos, self.partial_byte, &self.stretch);
+            if let Some(q) = numcol.vprog_input(self.bitpos, self.partial_byte, bitctx8) {
+                inputs[NUMCOL_VPROG_TABLE] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            inputs[NUMCOL_VPROG_DIRECT] =
+                numcol.vprog_direct_input(self.bitpos, self.partial_byte, &self.stretch);
+            if let Some(q) = numcol.carry_input(self.bitpos, self.partial_byte, bitctx8) {
+                inputs[NUMCOL_CARRY_TABLE] = if q == 2048 {
+                    0
+                } else {
+                    self.stretch[q as usize]
+                };
+            }
+            inputs[NUMCOL_CARRY_DIRECT] =
+                numcol.carry_direct_input(self.bitpos, self.partial_byte, &self.stretch);
+        }
+
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
         // maximum byte probability in the current PPMD distribution is fixed
         // before the first bit of the byte and is therefore causal for all
@@ -6755,6 +6833,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(utf8) = self.utf8.as_mut() {
             utf8.update_bit(bit);
         }
+        if let Some(numcol) = self.numcol.as_mut() {
+            numcol.update_bit(bit);
+        }
 
         self.partial_byte = (self.partial_byte << 1) | bit;
         let half = self.size >> 1;
@@ -6868,6 +6949,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
             if let Some(u16res) = self.u16res.as_mut() {
                 u16res.update_byte(byte, pos_before);
+            }
+            if let Some(numcol) = self.numcol.as_mut() {
+                numcol.update_byte(byte, pos_before);
             }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
@@ -7102,6 +7186,10 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(u16res) = self.u16res.as_ref() {
             out.push_str(" ");
             out.push_str(&u16res.report());
+        }
+        if let Some(numcol) = self.numcol.as_ref() {
+            out.push_str(" ");
+            out.push_str(&numcol.report());
         }
         if self.cost_tracking {
             out.push_str(&format!(
@@ -7964,6 +8052,38 @@ mod tests {
         let (enc, report) =
             adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
         assert!(report.contains("u16resmem="));
+        assert!(report.contains("awake=true"), "{report}");
+        let dec =
+            adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);
+        assert_eq!(dec, data);
+        let enc2 =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features).0;
+        assert_eq!(enc, enc2);
+    }
+
+    #[test]
+    fn numcol_sleeping_lane_roundtrip_and_determinism() {
+        // Numeric-like 24-byte rows: little-endian counters/progressions,
+        // constants, two noise bytes, and exact replication of the first noise
+        // byte into cols16..19.  This exercises detector wake plus all lanes.
+        let mut data = Vec::new();
+        let mut noise = 0x39u8;
+        for i in 0..96u32 {
+            noise = noise.wrapping_mul(73).wrapping_add(41);
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(&((i.wrapping_mul(7)) as u16).to_le_bytes());
+            data.push(noise);
+            data.push((noise >> 6) & 3);
+            data.extend_from_slice(b"ABC!");
+            data.extend_from_slice(&(i.wrapping_mul(3)).to_le_bytes());
+            data.extend_from_slice(&[noise, noise, noise, noise]);
+            data.extend_from_slice(b"    ");
+        }
+        let mut features = FixedFeatureOptions::grand();
+        features.numcol_mask = crate::numcol_experts::NUMCOL_ALL;
+        let (enc, report) =
+            adaptive_encode_fixed_direct_with_report_feature_options(&data, true, features);
+        assert!(report.contains("numcolmem="));
         assert!(report.contains("awake=true"), "{report}");
         let dec =
             adaptive_decode_fixed_direct_with_feature_options(&enc, data.len(), true, features);

@@ -21,6 +21,7 @@ pub mod gapxword_experts;
 pub mod history;
 pub mod linecap_experts;
 pub mod mixer;
+pub mod numcol_experts;
 pub mod numeric_experts;
 pub mod ppmd_expert;
 pub mod precond;
