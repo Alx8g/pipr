@@ -126,8 +126,17 @@ class ArithmeticCoderBase:
         if symlow >= symhigh:
             raise ValueError("Symbol has zero frequency")
 
-        newlow = low + symlow * rng // total
-        newhigh = low + symhigh * rng // total - 1
+        # Division by a power-of-two total is exact integer arithmetic whether
+        # written as floor division or as a shift (all operands are nonnegative).
+        # The shift form is measurably cheaper in the predictive-codec hot loop
+        # and produces exactly the same low/high integer sequence.
+        if total & (total - 1) == 0:
+            total_shift = total.bit_length() - 1
+            newlow = low + ((symlow * rng) >> total_shift)
+            newhigh = low + ((symhigh * rng) >> total_shift) - 1
+        else:
+            newlow = low + symlow * rng // total
+            newhigh = low + symhigh * rng // total - 1
         self.low = newlow
         self.high = newhigh
 
@@ -228,20 +237,15 @@ class ArithmeticDecoder(ArithmeticCoderBase):
 
         rng = self.high - self.low + 1
         offset = self.code - self.low
-        value = ((offset + 1) * total - 1) // rng
+        if total & (total - 1) == 0:
+            value = (((offset + 1) << (total.bit_length() - 1)) - 1) // rng
+        else:
+            value = ((offset + 1) * total - 1) // rng
 
-        # Find the first cumulative entry strictly greater than value.
-        start = 0
-        end = len(freqs)
-        while end - start > 1:
-            middle = (start + end) >> 1
-            low = int(freqs[middle - 1]) if middle > 0 else 0
-            if low > value:
-                end = middle
-            else:
-                start = middle
-
-        symbol = start
+        # Find the first cumulative entry strictly greater than value.  This is
+        # exactly the manual binary-search predicate previously written out here,
+        # but uses the C bisect implementation when available.
+        symbol = bisect_right(freqs, value)
         self.update(freqs, symbol)
         return symbol
 
