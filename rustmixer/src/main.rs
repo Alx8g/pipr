@@ -278,7 +278,7 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride 1|2|4|8] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--cand-threads 1|2|3] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
 Default files are self-describing grand-v11 streams: canonical grand-v10
@@ -308,7 +308,14 @@ grand-v2.  --level 1..9 selects the legacy speed/ratio ladder exactly (level
 9 is grand-v2, not the v8 default) and implicitly disables preprocessing.
 --raw research streams do not use preprocessing because they are not
 self-describing.  --match-window N is a non-canonical experiment accepted only
-with --raw; windowed raw encode/decode invocations must use the same N.";
+with --raw; windowed raw encode/decode invocations must use the same N.
+--cand-threads N is a pure encode-time scheduling control: the raw, PP41, and
+E8E9 candidates are independent complete encodings whose compressed outputs do
+not depend on execution order or concurrency, so N never changes the emitted
+stream.  1 forces the historical sequential schedule, while 2 or 3 overlap the
+candidate encodes on that many threads.  Without the flag, inputs up to 32 MiB
+use 3 threads and larger inputs use 1, because parallel candidates multiply
+peak memory by the thread count.";
 
 struct Args {
     mode: String,
@@ -325,7 +332,17 @@ struct Args {
     preproc: bool,
     e8e9: bool,
     costdiag: bool,
+    cand_threads: Option<usize>,
 }
+
+/// Input-length ceiling for the automatic parallel-candidate policy.  At or
+/// below this size the raw/PP41/E8E9 candidate encodes run concurrently (one
+/// thread each, three total); above it they run sequentially exactly as the
+/// pre-PARCAND encoder did.  Candidate outputs are pure functions of the input
+/// bytes and selection consumes only their lengths, so this value can never
+/// change the emitted stream; it only trades wall time for peak memory.
+/// `--cand-threads` overrides the policy in both directions.
+const CAND_PARALLEL_MAX_INPUT: usize = 32 * 1024 * 1024;
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
     let parsed = value
@@ -574,6 +591,7 @@ fn parse_args() -> Result<Args, String> {
     // exact grand-v10/PP41 reproduction while leaving PP41 active.
     let mut e8e9 = true;
     let mut costdiag = false;
+    let mut cand_threads = None;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -708,6 +726,19 @@ fn parse_args() -> Result<Args, String> {
             "--no-auto-text-prior" => auto_text_prior = false,
             "--precond" => features.preconditioner = true,
             "--no-precond" => features.preconditioner = false,
+            "--precond-stride" => {
+                let value = it.next().ok_or("--precond-stride requires 1, 2, 4, or 8")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--precond-stride requires 1, 2, 4, or 8")?;
+                if !matches!(parsed, 1 | 2 | 4 | 8) {
+                    return Err("--precond-stride requires 1, 2, 4, or 8".into());
+                }
+                features.precond_stride = parsed;
+                if parsed != 1 {
+                    features.preconditioner = true;
+                }
+            }
             "--infomass" => {
                 let value = it.next().ok_or("--infomass requires 36")?;
                 features.info_mass = match value.as_str() {
@@ -902,6 +933,16 @@ fn parse_args() -> Result<Args, String> {
             }
             "--e8e9" => e8e9 = true,
             "--no-e8e9" => e8e9 = false,
+            "--cand-threads" => {
+                let value = it.next().ok_or("--cand-threads requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--cand-threads must be an integer in 1..=3")?;
+                if !(1..=3).contains(&parsed) {
+                    return Err("--cand-threads must be an integer in 1..=3".into());
+                }
+                cand_threads = Some(parsed);
+            }
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -987,6 +1028,7 @@ fn parse_args() -> Result<Args, String> {
         preproc,
         e8e9,
         costdiag,
+        cand_threads,
     })
 }
 
@@ -1063,6 +1105,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         copypost_mode: COPYPOST_OFF,
         copypost_ablate: 0,
         preconditioner: false,
+        precond_stride: 1,
         text_prior_mode: 0,
         info_mass: pipr::fixed::INFOMASS_OFF,
         wiki_mask: 0,
@@ -1331,6 +1374,12 @@ fn header_bytes_with_preproc(
         );
     }
     validate_dmc_copy_gate(&features)?;
+    if features.precond_stride != 1 {
+        return Err(
+            "--precond-stride 2/4/8 is a raw-research operating point on this branch; use --raw for encode and decode with matching flags"
+                .into(),
+        );
+    }
     let mut out = [0u8; HEADER_LEN];
     out[..4].copy_from_slice(MAGIC);
     let mut ext5 = 0u8;
@@ -1744,7 +1793,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} precondstride={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1757,6 +1806,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.copypost_mode,
         features.copypost_ablate,
         features.preconditioner,
+        features.precond_stride,
         features.text_prior_mode,
         features.info_mass,
         features.wiki_mask,
@@ -1798,6 +1848,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
 fn codec_label(features: FixedFeatureOptions) -> &'static str {
     if features.copypost_mode != COPYPOST_OFF
         || features.preconditioner
+        || features.precond_stride != 1
         || features.text_prior_mode != 0
         || features.info_mass != INFOMASS_OFF
         || features.wiki_mask != 0
@@ -2082,6 +2133,346 @@ fn files_have_same_bytes(a: &str, b: &Path) -> Result<bool, String> {
     }
 }
 
+/// Completed raw arithmetic candidate.  The temporary payload file must stay
+/// alive until the selection copy finishes; the guard therefore travels with
+/// the outcome.
+struct RawCandidate {
+    guard: TempFileGuard,
+    payload_len: usize,
+    report: String,
+}
+
+struct Pp41Candidate {
+    guard: TempFileGuard,
+    bundle_len: usize,
+    payload_len: usize,
+    report: String,
+}
+
+struct E8e9Candidate {
+    guard: Option<TempFileGuard>,
+    identical: bool,
+    payload_len: usize,
+    report: Option<String>,
+}
+
+/// Encode the raw arithmetic candidate from a fresh streaming handle on the
+/// input.  This is byte-exact with the historical sequential path, which fed
+/// the encoder the already-open input handle (optionally chained behind the
+/// 4 KiB auto-text-prior replay prefix): that chained reconstruction emits
+/// exactly the input file's bytes, so reopening the same regular file yields
+/// the identical byte stream.
+fn encode_raw_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<RawCandidate, String> {
+    let input = File::open(input_path)
+        .map_err(|e| format!("cannot reopen {input_path} for the raw candidate: {e}"))?;
+    let (guard, input_bytes, payload_len, report) = encode_candidate_to_temp(
+        input,
+        output_path,
+        "raw",
+        zoo32,
+        features,
+        Some(expected_len),
+    )?;
+    if input_bytes != expected_len {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but streamed {} bytes",
+            input_path, expected_len, input_bytes
+        ));
+    }
+    Ok(RawCandidate {
+        guard,
+        payload_len,
+        report,
+    })
+}
+
+/// Build the PP41 identifier-substitution bundle and encode it as a complete
+/// arithmetic candidate.  This is the same work as the historical sequential
+/// path: the transform is a global two-pass dictionary transform, so the input
+/// is read fully, transformed, spooled, and the in-memory copies dropped before
+/// the arithmetic encode streams the bundle back from its temporary file.
+fn encode_pp41_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<Pp41Candidate, String> {
+    let data = fs::read(input_path)
+        .map_err(|e| format!("cannot reread {input_path} for PP41 transform: {e}"))?;
+    if data.len() != expected_len {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but reread {} bytes",
+            input_path,
+            expected_len,
+            data.len()
+        ));
+    }
+    let bundle = pipr::preproc::transform_ident512(&data)
+        .map_err(|e| format!("PP41 forward transform failed: {e}"))?;
+    let bundle_len = bundle.len();
+    drop(data);
+    let (mut bundle_file, bundle_guard) = create_temp_file(output_path, "bundle")?;
+    bundle_file
+        .write_all(&bundle)
+        .map_err(|e| format!("cannot write temporary PP41 bundle: {e}"))?;
+    drop(bundle_file);
+    drop(bundle);
+    let (pp_guard, pp_input_bytes, pp_payload_len, pp_report) = {
+        let bundle_input = File::open(&bundle_guard.path).map_err(|e| {
+            format!(
+                "cannot reopen temporary PP41 bundle {}: {e}",
+                bundle_guard.path.display()
+            )
+        })?;
+        encode_candidate_to_temp(
+            bundle_input,
+            output_path,
+            "pp41",
+            zoo32,
+            features,
+            Some(bundle_len),
+        )?
+    };
+    if pp_input_bytes != bundle_len {
+        return Err(format!(
+            "internal PP41 bundle streaming mismatch: expected {bundle_len} but streamed {pp_input_bytes} bytes"
+        ));
+    }
+    drop(bundle_guard);
+    Ok(Pp41Candidate {
+        guard: pp_guard,
+        bundle_len,
+        payload_len: pp_payload_len,
+        report: pp_report,
+    })
+}
+
+/// Run the length-preserving E8E9 forward transform and, unless the transform
+/// is byte-identical to the input, encode the transformed stream as a complete
+/// arithmetic candidate.  A byte-identical transform skips the encode exactly
+/// as the historical sequential path did: its bitstream would equal the raw
+/// candidate's while paying one extra chained-extension byte, so it can never
+/// win the strict complete-container comparison.
+fn encode_e8e9_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<E8e9Candidate, String> {
+    let e8_input = File::open(input_path)
+        .map_err(|e| format!("cannot reopen {input_path} for E8E9 transform: {e}"))?;
+    let (mut e8_data_file, e8_data_guard) = create_temp_file(output_path, "e8e9-input")?;
+    let e8_copied =
+        pipr::e8e9::copy_transformed(e8_input, &mut e8_data_file, pipr::e8e9::Direction::Forward)
+            .map_err(|e| format!("E8E9 forward transform failed: {e}"))?;
+    if e8_copied != expected_len as u64 {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but E8E9 transformed {} bytes",
+            input_path, expected_len, e8_copied
+        ));
+    }
+    drop(e8_data_file);
+    let identical = files_have_same_bytes(input_path, &e8_data_guard.path)?;
+    if identical {
+        return Ok(E8e9Candidate {
+            guard: None,
+            identical: true,
+            payload_len: 0,
+            report: None,
+        });
+    }
+    let (guard, e8_input_bytes, payload_len, report) = {
+        let e8_transformed_input = File::open(&e8_data_guard.path).map_err(|e| {
+            format!(
+                "cannot reopen temporary E8E9 input {}: {e}",
+                e8_data_guard.path.display()
+            )
+        })?;
+        encode_candidate_to_temp(
+            e8_transformed_input,
+            output_path,
+            "e8e9",
+            zoo32,
+            features,
+            Some(expected_len),
+        )?
+    };
+    if e8_input_bytes != expected_len {
+        return Err(format!(
+            "internal E8E9 streaming mismatch: expected {expected_len} but streamed {e8_input_bytes} bytes"
+        ));
+    }
+    drop(e8_data_guard);
+    Ok(E8e9Candidate {
+        guard: Some(guard),
+        identical: false,
+        payload_len,
+        report: Some(report),
+    })
+}
+
+/// Encode the arithmetic candidates.  They are independent complete encodings
+/// of independent inputs (the raw bytes, the PP41 bundle, and optionally the
+/// E8E9-transformed bytes): each constructs a fresh model instance, the codec
+/// carries no shared mutable model state (immutable const tables, one
+/// deterministically initialized `OnceLock` table, and write-only diagnostic
+/// atomics are the only statics), and selection consumes only the resulting
+/// lengths.  Execution order and concurrency therefore cannot influence the
+/// emitted stream, which makes the parallel schedule bit-exact by construction.
+///
+/// `cand_threads == 1` is the exact historical sequential order raw, PP41,
+/// E8E9.  `2`/`3` run a greedy work queue over scoped threads.  Candidates are
+/// issued in canonical order and each worker pulls the next one as soon as it
+/// frees, so at most `cand_threads` model instances exist concurrently.  The
+/// main thread is always one worker.  Errors keep canonical candidate
+/// precedence independent of completion order, and thread-spawn failure
+/// degrades to fewer workers rather than failing the encode.
+fn encode_candidates(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+    include_e8e9: bool,
+    cand_threads: usize,
+) -> Result<(RawCandidate, Pp41Candidate, Option<E8e9Candidate>), String> {
+    if cand_threads <= 1 {
+        let raw = encode_raw_candidate(input_path, output_path, zoo32, features, expected_len)?;
+        let pp41 = encode_pp41_candidate(input_path, output_path, zoo32, features, expected_len)?;
+        let e8e9 = if include_e8e9 {
+            Some(encode_e8e9_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )?)
+        } else {
+            None
+        };
+        return Ok((raw, pp41, e8e9));
+    }
+
+    // Candidate slots in canonical order: 0 = raw, 1 = PP41, 2 = E8E9.  The
+    // queue carries each enabled index exactly once, and each result slot is
+    // written exactly once before the worker loops terminate.
+    enum Slot {
+        Raw(Result<RawCandidate, String>),
+        Pp41(Result<Pp41Candidate, String>),
+        E8e9(Result<E8e9Candidate, String>),
+    }
+
+    let run_one = |index: u8| -> Slot {
+        match index {
+            0 => Slot::Raw(encode_raw_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+            1 => Slot::Pp41(encode_pp41_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+            _ => Slot::E8e9(encode_e8e9_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+        }
+    };
+
+    let indices: Vec<u8> = if include_e8e9 {
+        vec![0, 1, 2]
+    } else {
+        vec![0, 1]
+    };
+    let queue: std::sync::Mutex<std::collections::VecDeque<u8>> =
+        std::sync::Mutex::new(indices.into());
+    let results: std::sync::Mutex<Vec<Option<Slot>>> =
+        std::sync::Mutex::new(vec![None, None, None]);
+
+    // One worker loop shared by the main thread and every spawned worker:
+    // pull the next unstarted candidate, run it without holding any lock, and
+    // publish its outcome.  Workers exit when the queue is empty.
+    let worker = || loop {
+        let next = queue
+            .lock()
+            .expect("candidate queue lock poisoned")
+            .pop_front();
+        let Some(index) = next else { break };
+        let outcome = run_one(index);
+        results.lock().expect("candidate results lock poisoned")[index as usize] = Some(outcome);
+    };
+
+    std::thread::scope(|scope| {
+        // cand_threads total workers including the main thread, so at most
+        // cand_threads - 1 extra OS threads are needed.
+        let mut handles = Vec::new();
+        for ordinal in 1..cand_threads {
+            let name = format!("pipr-cand-{ordinal}");
+            match std::thread::Builder::new()
+                .name(name)
+                .spawn_scoped(scope, &worker)
+            {
+                Ok(handle) => handles.push(handle),
+                // Thread creation failed: keep the remaining workers and let
+                // the main thread absorb the work inline.
+                Err(_) => break,
+            }
+        }
+        worker();
+        for handle in handles {
+            // With panic=abort a panicking worker terminates the process
+            // exactly as a sequential panic would; this join arm only exists
+            // for unwind-configured builds, where a lost candidate result is
+            // reported as an encode error rather than silently dropped.
+            handle
+                .join()
+                .unwrap_or_else(|_| panic!("candidate worker thread panicked"));
+        }
+    });
+
+    let mut slots = results
+        .into_inner()
+        .expect("candidate results lock poisoned");
+    // Canonical error precedence matches the sequential schedule: raw first,
+    // then PP41, then E8E9, independent of completion order.
+    let raw = match slots[0].take().expect("raw candidate always executes") {
+        Slot::Raw(result) => result?,
+        _ => unreachable!("raw slot carries only the raw outcome"),
+    };
+    let pp41 = match slots[1].take().expect("PP41 candidate always executes") {
+        Slot::Pp41(result) => result?,
+        _ => unreachable!("PP41 slot carries only the PP41 outcome"),
+    };
+    let e8e9 = if include_e8e9 {
+        Some(
+            match slots[2].take().expect("E8E9 candidate always executes") {
+                Slot::E8e9(result) => result?,
+                _ => unreachable!("E8E9 slot carries only the E8E9 outcome"),
+            },
+        )
+    } else {
+        None
+    };
+    Ok((raw, pp41, e8e9))
+}
+
 fn run() -> Result<(), String> {
     let mut args = parse_args()?;
     if args.history_window.is_some() && !args.raw {
@@ -2158,126 +2549,61 @@ fn run() -> Result<(), String> {
                     PreprocContainer::None,
                 )?;
                 let started = Instant::now();
-                let (raw_guard, input_bytes, raw_payload_len, raw_report) =
-                    encode_candidate_to_temp(
-                        input_stream,
-                        &args.output,
-                        "raw",
-                        args.zoo32,
-                        args.features,
-                        Some(expected_len),
-                    )?;
-                if input_bytes != expected_len {
-                    return Err(format!(
-                        "input {} changed while encoding: stat length {} but streamed {} bytes",
-                        args.input, expected_len, input_bytes
-                    ));
-                }
+                // The arithmetic candidates are independent complete encodings;
+                // `encode_candidates` may overlap them on scoped threads without
+                // any influence on their outputs.  The thread count is a pure
+                // scheduling control: `--cand-threads` overrides, otherwise
+                // inputs up to CAND_PARALLEL_MAX_INPUT overlap candidates and
+                // larger inputs keep the exact historical sequential schedule
+                // as a memory precaution (parallel candidates multiply peak memory).
+                let cand_threads = args.cand_threads.unwrap_or_else(|| {
+                    if expected_len <= CAND_PARALLEL_MAX_INPUT {
+                        3
+                    } else {
+                        1
+                    }
+                });
+                let (raw, pp41, e8) = encode_candidates(
+                    &args.input,
+                    &args.output,
+                    args.zoo32,
+                    args.features,
+                    expected_len,
+                    args.e8e9,
+                    cand_threads,
+                )?;
+                let raw_guard = raw.guard;
+                let raw_payload_len = raw.payload_len;
+                let raw_report = raw.report;
+                // The raw worker already verified exact input length; the log
+                // denominator is therefore the same value the sequential path
+                // returned after streaming the complete input.
+                let input_bytes = expected_len;
+                let pp_guard = pp41.guard;
+                let bundle_len = pp41.bundle_len;
+                let pp_payload_len = pp41.payload_len;
+                let pp_report = pp41.report;
 
-                // The identifier transform is a global two-pass dictionary
-                // transform, so it is the one non-streaming part of the PP41
-                // encode path.  The input snapshot is dropped before the
-                // second arithmetic encode, and the bundle itself is spooled
-                // to a temporary file before compression.
-                let data = fs::read(&args.input)
-                    .map_err(|e| format!("cannot reread {} for PP41 transform: {e}", args.input))?;
-                if data.len() != expected_len {
-                    return Err(format!(
-                        "input {} changed while encoding: stat length {} but reread {} bytes",
-                        args.input,
-                        expected_len,
-                        data.len()
-                    ));
-                }
-                let bundle = pipr::preproc::transform_ident512(&data)
-                    .map_err(|e| format!("PP41 forward transform failed: {e}"))?;
-                let bundle_len = bundle.len();
-                drop(data);
-                let (mut bundle_file, bundle_guard) = create_temp_file(&args.output, "bundle")?;
-                bundle_file
-                    .write_all(&bundle)
-                    .map_err(|e| format!("cannot write temporary PP41 bundle: {e}"))?;
-                drop(bundle_file);
-                drop(bundle);
-                let bundle_input = File::open(&bundle_guard.path).map_err(|e| {
-                    format!(
-                        "cannot reopen temporary PP41 bundle {}: {e}",
-                        bundle_guard.path.display()
-                    )
-                })?;
-                let (pp_guard, pp_input_bytes, pp_payload_len, pp_report) =
-                    encode_candidate_to_temp(
-                        bundle_input,
-                        &args.output,
-                        "pp41",
-                        args.zoo32,
-                        args.features,
-                        Some(bundle_len),
-                    )?;
-                if pp_input_bytes != bundle_len {
-                    return Err(format!(
-                        "internal PP41 bundle streaming mismatch: expected {bundle_len} but streamed {pp_input_bytes} bytes"
-                    ));
-                }
-
-                // E8E9 is length-preserving and needs only a four-byte lookahead.
-                // Build the transformed plaintext as a spooled temporary stream,
-                // then compress that temporary exactly like the other candidates.
-                // If the transform is byte-identity, the candidate would be a
-                // bit-exact duplicate of raw and is not compressed again; using
-                // raw's measured length here cannot alter selection because ties
-                // prefer raw.  This saves a full large-file encode on text inputs
-                // with zero effective x86 branch hits without changing the wire.
+                // Byte-identical E8E9 transforms skip their encode inside the
+                // candidate worker.  Their payload length equals raw's, but the
+                // extra chained byte means they can never win; the strict
+                // selection logic below nevertheless receives the same length
+                // input as the historical sequential implementation.
                 let mut e8e9_payload_len = None;
                 let mut e8e9_candidate: Option<(TempFileGuard, usize, String)> = None;
-                let mut _e8e9_transformed_guard: Option<TempFileGuard> = None;
-                if args.e8e9 {
-                    let e8_input = File::open(&args.input).map_err(|e| {
-                        format!("cannot reopen {} for E8E9 transform: {e}", args.input)
-                    })?;
-                    let (mut e8_data_file, e8_data_guard) =
-                        create_temp_file(&args.output, "e8e9-input")?;
-                    let e8_copied = pipr::e8e9::copy_transformed(
-                        e8_input,
-                        &mut e8_data_file,
-                        pipr::e8e9::Direction::Forward,
-                    )
-                    .map_err(|e| format!("E8E9 forward transform failed: {e}"))?;
-                    if e8_copied != expected_len as u64 {
-                        return Err(format!(
-                            "input {} changed while encoding: stat length {} but E8E9 transformed {} bytes",
-                            args.input, expected_len, e8_copied
-                        ));
-                    }
-                    drop(e8_data_file);
-                    if files_have_same_bytes(&args.input, &e8_data_guard.path)? {
+                if let Some(e8) = e8 {
+                    if e8.identical {
                         e8e9_payload_len = Some(raw_payload_len);
                     } else {
-                        let e8_transformed_input =
-                            File::open(&e8_data_guard.path).map_err(|e| {
-                                format!(
-                                    "cannot reopen temporary E8E9 input {}: {e}",
-                                    e8_data_guard.path.display()
-                                )
-                            })?;
-                        let (e8_guard, e8_input_bytes, e8_payload_len, e8_report) =
-                            encode_candidate_to_temp(
-                                e8_transformed_input,
-                                &args.output,
-                                "e8e9",
-                                args.zoo32,
-                                args.features,
-                                Some(expected_len),
-                            )?;
-                        if e8_input_bytes != expected_len {
-                            return Err(format!(
-                                "internal E8E9 streaming mismatch: expected {expected_len} but streamed {e8_input_bytes} bytes"
-                            ));
-                        }
-                        e8e9_payload_len = Some(e8_payload_len);
-                        e8e9_candidate = Some((e8_guard, e8_payload_len, e8_report));
+                        let guard = e8
+                            .guard
+                            .expect("non-identical E8E9 candidate carries a payload file");
+                        let report = e8
+                            .report
+                            .expect("non-identical E8E9 candidate carries its encode report");
+                        e8e9_payload_len = Some(e8.payload_len);
+                        e8e9_candidate = Some((guard, e8.payload_len, report));
                     }
-                    _e8e9_transformed_guard = Some(e8_data_guard);
                 }
 
                 // Select by projected total container size, not arithmetic
@@ -2387,12 +2713,13 @@ fn run() -> Result<(), String> {
                 let output_len = HEADER_LEN + extension_bytes.len() + payload_len;
                 let e8e9_payload_log = e8e9_payload_len.map(|v| v as i128).unwrap_or(-1);
                 eprintln!(
-                    "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} e8e9_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    "codec={} zoo32={} {} raw={} preproc={} candthreads={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} e8e9_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                     codec_label(args.features),
                     args.zoo32,
                     feature_string(args.features),
                     args.raw,
                     selection.label(),
+                    cand_threads,
                     output_len,
                     payload_len,
                     raw_payload_len,

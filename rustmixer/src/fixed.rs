@@ -28,8 +28,12 @@ use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
 use crate::linecap_experts::LineModelLite;
 use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
 use crate::ppmd_expert::PpmdExpert;
+#[cfg(not(target_arch = "aarch64"))]
+use crate::precond::preconditioned_effective_input;
+#[allow(unused_imports)]
 use crate::precond::{
-    preconditioned_effective_input, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
+    inverse_denominator_for_params, normalized_input_with_inv, update_power_state,
+    zero_input_power_is_fixed, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
 use crate::record_experts::{RecordModelLite, SparseMatchExpert};
 use crate::synskel_experts::{SynSkelExperts, SYNSKEL_LANES, SYNSKEL_OFF};
@@ -227,15 +231,76 @@ pub const RECORD_VERT: usize = 45;
 pub const SPARSE_DF: usize = 46;
 pub const SPARSE_0F: usize = 47;
 
-/// Number of leading mixer lanes that can carry byte-interval mass.  Slots
-/// 0..=42 are the memory-diet/copy/CM2 interval inputs; slot 43 is the exact
-/// zero pairing firebreak.  grand-v12's GAPXWORD byte-continuation experts
-/// live at 80..=87, so the interval array must extend through that block.
-/// Slots 44..=79 are direct per-bit evidence or firebreak lanes and remain
-/// statically zero here; evaluating their dead ratios is a conservative
-/// speed cost, not a model difference.  XMLTYPE lanes at 88..=95 are direct
-/// per-bit inputs and deliberately stay outside this array.
-const INTERVAL_RATIO_INPUTS: usize = 88;
+/// Number of physically represented byte-interval-mass lanes.  Mixer slots
+/// 0..=42 are the memory-diet/copy/CM2 interval inputs.  Slot 43, slots
+/// 44..=79, the two GAPXWORD firebreaks, XMLTYPE slots 88..=95, and all
+/// grand-v13 SYNSKEL/BALANCE/UTF8 slots 96..=107 never carry interval mass:
+/// they are direct per-bit evidence or exact-zero pairing lanes.  The interval
+/// arrays therefore store only the 43 live low slots, followed densely by the
+/// six live GAPXWORD slots 80..=82 and 84..=86.  This is purely a physical
+/// layout compaction of provably zero lanes; every represented lane keeps the
+/// same fp64 value and operation order.  Because the v13 additions are direct
+/// lanes, the compaction map itself intentionally remains the v12 map.
+const INTERVAL_RATIO_INPUTS: usize = 49;
+const IV_GAP_CUR_LAST: usize = 43;
+const IV_GAP_GAP_PREV_LAST: usize = 44;
+const IV_GAP_JOINT_LEN: usize = 45;
+const IV_XWORD_LINK: usize = 46;
+const IV_XWORD_HEADING: usize = 47;
+const IV_XWORD_EMPH: usize = 48;
+/// Reverse map from compact interval index to invariant mixer input slot.  The
+/// first 43 entries are identity; the tail is the six live byte-continuation lanes.
+const INTERVAL_TO_MIXER: [usize; INTERVAL_RATIO_INPUTS] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    GAP_CUR_LAST,
+    GAP_GAP_PREV_LAST,
+    GAP_JOINT_LEN,
+    XWORD_LINK,
+    XWORD_HEADING,
+    XWORD_EMPH,
+];
 
 /// p74 experimental DMC forest inputs.  They are exactly zero unless byte10
 /// bit 0x20 is enabled; slot 51 remains an unused zero so the four-input
@@ -436,6 +501,9 @@ pub struct FixedFeatureOptions {
     /// Canonical H2 RMSProp-preconditioned base-mixer training.  Off preserves
     /// every pre-v5 stream exactly; on is signaled in the v5 extension byte.
     pub preconditioner: bool,
+    /// Raw-research denominator-refresh stride.  One is canonical; 2/4/8 are
+    /// deliberately not represented in canonical container metadata here.
+    pub precond_stride: u8,
     /// Canonical generic-text order-0 initialization.  Zero is off; mode 7 is
     /// the measured strength-1024 p48 text prior.  Other p48 research modes are
     /// intentionally not part of the v5 integration.
@@ -555,6 +623,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -605,6 +674,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -657,6 +727,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -708,6 +779,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -759,6 +831,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -811,6 +884,7 @@ impl FixedFeatureOptions {
             copypost_mode: COPYPOST_OFF,
             copypost_ablate: 0,
             preconditioner: false,
+            precond_stride: 1,
             text_prior_mode: 0,
             info_mass: INFOMASS_OFF,
             wiki_mask: 0,
@@ -860,6 +934,7 @@ impl FixedFeatureOptions {
             || self.copypost_mode != COPYPOST_OFF
             || self.copypost_ablate != 0
             || self.preconditioner
+            || self.precond_stride != 1
             || self.text_prior_mode != 0
             || self.info_mass != INFOMASS_OFF
             || self.wiki_mask != 0
@@ -932,9 +1007,15 @@ fn make_stretch() -> [i16; 4096] {
 }
 
 #[inline]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn train_delta(t: i32, err: i32) -> i32 {
     // paq8l NOASM train(): w[i]+((t[i]*err*2>>16)+1>>1).
     (((t * err * 2) >> 16) + 1) >> 1
+}
+
+#[cfg(test)]
+pub(crate) fn train_delta_for_test(t: i32, err: i32) -> i32 {
+    train_delta(t, err)
 }
 
 /// Integer fixed-point log2(x) for a 12-bit probability mass x in 1..=4095,
@@ -1043,10 +1124,7 @@ impl BitMixer {
         assert_eq!(inputs.len(), self.n_inputs);
         let err = (((y as i32) << 12) - self.pr) * self.rate;
         let base = self.cxt * self.n_inputs;
-        for i in 0..self.n_inputs {
-            let wt = self.weights[base + i] as i32 + train_delta(inputs[i] as i32, err);
-            self.weights[base + i] = wt.clamp(-32768, 32767) as i16;
-        }
+        crate::simd::train_update_i16(&mut self.weights[base..base + self.n_inputs], inputs, err);
         self.active = false;
     }
 
@@ -1062,9 +1140,29 @@ impl BitMixer {
 /// grand-v8 confidence-row extension and therefore cannot perturb legacy streams.
 pub struct PaqLogitMixer {
     weights: [i16; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
-    /// Q16 input-power state used only when the H2 preconditioner is enabled.
-    input_power: [u64; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+    /// Integer input-power state used only when the H2 preconditioner is enabled.
+    /// Stretch inputs are bounded by 2047, so the exact EMA state is bounded by
+    /// 2047^2 and is stored in u32 rather than the original reference u64.
+    input_power: [u32; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+    /// Cached reciprocal-square-root denominators for the raw-research
+    /// reduced-frequency preconditioner.  Canonical stride-1 never reads it.
+    precond_inv: [u32; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+    /// Per-row visit counters for reduced-frequency denominator refresh.
+    precond_ticks: [u8; MIXER_ROW_CONTEXTS],
+    /// Per-row two-word mask of lanes whose power is above the exact zero-input
+    /// integer fixed-point range.  Scheduling metadata only, never an approximation.
+    #[allow(dead_code)]
+    input_power_live: [u64; MIXER_ROW_CONTEXTS * 2],
     preconditioner: Option<PrecondParams>,
+    precond_stride: u8,
+    #[cfg(feature = "lane-stats")]
+    lane_updates: u64,
+    #[cfg(feature = "lane-stats")]
+    lane_nonzero: [u64; MIXER_INPUTS],
+    #[cfg(feature = "lane-stats")]
+    lane_power_nonzero: [u64; MIXER_INPUTS],
+    #[cfg(feature = "lane-stats")]
+    lane_exp_bucket: [u64; 8],
     cxt: usize,
     pr: i32,
     active: bool,
@@ -1075,7 +1173,19 @@ impl PaqLogitMixer {
         Self {
             weights: [initial_weight; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
             input_power: [0; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+            precond_inv: [0; MIXER_ROW_CONTEXTS * MIXER_INPUTS],
+            precond_ticks: [0; MIXER_ROW_CONTEXTS],
+            input_power_live: [0; MIXER_ROW_CONTEXTS * 2],
             preconditioner: None,
+            precond_stride: 1,
+            #[cfg(feature = "lane-stats")]
+            lane_updates: 0,
+            #[cfg(feature = "lane-stats")]
+            lane_nonzero: [0; MIXER_INPUTS],
+            #[cfg(feature = "lane-stats")]
+            lane_power_nonzero: [0; MIXER_INPUTS],
+            #[cfg(feature = "lane-stats")]
+            lane_exp_bucket: [0; 8],
             cxt: 0,
             pr: 2048,
             active: false,
@@ -1101,58 +1211,180 @@ impl PaqLogitMixer {
     /// magnitude 256 in Q8, epsilon amplitude 128 in Q8 as a variance floor,
     /// and the fixed-point reciprocal-square-root LUT in precond.rs.
     pub fn enable_canonical_preconditioner(&mut self) {
+        self.enable_canonical_preconditioner_with_stride(1);
+    }
+
+    /// Experimental denominator-refresh operating point.  Stride 1 is the exact
+    /// canonical rule.  Strides 2/4/8 refresh each row's power state and inverse
+    /// denominator only every Nth training visit to that row; they are raw
+    /// research modes and are deliberately not canonical container features here.
+    pub fn enable_canonical_preconditioner_with_stride(&mut self, stride: u8) {
         assert!(
             !self.active,
             "preconditioner must be configured before coding"
         );
-        self.preconditioner = Some(PrecondParams {
+        assert!(matches!(stride, 1 | 2 | 4 | 8));
+        let params = PrecondParams {
             rule: PrecondRule::RmsProp {
                 beta_q15: BETA_0_999_Q15,
             },
             ref_input_q8: 256,
             eps_input_q8: 128,
             denominator_mode: DenominatorMode::RsqrtLutVarianceFloor,
-        });
+        };
+        self.preconditioner = Some(params);
+        self.precond_stride = stride;
+        let inv0 = inverse_denominator_for_params(&params, 0);
+        self.precond_inv.fill(inv0);
+        self.precond_ticks.fill(0);
     }
 
     pub fn predict(&mut self, inputs: &[i16; MIXER_INPUTS], cxt: usize) -> i32 {
         assert!(cxt < MIXER_ROW_CONTEXTS);
         let base = cxt * MIXER_INPUTS;
-        let mut sum = 0i32;
-        let mut i = 0usize;
-        while i < MIXER_INPUTS {
-            let t0 = inputs[i] as i32;
-            let w0 = self.weights[base + i] as i32;
-            let (t1, w1) = if i + 1 < MIXER_INPUTS {
-                (inputs[i + 1] as i32, self.weights[base + i + 1] as i32)
-            } else {
-                (0, 0)
-            };
-            sum += (t0 * w0 + t1 * w1) >> 8;
-            i += 2;
-        }
+        let sum = crate::simd::dot_pairs_i16_q8(inputs, &self.weights[base..base + MIXER_INPUTS]);
         self.pr = squash(sum >> 8);
         self.cxt = cxt;
         self.active = true;
         self.pr
     }
 
+    #[allow(unused_variables)]
     pub fn update(&mut self, y: u8, inputs: &[i16; MIXER_INPUTS]) {
         assert!(self.active, "predict must precede update");
         assert!(y <= 1);
         let err = (((y as i32) << 12) - self.pr) * 7;
         assert!((-32768..32768).contains(&err));
         let base = self.cxt * MIXER_INPUTS;
-        for i in 0..MIXER_INPUTS {
-            let index = base + i;
-            let input = inputs[i] as i32;
-            let effective_input = if let Some(params) = self.preconditioner {
-                preconditioned_effective_input(&params, &mut self.input_power[index], input)
+        #[cfg(feature = "lane-stats")]
+        {
+            self.lane_updates += 1;
+        }
+        if self.preconditioner.is_none() {
+            crate::simd::train_update_i16(
+                &mut self.weights[base..base + MIXER_INPUTS],
+                inputs,
+                err,
+            );
+        } else {
+            let params = self.preconditioner.expect("preconditioner branch");
+            let reduced = self.precond_stride != 1;
+            let refresh = if reduced {
+                let tick = self.precond_ticks[self.cxt];
+                self.precond_ticks[self.cxt] = tick.wrapping_add(1);
+                tick % self.precond_stride == 0
             } else {
-                input
+                true
             };
-            let wt = self.weights[index] as i32 + train_delta(effective_input, err);
-            self.weights[index] = wt.clamp(-32768, 32767) as i16;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if self.precond_stride == 1 {
+                    crate::simd::train_update_precond_canonical_i16_u32(
+                        &mut self.weights[base..base + MIXER_INPUTS],
+                        &mut self.input_power[base..base + MIXER_INPUTS],
+                        inputs,
+                        err,
+                    );
+                } else {
+                    crate::simd::train_update_precond_stride_i16_u32(
+                        &mut self.weights[base..base + MIXER_INPUTS],
+                        &mut self.input_power[base..base + MIXER_INPUTS],
+                        &mut self.precond_inv[base..base + MIXER_INPUTS],
+                        inputs,
+                        err,
+                        refresh,
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                // Exact zero-input skipping.  train_delta(0,err) is exactly zero and
+                // clamping an already in-range i16 cannot change it.  A zero input can
+                // only advance RMSProp power decay; below the proven integer fixed
+                // point even that is the identity.  Build a nonzero-input mask, then
+                // visit only nonzero inputs or lanes whose power is still decaying.
+                let mut nonzero = [0u64; 2];
+                for i in 0..MIXER_INPUTS {
+                    if inputs[i] != 0 {
+                        nonzero[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                let mask_base = self.cxt * 2;
+                for word in 0..2 {
+                    let mask_index = mask_base + word;
+                    let mut active = nonzero[word] | self.input_power_live[mask_index];
+                    while active != 0 {
+                        let lane_in_word = active.trailing_zeros() as usize;
+                        let lane_bit = 1u64 << lane_in_word;
+                        active &= active - 1;
+                        let i = word * 64 + lane_in_word;
+                        let index = base + i;
+                        let input = inputs[i] as i32;
+                        if input != 0 {
+                            let inv = if refresh {
+                                update_power_state(&params, &mut self.input_power[index], input);
+                                let inv = inverse_denominator_for_params(
+                                    &params,
+                                    self.input_power[index],
+                                );
+                                if reduced {
+                                    self.precond_inv[index] = inv;
+                                }
+                                inv
+                            } else {
+                                self.precond_inv[index]
+                            };
+                            if refresh {
+                                if !zero_input_power_is_fixed(&params, self.input_power[index]) {
+                                    self.input_power_live[mask_index] |= lane_bit;
+                                } else {
+                                    self.input_power_live[mask_index] &= !lane_bit;
+                                }
+                            }
+                            let effective_input =
+                                normalized_input_with_inv(&params, input, inv as i64);
+                            if effective_input != 0 {
+                                let wt =
+                                    self.weights[index] as i32 + train_delta(effective_input, err);
+                                self.weights[index] = wt.clamp(-32768, 32767) as i16;
+                            }
+                        } else if refresh {
+                            // This lane is active only because its power is above the
+                            // zero-input fixed-point range.  Advance the exact decay;
+                            // no reciprocal denominator or weight update is needed.
+                            update_power_state(&params, &mut self.input_power[index], 0);
+                            if reduced {
+                                self.precond_inv[index] = inverse_denominator_for_params(
+                                    &params,
+                                    self.input_power[index],
+                                );
+                            }
+                            if !zero_input_power_is_fixed(&params, self.input_power[index]) {
+                                self.input_power_live[mask_index] |= lane_bit;
+                            } else {
+                                self.input_power_live[mask_index] &= !lane_bit;
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "lane-stats")]
+            for i in 0..MIXER_INPUTS {
+                let index = base + i;
+                let input = inputs[i] as i32;
+                if input != 0 {
+                    self.lane_nonzero[i] += 1;
+                    let v = self.input_power[index] + 128 * 128;
+                    if v != 0 {
+                        let floor_log2 = 31 - v.leading_zeros();
+                        let bucket = ((floor_log2.saturating_sub(14)) / 2).min(7) as usize;
+                        self.lane_exp_bucket[bucket] += 1;
+                    }
+                }
+                if self.input_power[index] != 0 {
+                    self.lane_power_nonzero[i] += 1;
+                }
+            }
         }
         self.active = false;
     }
@@ -1167,6 +1399,25 @@ impl PaqLogitMixer {
     #[cfg(test)]
     pub fn weights(&self) -> &[i16] {
         &self.weights
+    }
+}
+
+#[cfg(feature = "lane-stats")]
+impl Drop for PaqLogitMixer {
+    fn drop(&mut self) {
+        let nonzero: u64 = self.lane_nonzero.iter().sum();
+        let power_nonzero: u64 = self.lane_power_nonzero.iter().sum();
+        eprintln!(
+            "LANESTATS updates={} lane_visits={} nonzero={} ({:.2}%) power_nonzero={} ({:.2}%) exp_buckets={:?}",
+            self.lane_updates,
+            self.lane_updates * MIXER_INPUTS as u64,
+            nonzero,
+            100.0 * nonzero as f64 / (self.lane_updates.max(1) * MIXER_INPUTS as u64) as f64,
+            power_nonzero,
+            100.0 * power_nonzero as f64 / (self.lane_updates.max(1) * MIXER_INPUTS as u64) as f64,
+            self.lane_exp_bucket,
+        );
+        eprintln!("LANESTATS nonzero_by_lane={:?}", self.lane_nonzero);
     }
 }
 
@@ -1826,6 +2077,26 @@ enum PosCountStore {
     Scaled { n0: Vec<u16>, n1: Vec<u16> },
 }
 
+/// Exact `(ones + 0.5) / (zeros + ones + 1)` posterior for the compact
+/// count31/count15 stores.  Both counts are bounded by construction, so the
+/// correctly rounded fp64 quotient is a finite-domain constant rather than an
+/// approximation.  Zero-total entries are unreachable because callers preserve
+/// the old `None` sleep state; they contain the formula's neutral value.
+const fn build_count31_bit_p1() -> [[f64; 32]; 32] {
+    let mut out = [[0.0f64; 32]; 32];
+    let mut z = 0usize;
+    while z < 32 {
+        let mut o = 0usize;
+        while o < 32 {
+            out[z][o] = (o as f64 + 0.5) / (z as f64 + o as f64 + 1.0);
+            o += 1;
+        }
+        z += 1;
+    }
+    out
+}
+static COUNT31_BIT_P1: [[f64; 32]; 32] = build_count31_bit_p1();
+
 struct PositionBitExpert {
     shift: u32,
     use_prev: bool,
@@ -1926,7 +2197,8 @@ impl PositionBitExpert {
             if z + o == 0 {
                 None
             } else {
-                Some((o as f64 + 0.5) / (z as f64 + o as f64 + 1.0))
+                debug_assert!(z < 32 && o < 32);
+                Some(COUNT31_BIT_P1[z as usize][o as usize])
             }
         }
     }
@@ -2084,7 +2356,8 @@ impl Pos2BitExpert {
         if n0 + n1 == 0 {
             None
         } else {
-            Some((n1 as f64 + 0.5) / (n0 as f64 + n1 as f64 + 1.0))
+            debug_assert!(n0 < 32 && n1 < 32);
+            Some(COUNT31_BIT_P1[n0 as usize][n1 as usize])
         }
     }
 
@@ -4737,7 +5010,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             logit_mixer.set_initial_input_weight(WIKI_STEM_PREV, 0);
         }
         if features.preconditioner {
-            logit_mixer.enable_canonical_preconditioner();
+            logit_mixer.enable_canonical_preconditioner_with_stride(features.precond_stride);
         }
         let crown2 = features.crown2;
         let crown2_lex =
@@ -5396,32 +5669,32 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             );
         }
         if let Some(gx) = self.gapxword.as_ref() {
-            out[GAP_CUR_LAST] = GapXWordExperts::mass(
+            out[IV_GAP_CUR_LAST] = GapXWordExperts::mass(
                 &gx.gap_cur_last,
                 &gx.table_gap_cur_last,
                 backoff_mass,
                 lo,
                 hi,
             );
-            out[GAP_GAP_PREV_LAST] = GapXWordExperts::mass(
+            out[IV_GAP_GAP_PREV_LAST] = GapXWordExperts::mass(
                 &gx.gap_gap_prev_last,
                 &gx.table_gap_gap_prev_last,
                 backoff_mass,
                 lo,
                 hi,
             );
-            out[GAP_JOINT_LEN] = GapXWordExperts::mass(
+            out[IV_GAP_JOINT_LEN] = GapXWordExperts::mass(
                 &gx.gap_joint_len,
                 &gx.table_gap_joint_len,
                 backoff_mass,
                 lo,
                 hi,
             );
-            out[XWORD_LINK] =
+            out[IV_XWORD_LINK] =
                 GapXWordExperts::mass(&gx.x_link, &gx.table_x_link, backoff_mass, lo, hi);
-            out[XWORD_HEADING] =
+            out[IV_XWORD_HEADING] =
                 GapXWordExperts::mass(&gx.x_heading, &gx.table_x_heading, backoff_mass, lo, hi);
-            out[XWORD_EMPH] =
+            out[IV_XWORD_EMPH] =
                 GapXWordExperts::mass(&gx.x_emph, &gx.table_x_emph, backoff_mass, lo, hi);
         }
         if let Some(ext) = self.external.as_ref() {
@@ -6019,7 +6292,7 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 // and addition sequence of quantize_f64_ratio_p12; only the
                 // lane-independent floor/clamp/conversion is done here.
                 let q = ratio_terms[e].floor().clamp(0.0, 4095.0) as u16;
-                inputs[e] = self.stretch[q as usize];
+                inputs[INTERVAL_TO_MIXER[e]] = self.stretch[q as usize];
             }
         }
         if self.cm2_confidence {
@@ -7394,6 +7667,16 @@ mod tests {
         assert_eq!(squash(0), 2047);
         assert_eq!(squash(256), 2994);
         assert_eq!(squash(2048), 4095);
+    }
+
+    #[test]
+    fn count31_posterior_lut_matches_direct_quotient_domain() {
+        for z in 0..32usize {
+            for o in 0..32usize {
+                let direct = (o as f64 + 0.5) / (z as f64 + o as f64 + 1.0);
+                assert_eq!(COUNT31_BIT_P1[z][o].to_bits(), direct.to_bits());
+            }
+        }
     }
 
     #[test]
