@@ -86,33 +86,92 @@ new feature off and preserve their historical streams.
 
 ## Measured results
 
-This file is finalized from `/tmp/p105-work/matrix/results.tsv` and the probe
-artifacts.  The release table is intentionally total-container bytes, including
-headers/chained metadata, not raw payload-only numbers.
+**Release sign-off measurement set.**  Every grand-v13 artifact and every
+compatibility re-encode below was produced by the release binary built from
+commit `f3b8d81`, decoded again, and verified with byte-exact `cmp` against the
+original input.  Pre-existing canonical v12 anchors used as baselines are
+sha256/cmp-validated artifacts from the earlier v12 measurement chain; the
+v12 lean10m row below is explicitly a v13-binary decode verification of that
+existing artifact.  Artifact and JSON evidence is under
+`/tmp/p105-work/matrix/final/`; all sizes in these tables are total container
+bytes, including headers/chained metadata.  Wall times are not reported as
+performance data because the shared measurement host was heavily contended.
 
-**Measurement status in this checkpoint:** integration, small-stream roundtrip,
-and unit tests are complete; the full sequential matrix was still running under
-`nice -n 19` in `/tmp/p105-work/matrix` when this checkpoint was written.  Do
-not treat this file as release sign-off until the tables below are populated and
-this status paragraph is removed.
+The solo-feature and geometry ablation rows use self-describing raw-candidate
+containers (`--no-preproc --no-e8e9`) so they isolate mixer composition rather
+than orthogonal preprocessing candidate cost.  The all-on canonical rows are
+full default-container encodes.  Both 1m canonical rows selected the raw
+candidate, so their totals are directly comparable with the raw-candidate
+ablations.  Separate no-CLI-flag anchor encodes exactly reproduced the two
+all-on uniform hashes below, proving that the compiled defaults rather than
+merely explicit flags generate the canonical streams.  Header inspection also
+matched the central registry exactly: ablations carried only their allocated
+byte17 bit, heterogeneous all-on streams carried `0x0f`, and every canonical
+default stream carried byte16 `0xbb` plus byte17 `0x17`.
 
 | input | v12 reproduction | SYNSKEL only | BALANCE only | UTF8 only | SSE q4 12/14/12 | SSE q4 15/15/15 | all-on canonical |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| lean1m | pending | pending | pending | pending | pending | pending | pending |
-| enwik1m | pending | pending | pending | pending | pending | pending | pending |
+| lean1m | 111,512 | 110,825 | 110,892 | 111,470 | 111,351 | 111,190 | 109,989 |
+| enwik1m | 228,209 | 227,196 | 227,493 | 228,090 | 228,247 | 227,743 | 226,093 |
+
+Solo-row deltas relative to the v12 reproduction are:
+
+* lean1m: SYNSKEL −687 B, BALANCE −620 B, UTF8 −42 B, uniform q4 SSE −322 B,
+  heterogeneous q4 SSE −161 B.
+* enwik1m: SYNSKEL −1,013 B, BALANCE −716 B, UTF8 −119 B, uniform q4 SSE
+  −466 B, heterogeneous q4 SSE +38 B.
+
+**SSE geometry decision: uniform q4 15/15/15 wins in composition.**  With all
+passengers enabled, uniform beats heterogeneous 12/14/12 by 152 B on lean1m
+(109,989 vs 110,141) and by 497 B on enwik1m (226,093 vs 226,590).  The
+canonical default therefore remains `--ssegeom13` uniform 15/15/15; heterogeneous
+q4 remains self-describing and decodable but is not canonical.
 
 Backward compatibility:
 
 | target | expected | measured | sha256 | decode cmp |
 |---|---:|---:|---|---|
-| v12 lean1m | 111,512 | pending | pending | pending |
-| v11 lean1m | 112,351 / `eef29730…` | pending | pending | pending |
-| v10 lean1m | 112,578 / `b8b1dfe4…` | pending | pending | pending |
-| v12 lean10m | 829,624 / `6726a7a0…` | pending | pending | pending |
+| v12 lean1m | 111,512 | 111,512 | `de753c7f7ce6c035…` | cmp=0, exact re-encode |
+| v11 lean1m | 112,351 / `eef29730…` | 112,351 | `eef29730e3590858…` | cmp=0, exact re-encode |
+| v10 lean1m | 112,578 / `b8b1dfe4…` | 112,578 | `b8b1dfe4a8861e64…` | cmp=0, exact re-encode |
+| v12 lean10m | 829,624 / `6726a7a0…` | 829,624 | `6726a7a0190c8aa7…` | cmp=0, v13 decode of canonical artifact |
+
+The v12 reproduction rows are byte-identical to canonical v12 on both lean1m
+(`de753c7f…`) and enwik1m (`7437c470…`).  The lean10m backward row validates
+decode compatibility of the existing canonical v12 artifact; the exact 1m
+re-encodes above demonstrate encoder bit-invisibility when the v13 families are
+ablated.
+
+Canonical scale and probe measurements.  The v12 probe baselines are the
+cmp-verified canonical v12 measurements from the p101 matrix/probe chain:
+
+| input | v12 canonical | grand-v13 canonical | delta | v13 selection | v13 sha256 | decode cmp |
+|---|---:|---:|---:|---|---|---|
+| lean1m | 111,512 | 109,989 | -1,523 | raw-selected | `8c367e4b742dd6ec…` | cmp=0 |
+| enwik1m | 228,209 | 226,093 | -2,116 | raw-selected | `7cc5a915a6c42149…` | cmp=0 |
+| lean10m | 829,624 | 820,201 | -9,423 | pp41 | `72b3a5bc5a2c26d6…` | cmp=0 |
+| xray | 444,603 | 444,216 | -387 | raw-selected | `62e8da1474dbe30e…` | cmp=0 |
+| osdb | 248,820 | 247,475 | -1,345 | raw-selected | `060a5edc68b1ed37…` | cmp=0 |
+| numeric | 76,017 | 75,586 | -431 | raw-selected | `ef032a651e14273b…` | cmp=0 |
+
+The three probes were deliberately chosen as non-lean regression cases.  All
+three canonical v13 containers selected raw and improved their v12 totals:
+xray −387 B, osdb −1,345 B, and numeric-table −431 B.  lean10m completes the
+10x scale validation with byte-exact decode cmp; its selection and size are
+recorded in the table rather than assumed from the 1m rows.
 
 ## Kill gate
 
-Pending final measurements.  The gate remains strict: canonical grand-v13 must
-improve lean1m by more than 150 B relative to canonical v12 after accounting
-for the additional byte17 metadata byte.  If it does not, the new families must
-not become canonical defaults, regardless of probe-specific wins.
+**PASS.**  Canonical grand-v13 lean1m is **109,989 B**, versus canonical v12
+**111,512 B**: an improvement of **1,523 B** after including the additional
+byte17 chained metadata byte.  This is far beyond the strict requirement of
+more than 150 B.  UTF8, the weakest passenger, is still positive by itself
+(−42 B lean1m, −119 B enwik1m), so no passenger is dropped and all four
+families remain canonical.
+
+## Sign-off
+
+grand-v13 is signed off with SYNSKEL mode 3, BALANCE mask 15, UTF8 mask 15,
+and uniform q4 SSE cascade widths 15/15/15 as canonical defaults.  The central
+wire registry and backward-compatibility behavior documented above are final;
+heterogeneous q4 SSE remains a non-canonical but valid self-describing variant.

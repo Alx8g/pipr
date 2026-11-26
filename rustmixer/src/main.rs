@@ -198,8 +198,8 @@ const EXTV8_FUTURE_ESCAPE: u8 = 0x80;
 // branch-local sub-bit allocations collided with one another and with E8E9,
 // while the composition unit being integrated (and measured pairwise) is the
 // passenger family.  STORE and E8E9 are representation-selection metadata,
-// not model features.  Bit 0x80 remains reserved for a future chain and is
-// rejected by this decoder.
+// not model features.  Bit 0x80 is the byte17-present chain marker; no valid
+// pre-v13 encoder could emit it because v12 rejected the bit.
 const EXTC_SUBSHADOW: u8 = 0x01;
 const EXTC_DMC_COPY_GATE: u8 = 0x02;
 const EXTC_E8E9: u8 = 0x04;
