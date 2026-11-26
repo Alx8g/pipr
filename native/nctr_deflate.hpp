@@ -317,7 +317,7 @@ inline unsigned cl_extra_bits(uint8_t sym) noexcept {
 
 } // namespace detail
 
-inline bool parse_deflate(const uint8_t *in, size_t len, ParsedDeflate &out) {
+inline bool parse_deflate_impl(const uint8_t *in, size_t len, ParsedDeflate &out, bool prefix_mode, uint64_t initial_history = 0) {
     using namespace detail;
     out = ParsedDeflate{};
     if (!in || !len || len > (size_t)0xffffffffu) return false;
@@ -448,7 +448,7 @@ inline bool parse_deflate(const uint8_t *in, size_t len, ParsedDeflate &out) {
                     if (!br.read_bits(deb, dextra)) return false;
                     const uint32_t mlen = (uint32_t)lbase + lextra;
                     const uint32_t mdist = (uint32_t)dbase + dextra;
-                    if (!mdist || mdist > output_pos || mlen > 258 || mdist > 32768) return false;
+                    if (!mdist || mdist > output_pos + initial_history || mlen > 258 || mdist > 32768) return false;
                     NctrDeflateToken t;
                     t.kind = 1;
                     t.len_sym = (uint16_t)sym;
@@ -474,12 +474,32 @@ inline bool parse_deflate(const uint8_t *in, size_t len, ParsedDeflate &out) {
     const unsigned trailing = (unsigned)(rounded_bits - br.bitpos);
     uint32_t trailing_bits = 0;
     if (!br.read_bits(trailing, trailing_bits)) return false;
-    if (br.bitpos != (uint64_t)len * 8u) return false;
+    if (prefix_mode) {
+        if (br.bitpos > (uint64_t)len * 8u) return false;
+    } else if (br.bitpos != (uint64_t)len * 8u) return false;
     out.trailing_pad_count = (uint8_t)trailing;
     out.trailing_pad_bits = (uint8_t)trailing_bits;
     out.uncompressed_size = output_pos;
-    out.compressed_size = len;
+    out.compressed_size = br.byte_pos();
     return true;
+}
+
+inline bool parse_deflate(const uint8_t *in, size_t len, ParsedDeflate &out) {
+    return parse_deflate_impl(in, len, out, false);
+}
+
+// Parse one byte-aligned DEFLATE prefix from a longer buffer.  The result's
+// compressed_size is the exact number of bytes occupied by that DEFLATE stream,
+// including its final partial-byte padding but excluding any container trailer.
+inline bool parse_deflate_prefix(const uint8_t *in, size_t len, ParsedDeflate &out) {
+    return parse_deflate_impl(in, len, out, true);
+}
+
+// Prefix parse used only for zlib FDICT streams.  The dictionary bytes are not
+// present in the container, so checksum reconstruction is impossible; exact
+// bitstream parse/re-encode validation remains fully deterministic.
+inline bool parse_deflate_prefix_with_dict(const uint8_t *in, size_t len, ParsedDeflate &out) {
+    return parse_deflate_impl(in, len, out, true, 32768);
 }
 
 inline bool reencode_deflate(const ParsedDeflate &p, std::vector<uint8_t> &out) {
@@ -604,6 +624,62 @@ inline bool reencode_deflate(const ParsedDeflate &p, std::vector<uint8_t> &out) 
 // Convenience inflater for the parsed representation.  It is independent of
 // RFC stream parsing and is used by container transforms that want the exact
 // uncompressed member bytes without re-walking the compressed bitstream.
+inline uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) noexcept {
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (unsigned k = 0; k < 8; ++k) c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    crc ^= 0xffffffffu;
+    for (size_t i = 0; i < len; ++i) crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
+    return crc ^ 0xffffffffu;
+}
+
+inline uint32_t crc32_compute(const uint8_t *data, size_t len) noexcept {
+    return crc32_update(0, data, len);
+}
+
+// Streaming output statistics for container checksum validation.  This uses
+// only the normal 32 KiB LZ77 window and does not materialize the output.
+inline bool parsed_output_stats(const ParsedDeflate &p, uint32_t &crc_out, uint32_t &adler_out) {
+    if (p.uncompressed_size > (uint64_t)0xffffffffu) return false;
+    std::array<uint8_t, 32768> window{};
+    uint64_t outpos = 0;
+    uint32_t crc = 0;
+    uint32_t a = 1, b = 0;
+    auto append = [&](uint8_t x) {
+        crc = crc32_update(crc, &x, 1);
+        a += x;
+        if (a >= 65521u) a -= 65521u;
+        b += a;
+        if (b >= 65521u) b -= 65521u;
+        window[outpos & 32767u] = x;
+        ++outpos;
+    };
+    for (const NctrDeflateBlock &blk : p.blocks) {
+        if (blk.type == 0) {
+            for (uint8_t x : blk.stored_payload) append(x);
+        } else {
+            for (const NctrDeflateToken &t : blk.tokens) {
+                if (t.kind == 0) {
+                    append(t.literal);
+                } else {
+                    if (!t.distance || t.distance > outpos) return false;
+                    for (uint32_t k = 0; k < t.length; ++k) append(window[(outpos - t.distance) & 32767u]);
+                }
+            }
+        }
+    }
+    if (outpos != p.uncompressed_size) return false;
+    crc_out = crc;
+    adler_out = (b << 16) | a;
+    return true;
+}
+
 inline bool inflate_parsed_deflate(const ParsedDeflate &p, std::vector<uint8_t> &out) {
     if (p.uncompressed_size > (uint64_t)0xffffffffu) return false;
     out.clear();
