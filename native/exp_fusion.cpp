@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "nctr_codec.hpp"
+#include "pipr_qrecord.hpp"
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -6227,6 +6228,7 @@ enum class SeedMode : uint8_t { Stats = 1, Full = 2 };
 static constexpr uint8_t METHOD_CM = 0;
 static constexpr uint8_t METHOD_STORE = 1;
 static constexpr uint8_t METHOD_RLE = 2;
+static constexpr uint8_t METHOD_QRECORD = 3;
 
 struct CompressedBlock {
     uint8_t method = METHOD_CM;
@@ -6506,6 +6508,21 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
     return out;
 }
 
+static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32_t len, int level,
+                                                        const DynDict *dict, uint16_t cm_bits,
+                                                        int lr_shift, int apm_rate) {
+    const qrecord::Detected det = qrecord::detect(in, len);
+    if (!det.stride) return {};
+    std::vector<uint8_t> xfm;
+    if (!qrecord::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
+    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate);
+    std::vector<uint8_t> out;
+    out.reserve(cm.size() + 16 + det.fields.size() * 24);
+    qrecord::serialize_header(out, det, (uint32_t)xfm.size());
+    out.insert(out.end(), cm.begin(), cm.end());
+    return out;
+}
+
 static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                                            int lr_shift = 7, int apm_rate = 7) {
@@ -6539,6 +6556,10 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
             return CompressedBlock{METHOD_RLE, std::move(rle)};
         }
     }
+    std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate);
+    if (!qr.empty() && qr.size() < best_size) {
+        return CompressedBlock{METHOD_QRECORD, std::move(qr)};
+    }
     if (best_method == METHOD_STORE) {
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     }
@@ -6559,6 +6580,21 @@ static void decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
         out[pos] = b;
         pred.finish_byte(b);
     }
+}
+
+static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
+                                     int level, const DynDict *dict, uint16_t cm_bits,
+                                     int lr_shift, int apm_rate) {
+    qrecord::PayloadInfo info;
+    if (!qrecord::parse_header(in, in_len, info) || info.header_len >= in_len) return false;
+    if (info.base >= raw_len || info.stride < qrecord::MIN_STRIDE || info.stride > qrecord::MAX_STRIDE) return false;
+    const uint64_t max_xfm = (uint64_t)raw_len * 6 + 4096;
+    if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
+    std::vector<uint8_t> xfm(info.xfm_len);
+    decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
+                     level, dict, cm_bits, lr_shift, apm_rate);
+    return qrecord::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
+                                      info.fields, out);
 }
 
 static std::vector<uint8_t> compress_block_capture(const uint8_t *in, uint32_t len, int level,
@@ -6628,6 +6664,10 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
         if (rle.size() < best_size) {
             return CompressedBlock{METHOD_RLE, std::move(rle)};
         }
+    }
+    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    if (!qr.empty() && qr.size() < best_size) {
+        return CompressedBlock{METHOD_QRECORD, std::move(qr)};
     }
     if (best_method == METHOD_STORE) {
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
@@ -8745,7 +8785,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         uint32_t rl = read_u32(comp + off + i * ent_size);
         uint32_t cl = read_u32(comp + off + i * ent_size + 4);
         uint8_t method = (ver == 4) ? METHOD_CM : comp[off + i * ent_size + 8];
-        if (method > METHOD_RLE) {
+        if (method > METHOD_QRECORD) {
             std::fprintf(stderr, "corrupt archive block method\n");
             return result;
         }
@@ -8814,6 +8854,13 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                             blocks_ok = false;
                             break;
                         }
+                    } else if (m.method == METHOD_QRECORD) {
+                        if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
+                                                      stream_out.data() + m.raw_off, m.raw_len,
+                                                      0, nullptr, 0, 7, 7)) {
+                            blocks_ok = false;
+                            break;
+                        }
                     } else {
                         decompress_block_seeded(stream_out.data(), seed_len,
                                                 comp + m.comp_off, m.comp_len,
@@ -8846,6 +8893,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                     } else if (m.method == METHOD_RLE) {
                         if (!rle_decode(comp + m.comp_off, m.comp_len,
                                         stream_out.data() + m.raw_off, m.raw_len)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_QRECORD) {
+                        if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
+                                                      stream_out.data() + m.raw_off, m.raw_len,
+                                                      level, use_xfm ? &dict : nullptr,
+                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate)) {
                             blocks_ok = false;
                             break;
                         }
