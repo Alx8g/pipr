@@ -254,6 +254,11 @@ struct ByteHistogramTable {
 }
 
 impl ByteHistogramTable {
+    #[cfg(test)]
+    fn new(slots: usize) -> Self {
+        Self::with_config(slots, OSDBHIST_DENSE, false)
+    }
+
     fn with_config(slots: usize, mode: u8, census: bool) -> Self {
         assert!(slots.is_power_of_two() && slots >= 16);
         let storage = match mode {
