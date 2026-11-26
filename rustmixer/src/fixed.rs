@@ -32,12 +32,13 @@ use crate::history::{ByteHistoryStorage, FullByteHistory, WindowByteHistory};
 use crate::linecap_experts::LineModelLite;
 use crate::numcol_experts::{NumColExperts, NUMCOL_OFF};
 use crate::numeric_experts::{NumericModel, NUMERIC_CONTEXTS};
+use crate::osdbrow_experts::{OsdbRowExperts, OSDBROW_CANONICAL_MASK, OSDBROW_LANES};
 use crate::ppmd_expert::PpmdExpert;
 use crate::precond::{
     inverse_denominator_for_params, normalized_input_with_inv, preconditioned_effective_input,
     update_power_state, DenominatorMode, PrecondParams, PrecondRule, BETA_0_999_Q15,
 };
-use crate::record_experts::{RecordModelLite, SparseMatchExpert};
+use crate::record_experts::{RecordModelLite, SparseMatchExpert, SAOSPEC_OFF};
 use crate::synskel_experts::{SynSkelExperts, SYNSKEL_LANES, SYNSKEL_OFF};
 use crate::text_experts::{
     sleeping_byte_mass_from_count, SleepingByteExpert, TextByteExperts, TEXT_DEFAULT,
@@ -45,6 +46,7 @@ use crate::text_experts::{
 use crate::u16res_experts::{U16ResExperts, XRAY2D_OFF};
 use crate::utf8_experts::{Utf8Experts, UTF8_OFF};
 use crate::wikictx_experts::WikiCtxExperts;
+use crate::zipstruct_experts::{ZipStructExperts, ZIPSTRUCT_OFF};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::OnceLock;
@@ -105,9 +107,12 @@ use std::sync::OnceLock;
 /// p145 appends XRAY2D as an eight-lane raster residual block at 116..=123.
 /// p144's NUMCOL block is centrally remapped behind it at 124..=129 because
 /// both sibling branches independently claimed 116..=121.  p117 DOMAINKEY is
-/// forward-ported behind those at 130..=133.  All three blocks preserve pair
-/// parity and contribute exact zeros while their feature or detector sleeps.
-pub const MIXER_INPUTS: usize = 134;
+/// forward-ported behind those at 130..=133.  grand-v15 appends the three
+/// structured-domain passenger families after DOMAINKEY: ten OSDBROW lanes at
+/// 134..=143, eight SAOSPEC lanes at 144..=151, and eight ZIPSTRUCT lanes at
+/// 152..=159.  All blocks preserve pair parity and contribute exact zeros
+/// while their feature or detector sleeps.
+pub const MIXER_INPUTS: usize = 160;
 const BIT_CONTEXTS: usize = 8;
 /// Four causal PPMD-confidence classes for each bit-position row in the
 /// final mixer.  Rows 0..7 retain the legacy layout and are the only rows
@@ -407,6 +412,43 @@ pub const DOMAINKEY_DIST_IN: usize = 131;
 pub const DOMAINKEY_BIGRAM_IN: usize = 132;
 pub const DOMAINKEY_SCOPE_IN: usize = 133;
 
+/// grand-v15 central remap of p143/p158 sleeping MyISAM dynamic-row/schema
+/// experts.  Branch-local slots 116..=125 collide with the v14 train; the
+/// whole ten-lane pair-preserving block is appended after DOMAINKEY instead.
+pub const OSDBROW_FRAME_IN: usize = 134;
+pub const OSDBROW_NUMMARG_IN: usize = 135;
+pub const OSDBROW_INTSEQ_IN: usize = 136;
+pub const OSDBROW_FLOATSEQ_IN: usize = 137;
+pub const OSDBROW_STRMARG_IN: usize = 138;
+pub const OSDBROW_STRPREV1_IN: usize = 139;
+pub const OSDBROW_STRPREV2_IN: usize = 140;
+pub const OSDBROW_LENGTHS_IN: usize = 141;
+pub const OSDBROW_STRBYTE_IN: usize = 142;
+pub const OSDBROW_NUMTEXT_IN: usize = 143;
+
+/// grand-v15 central remap of p150 strict fixed-28 sao semantic evidence
+/// pairs.  SAOSPEC reuses the canonical record detector rather than a second
+/// stride detector; these are direct byte-mass evidence pairs.
+pub const SAOSPEC_BNDREP_A_IN: usize = 144;
+pub const SAOSPEC_BNDREP_B_IN: usize = 145;
+pub const SAOSPEC_BNDCARRY_A_IN: usize = 146;
+pub const SAOSPEC_BNDCARRY_B_IN: usize = 147;
+pub const SAOSPEC_PMLOW_A_IN: usize = 148;
+pub const SAOSPEC_PMLOW_B_IN: usize = 149;
+pub const SAOSPEC_PMHIGH_A_IN: usize = 150;
+pub const SAOSPEC_PMHIGH_B_IN: usize = 151;
+
+/// grand-v15 central remap of p149 sleeping zip/jar local-container structural
+/// experts.  Bulk compressed payload remains deliberately inactive.
+pub const ZIP_SIG_IN: usize = 152;
+pub const ZIP_META_IN: usize = 153;
+pub const ZIP_SIZE_IN: usize = 154;
+pub const ZIP_LEN_IN: usize = 155;
+pub const ZIP_NAME_HORIZ_IN: usize = 156;
+pub const ZIP_NAME_VERT_IN: usize = 157;
+pub const ZIP_NAME_VERT_DIRECT_IN: usize = 158;
+pub const ZIP_EXTRA_PAYLOAD_IN: usize = 159;
+
 /// Copy-posterior model modes.  The grand-v5 container format represents only
 /// the measured canonical winner: FULL marginalization with the direct
 /// evidence inputs disabled (`CP_AB_NO_EVIDENCE`).  SIMPLE and the remaining
@@ -597,6 +639,20 @@ pub struct FixedFeatureOptions {
     /// stream exactly; canonical DOMAINKEY_ALL is signaled by chained byte18
     /// bit 0x02.  Partial masks are raw-research ablations only.
     pub domainkey_mask: u8,
+    /// p143/p158 sleeping MyISAM dynamic-row/schema experts.  Off preserves
+    /// every pre-grand-v15 stream exactly; canonical use is signaled by chained
+    /// byte18 bit 0x08.
+    pub osdbrow: bool,
+    /// Raw-research OSDBROW lane mask.  Canonical containers require 0x3ff.
+    pub osdbrow_mask: u16,
+    /// p150 strict fixed-28 sao semantic expert mask.  Zero is exact feature-off;
+    /// canonical SAOSPEC_ALL is signaled by chained byte18 bit 0x10.  Partial
+    /// masks are raw-research-only ablations.
+    pub saospec_mask: u8,
+    /// p149 sleeping zip/jar local-container structural expert mask.  Zero is
+    /// exact feature-off; canonical ZIPSTRUCT_ALL is signaled by byte18 0x20.
+    /// Partial masks are raw-research-only ablations.
+    pub zipstruct_mask: u8,
     /// p73 fixed-point normalized-LMS numeric predictors at strides 1/2/4,
     /// ResidualMap evidence pairs in slots 52..=57.  Default-off specialist.
     pub numeric_lms: bool,
@@ -668,6 +724,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -723,6 +783,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -780,6 +844,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -836,6 +904,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -892,6 +964,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -949,6 +1025,10 @@ impl FixedFeatureOptions {
             xray2d_mask: XRAY2D_OFF,
             numcol_mask: NUMCOL_OFF,
             domainkey_mask: DOMAINKEY_OFF,
+            osdbrow: false,
+            osdbrow_mask: OSDBROW_CANONICAL_MASK,
+            saospec_mask: SAOSPEC_OFF,
+            zipstruct_mask: ZIPSTRUCT_OFF,
             numeric_lms: false,
             numeric_hand: false,
             linemodel: false,
@@ -1004,6 +1084,10 @@ impl FixedFeatureOptions {
             || self.xray2d_mask != XRAY2D_OFF
             || self.numcol_mask != NUMCOL_OFF
             || self.domainkey_mask != DOMAINKEY_OFF
+            || self.osdbrow
+            || self.osdbrow_mask != OSDBROW_CANONICAL_MASK
+            || self.saospec_mask != SAOSPEC_OFF
+            || self.zipstruct_mask != ZIPSTRUCT_OFF
             || self.numeric_lms
             || self.numeric_hand
             || self.linemodel
@@ -4585,6 +4669,14 @@ fn init_crown2_companion_weights(m: &mut BitMixer, wiki_active: bool) {
         DOMAINKEY_DIST_IN,
         DOMAINKEY_BIGRAM_IN,
         DOMAINKEY_SCOPE_IN,
+        SAOSPEC_BNDREP_A_IN,
+        SAOSPEC_BNDREP_B_IN,
+        SAOSPEC_BNDCARRY_A_IN,
+        SAOSPEC_BNDCARRY_B_IN,
+        SAOSPEC_PMLOW_A_IN,
+        SAOSPEC_PMLOW_B_IN,
+        SAOSPEC_PMHIGH_A_IN,
+        SAOSPEC_PMHIGH_B_IN,
     ] {
         m.set_initial_input_weight(input, 0);
     }
@@ -4716,12 +4808,17 @@ pub struct DirectFixedPointByteMixer<H = FullByteHistory> {
     // until the u16 high-byte parity signature is causally established.
     u16res: Option<U16ResExperts>,
     // p144 sleeping numeric fixed-column family.  Absence is exact
-    // feature-off at slots 116..=121; the strict cross-column detector keeps
+    // feature-off at slots 124..=129; the strict cross-column detector keeps
     // inputs zero until exact replication and progression evidence coincide.
     numcol: Option<NumColExperts>,
     // p117 delimiter-triggered structural keyword/frame experts.  Absent
     // exactly when the byte18 DOMAINKEY feature bit is clear.
     domainkey: Option<DomainKeyExperts>,
+    // grand-v15 structured-domain passengers.  OSDBROW and ZIPSTRUCT own
+    // sleeping parser/table families here.  SAOSPEC lives inside RecordModelLite
+    // because it deliberately reuses the canonical detector/ring.
+    osdbrow: Option<OsdbRowExperts>,
+    zipstruct: Option<ZipStructExperts>,
     crown2_lex: Option<Crown2Lexical>,
     wmatch_cur: Option<WordMatchExpert>,
     wmatch_curprev: Option<WordMatchExpert>,
@@ -4924,6 +5021,19 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         for slot in DOMAINKEY_FRAME_IN..=DOMAINKEY_SCOPE_IN {
             logit_mixer.set_initial_input_weight(slot, 0);
         }
+        // Passenger-fidelity note: every new primary-mixer lane is zero initialized.
+        // Companion crown2 zero initialization is intentionally asymmetric:
+        // SAOSPEC's passenger branch zeroed its companion lanes, while OSDBROW
+        // and ZIPSTRUCT deliberately did not.  Preserve that exact behavior.
+        for slot in OSDBROW_FRAME_IN..=OSDBROW_NUMTEXT_IN {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
+        for slot in SAOSPEC_BNDREP_A_IN..=SAOSPEC_PMHIGH_B_IN {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
+        for slot in ZIP_SIG_IN..=ZIP_EXTRA_PAYLOAD_IN {
+            logit_mixer.set_initial_input_weight(slot, 0);
+        }
         if features.wiki_mask != 0 {
             // Slot 15 remains the external-hybrid lane when wiki is off.  In
             // the mutually exclusive wiki composition it is a zero-initialized
@@ -5063,7 +5173,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             confrows_ppmd: features.confrows_ppmd,
             ppmd_conf_bin: 0,
             confbin_counts: [0; CONFIDENCE_BINS],
-            record: features.record.then(RecordModelLite::new),
+            record: features
+                .record
+                .then(|| RecordModelLite::new_with_saospec(features.saospec_mask)),
             sparse_df: features
                 .sparsematch
                 .then(|| SparseMatchExpert::new(0xDF, 5, 16)),
@@ -5092,6 +5204,11 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 .then(|| NumColExperts::new(features.numcol_mask)),
             domainkey: (features.domainkey_mask != DOMAINKEY_OFF)
                 .then(|| DomainKeyExperts::new(features.domainkey_mask)),
+            osdbrow: features
+                .osdbrow
+                .then(|| OsdbRowExperts::new_with_mask(features.osdbrow_mask)),
+            zipstruct: (features.zipstruct_mask != ZIPSTRUCT_OFF)
+                .then(|| ZipStructExperts::new(features.zipstruct_mask)),
             wmatch_cur: (crown2 & CROWN2_WORDMATCH != 0).then(|| {
                 if crown2 & CROWN2_WMATCHBIG != 0 {
                     WordMatchExpert::with_buckets(WordMatchKey::Cur, 1 << 18)
@@ -6116,6 +6233,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(dk) = self.domainkey.as_mut() {
             dk.prepare_byte();
         }
+        if let Some(osdbrow) = self.osdbrow.as_mut() {
+            osdbrow.prepare(self.byte_mixer.position());
+        }
+        if let Some(zipstruct) = self.zipstruct.as_mut() {
+            zipstruct.prepare(self.byte_mixer.position());
+        }
         self.prepare_dyadic_caches(false);
         self.parent = self.masses_in_encode_path(0, 256, PathRange::Full);
         self.lo = 0;
@@ -6190,6 +6313,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         }
         if let Some(dk) = self.domainkey.as_mut() {
             dk.prepare_byte();
+        }
+        if let Some(osdbrow) = self.osdbrow.as_mut() {
+            osdbrow.prepare(self.byte_mixer.position());
+        }
+        if let Some(zipstruct) = self.zipstruct.as_mut() {
+            zipstruct.prepare(self.byte_mixer.position());
         }
         self.prepare_dyadic_caches(true);
         self.parent = self.masses_in_range(0, 256);
@@ -6676,6 +6805,64 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
         }
 
+        // grand-v15 OSDBROW schema/frame indirect and coherent byte-histogram
+        // lanes.  Exact-zero sleeping/first-use states neither mix nor train.
+        if let Some(osdbrow) = self.osdbrow.as_mut() {
+            for lane in 0..OSDBROW_LANES {
+                if let Some(q) = osdbrow.input(lane, bitctx8) {
+                    inputs[OSDBROW_FRAME_IN + lane] = if q == 2048 {
+                        0
+                    } else {
+                        self.stretch[q as usize]
+                    };
+                }
+            }
+        }
+
+        // grand-v15 SAOSPEC strict fixed-28 semantic byte-mass evidence pairs.
+        // The core is inside RecordModelLite and is exact zero while asleep or
+        // at non-target columns.
+        if let Some(rec) = self.record.as_ref() {
+            let pairs = rec.saospec_input_pairs(self.bitpos, self.partial_byte, &self.stretch);
+            inputs[SAOSPEC_BNDREP_A_IN] = pairs[0].0;
+            inputs[SAOSPEC_BNDREP_B_IN] = pairs[0].1;
+            inputs[SAOSPEC_BNDCARRY_A_IN] = pairs[1].0;
+            inputs[SAOSPEC_BNDCARRY_B_IN] = pairs[1].1;
+            inputs[SAOSPEC_PMLOW_A_IN] = pairs[2].0;
+            inputs[SAOSPEC_PMLOW_B_IN] = pairs[2].1;
+            inputs[SAOSPEC_PMHIGH_A_IN] = pairs[3].0;
+            inputs[SAOSPEC_PMHIGH_B_IN] = pairs[3].1;
+        }
+
+        // grand-v15 zip/jar local-container structural evidence.  Scanning,
+        // central-directory, CRC, and bulk-payload inactive phases contribute
+        // neither logit nor training evidence.
+        if let Some(zipstruct) = self.zipstruct.as_mut() {
+            if let Some(q) = zipstruct.sig_input(bitctx8) {
+                inputs[ZIP_SIG_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = zipstruct.meta_input(bitctx8) {
+                inputs[ZIP_META_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = zipstruct.size_input(bitctx8) {
+                inputs[ZIP_SIZE_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = zipstruct.len_input(bitctx8) {
+                inputs[ZIP_LEN_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = zipstruct.name_input(bitctx8) {
+                inputs[ZIP_NAME_HORIZ_IN] = self.stretch[q as usize];
+            }
+            if let Some(q) = zipstruct.vert_input(self.bitpos, self.partial_byte, bitctx8) {
+                inputs[ZIP_NAME_VERT_IN] = self.stretch[q as usize];
+            }
+            inputs[ZIP_NAME_VERT_DIRECT_IN] =
+                zipstruct.vert_direct_input(self.bitpos, self.partial_byte, &self.stretch);
+            if let Some(q) = zipstruct.extra_payload_input(bitctx8) {
+                inputs[ZIP_EXTRA_PAYLOAD_IN] = self.stretch[q as usize];
+            }
+        }
+
         // T7/grand-v8 PPMD-confidence-conditioned final-mixer rows.  The
         // maximum byte probability in the current PPMD distribution is fixed
         // before the first bit of the byte and is therefore causal for all
@@ -6805,6 +6992,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             let bit_cost = -(pc / 4096.0).log2();
             self.cost_total_bits += bit_cost;
             self.cost_bitpos_bits[bitpos_before] += bit_cost;
+            if let Some(osdbrow) = self.osdbrow.as_mut() {
+                osdbrow.observe_cost(bit_cost);
+            }
             if self.copy_regime_active {
                 self.cost_copy_active_bits += bit_cost;
                 self.cost_copy_active_count += 1;
@@ -6997,6 +7187,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
         if let Some(dk) = self.domainkey.as_mut() {
             dk.update_bit(bit);
         }
+        if let Some(osdbrow) = self.osdbrow.as_mut() {
+            osdbrow.update_bit(bit);
+        }
+        if let Some(zipstruct) = self.zipstruct.as_mut() {
+            zipstruct.update_bit(bit);
+        }
 
         self.partial_byte = (self.partial_byte << 1) | bit;
         let half = self.size >> 1;
@@ -7116,6 +7312,12 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             }
             if let Some(dk) = self.domainkey.as_mut() {
                 dk.update_byte(byte);
+            }
+            if let Some(osdbrow) = self.osdbrow.as_mut() {
+                osdbrow.update_byte(byte, pos_before);
+            }
+            if let Some(zipstruct) = self.zipstruct.as_mut() {
+                zipstruct.update_byte(byte, pos_before);
             }
             if self.match_model.is_some()
                 || self.short_match_model.is_some()
@@ -7359,6 +7561,14 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
             out.push_str(" ");
             out.push_str(&dk.report());
         }
+        if let Some(osdbrow) = self.osdbrow.as_ref() {
+            out.push_str(" ");
+            out.push_str(&osdbrow.report());
+        }
+        if let Some(zipstruct) = self.zipstruct.as_ref() {
+            out.push_str(" ");
+            out.push_str(&zipstruct.report());
+        }
         if self.cost_tracking {
             out.push_str(&format!(
                 " costbits={:.3} copyact={:.3}/{} copycorrect={:.3}/{} copywrong={:.3}/{} nocopy={:.3}/{} bitposcost={:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
@@ -7380,6 +7590,9 @@ impl<H: ByteHistoryStorage> DirectFixedPointByteMixer<H> {
                 self.cost_bitpos_bits[6],
                 self.cost_bitpos_bits[7]
             ));
+            if let Some(osdbrow) = self.osdbrow.as_ref() {
+                out.push_str(&osdbrow.cost_report());
+            }
         }
         #[cfg(feature = "match-diagnostics")]
         {

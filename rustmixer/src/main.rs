@@ -20,11 +20,14 @@ use pipr::fixed::{
     SUBSHADOW_CANONICAL, SUBSHADOW_OFF,
 };
 use pipr::numcol_experts::{NUMCOL_ALL, NUMCOL_OFF};
+use pipr::osdbrow_experts::OSDBROW_CANONICAL_MASK;
+use pipr::record_experts::{SAOSPEC_ALL, SAOSPEC_OFF};
 use pipr::synskel_experts::{SYNSKEL_CANONICAL, SYNSKEL_OFF, SYNSKEL_RAW_MAX_MODE};
 use pipr::text_experts::TEXT_ALL;
 use pipr::u16res_experts::{XRAY2D_CANONICAL_MASK, XRAY2D_OFF};
 use pipr::utf8_experts::{UTF8_ALL, UTF8_OFF};
 use pipr::wikictx_experts::WIKI_ALL;
+use pipr::zipstruct_experts::{ZIPSTRUCT_ALL, ZIPSTRUCT_OFF};
 
 const MAGIC: &[u8; 4] = b"PIPR";
 const VERSION_LEGACY: u8 = 1;
@@ -144,7 +147,7 @@ const FLAG_PPMD: u16 = 1 << 14;
 //        0x10 SSE cascade q4 uniform widths 15/15/15;
 //        0x20 p134 sleeping u16 sample-domain residual experts;
 //        0x40 p145 sleeping XRAY2D raster GAP/folded residual experts;
-//        0x80 reserved for a future byte18 marker and rejected here.
+//        0x80 further-chain marker: byte18 is physically present.
 // The two SSE bits are mutually exclusive generation-select metadata.  Their
 // absence with byte9 EXT5_SSEGEOM preserves the exact pre-v13 q5/15/15/15
 // cascade; either set bit requires that same byte9 cascade feature.  The
@@ -235,13 +238,24 @@ const EXTC2_KNOWN: u8 = EXTC2_SYNSKEL
     | EXTC2_XRAY2D;
 
 // Third chained-extension byte (physical byte18), present only when byte17
-// bit 0x80 is set.  This is the grand-v14 central reconciliation of the
-// sibling p144/p145 byte17-0x40 collision plus the v12-era DOMAINKEY port.
+// bit 0x80 is set.  grand-v14 allocated the low three bits as the central
+// reconciliation of sibling p144/p145 byte17-0x40 collisions plus the v12-era
+// DOMAINKEY port.  grand-v15 extends the same byte rather than chaining
+// byte19: the colliding p143/p158, p150, and p149 branch-local byte17-0x40
+// claims are centrally remapped here.
 const EXTC3_NUMCOL: u8 = 0x01;
 const EXTC3_DOMAINKEY: u8 = 0x02;
 const EXTC3_PRECOND_STRIDE4: u8 = 0x04;
+const EXTC3_OSDBROW: u8 = 0x08;
+const EXTC3_SAOSPEC: u8 = 0x10;
+const EXTC3_ZIPSTRUCT: u8 = 0x20;
 const EXTC3_MORE: u8 = 0x80;
-const EXTC3_KNOWN: u8 = EXTC3_NUMCOL | EXTC3_DOMAINKEY | EXTC3_PRECOND_STRIDE4;
+const EXTC3_KNOWN: u8 = EXTC3_NUMCOL
+    | EXTC3_DOMAINKEY
+    | EXTC3_PRECOND_STRIDE4
+    | EXTC3_OSDBROW
+    | EXTC3_SAOSPEC
+    | EXTC3_ZIPSTRUCT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreprocContainer {
@@ -298,12 +312,12 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride N] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--xray2d|--no-xray2d] [--xray2d-mask N] [--numcol|--numcolmask N|--no-numcol] [--domainkey|--domainkeymask N|--no-domainkey] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride N] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--xray2d|--no-xray2d] [--xray2d-mask N] [--numcol|--numcolmask N|--no-numcol] [--domainkey|--domainkeymask N|--no-domainkey] [--osdbrow|--osdbrow-lanes N|--no-osdbrow] [--saospec|--saospecmask N|--no-saospec] [--zipstruct|--zipstructmask N|--no-zipstruct] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
   pipr d [same model options] [--raw --length N] <input> <output>
 
-Default files are self-describing grand-v14 streams: grand-v13 plus U16RES,
-XRAY2D, NUMCOL, DOMAINKEY, and stride-4 preconditioner refresh, with
-independent try-both PP41 and E8E9 preprocessing candidates.  Use the matching
+Default files are self-describing grand-v15 streams: grand-v14 plus sleeping
+OSDBROW, SAOSPEC, and ZIPSTRUCT structured-domain experts, with independent
+try-both PP41 and E8E9 preprocessing candidates.  Use the matching
 --no-* ablations or --precond-stride 1 for exact earlier-generation reproduction.
 encoder compresses the raw input, the cap-512 identifier-substitution bundle,
 and (unless --no-e8e9) the length-preserving x86 E8/E9 branch-transformed
@@ -588,6 +602,12 @@ fn parse_args() -> Result<Args, String> {
     // operating point and is self-described in byte18.
     features.numcol_mask = NUMCOL_ALL;
     features.domainkey_mask = DOMAINKEY_ALL;
+    // grand-v15 structured-domain passengers.  All are strict sleeping
+    // detector-gated families and canonical-default in this generation.
+    features.osdbrow = true;
+    features.osdbrow_mask = OSDBROW_CANONICAL_MASK;
+    features.saospec_mask = SAOSPEC_ALL;
+    features.zipstruct_mask = ZIPSTRUCT_ALL;
     features.precond_stride = 4;
     features.sse_cascade_qbits = SSE13_QBITS;
     features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
@@ -918,6 +938,46 @@ fn parse_args() -> Result<Args, String> {
                 features.domainkey_mask = parsed;
             }
             "--no-domainkey" => features.domainkey_mask = DOMAINKEY_OFF,
+            "--osdbrow" => {
+                features.osdbrow = true;
+                features.osdbrow_mask = OSDBROW_CANONICAL_MASK;
+            }
+            "--osdbrow-lanes" => {
+                let value = it.next().ok_or("--osdbrow-lanes requires a value")?;
+                let parsed = value
+                    .parse::<u16>()
+                    .map_err(|_| "--osdbrow-lanes must be an integer in 0..=1023")?;
+                if parsed > OSDBROW_CANONICAL_MASK {
+                    return Err("--osdbrow-lanes must be an integer in 0..=1023".into());
+                }
+                features.osdbrow = parsed != 0;
+                features.osdbrow_mask = parsed;
+            }
+            "--no-osdbrow" => features.osdbrow = false,
+            "--saospec" => features.saospec_mask = SAOSPEC_ALL,
+            "--saospecmask" => {
+                let value = it.next().ok_or("--saospecmask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--saospecmask must be an integer in 0..=15")?;
+                if parsed > SAOSPEC_ALL {
+                    return Err("--saospecmask must be an integer in 0..=15".into());
+                }
+                features.saospec_mask = parsed;
+            }
+            "--no-saospec" => features.saospec_mask = SAOSPEC_OFF,
+            "--zipstruct" => features.zipstruct_mask = ZIPSTRUCT_ALL,
+            "--zipstructmask" => {
+                let value = it.next().ok_or("--zipstructmask requires a value")?;
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "--zipstructmask must be an integer in 0..=15")?;
+                if parsed > ZIPSTRUCT_ALL {
+                    return Err("--zipstructmask must be an integer in 0..=15".into());
+                }
+                features.zipstruct_mask = parsed;
+            }
+            "--no-zipstruct" => features.zipstruct_mask = ZIPSTRUCT_OFF,
             "--dmc-geom" => {
                 let value = it.next().ok_or("--dmc-geom requires a value")?;
                 let parsed = value
@@ -1183,6 +1243,10 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         xray2d_mask: XRAY2D_OFF,
         numcol_mask: NUMCOL_OFF,
         domainkey_mask: DOMAINKEY_OFF,
+        osdbrow: false,
+        osdbrow_mask: OSDBROW_CANONICAL_MASK,
+        saospec_mask: SAOSPEC_OFF,
+        zipstruct_mask: ZIPSTRUCT_OFF,
         precond_stride: 1,
         numeric_hand: false,
         linemodel: false,
@@ -1308,6 +1372,36 @@ fn chained_extension_bytes(
         return Err(format!(
             "domainkey lane mask {} is raw-research-only; only canonical mask {} is container-representable",
             features.domainkey_mask, DOMAINKEY_ALL
+        ));
+    }
+    if features.osdbrow {
+        if features.osdbrow_mask != OSDBROW_CANONICAL_MASK {
+            return Err("partial OSDBROW lane masks are raw-research-only; containers require the canonical all-lane mask 0x3ff".into());
+        }
+        x3 |= EXTC3_OSDBROW;
+    } else if features.osdbrow_mask != OSDBROW_CANONICAL_MASK {
+        return Err("OSDBROW lane-mask ablations require the feature to be enabled; raw research may use --osdbrow-lanes with --raw".into());
+    }
+    if features.saospec_mask == SAOSPEC_ALL {
+        if !features.record {
+            return Err("SAOSPEC containers require the canonical record detector/feature".into());
+        }
+        x3 |= EXTC3_SAOSPEC;
+    } else if features.saospec_mask != SAOSPEC_OFF {
+        if !features.record {
+            return Err("SAOSPEC ablations require the canonical record detector/feature".into());
+        }
+        return Err(format!(
+            "SAOSPEC lane mask {} is raw-research-only; only canonical mask {} is container-representable",
+            features.saospec_mask, SAOSPEC_ALL
+        ));
+    }
+    if features.zipstruct_mask == ZIPSTRUCT_ALL {
+        x3 |= EXTC3_ZIPSTRUCT;
+    } else if features.zipstruct_mask != ZIPSTRUCT_OFF {
+        return Err(format!(
+            "zipstruct lane mask {} is raw-research-only; only canonical mask {} is container-representable",
+            features.zipstruct_mask, ZIPSTRUCT_ALL
         ));
     }
     if features.precond_stride == 4 {
@@ -1474,6 +1568,19 @@ fn apply_third_chained_extension_byte(
     }
     if x & EXTC3_DOMAINKEY != 0 {
         features.domainkey_mask = DOMAINKEY_ALL;
+    }
+    if x & EXTC3_OSDBROW != 0 {
+        features.osdbrow = true;
+        features.osdbrow_mask = OSDBROW_CANONICAL_MASK;
+    }
+    if x & EXTC3_SAOSPEC != 0 {
+        if !features.record {
+            return Err("byte18 SAOSPEC bit without the byte10 record feature".into());
+        }
+        features.saospec_mask = SAOSPEC_ALL;
+    }
+    if x & EXTC3_ZIPSTRUCT != 0 {
+        features.zipstruct_mask = ZIPSTRUCT_ALL;
     }
     if x & EXTC3_PRECOND_STRIDE4 != 0 {
         if !features.preconditioner {
@@ -1927,7 +2034,7 @@ fn parse_header_bytes(
 
 fn feature_string(features: FixedFeatureOptions) -> String {
     format!(
-        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} precondstride={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} u16res={} xray2dmask={} numcolmask={} domainkeymask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
+        "match={} align4={} align16={} sse={} textmask={} confskip={} ppmd={} crown2=0x{:02x} diet2={} copypost={} cpablate={} precond={} precondstride={} textprior={} infomass={} wikictx={} decay95={} ssegeom={} sseqbits={} ssestages={}/{}/{} reanchor={} cm2conf={} subshadow={} confrows_ppmd={} sparsematch={} record={} pos2lite={} dmc={} dmcgate={} dmcgeom={} synskel={} balancemask={} utf8mask={} u16res={} xray2dmask={} numcolmask={} domainkeymask={} osdbrow={} osdbrowmask={} saospecmask={} zipstructmask={} numeric_lms={} numeric_hand={} linemodel={} capstate={} gapjoint={} xword={} xmlattr={} typestream={} dietprofile={} mo={} mc={} mw={} sv={}",
         features.match_model,
         features.align4,
         features.align16,
@@ -1967,6 +2074,10 @@ fn feature_string(features: FixedFeatureOptions) -> String {
         features.xray2d_mask,
         features.numcol_mask,
         features.domainkey_mask,
+        features.osdbrow,
+        features.osdbrow_mask,
+        features.saospec_mask,
+        features.zipstruct_mask,
         features.numeric_lms,
         features.numeric_hand,
         features.linemodel,
@@ -2014,6 +2125,9 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
         || features.xray2d_mask != XRAY2D_OFF
         || features.numcol_mask != NUMCOL_OFF
         || features.domainkey_mask != DOMAINKEY_OFF
+        || features.osdbrow
+        || features.saospec_mask != SAOSPEC_OFF
+        || features.zipstruct_mask != ZIPSTRUCT_OFF
         || features.precond_stride != 1
         || features.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
         || features.sse_cascade_stage_bits != SSE_CASCADE_PRESET_STAGE_BITS
@@ -2026,9 +2140,18 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
             if features.xray2d_mask != XRAY2D_OFF
                 && features.numcol_mask == NUMCOL_ALL
                 && features.domainkey_mask == DOMAINKEY_ALL
+                && features.osdbrow
+                && features.saospec_mask == SAOSPEC_ALL
+                && features.zipstruct_mask == ZIPSTRUCT_ALL
                 && features.precond_stride == 4
             {
-                "grandv14"
+                "grandv15"
+            } else if features.xray2d_mask != XRAY2D_OFF
+                && features.numcol_mask == NUMCOL_ALL
+                && features.domainkey_mask == DOMAINKEY_ALL
+                && features.precond_stride == 4
+            {
+                "grandv14-ablated"
             } else if features.xray2d_mask != XRAY2D_OFF {
                 "grandv13+u16res+xray2d"
             } else if features.u16res {
@@ -2041,6 +2164,9 @@ fn codec_label(features: FixedFeatureOptions) -> &'static str {
             || features.utf8_mask != UTF8_OFF
             || features.u16res
             || features.numcol_mask != NUMCOL_OFF
+            || features.osdbrow
+            || features.saospec_mask != SAOSPEC_OFF
+            || features.zipstruct_mask != ZIPSTRUCT_OFF
             || features.sse_cascade_qbits != SSE_CASCADE_CANONICAL_QBITS
             || features.sse_cascade_stage_bits != SSE_CASCADE_PRESET_STAGE_BITS
         {
@@ -3362,6 +3488,66 @@ mod tests {
         noprecond.preconditioner = false;
         assert!(chained_extension_bytes(noprecond, PreprocContainer::None).is_err());
         assert!(apply_third_chained_extension_byte(0, &mut decoded).is_err());
+        assert!(apply_third_chained_extension_byte(EXTC3_MORE, &mut decoded).is_err());
+    }
+
+    #[test]
+    fn byte18_v15_structured_passengers_are_self_describing() {
+        let mut features = v5_features();
+        features.confrows_ppmd = true;
+        features.record = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.synskel_mode = SYNSKEL_CANONICAL;
+        features.balance_mask = BALANCE_ALL;
+        features.utf8_mask = UTF8_ALL;
+        features.u16res = true;
+        features.xray2d_mask = XRAY2D_CANONICAL_MASK;
+        features.numcol_mask = NUMCOL_ALL;
+        features.domainkey_mask = DOMAINKEY_ALL;
+        features.osdbrow = true;
+        features.osdbrow_mask = OSDBROW_CANONICAL_MASK;
+        features.saospec_mask = SAOSPEC_ALL;
+        features.zipstruct_mask = ZIPSTRUCT_ALL;
+        features.precond_stride = 4;
+        let x2base = EXTC2_SYNSKEL | EXTC2_BALANCE | EXTC2_UTF8 | EXTC2_U16RES | EXTC2_XRAY2D;
+        let x3 = EXTC3_NUMCOL
+            | EXTC3_DOMAINKEY
+            | EXTC3_PRECOND_STRIDE4
+            | EXTC3_OSDBROW
+            | EXTC3_SAOSPEC
+            | EXTC3_ZIPSTRUCT;
+        assert_eq!(x3, 0x3f);
+        assert_eq!(
+            chained_extension_bytes(features, PreprocContainer::None).unwrap(),
+            vec![EXTC_MORE, x2base | EXTC2_MORE, x3]
+        );
+        let (_, _, mut decoded, _) =
+            parse_header_bytes(&header_bytes(123_456, true, features, None).expect("v15 header"))
+                .expect("parse v15 header");
+        assert!(!decoded.osdbrow);
+        assert_eq!(decoded.osdbrow_mask, OSDBROW_CANONICAL_MASK);
+        assert_eq!(decoded.saospec_mask, SAOSPEC_OFF);
+        assert_eq!(decoded.zipstruct_mask, ZIPSTRUCT_OFF);
+        apply_second_chained_extension_byte(x2base, &mut decoded).expect("v15 byte17");
+        apply_third_chained_extension_byte(x3, &mut decoded).expect("v15 byte18");
+        assert!(decoded.osdbrow);
+        assert_eq!(decoded.osdbrow_mask, OSDBROW_CANONICAL_MASK);
+        assert_eq!(decoded.saospec_mask, SAOSPEC_ALL);
+        assert_eq!(decoded.zipstruct_mask, ZIPSTRUCT_ALL);
+
+        let mut partial = features;
+        partial.saospec_mask = 3;
+        assert!(chained_extension_bytes(partial, PreprocContainer::None).is_err());
+        let mut partial = features;
+        partial.zipstruct_mask = 3;
+        assert!(chained_extension_bytes(partial, PreprocContainer::None).is_err());
+        let mut partial = features;
+        partial.osdbrow_mask = 0xff;
+        assert!(chained_extension_bytes(partial, PreprocContainer::None).is_err());
+        let mut norecord = features;
+        norecord.record = false;
+        assert!(chained_extension_bytes(norecord, PreprocContainer::None).is_err());
         assert!(apply_third_chained_extension_byte(EXTC3_MORE, &mut decoded).is_err());
     }
 

@@ -24,6 +24,7 @@ pub mod linecap_experts;
 pub mod mixer;
 pub mod numcol_experts;
 pub mod numeric_experts;
+pub mod osdbrow_experts;
 pub mod ppmd_expert;
 pub mod precond;
 pub mod preproc;
@@ -35,6 +36,7 @@ pub mod text_experts;
 pub mod u16res_experts;
 pub mod utf8_experts;
 pub mod wikictx_experts;
+pub mod zipstruct_experts;
 
 pub use fixed::{
     adaptive_decode_fixed_direct, adaptive_encode_fixed_direct, DirectFixedPointByteMixer,
