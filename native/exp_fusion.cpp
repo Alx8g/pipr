@@ -21,6 +21,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -101,13 +102,169 @@
 #define FUS_USE_EXTRA_MIXERS 1
 #endif
 #ifndef FUS_USE_METAMIX
-#define FUS_USE_METAMIX 1
+#define FUS_USE_METAMIX 0
 #endif
 #ifndef FUS_USE_ADAPTIVE_APM
 #define FUS_USE_ADAPTIVE_APM 1
 #endif
 #ifndef FUS_USE_APM3
 #define FUS_USE_APM3 1
+#endif
+
+// Rust-pipr-style per-lane RMSProp input preconditioning.  This is kept
+// compile-time switchable so the mixer architecture can be ablated exactly.
+#ifndef FUS_USE_RMSPROP
+#define FUS_USE_RMSPROP 1
+#endif
+#ifndef FUS_RMSPROP_STRIDE
+#define FUS_RMSPROP_STRIDE 8
+#endif
+// Reference magnitude for normalized inputs.  Rust uses 256 in Q8; larger
+// values preserve more of fusion's historically tuned raw-input step size.
+#ifndef FUS_RMSPROP_REF_Q8
+#define FUS_RMSPROP_REF_Q8 256
+#endif
+// Use fusion's cheaper rounding-double-multiply trainer after normalization.
+// 0 preserves the exact paq/Rust integer rounding chain.
+#ifndef FUS_RMSPROP_FAST_TRAIN
+#define FUS_RMSPROP_FAST_TRAIN 1
+#endif
+// Bitmask selecting the original six fusion first-stage mixers to precondition
+// (mix0 is bit0 ... mix5 is bit5).
+#ifndef FUS_RMSPROP_MIXER_MASK
+#define FUS_RMSPROP_MIXER_MASK 17
+#endif
+// fusion's original vqrdmulh trainer is twice the paq/Rust train_delta rate;
+// halve only preconditioned mixers when using that same cheap trainer.
+#ifndef FUS_RMSPROP_LR_PERCENT
+#define FUS_RMSPROP_LR_PERCENT 50
+#endif
+// Optimizer rule ablation: 0=RMSProp EMA input power (Rust canonical),
+// 1=AdaGrad-style cumulative input power.
+#ifndef FUS_PRECOND_ADAGRAD
+#define FUS_PRECOND_ADAGRAD 0
+#endif
+#define FUS_RMS_MIXER_ENABLED(bit) (FUS_USE_RMSPROP && (FUS_RMSPROP_MIXER_MASK & (1u << (bit))))
+#define FUS_RMS_MIXER_LR(bit) (FUS_RMS_MIXER_ENABLED(bit) ? FUS_RMSPROP_LR_PERCENT : 100)
+
+// Fixed six-way layer-0 blend used when the learned meta mixer is disabled.
+// The weights are Q3 fractions and sum to 8, so the historical >>3 scale is exact.
+#ifndef FUS_FIXED_W0
+#define FUS_FIXED_W0 2
+#endif
+#ifndef FUS_FIXED_W1
+#define FUS_FIXED_W1 2
+#endif
+#ifndef FUS_FIXED_W2
+#define FUS_FIXED_W2 1
+#endif
+#ifndef FUS_FIXED_W3
+#define FUS_FIXED_W3 1
+#endif
+#ifndef FUS_FIXED_W4
+#define FUS_FIXED_W4 1
+#endif
+#ifndef FUS_FIXED_W5
+#define FUS_FIXED_W5 1
+#endif
+
+// PPMD escape-cascade lane configuration.  The lane replaces the redundant
+// raw order-3 Top3 byte lane (mixer input 31); inputs 32..39 remain the
+// structural text/code block, and inputs 40..55 remain the sleeping domains.
+#ifndef FUS_PPMD_ENABLE
+#define FUS_PPMD_ENABLE 1
+#endif
+#ifndef FUS_PPMD_REPLACE
+#define FUS_PPMD_REPLACE 31
+#endif
+#ifndef FUS_PPMD_ROWS2
+#define FUS_PPMD_ROWS2 2048
+#endif
+#ifndef FUS_PPMD_O3_SLOTS
+#define FUS_PPMD_O3_SLOTS 16
+#endif
+#ifndef FUS_PPMD_O4_SLOTS
+#define FUS_PPMD_O4_SLOTS 17
+#endif
+#ifndef FUS_PPMD_O5_SLOTS
+#define FUS_PPMD_O5_SLOTS 16
+#endif
+#ifndef FUS_PPMD_O6_SLOTS
+#define FUS_PPMD_O6_SLOTS 17
+#endif
+#ifndef FUS_PPMD_O7_SLOTS
+#define FUS_PPMD_O7_SLOTS 17
+#endif
+#ifndef FUS_PPMD_O8_SLOTS
+#define FUS_PPMD_O8_SLOTS 19
+#endif
+#ifndef FUS_PPMD_O10_SLOTS
+#define FUS_PPMD_O10_SLOTS 19
+#endif
+#ifndef FUS_PPMD_O12_SLOTS
+#define FUS_PPMD_O12_SLOTS 19
+#endif
+#ifndef FUS_PPMD_ORDER_MASK
+#define FUS_PPMD_ORDER_MASK 0xf8  // orders 3..7 (best speed/memory/ratio point in the ablation)
+#endif
+#ifndef FUS_PPMD_FASTHASH
+#define FUS_PPMD_FASTHASH 1
+#endif
+#ifndef FUS_PPMD_WAYS
+#define FUS_PPMD_WAYS 4
+#endif
+#ifndef FUS_PPMD_MATCH_GATE
+#define FUS_PPMD_MATCH_GATE 0  // 0=off; otherwise skip PPMD work in match interiors len>=N
+#endif
+#ifndef FUS_PPMD_FULLTREE
+#define FUS_PPMD_FULLTREE 1  // vectorizable once-per-byte 255-node tree build
+#endif
+// Domain interaction ablation: once the byte-invariant U16/XRAY domain has
+// latched, 1 makes the PPMD lane sleep (zero input and no update work), while
+// 0 keeps it active as a complementary byte-distribution lane.
+#ifndef FUS_PPMD_U16_SLEEP
+#define FUS_PPMD_U16_SLEEP 1
+#endif
+// Same byte-invariant sleep experiment for the strict ZIP-container domain.
+#ifndef FUS_PPMD_ZIP_SLEEP
+#define FUS_PPMD_ZIP_SLEEP 0
+#endif
+
+// Compile-disabled sparse orders retain only tiny placeholder arenas.  This
+// matters because FUS_PPMD_ORDER_MASK is fixed before compilation: there is no
+// reason to reserve tens of megabytes for cascade levels the bitstream can
+// never use.
+#if !(FUS_PPMD_ORDER_MASK & (1u << 3))
+#undef FUS_PPMD_O3_SLOTS
+#define FUS_PPMD_O3_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 4))
+#undef FUS_PPMD_O4_SLOTS
+#define FUS_PPMD_O4_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 5))
+#undef FUS_PPMD_O5_SLOTS
+#define FUS_PPMD_O5_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 6))
+#undef FUS_PPMD_O6_SLOTS
+#define FUS_PPMD_O6_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 7))
+#undef FUS_PPMD_O7_SLOTS
+#define FUS_PPMD_O7_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 8))
+#undef FUS_PPMD_O8_SLOTS
+#define FUS_PPMD_O8_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 10))
+#undef FUS_PPMD_O10_SLOTS
+#define FUS_PPMD_O10_SLOTS 2
+#endif
+#if !(FUS_PPMD_ORDER_MASK & (1u << 12))
+#undef FUS_PPMD_O12_SLOTS
+#define FUS_PPMD_O12_SLOTS 2
 #endif
 #ifndef FUS_USE_SSE_CASCADE
 #define FUS_USE_SSE_CASCADE 1
@@ -149,7 +306,22 @@
 #define FUS_SSE_BLEND_W 10
 #endif
 #ifndef FUS_SSE_BLEND_W_RAW
-#define FUS_SSE_BLEND_W_RAW 10
+#define FUS_SSE_BLEND_W_RAW 8
+#endif
+#ifndef FUS_SSE_BLEND_W_DOMAIN
+#define FUS_SSE_BLEND_W_DOMAIN 10
+#endif
+// ZIP-awake raw streams are domain bytes rather than general raw streams.  The
+// default remains the canonical raw weight; ablations can select a softer
+// causal blend without affecting plaintext/enwik or U16/XRAY bytes.
+#ifndef FUS_SSE_BLEND_W_ZIP
+#define FUS_SSE_BLEND_W_ZIP 8
+#endif
+// Causal ZIP evidence strength multiplier in Q8.  256 is the exact domain-branch
+// lane magnitude; larger values compensate for the fixed (rather than learned)
+// second-stage blend without changing the evidence probabilities themselves.
+#ifndef FUS_ZIP_INPUT_SCALE
+#define FUS_ZIP_INPUT_SCALE 512
 #endif
 #ifndef FUS_USE_RLESTORE
 #define FUS_USE_RLESTORE 1
@@ -431,6 +603,214 @@ struct Tables {
 };
 
 static const Tables G_TAB;
+
+#if FUS_USE_RMSPROP
+// ---------------------------------------------------------------------------
+// Deterministic fixed-point RMSProp preconditioning, ported from Rust pipr's
+// precond.rs/simd.rs.  Inputs are Q8 logits, power is their Q16 mean-square,
+// and inverse denominators are `(256/sqrt(power + 128^2))` in Q15.
+// ---------------------------------------------------------------------------
+namespace rmsprop {
+static_assert(FUS_RMSPROP_REF_Q8 >= 256 && FUS_RMSPROP_REF_Q8 <= 1024 &&
+              (FUS_RMSPROP_REF_Q8 % 256) == 0,
+              "RMSProp reference currently supports integer multiples of 256 up to 1024");
+constexpr int REF_SCALE = FUS_RMSPROP_REF_Q8 / 256;
+constexpr size_t RSQRT_LUT_BASE = 256;
+constexpr size_t RSQRT_LUT_LEN = 768;
+
+consteval uint64_t isqrt_u64_const(uint64_t x) {
+    uint64_t lo = 0, hi = uint64_t(1) << 25;
+    while (lo + 1 < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        if (mid * mid <= x) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+consteval std::array<uint32_t, RSQRT_LUT_LEN> make_rsqrt_lut() {
+    std::array<uint32_t, RSQRT_LUT_LEN> out{};
+    for (size_t i = 0; i < RSQRT_LUT_LEN; ++i) {
+        uint64_t n = uint64_t(RSQRT_LUT_BASE + i);
+        uint64_t root_scaled = isqrt_u64_const(n << 40);
+        out[i] = uint32_t(((uint64_t(1) << 40) + root_scaled / 2) / root_scaled);
+    }
+    return out;
+}
+
+constexpr auto RSQRT_LUT = make_rsqrt_lut();
+
+inline uint32_t inverse_denominator(uint32_t power) noexcept {
+    uint64_t v = uint64_t(power) + 128u * 128u;
+    int floor_log2 = 63 - __builtin_clzll(v);
+    int even_exp = floor_log2 & ~1;
+    size_t norm = size_t(v >> (even_exp - 8));
+    uint32_t base = RSQRT_LUT[norm - RSQRT_LUT_BASE];
+    int right = even_exp / 2 - 7;
+    uint32_t rounding = (uint32_t(1) << right) >> 1;
+    return (base + rounding) >> right;
+}
+
+inline int32_t normalized_input(int32_t t, uint32_t inv) noexcept {
+    int32_t product = t * int32_t(inv);
+    int32_t magnitude = product < 0 ? -product : product;
+    int32_t collapsed = ((magnitude + 16512) >> 15) * REF_SCALE;
+    return product < 0 ? -collapsed : collapsed;
+}
+
+inline int32_t train_delta(int32_t t, int32_t err) noexcept {
+    return (((t * err * 2) >> 16) + 1) >> 1;
+}
+
+inline void train_scalar(int16_t &w, int32_t effective, int32_t err) noexcept {
+#if FUS_RMSPROP_FAST_TRAIN
+    int32_t delta = (effective * err + 16384) >> 15;
+#else
+    int32_t delta = train_delta(effective, err);
+#endif
+    int32_t nw = int32_t(w) + delta;
+    w = int16_t(std::clamp(nw, -32768, 32767));
+}
+
+#if PIPR_NEON
+inline uint32x4_t power_next4(uint32x4_t power, int32x4_t t) noexcept {
+    int32x4_t tsq = vmulq_s32(t, t);
+#if FUS_PRECOND_ADAGRAD
+    return vqaddq_u32(power, vreinterpretq_u32_s32(tsq));
+#else
+    int32x4_t diff = vsubq_s32(tsq, vreinterpretq_s32_u32(power));
+    int32x4_t inc = vmulq_s32(diff, vdupq_n_s32(33));
+    int32x4_t delta = vshrq_n_s32(vaddq_s32(inc, vdupq_n_s32(16384)), 15);
+    return vaddq_u32(power, vreinterpretq_u32_s32(delta));
+#endif
+}
+
+inline uint32x4_t rsqrt_inv4(uint32x4_t power) noexcept {
+    uint32x4_t v = vaddq_u32(power, vdupq_n_u32(128u * 128u));
+    uint32x4_t clz = vclzq_u32(v);
+    uint32x4_t floor_log2 = vsubq_u32(vdupq_n_u32(31), clz);
+    uint32x4_t even_exp = vandq_u32(floor_log2, vdupq_n_u32(~1u));
+    int32x4_t norm_shift = vsubq_s32(vdupq_n_s32(8), vreinterpretq_s32_u32(even_exp));
+    uint32x4_t norm = vshlq_u32(v, norm_shift);
+    uint32x4_t idxv = vsubq_u32(norm, vdupq_n_u32(uint32_t(RSQRT_LUT_BASE)));
+    alignas(16) uint32_t idx[4];
+    vst1q_u32(idx, idxv);
+    alignas(16) uint32_t gathered[4] = {
+        RSQRT_LUT[idx[0]], RSQRT_LUT[idx[1]], RSQRT_LUT[idx[2]], RSQRT_LUT[idx[3]]
+    };
+    uint32x4_t base = vld1q_u32(gathered);
+    uint32x4_t half_exp = vshrq_n_u32(even_exp, 1);
+    int32x4_t right = vsubq_s32(vreinterpretq_s32_u32(half_exp), vdupq_n_s32(7));
+    uint32x4_t one_shifted = vshlq_u32(vdupq_n_u32(1), right);
+    uint32x4_t round = vshrq_n_u32(one_shifted, 1);
+    int32x4_t neg_right = vsubq_s32(vdupq_n_s32(0), right);
+    return vshlq_u32(vaddq_u32(base, round), neg_right);
+}
+
+inline int32x4_t effective4(int32x4_t t, uint32x4_t inv) noexcept {
+    int32x4_t prod = vmulq_s32(t, vreinterpretq_s32_u32(inv));
+    int32x4_t sign = vshrq_n_s32(prod, 31);
+    int32x4_t absv = vsubq_s32(veorq_s32(prod, sign), sign);
+    uint32x4_t mag = vshrq_n_u32(vaddq_u32(vreinterpretq_u32_s32(absv), vdupq_n_u32(16512)), 15);
+    int32x4_t mag_signed = vreinterpretq_s32_u32(mag);
+    int32x4_t eff = vsubq_s32(veorq_s32(mag_signed, sign), sign);
+    if constexpr (REF_SCALE != 1) eff = vmulq_n_s32(eff, REF_SCALE);
+    return eff;
+}
+
+inline int16x8_t train_effective8(int16x8_t w, int32x4_t efflo, int32x4_t effhi, int32x4_t err2) noexcept {
+    int32x4_t one = vdupq_n_s32(1);
+    int32x4_t dlo = vshrq_n_s32(vaddq_s32(vshrq_n_s32(vmulq_s32(efflo, err2), 16), one), 1);
+    int32x4_t dhi = vshrq_n_s32(vaddq_s32(vshrq_n_s32(vmulq_s32(effhi, err2), 16), one), 1);
+    int32x4_t wlo = vmovl_s16(vget_low_s16(w));
+    int32x4_t whi = vmovl_s16(vget_high_s16(w));
+    int32x4_t minv = vdupq_n_s32(-32768);
+    int32x4_t maxv = vdupq_n_s32(32767);
+    int32x4_t clo = vminq_s32(vmaxq_s32(vaddq_s32(wlo, dlo), minv), maxv);
+    int32x4_t chi = vminq_s32(vmaxq_s32(vaddq_s32(whi, dhi), minv), maxv);
+    return vcombine_s16(vmovn_s32(clo), vmovn_s32(chi));
+}
+#endif
+
+// Exact stride-N refresh rule for one fusion mixer row.  On refresh
+// visits power and inverse denominators advance even for zero inputs (unless
+// the whole chunk is in the proven zero-input fixed-point range).  Between
+// refreshes only cached inverse denominators are used.
+template <int NMODELS>
+inline void train_update(int16_t *weights, uint32_t *power, uint32_t *inv_cache,
+                         const int16_t *inputs, int32_t err, bool refresh) noexcept {
+    static_assert(NMODELS > 0 && (NMODELS % 8) == 0, "RMSProp rows must be whole NEON octets");
+#if PIPR_NEON
+#if !FUS_RMSPROP_FAST_TRAIN
+    int32x4_t err2 = vdupq_n_s32(err * 2);
+#endif
+    for (int i = 0; i < NMODELS; i += 8) {
+        int16x8_t t8 = vld1q_s16(inputs + i);
+        bool has_input = vmaxvq_s16(t8) != 0 || vminvq_s16(t8) != 0;
+        if (!refresh && !has_input) continue;
+        int32x4_t tlo = vmovl_s16(vget_low_s16(t8));
+        int32x4_t thi = vmovl_s16(vget_high_s16(t8));
+        uint32x4_t invlo, invhi;
+        if (refresh) {
+            uint32_t *pp = power + i;
+            uint32x4_t plo = vld1q_u32(pp);
+            uint32x4_t phi = vld1q_u32(pp + 4);
+            if (!has_input) {
+                uint32_t pmax = vmaxvq_u32(vmaxq_u32(plo, phi));
+                if (pmax <= 496) continue;
+            }
+            uint32x4_t nplo = power_next4(plo, tlo);
+            uint32x4_t nphi = power_next4(phi, thi);
+            vst1q_u32(pp, nplo);
+            vst1q_u32(pp + 4, nphi);
+            invlo = rsqrt_inv4(nplo);
+            invhi = rsqrt_inv4(nphi);
+            uint32_t *cp = inv_cache + i;
+            vst1q_u32(cp, invlo);
+            vst1q_u32(cp + 4, invhi);
+            if (!has_input) continue;
+        } else {
+            const uint32_t *cp = inv_cache + i;
+            invlo = vld1q_u32(cp);
+            invhi = vld1q_u32(cp + 4);
+        }
+        int32x4_t efflo = effective4(tlo, invlo);
+        int32x4_t effhi = effective4(thi, invhi);
+        int16_t *wp = weights + i;
+        int16x8_t w = vld1q_s16(wp);
+#if FUS_RMSPROP_FAST_TRAIN
+        int16x8_t eff8 = vcombine_s16(vmovn_s32(efflo), vmovn_s32(effhi));
+        int16x8_t verr = vdupq_n_s16((int16_t)err);
+        vst1q_s16(wp, vqaddq_s16(w, vqrdmulhq_s16(eff8, verr)));
+#else
+        vst1q_s16(wp, train_effective8(w, efflo, effhi, err2));
+#endif
+    }
+#else
+    for (int i = 0; i < NMODELS; ++i) {
+        int32_t t = inputs[i];
+        uint32_t inv;
+        if (refresh) {
+            if (t != 0 || power[i] != 0) {
+                int64_t inc = int64_t(t) * t;
+#if FUS_PRECOND_ADAGRAD
+                power[i] = uint32_t(std::min<int64_t>(int64_t(power[i]) + inc, UINT32_MAX));
+#else
+                int64_t correction = (33 * (inc - int64_t(power[i])) + 16384) >> 15;
+                power[i] = uint32_t(int64_t(power[i]) + correction);
+#endif
+            }
+            inv = inverse_denominator(power[i]);
+            inv_cache[i] = inv;
+        } else {
+            if (t == 0) continue;
+            inv = inv_cache[i];
+        }
+        if (t != 0) train_scalar(weights[i], normalized_input(t, inv), err);
+    }
+#endif
+}
+} // namespace rmsprop
+#endif // FUS_USE_RMSPROP
 
 // ---------------------------------------------------------------------------
 // Deterministic 256-state (n0, n1) bit-history state machine
@@ -2790,8 +3170,15 @@ static constexpr int U16_DOMAIN_END = BASE_MODELS + 8;
 
 class Mixer {
 public:
-    Mixer(int num_contexts, int lr_shift = 7)
-        : lr_shift_(lr_shift), weights_(num_contexts * NUM_MODELS, (FUS_USE_TOP3 ? FUS_MIX_INIT : 128)), cnt_(num_contexts, 0) {
+    Mixer(int num_contexts, int lr_shift = 7, int lr_percent = 100, bool use_rmsprop = true)
+        : lr_shift_(lr_shift), lr_percent_(lr_percent), use_rmsprop_(use_rmsprop),
+          weights_(num_contexts * NUM_MODELS, (FUS_USE_TOP3 ? FUS_MIX_INIT : 128)), cnt_(num_contexts, 0)
+#if FUS_USE_RMSPROP
+          , power_(use_rmsprop ? num_contexts * NUM_MODELS : 0, 0),
+          inv_cache_(use_rmsprop ? num_contexts * NUM_MODELS : 0, rmsprop::inverse_denominator(0)),
+          precond_ticks_(use_rmsprop ? num_contexts : 0, 0)
+#endif
+    {
         // Domain lanes are zero-initialized exactly as in the Rust integration.
         // They are not read while asleep; once awake, useful evidence can grow
         // without taxing the vulnerable cold-start region.
@@ -2822,17 +3209,6 @@ public:
         return vaddvq_s32(acc);
     }
 
-    static inline int32_t dot_neon_dyn(const int16_t *inputs, const int16_t *w, int chunks) noexcept {
-        int32x4_t acc = vdupq_n_s32(0);
-        for (int k = 0; k < chunks; ++k) {
-            int16x8_t xv = vld1q_s16(inputs + k * 8);
-            int16x8_t wv = vld1q_s16(w + k * 8);
-            acc = vmlal_s16(acc, vget_low_s16(xv), vget_low_s16(wv));
-            acc = vmlal_s16(acc, vget_high_s16(xv), vget_high_s16(wv));
-        }
-        return vaddvq_s32(acc);
-    }
-
     template <int CHUNKS>
     static inline void train_neon_fixed(int16_t *w, const int16_t *inputs, int16_t err16) noexcept {
         int16x8_t verr = vdupq_n_s16(err16);
@@ -2843,28 +3219,18 @@ public:
             vst1q_s16(w + k * 8, wv);
         }
     }
-
-    static inline void train_neon_dyn(int16_t *w, const int16_t *inputs, int16_t err16, int chunks) noexcept {
-        int16x8_t verr = vdupq_n_s16(err16);
-        for (int k = 0; k < chunks; ++k) {
-            int16x8_t xv = vld1q_s16(inputs + k * 8);
-            int16x8_t wv = vld1q_s16(w + k * 8);
-            wv = vqaddq_s16(wv, vqrdmulhq_s16(xv, verr));
-            vst1q_s16(w + k * 8, wv);
-        }
-    }
 #endif
 
-    inline int predict(int cx, const int16_t *inputs, int active_models = BASE_MODELS) noexcept {
+    template <int ACTIVE_MODELS>
+    inline int predict(int cx, const int16_t *inputs) noexcept {
+        static_assert(ACTIVE_MODELS > 0 && ACTIVE_MODELS <= NUM_MODELS && (ACTIVE_MODELS % 8) == 0);
         cxt_ = cx;
         const int16_t *w = &weights_[(size_t)cx * NUM_MODELS];
         int32_t sum = 0;
 #if PIPR_NEON
-        sum = (active_models == BASE_MODELS)
-                  ? dot_neon_fixed<BASE_MODELS / 8>(inputs, w)
-                  : dot_neon_dyn(inputs, w, active_models / 8);
+        sum = dot_neon_fixed<ACTIVE_MODELS / 8>(inputs, w);
 #else
-        for (int i = 0; i < active_models; ++i) sum += (int32_t)inputs[i] * (int32_t)w[i];
+        for (int i = 0; i < ACTIVE_MODELS; ++i) sum += (int32_t)inputs[i] * (int32_t)w[i];
 #endif
         int d = sum >> 11;
         if (d < -2048) d = -2048;
@@ -2873,20 +3239,34 @@ public:
         return d;
     }
 
-    inline void update(int bit, const int16_t *inputs, int active_models = BASE_MODELS) noexcept {
+    template <int ACTIVE_MODELS>
+    inline void update(int bit, const int16_t *inputs) noexcept {
+        static_assert(ACTIVE_MODELS > 0 && ACTIVE_MODELS <= NUM_MODELS && (ACTIVE_MODELS % 8) == 0);
 #if FUS_USE_ADAPTIVE_LR
         uint8_t &c = cnt_[cxt_];
-        int32_t lr = G_TAB.mixer_lr[c];
+        int32_t lr = (G_TAB.mixer_lr[c] * lr_percent_) / 100;
         if (c < 255) ++c;
         int32_t err32 = (((bit ? 65536 : 0) - (int32_t)last_p16_) * lr) >> 16;
         if (err32 == 0) return;
         int16_t err16 = (int16_t)std::clamp(err32, -32767, 32767);
         int16_t *w = &weights_[(size_t)cxt_ * NUM_MODELS];
+#if FUS_USE_RMSPROP
+        if (use_rmsprop_) {
+            const int base = cxt_ * NUM_MODELS;
+            bool refresh = true;
+            if constexpr (FUS_RMSPROP_STRIDE != 1) {
+                uint8_t tick = precond_ticks_[cxt_];
+                precond_ticks_[cxt_] = uint8_t(tick + 1);
+                refresh = (tick % FUS_RMSPROP_STRIDE) == 0;
+            }
+            rmsprop::train_update<ACTIVE_MODELS>(w, &power_[base], &inv_cache_[base], inputs, err16, refresh);
+            return;
+        }
+#endif
 #if PIPR_NEON
-        if (active_models == BASE_MODELS) train_neon_fixed<BASE_MODELS / 8>(w, inputs, err16);
-        else train_neon_dyn(w, inputs, err16, active_models / 8);
+        train_neon_fixed<ACTIVE_MODELS / 8>(w, inputs, err16);
 #else
-        for (int i = 0; i < active_models; ++i) {
+        for (int i = 0; i < ACTIVE_MODELS; ++i) {
             int32_t delta = ((int32_t)inputs[i] * err16 + 16384) >> 15;
             w[i] = (int16_t)std::clamp<int32_t>((int32_t)w[i] + delta, -32768, 32767);
         }
@@ -2895,10 +3275,22 @@ public:
         int32_t err = ((bit ? 65536 : 0) - (int32_t)last_p16_) >> lr_shift_;
         if (err == 0) return;
         int16_t *w = &weights_[(size_t)cxt_ * NUM_MODELS];
+#if FUS_USE_RMSPROP
+        if (use_rmsprop_) {
+            const int base = cxt_ * NUM_MODELS;
+            bool refresh = true;
+            if constexpr (FUS_RMSPROP_STRIDE != 1) {
+                uint8_t tick = precond_ticks_[cxt_];
+                precond_ticks_[cxt_] = uint8_t(tick + 1);
+                refresh = (tick % FUS_RMSPROP_STRIDE) == 0;
+            }
+            rmsprop::train_update<ACTIVE_MODELS>(w, &power_[base], &inv_cache_[base], inputs, err, refresh);
+            return;
+        }
+#endif
 #if PIPR_NEON
         int32x4_t verr = vdupq_n_s32(err);
-        int chunks = active_models / 8;
-        for (int k = 0; k < chunks; ++k) {
+        for (int k = 0; k < ACTIVE_MODELS / 8; ++k) {
             int16x8_t xv = vld1q_s16(inputs + k * 8);
             int16x8_t wv = vld1q_s16(w + k * 8);
             int32x4_t lo = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(xv)), verr), 10);
@@ -2908,7 +3300,7 @@ public:
             vst1q_s16(w + k * 8, wv);
         }
 #else
-        for (int i = 0; i < active_models; ++i) {
+        for (int i = 0; i < ACTIVE_MODELS; ++i) {
             int32_t delta = ((int32_t)inputs[i] * err) >> 10;
             int32_t nw = (int32_t)w[i] + delta;
             if (nw < -32768) nw = -32768;
@@ -2921,10 +3313,17 @@ public:
 
 private:
     [[maybe_unused]] int lr_shift_;
+    int lr_percent_ = 100;
+    bool use_rmsprop_ = true;
     int cxt_ = 0;
     uint16_t last_p16_ = 32768;
     std::vector<int16_t> weights_;
     std::vector<uint8_t> cnt_;
+#if FUS_USE_RMSPROP
+    std::vector<uint32_t> power_;
+    std::vector<uint32_t> inv_cache_;
+    std::vector<uint8_t> precond_ticks_;
+#endif
 };
 
 // Second-stage learned meta-mixer. Lanes 0..2 blend the three orthogonal
@@ -3173,6 +3572,12 @@ public:
         active_ = false;
     }
 
+    inline void prefetch_row(int cxt) const noexcept {
+        const uint32_t *row = table_.data() + (size_t)cxt * (size_t)nodes_;
+        __builtin_prefetch(row, 0, 3);
+        __builtin_prefetch((const char *)row + 64, 0, 3);
+    }
+
     size_t memory_bytes() const noexcept { return table_.size() * sizeof(uint32_t); }
 
 private:
@@ -3262,6 +3667,45 @@ public:
         pcur = (p1 + 2 * p2 + p3 + 2) / 4;
 #endif
         return pcur;
+    }
+
+    inline void prefetch_rows(int node, uint32_t prev1_hi, uint32_t hash2, uint32_t hash3,
+                              uint32_t key4, uint32_t bankbit, int match_bucket) const noexcept {
+        uint32_t nnode = (uint32_t)node;
+        constexpr uint32_t mask1 = (1u << FUS_SSE_W1) - 1u;
+        constexpr uint32_t mask2 = (1u << FUS_SSE_W2) - 1u;
+        constexpr uint32_t mask3 = (1u << FUS_SSE_W3) - 1u;
+        uint32_t bank1 = bankbit;
+        uint32_t bank2 = bankbit;
+        uint32_t bank3 = bankbit;
+        uint32_t bank4 = bankbit;
+#if FUS_SSE_CTX_MODE == 6
+        bank2 = bank3 = bank4 = 0;
+#elif FUS_SSE_CTX_MODE == 7
+        bank1 = 0;
+#elif FUS_SSE_CTX_MODE == 8
+        bank1 = bank2 = bank3 = 0;
+#elif FUS_SSE_CTX_MODE == 9
+        bank2 = bank3 = 0;
+#endif
+        cascade_apms_[0].prefetch_row((int)(((nnode | prev1_hi) ^ bank1) & mask1));
+        cascade_apms_[1].prefetch_row((int)(((nnode ^ hash2) ^ bank2) & mask2));
+        cascade_apms_[2].prefetch_row((int)(((nnode ^ hash3) ^ bank3) & mask3));
+#if FUS_SSE_FOURTH
+        constexpr uint32_t mask4 = (1u << 15) - 1u;
+#if FUS_SSE_FOURTH == 1
+        uint32_t key = hash2 ^ ((uint32_t)(match_bucket + 1) * 0x9e3779u);
+#elif FUS_SSE_FOURTH == 2
+        uint32_t key = key4;
+        (void)match_bucket;
+#else
+        uint32_t key = (uint32_t)match_bucket ^ key4;
+#endif
+        cascade_apms_[3].prefetch_row((int)(((nnode ^ key) ^ bank4) & mask4));
+#else
+        (void)key4;
+        (void)match_bucket;
+#endif
     }
 
     inline void update(int bit) noexcept {
@@ -3462,6 +3906,573 @@ struct DynDict {
     }
 };
 
+
+#if FUS_PPMD_ENABLE
+struct PpmdTreePaths {
+    uint16_t p[256][9];
+    constexpr PpmdTreePaths() : p{} {
+        for (int s = 0; s < 256; ++s) {
+            unsigned node = 256u + (unsigned)s;
+            for (int j = 0; j < 9; ++j) {
+                p[s][j] = (uint16_t)node;
+                node >>= 1;
+            }
+        }
+    }
+};
+inline constexpr PpmdTreePaths PPMD_PATHS{};
+
+struct PpmdBitTree {
+    alignas(64) double t[512] = {};
+    double uniform = 1.0 / 256.0;
+
+    inline void clear() noexcept {
+#if FUS_PPMD_FULLTREE
+        // Full-tree construction overwrites every internal node.  Only leaves
+        // occupied during the preceding byte need zeroing.
+        for (int i = 0; i < nactive; ++i) t[256 + active[i]] = 0.0;
+        nactive = 0;
+#else
+        // Only nodes touched by the preceding byte need clearing.  Positive
+        // cascade mass can never cancel back to an exact zero, so zero is a
+        // sound first-touch marker and the full 4KiB sweep is avoided.
+        for (int i = 0; i < ntouched; ++i) t[touched[i]] = 0.0;
+        ntouched = 0;
+#endif
+    }
+
+    inline void set_leaf(uint8_t sym, double v) noexcept {
+        t[256u + sym] = v;
+        active[nactive++] = sym;
+    }
+
+    // Rebuild all internal nodes once per byte.  Each level is a contiguous
+    // vectorizable loop; across the seven levels this is the classic 255-add
+    // binary byte tree rather than eight repeated 256-bin scans.
+    inline void build() noexcept {
+        for (int width = 128; width >= 1; width >>= 1) {
+            for (int i = 0; i < width; ++i) {
+                const unsigned node = (unsigned)(width + i);
+                t[node] = t[node * 2] + t[node * 2 + 1];
+            }
+        }
+    }
+
+    inline void add(uint8_t sym, double v) noexcept {
+        const uint16_t *path = PPMD_PATHS.p[sym];
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            const unsigned node = path[j];
+            if (v != 0.0 && t[node] == 0.0) touched[ntouched++] = (uint16_t)node;
+            t[node] += v;
+        }
+    }
+
+    uint16_t touched[512] = {};
+    int ntouched = 0;
+    uint8_t active[256] = {};
+    int nactive = 0;
+
+    inline int bit_p12(int bit_idx, int c0) const noexcept {
+        const int child_len = 1 << (7 - bit_idx);
+        const double u = uniform * (double)child_len;
+        const double z = t[(unsigned)c0 * 2u] + u;
+        const double o = t[(unsigned)c0 * 2u + 1u] + u;
+        const double tot = z + o;
+        if (tot <= 1e-15) return 2048;
+        const int r = (int)(o / tot * 4096.0 + 0.5);
+        return std::clamp(r, 1, 4095);
+    }
+};
+
+// Symbol-wise aggregation of the sparse cascade levels.  High-order suffixes
+// very often predict the same continuation byte; coalescing those weights once
+// cuts the number of leaf-to-root tree walks while staying exactly causal.
+struct PpmdWeightAcc {
+    alignas(64) double w[256] = {};
+    uint8_t seen[256];
+    uint8_t list[256];
+    int n = 0;
+
+    PpmdWeightAcc() {
+        std::memset(seen, 0xff, sizeof(seen));
+    }
+
+    inline void add(uint8_t sym, double v) noexcept {
+        if (seen[sym] == 0xff) {
+            seen[sym] = 1;
+            list[n++] = sym;
+            w[sym] = v;
+        } else {
+            w[sym] += v;
+        }
+    }
+
+    inline void flush(PpmdBitTree &tree) noexcept {
+#if FUS_PPMD_FULLTREE
+        for (int i = 0; i < n; ++i) {
+            const uint8_t sym = list[i];
+            tree.set_leaf(sym, w[sym]);
+            seen[sym] = 0xff;
+        }
+        tree.build();
+#else
+        for (int i = 0; i < n; ++i) {
+            const uint8_t sym = list[i];
+            tree.add(sym, w[sym]);
+            seen[sym] = 0xff;
+        }
+#endif
+        n = 0;
+    }
+};
+
+class PpmdSparseTable {
+public:
+    // Flat 32-byte row: twelve inline continuations, no linked
+    // overflow chain.  This bounds every probe/update scan and keeps the
+    // deterministic arena compact at the cost of a larger fixed row.
+    struct Row {
+        uint32_t tag;
+        uint16_t total;
+        uint8_t distinct;
+        uint8_t n;
+        uint8_t eb[12];
+        uint8_t ec[12];
+    };
+    static_assert(sizeof(Row) == 32);
+    static constexpr uint8_t COUNT_MAX = 63;
+
+    explicit PpmdSparseTable(uint32_t log2_slots)
+        : rows_((size_t(1) << log2_slots) + 8u),
+          rowptr_(align_rows(rows_.data())),
+          bucket_mask_((size_t(1) << log2_slots) / (size_t)FUS_PPMD_WAYS - 1u) {}
+
+    // Predictor seed cloning copies large sparse arenas through ZeroBuf.  The
+    // row pointer must be rebound to the copy rather than inherited from the
+    // source arena; probes into rows are byte-transient and reset separately.
+    PpmdSparseTable(const PpmdSparseTable &o)
+        : rows_(o.rows_), rowptr_(align_rows(rows_.data())), bucket_mask_(o.bucket_mask_) {}
+    PpmdSparseTable &operator=(const PpmdSparseTable &o) {
+        if (this == &o) return *this;
+        rows_ = o.rows_;
+        rowptr_ = align_rows(rows_.data());
+        bucket_mask_ = o.bucket_mask_;
+        return *this;
+    }
+    PpmdSparseTable(PpmdSparseTable &&o) noexcept
+        : rows_(std::move(o.rows_)), rowptr_(align_rows(rows_.data())), bucket_mask_(o.bucket_mask_) {}
+    PpmdSparseTable &operator=(PpmdSparseTable &&o) noexcept {
+        if (this == &o) return *this;
+        rows_ = std::move(o.rows_);
+        rowptr_ = align_rows(rows_.data());
+        bucket_mask_ = o.bucket_mask_;
+        return *this;
+    }
+
+    static inline uint64_t mix_key(uint64_t x) noexcept {
+#if FUS_PPMD_FASTHASH
+        x ^= x >> 29;
+        x *= 0x9e3779b97f4a7c15ULL;
+        x ^= x >> 32;
+        return x;
+#else
+        return hash64(x);
+#endif
+    }
+
+    static inline Row *align_rows(Row *p) noexcept {
+        return (Row *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
+    }
+
+    struct Probe {
+        Row *row = nullptr;
+        uint32_t tag = 0;
+        bool found = false;
+        bool valid = false;
+    };
+
+    inline Probe probe(uint64_t key) noexcept {
+        const uint64_t h = mix_key(key);
+        const size_t base = (size_t(h) & bucket_mask_) * (size_t)FUS_PPMD_WAYS;
+        const uint32_t tag = tag_of(h);
+        Row *r = rowptr_ + base;
+        Probe out;
+        out.tag = tag;
+        out.valid = true;
+#pragma unroll
+        for (int w = 0; w < FUS_PPMD_WAYS; ++w) {
+            if (r[w].tag == tag) {
+                out.row = r + w;
+                out.found = true;
+                return out;
+            }
+        }
+        int first_empty = -1;
+        int victim = 0;
+        uint32_t weakest = UINT32_MAX;
+#pragma unroll
+        for (int w = 0; w < FUS_PPMD_WAYS; ++w) {
+            if (r[w].tag == 0) {
+                if (first_empty < 0) first_empty = w;
+            } else {
+                const uint32_t strength = (uint32_t)r[w].total + (uint32_t)r[w].distinct;
+                if (strength < weakest) {
+                    weakest = strength;
+                    victim = w;
+                }
+            }
+        }
+        if (first_empty >= 0) victim = first_empty;
+        out.row = r + victim;
+        return out;
+    }
+
+    inline const Row *find(uint64_t key) noexcept {
+        const Probe pr = probe(key);
+        return pr.found ? pr.row : nullptr;
+    }
+
+    inline Row *materialize(const Probe &pr) noexcept {
+        if (pr.found) return pr.row;
+        Row *out = pr.row;
+        *out = Row{};
+        out->tag = pr.tag;
+        return out;
+    }
+
+    inline Row *find_or_insert(uint64_t key) noexcept {
+        return materialize(probe(key));
+    }
+
+    inline void increment(Row *row, uint8_t byte) noexcept {
+        for (int i = 0; i < row->n; ++i) {
+            if (row->eb[i] == byte) {
+                if (row->ec[i] == COUNT_MAX) {
+                    rescale(row);
+                    increment(row, byte);
+                    return;
+                }
+                ++row->ec[i];
+                ++row->total;
+                return;
+            }
+        }
+        if (row->n < 12) {
+            const int i = row->n++;
+            row->eb[i] = byte;
+            row->ec[i] = 1;
+            ++row->total;
+            ++row->distinct;
+        }
+    }
+
+    inline void apply(const Row *row, double &mass, PpmdWeightAcc &acc) const noexcept {
+        if (!row || row->total == 0) return;
+        const double dd = (double)row->distinct;
+        const double den = (double)row->total + 4.0 * dd;
+        const double scale = mass / den;
+        for (int i = 0; i < row->n; ++i) {
+            acc.add(row->eb[i], scale * (double)row->ec[i]);
+        }
+        mass *= 4.0 * dd / den;
+    }
+
+private:
+    static inline uint32_t tag_of(uint64_t h) noexcept {
+        const uint32_t tag = (uint32_t)(h >> 32);
+        return tag ? tag : 1u;
+    }
+
+    void rescale(Row *row) noexcept {
+        uint16_t total = 0;
+        uint8_t distinct = 0;
+        int write = 0;
+        for (int read = 0; read < row->n; ++read) {
+            const uint8_t c = (uint8_t)(row->ec[read] >> 1);
+            if (c != 0) {
+                row->eb[write] = row->eb[read];
+                row->ec[write] = c;
+                total = (uint16_t)(total + c);
+                ++distinct;
+                ++write;
+            }
+        }
+        row->n = (uint8_t)write;
+        row->total = total;
+        row->distinct = distinct;
+    }
+
+    ZeroBuf<Row> rows_;
+    Row *rowptr_ = nullptr;
+    size_t bucket_mask_;
+};
+
+class PpmdFastLane {
+public:
+    PpmdFastLane()
+        : t3_(FUS_PPMD_O3_SLOTS), t4_(FUS_PPMD_O4_SLOTS),
+          t5_(FUS_PPMD_O5_SLOTS), t6_(FUS_PPMD_O6_SLOTS),
+          t7_(FUS_PPMD_O7_SLOTS), t8_(FUS_PPMD_O8_SLOTS),
+          t10_(FUS_PPMD_O10_SLOTS), t12_(FUS_PPMD_O12_SLOTS),
+          d2_index_(65536),
+          d2_ct_(size_t(FUS_PPMD_ROWS2) * 512u),
+          d2_total_(FUS_PPMD_ROWS2),
+          d2_distinct_(FUS_PPMD_ROWS2),
+          d2_owner_(FUS_PPMD_ROWS2) {
+    }
+
+    inline void prepare(uint32_t pos) noexcept {
+        tree_.clear();
+        pr3_ = pr4_ = pr5_ = pr6_ = pr7_ = pr8_ = pr10_ = pr12_ = PpmdSparseTable::Probe{};
+        coef2_ = coef1_ = coef0_ = 0.0;
+        q2_ = q1_ = nullptr;
+        double mass = 1.0;
+
+        // Probe all independent sparse orders before applying the cascade.
+        // This exposes their random table accesses to memory-level parallelism;
+        // the cascade itself is then a short dependent scalar recurrence.
+        if ((FUS_PPMD_ORDER_MASK & (1u << 12)) && pos >= 12) pr12_ = t12_.probe(h12_);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 10)) && pos >= 10) pr10_ = t10_.probe(h10_);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 8)) && pos >= 8) pr8_ = t8_.probe(key<8>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 7)) && pos >= 7) pr7_ = t7_.probe(key<7>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 6)) && pos >= 6) pr6_ = t6_.probe(key<6>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 5)) && pos >= 5) pr5_ = t5_.probe(key<5>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 4)) && pos >= 4) pr4_ = t4_.probe(key<4>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 3)) && pos >= 3) pr3_ = t3_.probe(key<3>());
+
+        if (pr12_.valid) apply_probe(t12_, pr12_, mass);
+        if (pr10_.valid) apply_probe(t10_, pr10_, mass);
+        if (pr8_.valid) apply_probe(t8_, pr8_, mass);
+        if (pr7_.valid) apply_probe(t7_, pr7_, mass);
+        if (pr6_.valid) apply_probe(t6_, pr6_, mass);
+        if (pr5_.valid) apply_probe(t5_, pr5_, mass);
+        if (pr4_.valid) apply_probe(t4_, pr4_, mass);
+        high_order_mass_ = 1.0 - mass;
+        if (pr3_.valid) apply_probe(t3_, pr3_, mass);
+        acc_.flush(tree_);
+
+        // Dense levels are not expanded symbol-by-symbol.  Their exact binary
+        // count trees are maintained incrementally, so a bit query adds the
+        // count mass of the two aligned child intervals in O(1) per level.
+        if (pos >= 2) {
+            const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
+            const uint16_t ridp = d2_index_[ctx];
+            if (ridp != 0) {
+                const uint32_t rid = ridp - 1u;
+                q2_ = d2_ct_.data() + (size_t(rid) << 9);
+                coef2_ = dense_coef(d2_total_[rid], d2_distinct_[rid], mass);
+            }
+        }
+        if (pos >= 1) {
+            const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+            q1_ = ct1_.data() + (size_t(c1) << 9);
+            coef1_ = dense_coef(total1_[c1], distinct1_[c1], mass);
+        }
+        coef0_ = dense_coef(total0_, distinct0_, mass);
+        tree_.uniform = mass * (1.0 / 256.0);
+    }
+
+    inline void update(uint32_t pos, uint8_t byte) noexcept {
+        if ((FUS_PPMD_ORDER_MASK & (1u << 3)) && pos >= 3) add_sparse(t3_, pr3_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 4)) && pos >= 4) add_sparse(t4_, pr4_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 5)) && pos >= 5) add_sparse(t5_, pr5_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 6)) && pos >= 6) add_sparse(t6_, pr6_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 7)) && pos >= 7) add_sparse(t7_, pr7_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 8)) && pos >= 8) add_sparse(t8_, pr8_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 10)) && pos >= 10) add_sparse(t10_, pr10_, byte);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 12)) && pos >= 12) add_sparse(t12_, pr12_, byte);
+
+        if (pos >= 2) update_dense2((uint32_t)(ctx8_ & 0xffffu), byte);
+        if (pos >= 1) {
+            const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+            update_dense_row(ct1_.data() + (size_t(c1) << 9), total1_[c1], distinct1_[c1], byte);
+        }
+        update_dense_row(ct0_, total0_, distinct0_, byte);
+
+        roll_only(pos, byte);
+    }
+
+    // Advance causal byte-window state without touching count tables.  Used
+    // when the deterministic match-interior gate suppresses PPMD work.
+    inline void roll_only(uint32_t pos, uint8_t byte) noexcept {
+        ctx8_ = (ctx8_ << 8) | byte;
+        const uint8_t out10 = (pos >= 10) ? hist_[(pos - 10) & 31] : 0;
+        const uint8_t out12 = (pos >= 12) ? hist_[(pos - 12) & 31] : 0;
+        h10_ = (h10_ - (uint64_t)out10 * powbase(10)) * ROLL_BASE + byte;
+        h12_ = (h12_ - (uint64_t)out12 * powbase(12)) * ROLL_BASE + byte;
+        hist_[pos & 31] = byte;
+    }
+
+    inline int bit_p12(int bit_idx, int c0) const noexcept {
+        const unsigned n0 = (unsigned)c0 * 2u;
+        const unsigned n1 = n0 + 1u;
+        const int child_len = 1 << (7 - bit_idx);
+        const double u = tree_.uniform * (double)child_len;
+
+        double z = tree_.t[n0];
+        double o = tree_.t[n1];
+        if (coef2_ != 0.0) {
+            z += coef2_ * (double)q2_[n0];
+            o += coef2_ * (double)q2_[n1];
+        }
+        if (coef1_ != 0.0) {
+            z += coef1_ * (double)q1_[n0];
+            o += coef1_ * (double)q1_[n1];
+        }
+        if (coef0_ != 0.0) {
+            z += coef0_ * (double)ct0_[n0];
+            o += coef0_ * (double)ct0_[n1];
+        }
+        z += u;
+        o += u;
+        const double tot = z + o;
+        if (tot <= 1e-15) return 2048;
+        const int r = (int)(o / tot * 4096.0 + 0.5);
+        return std::clamp(r, 1, 4095);
+    }
+
+    inline double high_order_mass() const noexcept { return high_order_mass_; }
+
+    // Sparse-table probes and dense row pointers are valid only within the
+    // byte that prepared them.  Seeded workers clone at a byte boundary and
+    // then rebind to private concatenated storage, so clear those transients
+    // explicitly rather than carrying pointers into the seed predictor.
+    inline void reset_transients() noexcept {
+        pr3_ = pr4_ = pr5_ = pr6_ = pr7_ = pr8_ = pr10_ = pr12_ = PpmdSparseTable::Probe{};
+        q2_ = q1_ = nullptr;
+        coef2_ = coef1_ = coef0_ = 0.0;
+    }
+
+private:
+    static constexpr uint64_t ROLL_BASE = 1099511628211ULL;
+
+    static constexpr uint64_t powbase(int order) noexcept {
+        uint64_t p = 1;
+        for (int i = 1; i < order; ++i) p *= ROLL_BASE;
+        return p;
+    }
+
+    template <int K>
+    inline uint64_t key() const noexcept {
+        if constexpr (K == 8) return ctx8_;
+        else return ctx8_ & ((uint64_t(1) << (8 * K)) - 1u);
+    }
+
+    inline void apply_probe(const PpmdSparseTable &tab, const PpmdSparseTable::Probe &pr,
+                            double &mass) noexcept {
+        tab.apply(pr.found ? pr.row : nullptr, mass, acc_);
+    }
+
+    inline void add_sparse(PpmdSparseTable &tab, PpmdSparseTable::Probe &pr, uint8_t byte) noexcept {
+        if (!pr.valid) return;
+        tab.increment(tab.materialize(pr), byte);
+    }
+
+    static inline double dense_coef(uint32_t total, uint32_t distinct, double &mass) noexcept {
+        if (total == 0 || distinct == 0) return 0.0;
+        const double dd = (double)distinct;
+        const double den = (double)total + 4.0 * dd;
+        const double coef = mass / den;
+        mass *= 4.0 * dd / den;
+        return coef;
+    }
+
+    // Increment one leaf and all ancestors in a 256-leaf binary count tree.
+    // Internal node layout is identical to the bit-tree node indexing used by
+    // the arithmetic bit queries, making every aligned interval query O(1).
+    static inline void ct_increment(uint16_t *ct, uint8_t byte) noexcept {
+        unsigned node = 256u + byte;
+        while (true) {
+            ++ct[node];
+            if (node == 1) break;
+            node >>= 1;
+        }
+    }
+
+    static inline void ct_rescale(uint16_t *ct, uint16_t &total, uint16_t &distinct) noexcept {
+        uint16_t sum = 0;
+        uint16_t d = 0;
+        for (int s = 0; s < 256; ++s) {
+            const uint16_t c = (uint16_t)(ct[256 + s] >> 1);
+            ct[256 + s] = c;
+            sum = (uint16_t)(sum + c);
+            if (c != 0) ++d;
+        }
+        for (int node = 255; node >= 1; --node) {
+            ct[node] = (uint16_t)(ct[node * 2] + ct[node * 2 + 1]);
+        }
+        total = sum;
+        distinct = d;
+    }
+
+    static inline void update_dense_row(uint16_t *ct, uint16_t &total,
+                                        uint16_t &distinct, uint8_t byte) noexcept {
+        if (ct[256 + byte] == 255) ct_rescale(ct, total, distinct);
+        if (ct[256 + byte] == 0) ++distinct;
+        ct_increment(ct, byte);
+        ++total;
+    }
+
+    inline void update_dense2(uint32_t ctx, uint8_t byte) noexcept {
+        uint16_t ridp = d2_index_[ctx];
+        uint32_t rid;
+        if (ridp == 0) {
+            if (d2_rows_used_ < (uint32_t)FUS_PPMD_ROWS2) {
+                rid = d2_rows_used_++;
+            } else {
+                rid = d2_next_victim_;
+                d2_next_victim_ = (d2_next_victim_ + 1u) % (uint32_t)FUS_PPMD_ROWS2;
+                const uint32_t old_ctx = d2_owner_[rid];
+                d2_index_[old_ctx] = 0;
+                std::memset(d2_ct_.data() + (size_t(rid) << 9), 0, 512u * sizeof(uint16_t));
+                d2_total_[rid] = 0;
+                d2_distinct_[rid] = 0;
+            }
+            d2_owner_[rid] = (uint16_t)ctx;
+            d2_index_[ctx] = (uint16_t)(rid + 1u);
+        } else {
+            rid = ridp - 1u;
+        }
+        update_dense_row(d2_ct_.data() + (size_t(rid) << 9),
+                         d2_total_[rid], d2_distinct_[rid], byte);
+    }
+
+    PpmdSparseTable t3_, t4_, t5_, t6_, t7_, t8_, t10_, t12_;
+
+    // Bounded lazy order-2 rows, each a complete binary count tree.  The tree
+    // costs more memory than a flat 256-byte row but turns every dense-level
+    // bit contribution into two direct loads instead of hundreds of leaf adds.
+    ZeroBuf<uint16_t> d2_index_;
+    ZeroBuf<uint16_t> d2_ct_;
+    ZeroBuf<uint16_t> d2_total_;
+    ZeroBuf<uint16_t> d2_distinct_;
+    ZeroBuf<uint16_t> d2_owner_;
+    uint32_t d2_rows_used_ = 0;
+    uint32_t d2_next_victim_ = 0;
+
+    ZeroBuf<uint16_t> ct1_{256 * 512};
+    uint16_t total1_[256] = {};
+    uint16_t distinct1_[256] = {};
+    alignas(64) uint16_t ct0_[512] = {};
+    uint16_t total0_ = 0;
+    uint16_t distinct0_ = 0;
+
+    PpmdSparseTable::Probe pr3_, pr4_, pr5_, pr6_, pr7_, pr8_, pr10_, pr12_;
+    PpmdWeightAcc acc_;
+    PpmdBitTree tree_;
+    const uint16_t *q2_ = nullptr;
+    const uint16_t *q1_ = nullptr;
+    double coef2_ = 0.0;
+    double coef1_ = 0.0;
+    double coef0_ = 0.0;
+    uint64_t ctx8_ = 0;
+    uint64_t h10_ = 0;
+    uint64_t h12_ = 0;
+    uint8_t hist_[32] = {};
+    double high_order_mass_ = 0.0;
+};
+#endif // FUS_PPMD_ENABLE
 
 // ---------------------------------------------------------------------------
 // General structural text/code state used by the experimental lane block.
@@ -4113,12 +5124,12 @@ public:
           balance2_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
           match_(buf, level < 0 ? 13 : (20 + level), level < 0 ? 12 : (18 + level), (bits_ & 1) != 0, (bits_ & 128) != 0),
           icm_(level < 0 ? 14 : 19),
-          mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift),
-          mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift),
-          mix2_(64 * 16, lr_shift),
-          mix3_(16 * 16 * 8, lr_shift),
-          mix4_(16 * 16 * 8, lr_shift),
-          mix5_(8 * 16 * 8, lr_shift),
+          mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift, FUS_RMS_MIXER_LR(0), FUS_RMS_MIXER_ENABLED(0)),
+          mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift, FUS_RMS_MIXER_LR(1), FUS_RMS_MIXER_ENABLED(1)),
+          mix2_(64 * 16, lr_shift, FUS_RMS_MIXER_LR(2), FUS_RMS_MIXER_ENABLED(2)),
+          mix3_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(3), FUS_RMS_MIXER_ENABLED(3)),
+          mix4_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(4), FUS_RMS_MIXER_ENABLED(4)),
+          mix5_(8 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(5), FUS_RMS_MIXER_ENABLED(5)),
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate),
           meta_(8 * 2 * 4 * 8, FUS_USE_EXTRA_MIXERS != 0),
@@ -4199,6 +5210,9 @@ public:
         balance2_.reset_transient();
         top_.reset_transient();
         topx_.reset_transient();
+#if FUS_PPMD_ENABLE
+        ppmd_.reset_transients();
+#endif
         if (!warm_match_index) match_.reset_index();
     }
 
@@ -4213,6 +5227,16 @@ public:
             zip_.prepare(pos);
             if (zip_.awake()) active_models_ = NUM_MODELS;
         }
+#if FUS_PPMD_ENABLE
+#if FUS_PPMD_MATCH_GATE
+        ppmd_skip_ = (match_.length() >= FUS_PPMD_MATCH_GATE);
+#else
+        ppmd_skip_ = false;
+#endif
+        if (FUS_PPMD_U16_SLEEP && u16_.awake()) ppmd_skip_ = true;
+        if (FUS_PPMD_ZIP_SLEEP && zip_.awake()) ppmd_skip_ = true;
+        if (!ppmd_skip_) ppmd_.prepare(pos);
+#endif
         c1_ = (pos >= 1) ? buf_[pos - 1] : 0;
         c2_ = (pos >= 2) ? buf_[pos - 2] : 0;
         c3_ = (pos >= 3) ? buf_[pos - 3] : 0;
@@ -4692,6 +5716,12 @@ public:
             if ((FUS_INPUT_MASK & (1u << i)) == 0) in_[i] = 0;
         }
 
+#if FUS_PPMD_ENABLE
+        static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
+        const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
+        in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
+#endif
+
 #if FUS_TL_TEXT || FUS_TL_GAP
         topx_.predict_all(in_ + 32);
 #else
@@ -4763,22 +5793,26 @@ public:
         if constexpr (ACTIVE_MODELS == NUM_MODELS) {
             uint8_t partial = (uint8_t)(c0_ - (1 << bit_idx));
             uint8_t bitctx = (uint8_t)c0_;
+            auto zscale = [](int16_t v) noexcept {
+                if constexpr (FUS_ZIP_INPUT_SCALE == 256) return v;
+                else return (int16_t)std::clamp((int)v * FUS_ZIP_INPUT_SCALE / 256, -32768, 32767);
+            };
             uint16_t q = 0;
             bool live = zip_.sig_input(bitctx, q);
-            in_[48] = live ? G_TAB.stretch12[q] : 0;
+            in_[48] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.meta_input(bitctx, q);
-            in_[49] = live ? G_TAB.stretch12[q] : 0;
+            in_[49] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.size_input(bitctx, q);
-            in_[50] = live ? G_TAB.stretch12[q] : 0;
+            in_[50] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.len_input(bitctx, q);
-            in_[51] = live ? G_TAB.stretch12[q] : 0;
+            in_[51] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.name_input(bitctx, q);
-            in_[52] = live ? G_TAB.stretch12[q] : 0;
+            in_[52] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.vert_input(bit_idx, partial, bitctx, q);
-            in_[53] = live ? G_TAB.stretch12[q] : 0;
-            in_[54] = zip_.vert_direct_input(bit_idx, partial, G_TAB.stretch12);
+            in_[53] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[54] = zscale(zip_.vert_direct_input(bit_idx, partial, G_TAB.stretch12));
             live = zip_.extra_payload_input(bitctx, q);
-            in_[55] = live ? G_TAB.stretch12[q] : 0;
+            in_[55] = live ? zscale(G_TAB.stretch12[q]) : 0;
         }
 
         int ml = match_.length();
@@ -4786,23 +5820,27 @@ public:
             ? ((ml == 0) ? 0 : (ml < 4 ? 1 : (ml < 7 ? 2 : (ml < 12 ? 3 : (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7)))))))
             : ((ml == 0) ? 0 : (ml < 6 ? 1 : (ml < 10 ? 2 : (ml < 16 ? 3 : (ml < 32 ? 4 : (ml < 64 ? 5 : (ml < 128 ? 6 : 7)))))));
 
-        int d0 = mix0_.predict((c1_bank << 3) | bit_idx, in_, ACTIVE_MODELS);
+#if FUS_USE_SSE_CASCADE
+        sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_,
+                           sse_key4_, sse_bankbit_, mb);
+#endif
+        int d0 = mix0_.predict<ACTIVE_MODELS>((c1_bank << 3) | bit_idx, in_);
         int m1_hi = (bits_ & 8) ? ((is_b2_ << 3) | mb) : mb;
-        int d1 = mix1_.predict((m1_hi << 8) | c0_, in_, ACTIVE_MODELS);
+        int d1 = mix1_.predict<ACTIVE_MODELS>((m1_hi << 8) | c0_, in_);
         int col_b = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
-        int d2 = mix2_.predict((col_b << 4) | c1_class_, in_, ACTIVE_MODELS);
+        int d2 = mix2_.predict<ACTIVE_MODELS>((col_b << 4) | c1_class_, in_);
         int d3 = 0, d4 = 0, d5 = 0;
 #if FUS_USE_EXTRA_MIXERS
-        d3 = mix3_.predict((c1_class_ << 7) | (c2_class_ << 3) | bit_idx, in_, ACTIVE_MODELS);
+        d3 = mix3_.predict<ACTIVE_MODELS>((c1_class_ << 7) | (c2_class_ << 3) | bit_idx, in_);
         // Token/match regime signature: unlike CMTurbo's raw-byte hit mask, this
         // uses the transform-specific byte role state that actually exists here.
         int h4 = ((ml > 0) ? 8 : 0) | (is_b2_ ? 4 : 0) | (after_tok2_ ? 2 : 0) |
                  ((tok_state_ != 0) ? 1 : 0);
-        d4 = mix4_.predict((h4 << 7) | (c1_class_ << 3) | bit_idx, in_, ACTIVE_MODELS);
+        d4 = mix4_.predict<ACTIVE_MODELS>((h4 << 7) | (c1_class_ << 3) | bit_idx, in_);
         int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
                    (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 16 ? 5 :
                    (wlen_ < 24 ? 6 : 7))))));
-        d5 = mix5_.predict((wbin << 7) | (c1_class_ << 3) | bit_idx, in_, ACTIVE_MODELS);
+        d5 = mix5_.predict<ACTIVE_MODELS>((wbin << 7) | (c1_class_ << 3) | bit_idx, in_);
 #endif
 
 #if FUS_USE_METAMIX
@@ -4815,7 +5853,8 @@ public:
         uint16_t p_mix = meta_.last_p16();
 #else
 #if FUS_USE_EXTRA_MIXERS
-        int d_mix = (d0 * 2 + d1 * 2 + d2 + d3 + d4 + d5) >> 3;
+        int d_mix = (d0 * FUS_FIXED_W0 + d1 * FUS_FIXED_W1 + d2 * FUS_FIXED_W2 +
+                     d3 * FUS_FIXED_W3 + d4 * FUS_FIXED_W4 + d5 * FUS_FIXED_W5) >> 3;
 #else
         int d_mix = (d0 * 2 + d1 * 2 + d2) / 5;
 #endif
@@ -4836,32 +5875,33 @@ public:
                              (uint32_t)p_a1 * 6u + (uint32_t)p_a2 * 5u) >> 4;
         uint32_t p_final = p_legacy;
 #if FUS_USE_SSE_CASCADE
-        if (u16_.awake()) {
-            if (!sse_) sse_.emplace();
 #if FUS_SSE_MODE == 2 || FUS_SSE_MODE == 3 || FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
-            uint32_t sse_src16 = p_mix;
+        uint32_t sse_src16 = p_mix;
 #else
-            uint32_t sse_src16 = p_legacy;
+        uint32_t sse_src16 = p_legacy;
 #endif
-            int sse_q12 = sse_->predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
-                                       sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
-            uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
+        int sse_q12 = sse_.predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
+                                   sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
+        uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
-            static_assert(FUS_SSE_BLEND_W >= 1 && FUS_SSE_BLEND_W <= 15);
-            static_assert(FUS_SSE_BLEND_W_RAW >= 1 && FUS_SSE_BLEND_W_RAW <= 15);
-            uint32_t blend_w = (uint32_t)(dict_ ? FUS_SSE_BLEND_W : FUS_SSE_BLEND_W_RAW);
-            if (FUS_SSE_MODE == 5 || dict_) {
-                int d_legacy = G_TAB.stretch_p16((uint16_t)p_legacy);
-                int d_sse = G_TAB.stretch_p16((uint16_t)p_sse16);
-                int d_blend = (d_legacy * (16 - (int)blend_w) + d_sse * (int)blend_w + 8) >> 4;
-                p_final = G_TAB.squash(d_blend);
-            } else {
-                p_final = (p_legacy * (16u - blend_w) + p_sse16 * blend_w + 8u) >> 4;
-            }
-#else
-            p_final = p_sse16;
-#endif
+        static_assert(FUS_SSE_BLEND_W >= 1 && FUS_SSE_BLEND_W <= 15);
+        static_assert(FUS_SSE_BLEND_W_RAW >= 1 && FUS_SSE_BLEND_W_RAW <= 15);
+        static_assert(FUS_SSE_BLEND_W_DOMAIN >= 1 && FUS_SSE_BLEND_W_DOMAIN <= 15);
+        static_assert(FUS_SSE_BLEND_W_ZIP >= 0 && FUS_SSE_BLEND_W_ZIP <= 15);
+        uint32_t blend_w = (uint32_t)(u16_.awake() ? FUS_SSE_BLEND_W_DOMAIN
+                                                   : (zip_.awake() ? FUS_SSE_BLEND_W_ZIP
+                                                                   : (dict_ ? FUS_SSE_BLEND_W : FUS_SSE_BLEND_W_RAW)));
+        if (FUS_SSE_MODE == 5 || dict_) {
+            int d_legacy = G_TAB.stretch_p16((uint16_t)p_legacy);
+            int d_sse = G_TAB.stretch_p16((uint16_t)p_sse16);
+            int d_blend = (d_legacy * (16 - (int)blend_w) + d_sse * (int)blend_w + 8) >> 4;
+            p_final = G_TAB.squash(d_blend);
+        } else {
+            p_final = (p_legacy * (16u - blend_w) + p_sse16 * blend_w + 8u) >> 4;
         }
+#else
+        p_final = p_sse16;
+#endif
 #endif
 #else
         uint16_t p_a1 = apm1_.p((d_mix + d_a0) >> 1, a1_cx);
@@ -4935,19 +5975,16 @@ public:
         dmc_.update_bit(bit);
 #endif
 #if FUS_USE_SSE_CASCADE
-        if (u16_.awake()) {
-            if (!sse_) sse_.emplace();
-            sse_->update(bit);
-        }
+        sse_.update(bit);
 #endif
 
-        mix0_.update(bit, in_, ACTIVE_MODELS);
-        mix1_.update(bit, in_, ACTIVE_MODELS);
-        mix2_.update(bit, in_, ACTIVE_MODELS);
+        mix0_.update<ACTIVE_MODELS>(bit, in_);
+        mix1_.update<ACTIVE_MODELS>(bit, in_);
+        mix2_.update<ACTIVE_MODELS>(bit, in_);
 #if FUS_USE_EXTRA_MIXERS
-        mix3_.update(bit, in_, ACTIVE_MODELS);
-        mix4_.update(bit, in_, ACTIVE_MODELS);
-        mix5_.update(bit, in_, ACTIVE_MODELS);
+        mix3_.update<ACTIVE_MODELS>(bit, in_);
+        mix4_.update<ACTIVE_MODELS>(bit, in_);
+        mix5_.update<ACTIVE_MODELS>(bit, in_);
 #endif
 #if FUS_USE_METAMIX
         meta_.update(bit);
@@ -4982,6 +6019,10 @@ public:
         top_.finish_byte(b);
 #else
         (void)b;
+#endif
+#if FUS_PPMD_ENABLE
+        if (ppmd_skip_) ppmd_.roll_only(pos_, b);
+        else ppmd_.update(pos_, b);
 #endif
 #if FUS_TL_TEXT || FUS_TL_GAP
         topx_.finish_byte(b);
@@ -5124,6 +6165,7 @@ private:
     int tcol_ = 0;
 
     uint64_t bh_[12];
+    bool ppmd_skip_ = false;
     uint64_t th_[16] = {};
     int active_models_ = BASE_MODELS;
     U16ResExperts u16_;
@@ -5147,6 +6189,9 @@ private:
     NibbleHashModel word0_, word1_, word2_;
     NibbleHashModel sp13_, sp24_, rec0_;
     NibbleHashModel synskel_, synskel2_, balance_, balance2_;
+#if FUS_PPMD_ENABLE
+    PpmdFastLane ppmd_;
+#endif
     StructuralState sstate_;
     uint64_t xh_[8] = {};
     uint64_t xk_syn_ = 0, xk_syn2_ = 0, xk_balance_ = 0, xk_balance2_ = 0;
@@ -5167,7 +6212,7 @@ private:
     uint32_t sse_hash3_ = 0;
     uint32_t sse_key4_ = 0;
     uint32_t sse_bankbit_ = 0;
-    std::optional<BitSseCascade> sse_;
+    BitSseCascade sse_;
 #endif
 };
 
