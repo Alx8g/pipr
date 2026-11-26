@@ -35,12 +35,12 @@ static int test_one(const std::string &path) {
         std::fprintf(stderr, "FAIL read %s\n", path.c_str());
         return 1;
     }
-    nctr::ParsedDeflate p;
-    if (!nctr::parse_deflate(in.data(), in.size(), p)) {
+    nctrdef::ParsedDeflate p;
+    if (!nctrdef::parse_deflate(in.data(), in.size(), p)) {
         std::fprintf(stderr, "FAIL parse %s\n", path.c_str());
         return 1;
     }
-    if (!nctr::reencode_deflate(p, re)) {
+    if (!nctrdef::reencode_deflate(p, re)) {
         std::fprintf(stderr, "FAIL reencode %s\n", path.c_str());
         return 1;
     }
@@ -87,10 +87,10 @@ static int test_zip(const std::string &path) {
             ++deflated;
             compressed += cs;
             uncompressed += us;
-            nctr::ParsedDeflate p;
+            nctrdef::ParsedDeflate p;
             std::vector<uint8_t> re;
-            const bool ok = nctr::parse_deflate(d.data() + pos + hl, cs, p) &&
-                            nctr::reencode_deflate(p, re) &&
+            const bool ok = nctrdef::parse_deflate(d.data() + pos + hl, cs, p) &&
+                            nctrdef::reencode_deflate(p, re) &&
                             re.size() == cs &&
                             std::memcmp(re.data(), d.data() + pos + hl, cs) == 0 &&
                             p.uncompressed_size == us;

@@ -29,6 +29,9 @@
 #else
 #define LZPFINAL_HAVE_NEON 0
 #endif
+
+namespace pipr_lzp {
+
 typedef uint8_t Byte;
 typedef uint16_t UInt16;
 typedef uint32_t UInt32;
@@ -6019,12 +6022,12 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
         const ZipLocalEntry &e = entries[ei];
         skel.insert(skel.end(), in + e.pos, in + e.pos + e.hlen);
         const uint8_t *payload = in + e.pos + e.hlen;
-        nctr::ParsedDeflate p;
+        nctrdef::ParsedDeflate p;
         bool exact = false;
         if (e.method == 8 && e.csize && e.usize <= 64u * 1024 * 1024 &&
-            nctr::parse_deflate(payload, e.csize, p) &&
+            nctrdef::parse_deflate(payload, e.csize, p) &&
             p.uncompressed_size == e.usize &&
-            nctr::reencode_deflate(p, trial) &&
+            nctrdef::reencode_deflate(p, trial) &&
             trial.size() == e.csize &&
             std::memcmp(trial.data(), payload, e.csize) == 0) {
             exact = true;
@@ -6041,7 +6044,7 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
         nctr_uvar(ctrl, (uint32_t)p.blocks.size());
         ctrl.push_back(p.trailing_pad_count);
         ctrl.push_back(p.trailing_pad_bits);
-        for (const nctr::NctrDeflateBlock &blk : p.blocks) {
+        for (const nctrdef::NctrDeflateBlock &blk : p.blocks) {
             ctrl.push_back(blk.type);
             if (blk.type == 0) {
                 nctr_uvar(ctrl, blk.stored_len);
@@ -6052,7 +6055,7 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
             }
 
             uint32_t nmatch = 0;
-            for (const nctr::NctrDeflateToken &t : blk.tokens) nmatch += t.kind == 1;
+            for (const nctrdef::NctrDeflateToken &t : blk.tokens) nmatch += t.kind == 1;
             nctr_uvar(ctrl, nmatch);
 
             if (blk.type == 2) {
@@ -6060,16 +6063,16 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
                 ctrl.push_back((uint8_t)(blk.hdist - 1));
                 ctrl.push_back((uint8_t)(blk.hclen - 4));
                 for (unsigned ii = 0; ii < blk.hclen; ++ii)
-                    ctrl.push_back(blk.cl_code_lengths[nctr::detail::CL_ORDER[ii]]);
+                    ctrl.push_back(blk.cl_code_lengths[nctrdef::detail::CL_ORDER[ii]]);
                 nctr_uvar(ctrl, (uint32_t)blk.cl_tokens.size());
-                for (const nctr::NctrCodeLengthToken &ct : blk.cl_tokens) {
+                for (const nctrdef::NctrCodeLengthToken &ct : blk.cl_tokens) {
                     clsym.push_back(ct.sym);
-                    clx.write(ct.extra, nctr::detail::cl_extra_bits(ct.sym));
+                    clx.write(ct.extra, nctrdef::detail::cl_extra_bits(ct.sym));
                 }
             }
 
             uint32_t run = 0;
-            for (const nctr::NctrDeflateToken &t : blk.tokens) {
+            for (const nctrdef::NctrDeflateToken &t : blk.tokens) {
                 if (t.kind == 0) {
                     ++run;
                     lits.push_back(t.literal);
@@ -6078,9 +6081,9 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
                     run = 0;
                     if (t.len_sym < 257 || t.len_sym > 285 || t.dist_sym >= 30) return false;
                     lensym.push_back((uint8_t)(t.len_sym - 257));
-                    lenx.write(t.len_extra, nctr::detail::LENGTH_EXTRA_BITS[t.len_sym - 257]);
+                    lenx.write(t.len_extra, nctrdef::detail::LENGTH_EXTRA_BITS[t.len_sym - 257]);
                     distsym.push_back(t.dist_sym);
-                    distx.write(t.dist_extra, nctr::detail::DIST_EXTRA_BITS[t.dist_sym]);
+                    distx.write(t.dist_extra, nctrdef::detail::DIST_EXTRA_BITS[t.dist_sym]);
                 }
             }
             nctr_uvar(litrun, run);
@@ -6481,12 +6484,12 @@ static std::vector<uint8_t> compress_ziprecomp_mid(const uint8_t *in, uint32_t l
     return out;
 }
 
-static bool nctr_rebuild_code_lengths(const std::vector<nctr::NctrCodeLengthToken> &tokens,
+static bool nctr_rebuild_code_lengths(const std::vector<nctrdef::NctrCodeLengthToken> &tokens,
                                       unsigned total,
                                       std::vector<uint8_t> &lens) {
     lens.clear();
     lens.reserve(total);
-    for (const nctr::NctrCodeLengthToken &ct : tokens) {
+    for (const nctrdef::NctrCodeLengthToken &ct : tokens) {
         if (ct.sym <= 15) {
             lens.push_back(ct.sym);
         } else {
@@ -6595,7 +6598,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
     struct NctrReencodeTask {
         uint32_t outpos = 0;
         uint32_t csize = 0;
-        nctr::ParsedDeflate pd;
+        nctrdef::ParsedDeflate pd;
     };
     std::vector<NctrReencodeTask> reencode_tasks;
     reencode_tasks.reserve(entry_count);
@@ -6634,7 +6637,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
         uint32_t nblocks = 0;
         if (!read_uleb128_u32(cp, ce, nblocks) || !nblocks || nblocks > 100000) return false;
         if ((size_t)(ce - cp) < 2) return false;
-        nctr::ParsedDeflate pd;
+        nctrdef::ParsedDeflate pd;
         pd.trailing_pad_count = *cp++;
         pd.trailing_pad_bits = *cp++;
         if (pd.trailing_pad_count > 7) return false;
@@ -6643,7 +6646,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
 
         for (uint32_t bi = 0; bi < nblocks; ++bi) {
             if (cp >= ce) return false;
-            nctr::NctrDeflateBlock blk;
+            nctrdef::NctrDeflateBlock blk;
             blk.final = bi + 1 == nblocks;
             blk.type = *cp++;
             if (blk.type > 2) return false;
@@ -6668,24 +6671,24 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
                 blk.hlit = (uint16_t)(*cp++ + 257);
                 blk.hdist = (uint8_t)(*cp++ + 1);
                 blk.hclen = (uint8_t)(*cp++ + 4);
-                if (blk.hlit > nctr::NCTR_MAX_LITLEN_SYMBOLS || blk.hdist > nctr::NCTR_MAX_DIST_SYMBOLS ||
-                    blk.hclen > nctr::NCTR_CL_SYMBOLS || (size_t)(ce - cp) < blk.hclen) return false;
+                if (blk.hlit > nctrdef::NCTR_MAX_LITLEN_SYMBOLS || blk.hdist > nctrdef::NCTR_MAX_DIST_SYMBOLS ||
+                    blk.hclen > nctrdef::NCTR_CL_SYMBOLS || (size_t)(ce - cp) < blk.hclen) return false;
                 blk.cl_code_lengths.fill(0);
                 for (unsigned ii = 0; ii < blk.hclen; ++ii) {
                     const uint8_t x = *cp++;
                     if (x > 7) return false;
-                    blk.cl_code_lengths[nctr::detail::CL_ORDER[ii]] = x;
+                    blk.cl_code_lengths[nctrdef::detail::CL_ORDER[ii]] = x;
                 }
                 uint32_t ncl = 0;
                 if (!read_uleb128_u32(cp, ce, ncl) || ncl > 4096) return false;
                 blk.cl_tokens.reserve(ncl);
                 for (uint32_t ci = 0; ci < ncl; ++ci) {
                     if (clsympos >= clsym.size()) return false;
-                    nctr::NctrCodeLengthToken ct;
+                    nctrdef::NctrCodeLengthToken ct;
                     ct.sym = clsym[clsympos++];
                     if (ct.sym > 18) return false;
                     uint32_t x = 0;
-                    if (!clxb.read(nctr::detail::cl_extra_bits(ct.sym), x) || x > 127) return false;
+                    if (!clxb.read(nctrdef::detail::cl_extra_bits(ct.sym), x) || x > 127) return false;
                     ct.extra = (uint8_t)x;
                     blk.cl_tokens.push_back(ct);
                 }
@@ -6704,7 +6707,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
                 uint32_t run = 0;
                 if (!read_uleb128_u32(lp, le, run) || run > lits.size() - litpos) return false;
                 for (uint32_t r = 0; r < run; ++r) {
-                    nctr::NctrDeflateToken lt;
+                    nctrdef::NctrDeflateToken lt;
                     lt.kind = 0;
                     lt.literal = lits[litpos++];
                     blk.tokens.push_back(lt);
@@ -6716,14 +6719,14 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
                 if (lsym > 285 || dsym >= 30) return false;
                 uint16_t lbase = 0, dbase = 0;
                 unsigned lebits = 0, debits = 0;
-                if (!nctr::detail::length_code_fields(lsym, lbase, lebits) ||
-                    !nctr::detail::dist_code_fields(dsym, dbase, debits)) return false;
+                if (!nctrdef::detail::length_code_fields(lsym, lbase, lebits) ||
+                    !nctrdef::detail::dist_code_fields(dsym, dbase, debits)) return false;
                 uint32_t lex = 0, dex = 0;
                 if (!lenxb.read(lebits, lex) || !distxb.read(debits, dex)) return false;
                 const uint32_t mlen = (uint32_t)lbase + lex;
                 const uint32_t mdist = (uint32_t)dbase + dex;
                 if (!mdist || mdist > member_output || mlen > 258 || mdist > 32768) return false;
-                nctr::NctrDeflateToken mt;
+                nctrdef::NctrDeflateToken mt;
                 mt.kind = 1;
                 mt.len_sym = (uint16_t)lsym;
                 mt.len_extra = (uint8_t)lex;
@@ -6737,7 +6740,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
             uint32_t tailrun = 0;
             if (!read_uleb128_u32(lp, le, tailrun) || tailrun > lits.size() - litpos) return false;
             for (uint32_t r = 0; r < tailrun; ++r) {
-                nctr::NctrDeflateToken lt;
+                nctrdef::NctrDeflateToken lt;
                 lt.kind = 0;
                 lt.literal = lits[litpos++];
                 blk.tokens.push_back(lt);
@@ -6767,7 +6770,7 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
                 const uint32_t i = next_task.fetch_add(1);
                 if (i >= reencode_tasks.size()) break;
                 const NctrReencodeTask &t = reencode_tasks[i];
-                if (!nctr::reencode_deflate(t.pd, zout) || zout.size() != t.csize) {
+                if (!nctrdef::reencode_deflate(t.pd, zout) || zout.size() != t.csize) {
                     good.store(false);
                     return;
                 }
@@ -7193,16 +7196,26 @@ static inline bool read_uleb128_u64(const uint8_t *&p, const uint8_t *end, uint6
     return v;
 }
 
-static int run_compress(const std::string &inpath, const std::string &outpath,
-                        int threads, uint64_t block_size, uint64_t max_bytes) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    uint64_t fsize = (uint64_t)fin.tellg();
-    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
-    fin.seekg(0);
-    std::vector<uint8_t> data(fsize);
-    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
-    fin.close();
+struct CompressResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> archive;
+    uint64_t raw_size = 0;
+    uint64_t compressed_size = 0;
+    uint32_t blocks = 0;
+    int workers = 1;
+    double total_seconds = 0.0;
+};
+
+inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
+                                      int threads, uint64_t block_size = 0) {
+    CompressResult result;
+    if (!input_data && input_size != 0) {
+        result.error = "null input buffer";
+        return result;
+    }
+    const uint64_t fsize = (uint64_t)input_size;
+    result.raw_size = fsize;
 
     g_runtime_threads.store(threads);
     auto t0 = std::chrono::steady_clock::now();
@@ -7222,7 +7235,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
         // the warm-model ratio gain dominates the extra serial seed cost.
         if (data_blocks >= 4) data_blocks = std::max<uint32_t>(1, (data_blocks * 3) / 4);
         double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
-        analyze_block_sample(data.data(), (uint32_t)std::min<uint64_t>(fsize, 65536),
+        analyze_block_sample(input_data, (uint32_t)std::min<uint64_t>(fsize, 65536),
                              entropy, nul_frac, ctrl_frac, branch_frac);
         const bool text_like = nul_frac == 0.0 && ctrl_frac < 0.02 && entropy < 7.2;
         if (text_like && data_blocks > 1 && fsize >= (8u << 20)) {
@@ -7261,7 +7274,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
         std::atomic<int> compress_error{0};
         const uint32_t model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(fsize, 0xffffffffULL));
         PpmdModelSnapshot root_snapshot;
-        std::vector<uint8_t> root = compress_ppm_block_model(data.data(), ranges[0].len, PPMD_ORDER,
+        std::vector<uint8_t> root = compress_ppm_block_model(input_data, ranges[0].len, PPMD_ORDER,
                                                              model_mem, nullptr, &root_snapshot);
         if (root.empty()) compress_error.store(1);
         comp_blocks[0] = EncodedBlock{METHOD_PPM, std::move(root)};
@@ -7270,7 +7283,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
             while (!compress_error.load()) {
                 uint32_t bi = next_blk.fetch_add(1);
                 if (bi >= nblocks) break;
-                const uint8_t *src = data.data() + ranges[bi].off;
+                const uint8_t *src = input_data + ranges[bi].off;
                 const uint32_t len = ranges[bi].len;
                 std::vector<uint8_t> bits = compress_ppm_block_model(src, len, PPMD_ORDER, model_mem,
                                                                      &root_snapshot, nullptr);
@@ -7295,8 +7308,8 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
             for (auto &th : workers) th.join();
         }
         if (compress_error.load()) {
-            std::fprintf(stderr, "compression model allocation failed\n");
-            return 1;
+            result.error = "compression model allocation failed";
+            return result;
         }
     } else {
         std::atomic<uint32_t> next_blk{0};
@@ -7304,7 +7317,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
             while (true) {
                 uint32_t bi = next_blk.fetch_add(1);
                 if (bi >= nblocks) break;
-                const uint8_t *src = data.data() + ranges[bi].off;
+                const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
                 comp_blocks[bi] = compress_block(src, len);
             }
@@ -7339,54 +7352,93 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     total_comp = header.size();
     for (uint32_t i = 0; i < nblocks; ++i) total_comp += comp_blocks[i].payload.size();
 
+    result.archive = std::move(header);
+    result.archive.reserve((size_t)total_comp);
+    for (uint32_t i = 0; i < nblocks; ++i) {
+        result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
+    }
+
+    result.ok = true;
+    result.compressed_size = total_comp;
+    result.blocks = nblocks;
+    result.workers = nworkers;
+    result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return result;
+}
+
+#ifndef PIPR_EMBEDDED_LIB
+static int run_compress(const std::string &inpath, const std::string &outpath,
+                        int threads, uint64_t block_size, uint64_t max_bytes) {
+    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
+    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
+    uint64_t fsize = (uint64_t)fin.tellg();
+    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
+    fin.seekg(0);
+    std::vector<uint8_t> data((size_t)fsize);
+    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
+    fin.close();
+
+    CompressResult result = compress_buffer(data.data(), data.size(), threads, block_size);
+    if (!result.ok) {
+        std::fprintf(stderr, "compression failed: %s\n", result.error.c_str());
+        return 1;
+    }
+
     std::ofstream fout(outpath, std::ios::binary);
     if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    fout.write((const char *)header.data(), (std::streamsize)header.size());
-    for (uint32_t i = 0; i < nblocks; ++i) {
-        fout.write((const char *)comp_blocks[i].payload.data(), (std::streamsize)comp_blocks[i].payload.size());
+    if (!result.archive.empty()) {
+        fout.write((const char *)result.archive.data(), (std::streamsize)result.archive.size());
     }
     fout.close();
 
-    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
         "COMPRESSED raw=%llu comp=%llu (%.4f bpb, %.2f%%) blocks=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        (unsigned long long)fsize, (unsigned long long)total_comp,
-        fsize ? 8.0 * total_comp / fsize : 0.0,
-        fsize ? 100.0 * total_comp / fsize : 0.0,
-        nblocks, nworkers, dt, fsize / std::max(dt, 1e-9) / 1e6);
+        (unsigned long long)result.raw_size, (unsigned long long)result.compressed_size,
+        result.raw_size ? 8.0 * result.compressed_size / result.raw_size : 0.0,
+        result.raw_size ? 100.0 * result.compressed_size / result.raw_size : 0.0,
+        result.blocks, result.workers, result.total_seconds,
+        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
     return 0;
 }
+#endif // PIPR_EMBEDDED_LIB
 
-static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
+struct DecompressResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> data;
+    uint64_t raw_size = 0;
+    uint32_t blocks = 0;
+    int workers = 1;
+    double total_seconds = 0.0;
+};
+
+inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int threads) {
+    DecompressResult result;
+    if (!comp && csize != 0) {
+        result.error = "null compressed buffer";
+        return result;
+    }
     g_runtime_threads.store(threads);
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    size_t csize = (size_t)fin.tellg();
-    fin.seekg(0);
-    std::vector<uint8_t> comp(csize);
-    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
-    fin.close();
-
     auto t0 = std::chrono::steady_clock::now();
     if (csize < 6 || comp[0] != 'E' || comp[1] != 'Z') {
         std::fprintf(stderr, "invalid exp_lzpfinal archive\n");
-        return 1;
+        return result;
     }
     if (comp[2] != FORMAT_VERSION) {
         std::fprintf(stderr, "unsupported format version %u\n", comp[2]);
-        return 1;
+        return result;
     }
     if (comp[3] != 0) {
         std::fprintf(stderr, "unsupported archive flags %u\n", comp[3]);
-        return 1;
+        return result;
     }
-    const uint8_t *hp = comp.data() + 4;
-    const uint8_t *hend = comp.data() + csize;
+    const uint8_t *hp = comp + 4;
+    const uint8_t *hend = comp + csize;
     uint64_t raw_size = 0;
     uint32_t nblocks = 0;
     if (!read_uleb128_u64(hp, hend, raw_size) || !read_uleb128_u32(hp, hend, nblocks) || nblocks == 0) {
         std::fprintf(stderr, "truncated archive header\n");
-        return 1;
+        return result;
     }
 
     struct BlockMeta { uint64_t raw_off; uint32_t raw_len; size_t comp_off; uint32_t comp_len; uint8_t method; };
@@ -7396,26 +7448,26 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
         uint64_t rl64 = raw_size;
         if (nblocks > 1 && !read_uleb128_u64(hp, hend, rl64)) {
             std::fprintf(stderr, "truncated archive block table\n");
-            return 1;
+            return result;
         }
         uint64_t cl64 = 0;
         if (!read_uleb128_u64(hp, hend, cl64) || hp >= hend || rl64 > 0xffffffffULL || cl64 > 0xffffffffULL) {
             std::fprintf(stderr, "truncated archive block table\n");
-            return 1;
+            return result;
         }
         const uint8_t method = *hp++;
         metas[i] = {roff, (uint32_t)rl64, 0, (uint32_t)cl64, method};
         roff += rl64;
         if (roff > raw_size) break;
     }
-    size_t coff = (size_t)(hp - comp.data());
+    size_t coff = (size_t)(hp - comp);
     for (uint32_t i = 0; i < nblocks; ++i) {
         metas[i].comp_off = coff;
         coff += metas[i].comp_len;
     }
     if (roff != raw_size || coff != csize) {
         std::fprintf(stderr, "corrupt archive block table\n");
-        return 1;
+        return result;
     }
 
     std::vector<uint32_t> warm_donor(nblocks, 0xffffffffu);
@@ -7423,15 +7475,15 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     std::vector<uint8_t> has_dependents(nblocks, 0);
     for (uint32_t i = 0; i < nblocks; ++i) {
         if (metas[i].method != METHOD_PPM_WARM) continue;
-        const uint8_t *p = comp.data() + metas[i].comp_off;
+        const uint8_t *p = comp + metas[i].comp_off;
         const uint8_t *end = p + metas[i].comp_len;
         uint32_t tag = 0;
         if (!read_uleb128_u32(p, end, tag) || tag == 0 || tag - 1 >= i) {
             std::fprintf(stderr, "corrupt archive block table\n");
-            return 1;
+            return result;
         }
         warm_donor[i] = tag - 1;
-        warm_skip[i] = (uint32_t)(p - (comp.data() + metas[i].comp_off));
+        warm_skip[i] = (uint32_t)(p - (comp + metas[i].comp_off));
         has_dependents[warm_donor[i]] = 1;
     }
 
@@ -7453,14 +7505,14 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
         }
         if (m.method == METHOD_STORE) {
             ok = (m.comp_len == m.raw_len);
-            if (ok) std::memcpy(out.get() + m.raw_off, comp.data() + m.comp_off, m.raw_len);
+            if (ok) std::memcpy(out.get() + m.raw_off, comp + m.comp_off, m.raw_len);
         } else if (m.method == METHOD_PPM) {
             if (has_dependents[bi]) {
-                ok = decompress_ppm_block_model(comp.data() + m.comp_off, m.comp_len,
+                ok = decompress_ppm_block_model(comp + m.comp_off, m.comp_len,
                                                 out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
                                                 shared_model_mem, nullptr, snap_out);
             } else {
-                ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
+                ok = decompress_ppm_block(comp + m.comp_off, m.comp_len,
                                           out.get() + m.raw_off, m.raw_len);
             }
         } else if (m.method == METHOD_PPM_WARM) {
@@ -7468,40 +7520,40 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
             const uint32_t skip = warm_skip[bi];
             const PpmdModelSnapshot *warm = donor < nblocks ? snapshots[donor].get() : nullptr;
             ok = warm && skip <= m.comp_len &&
-                 decompress_ppm_block_model(comp.data() + m.comp_off + skip, m.comp_len - skip,
+                 decompress_ppm_block_model(comp + m.comp_off + skip, m.comp_len - skip,
                                             out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
                                             shared_model_mem, warm, snap_out);
         } else if (m.method == METHOD_RLE) {
-            ok = rle_decode(comp.data() + m.comp_off, m.comp_len,
+            ok = rle_decode(comp + m.comp_off, m.comp_len,
                             out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_PPM_E8E9) {
-            ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_ppm_block(comp + m.comp_off, m.comp_len,
                                       out.get() + m.raw_off, m.raw_len);
             if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
         } else if (m.method == METHOD_LZ) {
-            ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_lz_block(comp + m.comp_off, m.comp_len,
                                      out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_HYBRID) {
-            ok = decompress_hybrid_zip_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_hybrid_zip_block(comp + m.comp_off, m.comp_len,
                                              out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_LZ_E8E9) {
-            ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_lz_block(comp + m.comp_off, m.comp_len,
                                      out.get() + m.raw_off, m.raw_len);
             if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
         } else if (m.method == METHOD_ZIPRECOMP) {
-            ok = decompress_hybrid_ziprecomp_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_hybrid_ziprecomp_block(comp + m.comp_off, m.comp_len,
                                                    out.get() + m.raw_off, m.raw_len, threads);
         } else if (m.method == METHOD_U16RASTER) {
-            ok = decompress_u16raster_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_u16raster_block(comp + m.comp_off, m.comp_len,
                                             out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_COLUMNAR) {
-            ok = decompress_columnar_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_columnar_block(comp + m.comp_off, m.comp_len,
                                            out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_QRECORD) {
-            ok = decompress_qrecord_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_qrecord_block(comp + m.comp_off, m.comp_len,
                                           out.get() + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_SUBWORD_PPM) {
-            ok = decompress_subword_ppm_block(comp.data() + m.comp_off, m.comp_len,
+            ok = decompress_subword_ppm_block(comp + m.comp_off, m.comp_len,
                                               out.get() + m.raw_off, m.raw_len);
         }
         if (!ok) decode_error.store(1);
@@ -7543,26 +7595,54 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     }
     if (dependency_error) {
         std::fprintf(stderr, "corrupt archive block table\n");
-        return 1;
+        return result;
     }
     if (decode_error.load()) {
         std::fprintf(stderr, "corrupt compressed payload\n");
-        return 1;
+        return result;
     }
+
+    if (raw_size > 0) {
+        result.data.resize((size_t)raw_size);
+        std::memcpy(result.data.data(), out.get(), (size_t)raw_size);
+    }
+    result.ok = true;
+    result.raw_size = raw_size;
+    result.blocks = nblocks;
+    result.workers = nworkers;
+    result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return result;
+}
+
+#ifndef PIPR_EMBEDDED_LIB
+static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
+    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
+    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
+    size_t csize = (size_t)fin.tellg();
+    fin.seekg(0);
+    std::vector<uint8_t> comp(csize);
+    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
+    fin.close();
+
+    DecompressResult result = decompress_buffer(comp.data(), comp.size(), threads);
+    if (!result.ok) return 1;
 
     std::ofstream fout(outpath, std::ios::binary);
     if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (raw_size > 0) fout.write((const char *)out.get(), (std::streamsize)raw_size);
+    if (!result.data.empty()) fout.write((const char *)result.data.data(), (std::streamsize)result.data.size());
     fout.close();
 
-    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
         "DECOMPRESSED comp=%zu raw=%llu blocks=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        csize, (unsigned long long)raw_size, nblocks, nworkers, dt,
-        raw_size / std::max(dt, 1e-9) / 1e6);
+        csize, (unsigned long long)result.raw_size, result.blocks, result.workers,
+        result.total_seconds, result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
     return 0;
 }
+#endif // PIPR_EMBEDDED_LIB
 
+} // namespace pipr_lzp
+
+#ifndef PIPR_EMBEDDED_LIB
 int main(int argc, char **argv) {
     if (argc < 4) {
         std::fprintf(stderr, "Usage: %s c|d <in> <out> [--threads N] [--block-mb M] [--max-bytes B]\n", argv[0]);
@@ -7583,8 +7663,9 @@ int main(int argc, char **argv) {
         else if (a == "--max-bytes" && i + 1 < argc) max_bytes = (uint64_t)std::atoll(argv[++i]);
     }
     if (threads < 1) threads = 1;
-    if (mode == "c") return run_compress(inpath, outpath, threads, block_size, max_bytes);
-    if (mode == "d") return run_decompress(inpath, outpath, threads);
+    if (mode == "c") return pipr_lzp::run_compress(inpath, outpath, threads, block_size, max_bytes);
+    if (mode == "d") return pipr_lzp::run_decompress(inpath, outpath, threads);
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
     return 1;
 }
+#endif // PIPR_EMBEDDED_LIB

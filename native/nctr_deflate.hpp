@@ -17,7 +17,7 @@
 #include <cstring>
 #include <vector>
 
-namespace nctr {
+namespace nctrdef {
 
 static constexpr unsigned NCTR_MAX_LITLEN_SYMBOLS = 288;
 static constexpr unsigned NCTR_MAX_DIST_SYMBOLS = 32;
@@ -626,6 +626,6 @@ inline bool inflate_parsed_deflate(const ParsedDeflate &p, std::vector<uint8_t> 
     return out.size() == p.uncompressed_size;
 }
 
-} // namespace nctr
+} // namespace nctrdef
 
 #endif // NCTR_DEFLATE_HPP

@@ -426,7 +426,7 @@
 #define FUS_META_MAX 4000
 #endif
 
-namespace pipr {
+namespace pipr_fusion {
 
 static constexpr uint32_t MAGIC = 0x52504950u; // "PIPR"
 static constexpr uint8_t FORMAT_VERSION = 6;
@@ -8273,18 +8273,43 @@ static size_t align_to_token_boundary(const uint8_t *xfm, size_t xlen, size_t ta
 // ---------------------------------------------------------------------------
 // Top-level Compress & Decompress
 // ---------------------------------------------------------------------------
-static int run_compress(const std::string &inpath, const std::string &outpath,
-                        int threads, int level, uint64_t block_size, uint64_t max_bytes,
-                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    uint64_t fsize = (uint64_t)fin.tellg();
-    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
-    fin.seekg(0);
-    std::vector<uint8_t> data(fsize);
-    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
-    fin.close();
+struct CompressResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> archive;
+    uint64_t raw_size = 0;
+    uint64_t stream_size = 0;
+    uint64_t compressed_size = 0;
+    uint32_t blocks = 0;
+    uint32_t seed_len = 0;
+    uint32_t seed_mode = 0;
+    double xfm_seconds = 0.0;
+    double total_seconds = 0.0;
+    size_t dict_comp_size = 0;
+    size_t dict_raw_size = 0;
+    size_t dict_n1 = 0;
+    size_t dict_n2 = 0;
+    size_t dict_p2 = 0;
+    int dict_mods = 0;
+    bool dict_has_esc = false;
+    bool use_xfm = false;
+    uint16_t cm_bits = 0;
+    bool use_nctr = false;
+    int nctr_mode = 0;
+    size_t nctr_members = 0;
+};
 
+inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
+                                      int threads, int level, uint64_t block_size,
+                                      const XfmConfig &cfg, int seed_kb, SeedMode seed_mode,
+                                      int nctr_mode) {
+    CompressResult result;
+    if (!input_data && input_size != 0) {
+        result.error = "null input buffer";
+        return result;
+    }
+    const uint64_t fsize = (uint64_t)input_size;
+    result.raw_size = fsize;
     auto t0 = std::chrono::steady_clock::now();
 
     DynDict dict;
@@ -8303,9 +8328,9 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     std::vector<uint8_t> nctr_stream;
     if (fsize >= 7) {
         try {
-            nctr_scan = nctr::scan_universal_deflate_members(data.data(), data.size());
+            nctr_scan = nctr::scan_universal_deflate_members(input_data, input_size);
             if (!nctr_scan.members.empty()) {
-                nctr_residual = nctr::excise_deflate_residual(data.data(), data.size(), nctr_scan.members);
+                nctr_residual = nctr::excise_deflate_residual(input_data, input_size, nctr_scan.members);
                 nctr_logical = nctr::serialize_nctr_logical(nctr_scan.members);
                 nctr_stream.reserve(nctr_residual.size() + nctr_logical.size());
                 nctr_stream.insert(nctr_stream.end(), nctr_residual.begin(), nctr_residual.end());
@@ -8321,7 +8346,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     }
 
     if (!use_nctr && cfg.mode != XfmMode::None && fsize >= 4096) {
-        bool ok = build_and_encode_subword(data.data(), fsize, cfg, dict, xfm_data);
+        bool ok = build_and_encode_subword(input_data, fsize, cfg, dict, xfm_data);
         if (ok && !xfm_data.empty()) {
             dict_raw = serialize_dict(dict);
             if ((__uint128_t)(xfm_data.size() + dict_raw.size() / 2) * FUS_XFM_GATE_NUM <= (__uint128_t)fsize * FUS_XFM_GATE_DEN) {
@@ -8338,7 +8363,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     auto t_xfm = std::chrono::steady_clock::now();
     double dt_xfm = std::chrono::duration<double>(t_xfm - t0).count();
 
-    const uint8_t *stream_ptr = use_nctr ? nctr_stream.data() : (use_xfm ? xfm_data.data() : data.data());
+    const uint8_t *stream_ptr = use_nctr ? nctr_stream.data() : (use_xfm ? xfm_data.data() : input_data);
     uint64_t stream_size = use_nctr ? (uint64_t)nctr_stream.size() : (use_xfm ? (uint64_t)xfm_data.size() : fsize);
 
     if (use_nctr && nctr_mode != 1) {
@@ -8361,23 +8386,22 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
             write_u64(header, (uint64_t)nctr_residual.size());
             write_u32(header, (uint32_t)nctr_mode);
             uint64_t total_comp = (uint64_t)header.size() + payload.size();
-            std::ofstream fout(outpath, std::ios::binary);
-            if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-            fout.write((const char *)header.data(), (std::streamsize)header.size());
-            if (!payload.empty()) fout.write((const char *)payload.data(), (std::streamsize)payload.size());
-            fout.close();
-            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            double shrink = stream_size ? (double)fsize / (double)stream_size : 1.0;
-            std::fprintf(stderr,
-                "COMPRESSED raw=%llu xfm=%llu (%.2fx) dict=0/0B(n1=0,n2=0,p2=0,mods=0,esc=0) "
-                "comp=%llu (%.4f bpb, %.2f%%) blocks=1 seed=0KB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=0 bits=0 nctr=%d members=%zu]\n",
-                (unsigned long long)fsize, (unsigned long long)stream_size, shrink,
-                (unsigned long long)total_comp,
-                fsize ? 8.0 * total_comp / fsize : 0.0,
-                fsize ? 100.0 * total_comp / fsize : 0.0,
-                (unsigned)seed_mode, dt_xfm, dt, fsize / std::max(dt, 1e-9) / 1e6,
-                nctr_mode, nctr_scan.members.size());
-            return 0;
+            result.archive = std::move(header);
+            result.archive.insert(result.archive.end(), payload.begin(), payload.end());
+            result.ok = true;
+            result.stream_size = stream_size;
+            result.compressed_size = total_comp;
+            result.blocks = 1;
+            result.seed_len = 0;
+            result.seed_mode = (uint32_t)seed_mode;
+            result.xfm_seconds = dt_xfm;
+            result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            result.use_xfm = false;
+            result.cm_bits = 0;
+            result.use_nctr = true;
+            result.nctr_mode = nctr_mode;
+            result.nctr_members = nctr_scan.members.size();
+            return result;
         } catch (const std::exception &e) {
             std::fprintf(stderr, "NCTR semantic coder fallback: %s\n", e.what());
         }
@@ -8526,51 +8550,106 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     uint64_t total_comp = header.size() + (use_xfm ? dict_comp.size() : 0);
     for (uint32_t i = 0; i < nblocks; ++i) total_comp += comp_blocks[i].payload.size();
 
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    fout.write((const char *)header.data(), (std::streamsize)header.size());
+    result.archive = std::move(header);
     if (use_xfm && !dict_comp.empty()) {
-        fout.write((const char *)dict_comp.data(), (std::streamsize)dict_comp.size());
+        result.archive.insert(result.archive.end(), dict_comp.begin(), dict_comp.end());
     }
     for (uint32_t i = 0; i < nblocks; ++i) {
-        if (!comp_blocks[i].payload.empty()) {
-            fout.write((const char *)comp_blocks[i].payload.data(), (std::streamsize)comp_blocks[i].payload.size());
-        }
+        result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
     }
-    fout.close();
 
     int nmods = 0;
     for (int m = 0; m < NUM_MODS; ++m) if (!dict.mod_prefixes[m].empty()) ++nmods;
-    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    double shrink = stream_size ? (double)fsize / (double)stream_size : 1.0;
+    result.ok = true;
+    result.stream_size = stream_size;
+    result.compressed_size = total_comp;
+    result.blocks = nblocks;
+    result.seed_len = seed_len;
+    result.seed_mode = (uint32_t)seed_mode;
+    result.xfm_seconds = dt_xfm;
+    result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    result.dict_comp_size = dict_comp.size();
+    result.dict_raw_size = dict_raw.size();
+    result.dict_n1 = dict.dict1.size();
+    result.dict_n2 = dict.dict2.size();
+    result.dict_p2 = dict.p2;
+    result.dict_mods = nmods;
+    result.dict_has_esc = dict.has_esc;
+    result.use_xfm = use_xfm;
+    result.cm_bits = eff_bits;
+    result.use_nctr = use_nctr;
+    result.nctr_mode = use_nctr ? 1 : 0;
+    result.nctr_members = nctr_scan.members.size();
+    return result;
+}
+
+#ifndef PIPR_EMBEDDED_LIB
+static int run_compress(const std::string &inpath, const std::string &outpath,
+                        int threads, int level, uint64_t block_size, uint64_t max_bytes,
+                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode) {
+    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
+    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
+    uint64_t fsize = (uint64_t)fin.tellg();
+    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
+    fin.seekg(0);
+    std::vector<uint8_t> data((size_t)fsize);
+    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
+    fin.close();
+
+    CompressResult result = compress_buffer(data.data(), data.size(), threads, level, block_size,
+                                            cfg, seed_kb, seed_mode, nctr_mode);
+    if (!result.ok) {
+        std::fprintf(stderr, "compression failed: %s\n", result.error.c_str());
+        return 1;
+    }
+    std::ofstream fout(outpath, std::ios::binary);
+    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
+    if (!result.archive.empty()) {
+        fout.write((const char *)result.archive.data(), (std::streamsize)result.archive.size());
+    }
+    fout.close();
+
+    const double shrink = result.stream_size ? (double)result.raw_size / (double)result.stream_size : 1.0;
+    const uint64_t total_comp = result.compressed_size;
     std::fprintf(stderr,
         "COMPRESSED raw=%llu xfm=%llu (%.2fx) dict=%zu/%zuB(n1=%zu,n2=%zu,p2=%zu,mods=%d,esc=%d) "
         "comp=%llu (%.4f bpb, %.2f%%) blocks=%u seed=%uKB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=%d bits=%u nctr=%d members=%zu]\n",
-        (unsigned long long)fsize, (unsigned long long)stream_size, shrink,
-        dict_comp.size(), dict_raw.size(), dict.dict1.size(), dict.dict2.size(),
-        dict.p2, nmods, (int)dict.has_esc,
+        (unsigned long long)result.raw_size, (unsigned long long)result.stream_size, shrink,
+        result.dict_comp_size, result.dict_raw_size, result.dict_n1, result.dict_n2,
+        result.dict_p2, result.dict_mods, (int)result.dict_has_esc,
         (unsigned long long)total_comp,
-        fsize ? 8.0 * total_comp / fsize : 0.0,
-        fsize ? 100.0 * total_comp / fsize : 0.0,
-        nblocks, seed_len / 1024u, (unsigned)seed_mode,
-        dt_xfm, dt, fsize / std::max(dt, 1e-9) / 1e6,
-        (int)use_xfm, (unsigned)eff_bits, (int)use_nctr, nctr_scan.members.size());
+        result.raw_size ? 8.0 * total_comp / result.raw_size : 0.0,
+        result.raw_size ? 100.0 * total_comp / result.raw_size : 0.0,
+        result.blocks, result.seed_len / 1024u, result.seed_mode,
+        result.xfm_seconds, result.total_seconds,
+        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6,
+        (int)result.use_xfm, (unsigned)result.cm_bits, result.nctr_mode, result.nctr_members);
     return 0;
 }
+#endif // PIPR_EMBEDDED_LIB
 
-static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    size_t csize = (size_t)fin.tellg();
-    fin.seekg(0);
-    std::vector<uint8_t> comp(csize);
-    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
-    fin.close();
+struct DecompressResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> data;
+    uint64_t raw_size = 0;
+    uint32_t blocks = 0;
+    uint32_t seed_len = 0;
+    uint32_t seed_mode = 0;
+    int workers = 1;
+    double total_seconds = 0.0;
+};
 
+inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int threads) {
+    DecompressResult result;
+    if (!comp && csize != 0) {
+        result.error = "null compressed buffer";
+        return result;
+    }
     auto t0 = std::chrono::steady_clock::now();
-    if (csize < 20 || read_u32(comp.data()) != MAGIC) {
+    if (csize < 20 || read_u32(comp) != MAGIC) {
         std::fprintf(stderr, "invalid pipr archive\n");
-        return 1;
+        return result;
     }
     uint8_t ver = comp[4];
     int level = comp[5];
@@ -8579,11 +8658,11 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     uint8_t rates = comp[7];
     if (ver != 4 && ver != 5 && ver != FORMAT_VERSION && ver != 7 && ver != 8) {
         std::fprintf(stderr, "unsupported format version %u\n", ver);
-        return 1;
+        return result;
     }
     if ((use_xfm && use_nctr) || (use_nctr && ver != 7 && ver != 8) || (!use_nctr && (ver == 7 || ver == 8))) {
         std::fprintf(stderr, "inconsistent archive transform flags\n");
-        return 1;
+        return result;
     }
     int lr_shift = rates & 15;
     int apm_rate = (rates >> 4) & 15;
@@ -8591,37 +8670,35 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     if (apm_rate == 0) apm_rate = 7;
 
     size_t off = 8;
-    uint64_t raw_size = read_u64(comp.data() + off); off += 8;
+    uint64_t raw_size = read_u64(comp + off); off += 8;
     if (ver == 8) {
         if (!use_nctr || use_xfm) {
             std::fprintf(stderr, "inconsistent semantic NCTR archive flags\n");
-            return 1;
+            return result;
         }
-        if (off + 20 > csize) { std::fprintf(stderr, "truncated semantic NCTR header\n"); return 1; }
-        uint64_t stream_size_v8 = read_u64(comp.data() + off); off += 8;
-        uint64_t residual_len_v8 = read_u64(comp.data() + off); off += 8;
-        uint32_t nctr_mode_archive = read_u32(comp.data() + off); off += 4;
+        if (off + 20 > csize) { std::fprintf(stderr, "truncated semantic NCTR header\n"); return result; }
+        uint64_t stream_size_v8 = read_u64(comp + off); off += 8;
+        uint64_t residual_len_v8 = read_u64(comp + off); off += 8;
+        uint32_t nctr_mode_archive = read_u32(comp + off); off += 4;
         if (nctr_mode_archive < 2 || nctr_mode_archive > 5) {
             std::fprintf(stderr, "unsupported semantic NCTR mode %u\n", nctr_mode_archive);
-            return 1;
+            return result;
         }
         try {
-            std::vector<uint8_t> out = decompress_nctr_semantic(
-                comp.data() + off, csize - off, stream_size_v8, residual_len_v8,
+            result.data = decompress_nctr_semantic(
+                comp + off, csize - off, stream_size_v8, residual_len_v8,
                 (size_t)raw_size, level, nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4);
-            std::ofstream fout(outpath, std::ios::binary);
-            if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-            if (!out.empty()) fout.write((const char *)out.data(), (std::streamsize)out.size());
-            fout.close();
-            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr,
-                "DECOMPRESSED comp=%zu raw=%llu blocks=1 seed=0KB mode=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-                csize, (unsigned long long)raw_size, nctr_mode_archive,
-                threads, dt, raw_size / std::max(dt, 1e-9) / 1e6);
-            return 0;
+            result.ok = true;
+            result.raw_size = raw_size;
+            result.blocks = 1;
+            result.seed_len = 0;
+            result.seed_mode = nctr_mode_archive;
+            result.workers = 1;
+            result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return result;
         } catch (const std::exception &e) {
             std::fprintf(stderr, "semantic NCTR decode failed: %s\n", e.what());
-            return 1;
+            return result;
         }
     }
     uint64_t stream_size = raw_size;
@@ -8629,34 +8706,34 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     uint32_t dict_raw_len = 0, dict_comp_len = 0;
     uint64_t nctr_residual_len = 0;
     if (use_xfm) {
-        if (off + 18 > csize) { std::fprintf(stderr, "truncated xfm header\n"); return 1; }
-        cm_bits = read_u16(comp.data() + off); off += 2;
-        stream_size = read_u64(comp.data() + off); off += 8;
-        dict_raw_len = read_u32(comp.data() + off); off += 4;
-        dict_comp_len = read_u32(comp.data() + off); off += 4;
+        if (off + 18 > csize) { std::fprintf(stderr, "truncated xfm header\n"); return result; }
+        cm_bits = read_u16(comp + off); off += 2;
+        stream_size = read_u64(comp + off); off += 8;
+        dict_raw_len = read_u32(comp + off); off += 4;
+        dict_comp_len = read_u32(comp + off); off += 4;
     } else if (use_nctr) {
-        if (off + 16 > csize) { std::fprintf(stderr, "truncated NCTR header\n"); return 1; }
-        stream_size = read_u64(comp.data() + off); off += 8;
-        nctr_residual_len = read_u64(comp.data() + off); off += 8;
-        if (nctr_residual_len > stream_size) { std::fprintf(stderr, "corrupt NCTR residual length\n"); return 1; }
+        if (off + 16 > csize) { std::fprintf(stderr, "truncated NCTR header\n"); return result; }
+        stream_size = read_u64(comp + off); off += 8;
+        nctr_residual_len = read_u64(comp + off); off += 8;
+        if (nctr_residual_len > stream_size) { std::fprintf(stderr, "corrupt NCTR residual length\n"); return result; }
     }
-    if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return 1; }
-    uint32_t nblocks = read_u32(comp.data() + off); off += 4;
+    if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return result; }
+    uint32_t nblocks = read_u32(comp + off); off += 4;
     uint32_t seed_len = 0;
     SeedMode seed_mode = SeedMode::Full;
     if (ver >= 6) {
-        if (off + 8 > csize) { std::fprintf(stderr, "truncated seed header\n"); return 1; }
-        seed_len = read_u32(comp.data() + off); off += 4;
-        uint32_t sm = read_u32(comp.data() + off); off += 4;
+        if (off + 8 > csize) { std::fprintf(stderr, "truncated seed header\n"); return result; }
+        seed_len = read_u32(comp + off); off += 4;
+        uint32_t sm = read_u32(comp + off); off += 4;
         if (sm != (uint32_t)SeedMode::Stats && sm != (uint32_t)SeedMode::Full) {
             std::fprintf(stderr, "unsupported seed mode %u\n", sm);
-            return 1;
+            return result;
         }
         seed_mode = (SeedMode)sm;
     }
 
     const size_t ent_size = (ver == 4) ? 8u : 9u;
-    if (off + (size_t)nblocks * ent_size > csize) { std::fprintf(stderr, "truncated block table\n"); return 1; }
+    if (off + (size_t)nblocks * ent_size > csize) { std::fprintf(stderr, "truncated block table\n"); return result; }
     struct BlockMeta { uint64_t raw_off; uint32_t raw_len; size_t comp_off; uint32_t comp_len; uint8_t method; };
     std::vector<BlockMeta> metas(nblocks);
     uint64_t roff = 0;
@@ -8665,12 +8742,12 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     size_t coff = payload_off + (use_xfm ? (size_t)dict_comp_len : 0);
 
     for (uint32_t i = 0; i < nblocks; ++i) {
-        uint32_t rl = read_u32(comp.data() + off + i * ent_size);
-        uint32_t cl = read_u32(comp.data() + off + i * ent_size + 4);
+        uint32_t rl = read_u32(comp + off + i * ent_size);
+        uint32_t cl = read_u32(comp + off + i * ent_size + 4);
         uint8_t method = (ver == 4) ? METHOD_CM : comp[off + i * ent_size + 8];
         if (method > METHOD_RLE) {
             std::fprintf(stderr, "corrupt archive block method\n");
-            return 1;
+            return result;
         }
         metas[i] = {roff, rl, coff, cl, method};
         roff += rl;
@@ -8678,22 +8755,22 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     }
     if (roff != stream_size || coff != csize) {
         std::fprintf(stderr, "corrupt archive block table\n");
-        return 1;
+        return result;
     }
 
     DynDict dict;
     if (use_xfm) {
         std::vector<uint8_t> dict_raw(dict_raw_len);
-        decompress_block(comp.data() + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, -1, nullptr, 0, 7, 7);
+        decompress_block(comp + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, -1, nullptr, 0, 7, 7);
         if (!deserialize_dict(dict_raw.data(), dict_raw.size(), dict)) {
             std::fprintf(stderr, "corrupt dictionary\n");
-            return 1;
+            return result;
         }
     }
 
     if (seed_len > 0 && (nblocks < 2 || metas[0].raw_len != seed_len || seed_len >= stream_size)) {
         std::fprintf(stderr, "corrupt seed block\n");
-        return 1;
+        return result;
     }
 
     std::vector<uint8_t> stream_out(stream_size);
@@ -8704,10 +8781,10 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     if (seed_len > 0) {
         if (metas[0].method != METHOD_CM) {
             std::fprintf(stderr, "corrupt seed block method\n");
-            return 1;
+            return result;
         }
         std::unique_ptr<Predictor> seed_pred;
-        decompress_block_capture(comp.data() + metas[0].comp_off, metas[0].comp_len,
+        decompress_block_capture(comp + metas[0].comp_off, metas[0].comp_len,
                                  stream_out.data(), seed_len, level,
                                  use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
                                  lr_shift, apm_rate, seed_pred);
@@ -8729,17 +8806,17 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
                             break;
                         }
                         if (m.comp_len > 0) {
-                            std::memcpy(stream_out.data() + m.raw_off, comp.data() + m.comp_off, m.comp_len);
+                            std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
                         }
                     } else if (m.method == METHOD_RLE) {
-                        if (!rle_decode(comp.data() + m.comp_off, m.comp_len,
+                        if (!rle_decode(comp + m.comp_off, m.comp_len,
                                         stream_out.data() + m.raw_off, m.raw_len)) {
                             blocks_ok = false;
                             break;
                         }
                     } else {
                         decompress_block_seeded(stream_out.data(), seed_len,
-                                                comp.data() + m.comp_off, m.comp_len,
+                                                comp + m.comp_off, m.comp_len,
                                                 stream_out.data() + m.raw_off, m.raw_len,
                                                 *seed_pred, seed_mode);
                     }
@@ -8764,16 +8841,16 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
                             break;
                         }
                         if (m.comp_len > 0) {
-                            std::memcpy(stream_out.data() + m.raw_off, comp.data() + m.comp_off, m.comp_len);
+                            std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
                         }
                     } else if (m.method == METHOD_RLE) {
-                        if (!rle_decode(comp.data() + m.comp_off, m.comp_len,
+                        if (!rle_decode(comp + m.comp_off, m.comp_len,
                                         stream_out.data() + m.raw_off, m.raw_len)) {
                             blocks_ok = false;
                             break;
                         }
                     } else {
-                        decompress_block(comp.data() + m.comp_off, m.comp_len,
+                        decompress_block(comp + m.comp_off, m.comp_len,
                                          stream_out.data() + m.raw_off, m.raw_len, level,
                                          use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate);
                     }
@@ -8782,6 +8859,10 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
         }
         for (auto &th : workers) th.join();
     }
+    if (!blocks_ok) {
+        std::fprintf(stderr, "corrupt compressed payload\n");
+        return result;
+    }
 
     std::vector<uint8_t> final_out;
     const uint8_t *out_ptr = stream_out.data();
@@ -8789,7 +8870,7 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     if (use_xfm) {
         if (!inverse_transform(stream_out.data(), stream_out.size(), dict, final_out, raw_size)) {
             std::fprintf(stderr, "inverse transform failed\n");
-            return 1;
+            return result;
         }
         out_ptr = final_out.data();
         out_len = final_out.size();
@@ -8803,33 +8884,58 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
                                                       (size_t)raw_size, members);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "NCTR inverse transform failed: %s\n", e.what());
-            return 1;
+            return result;
         }
         out_ptr = final_out.data();
         out_len = final_out.size();
     }
 
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (out_len > 0) fout.write((const char *)out_ptr, (std::streamsize)out_len);
-    fout.close();
-
-    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr,
-        "DECOMPRESSED comp=%zu raw=%llu blocks=%u seed=%uKB mode=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        csize, (unsigned long long)raw_size, nblocks, seed_len / 1024u, (unsigned)seed_mode,
-        dec_workers, dt, raw_size / std::max(dt, 1e-9) / 1e6);
-    return 0;
+    if (out_len > 0) result.data.assign(out_ptr, out_ptr + out_len);
+    result.ok = true;
+    result.raw_size = raw_size;
+    result.blocks = nblocks;
+    result.seed_len = seed_len;
+    result.seed_mode = (uint32_t)seed_mode;
+    result.workers = dec_workers;
+    result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return result;
 }
 
-} // namespace pipr
+#ifndef PIPR_EMBEDDED_LIB
+static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
+    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
+    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
+    size_t csize = (size_t)fin.tellg();
+    fin.seekg(0);
+    std::vector<uint8_t> comp(csize);
+    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
+    fin.close();
 
-static pipr::CodeOrder parse_order(const std::string &o) {
-    if (o == "freq") return pipr::CodeOrder::Freq;
-    if (o == "alpha") return pipr::CodeOrder::Alpha;
-    if (o == "suffix") return pipr::CodeOrder::Suffix;
-    if (o == "class_freq") return pipr::CodeOrder::ClassFreq;
-    if (o == "class_alpha") return pipr::CodeOrder::ClassAlpha;
+    DecompressResult result = decompress_buffer(comp.data(), comp.size(), threads);
+    if (!result.ok) return 1;
+    std::ofstream fout(outpath, std::ios::binary);
+    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
+    if (!result.data.empty()) fout.write((const char *)result.data.data(), (std::streamsize)result.data.size());
+    fout.close();
+
+    std::fprintf(stderr,
+        "DECOMPRESSED comp=%zu raw=%llu blocks=%u seed=%uKB mode=%u threads=%d time=%.3fs (%.2f MB/s)\n",
+        csize, (unsigned long long)result.raw_size, result.blocks, result.seed_len / 1024u,
+        result.seed_mode, result.workers, result.total_seconds,
+        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
+    return 0;
+}
+#endif // PIPR_EMBEDDED_LIB
+
+} // namespace pipr_fusion
+
+#ifndef PIPR_EMBEDDED_LIB
+static pipr_fusion::CodeOrder parse_order(const std::string &o) {
+    if (o == "freq") return pipr_fusion::CodeOrder::Freq;
+    if (o == "alpha") return pipr_fusion::CodeOrder::Alpha;
+    if (o == "suffix") return pipr_fusion::CodeOrder::Suffix;
+    if (o == "class_freq") return pipr_fusion::CodeOrder::ClassFreq;
+    if (o == "class_alpha") return pipr_fusion::CodeOrder::ClassAlpha;
     std::fprintf(stderr, "unknown order %s\n", o.c_str());
     std::exit(1);
 }
@@ -8854,9 +8960,9 @@ int main(int argc, char **argv) {
     uint64_t block_size = 0;
     uint64_t max_bytes = 0;
     int seed_kb = -1;
-    pipr::SeedMode seed_mode = pipr::SeedMode::Full;
+    pipr_fusion::SeedMode seed_mode = pipr_fusion::SeedMode::Full;
     int nctr_mode = 2;
-    pipr::XfmConfig cfg;
+    pipr_fusion::XfmConfig cfg;
 
     for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
@@ -8868,16 +8974,16 @@ int main(int argc, char **argv) {
         else if (a == "--nctr-mode" && i + 1 < argc) nctr_mode = std::atoi(argv[++i]);
         else if (a == "--seed-mode" && i + 1 < argc) {
             std::string sm = argv[++i];
-            if (sm == "stats") seed_mode = pipr::SeedMode::Stats;
-            else if (sm == "full") seed_mode = pipr::SeedMode::Full;
+            if (sm == "stats") seed_mode = pipr_fusion::SeedMode::Stats;
+            else if (sm == "full") seed_mode = pipr_fusion::SeedMode::Full;
             else { std::fprintf(stderr, "unknown seed mode %s\n", sm.c_str()); return 1; }
         }
         else if (a == "--xfm" && i + 1 < argc) {
             std::string m = argv[++i];
-            if (m == "none") cfg.mode = pipr::XfmMode::None;
-            else if (m == "subword") cfg.mode = pipr::XfmMode::Subword;
-            else if (m == "subword_dual") cfg.mode = pipr::XfmMode::SubwordDual;
-            else if (m == "subword_fold") cfg.mode = pipr::XfmMode::SubwordFold;
+            if (m == "none") cfg.mode = pipr_fusion::XfmMode::None;
+            else if (m == "subword") cfg.mode = pipr_fusion::XfmMode::Subword;
+            else if (m == "subword_dual") cfg.mode = pipr_fusion::XfmMode::SubwordDual;
+            else if (m == "subword_fold") cfg.mode = pipr_fusion::XfmMode::SubwordFold;
             else { std::fprintf(stderr, "unknown xfm %s\n", m.c_str()); return 1; }
         } else if (a == "--order1" && i + 1 < argc) cfg.order1 = parse_order(argv[++i]);
         else if (a == "--order2" && i + 1 < argc) cfg.order2 = parse_order(argv[++i]);
@@ -8898,9 +9004,10 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "unsupported NCTR mode %d (expected 1..5)\n", nctr_mode);
             return 1;
         }
-        return pipr::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode);
+        return pipr_fusion::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode);
     }
-    if (mode == "d") return pipr::run_decompress(inpath, outpath, threads);
+    if (mode == "d") return pipr_fusion::run_decompress(inpath, outpath, threads);
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
     return 1;
 }
+#endif // PIPR_EMBEDDED_LIB
