@@ -6639,7 +6639,11 @@ private:
 
 class RangeDecoder {
 public:
+    static constexpr size_t MIN_STREAM_BYTES = 4;
+    static constexpr size_t MAX_OVERREAD_BYTES = 0;
+
     RangeDecoder(const uint8_t *data, size_t len) : data_(data), len_(len) {
+        if (len < MIN_STREAM_BYTES) eof_error_ = true;
         for (int i = 0; i < 4; ++i) {
             x_ = (x_ << 8) | read_byte();
         }
@@ -6661,14 +6665,26 @@ public:
         return bit;
     }
 
+    bool eof_error() const noexcept { return eof_error_; }
+    size_t pos() const noexcept { return pos_; }
+    size_t overread_bytes() const noexcept { return overread_bytes_; }
+    bool finished_exactly() const noexcept {
+        return !eof_error_ && pos_ == len_ && len_ >= MIN_STREAM_BYTES && x_ == x1_;
+    }
+
 private:
     inline uint8_t read_byte() noexcept {
-        return (pos_ < len_) ? data_[pos_++] : 0;
+        if (pos_ < len_) return data_[pos_++];
+        ++overread_bytes_;
+        if (overread_bytes_ > MAX_OVERREAD_BYTES) eof_error_ = true;
+        return 0;
     }
 
     const uint8_t *data_;
     size_t len_;
     size_t pos_ = 0;
+    size_t overread_bytes_ = 0;
+    bool eof_error_ = false;
     uint32_t x1_ = 0;
     uint32_t x2_ = 0xFFFFFFFFu;
     uint32_t x_ = 0;
@@ -12446,18 +12462,21 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
 #endif
 }
 
-static void decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level,
+static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level,
                              const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                              int lr_shift = 7, int apm_rate = 7,
                              const ModelGeom &geom = ModelGeom{}) {
+    if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
     Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
+        if (dec.eof_error()) return false;
         pred.start_byte(pos);
         uint8_t b = decode_byte_dispatch(pred, dec);
         out[pos] = b;
         pred.finish_byte(b);
     }
+    return dec.finished_exactly();
 }
 
 static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
@@ -12470,8 +12489,8 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
     const uint64_t max_xfm = (uint64_t)raw_len * 6 + 4096;
     if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
     std::vector<uint8_t> xfm(info.xfm_len);
-    decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
-                     level, dict, cm_bits, lr_shift, apm_rate, geom);
+    if (!decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
+                          level, dict, cm_bits, lr_shift, apm_rate, geom)) return false;
     return qrecord::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
                                       info.fields, out);
 }
@@ -12485,8 +12504,8 @@ static bool decompress_varrec_block(const uint8_t *in, size_t in_len, uint8_t *o
     const uint64_t max_xfm = (uint64_t)raw_len * 8 + 8192;
     if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
     std::vector<uint8_t> xfm(info.xfm_len);
-    decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
-                     level, dict, cm_bits, lr_shift, apm_rate, geom);
+    if (!decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
+                          level, dict, cm_bits, lr_shift, apm_rate, geom)) return false;
     return varrec::inverse_transform(xfm.data(), xfm.size(), raw_len, info, out);
 }
 
@@ -12595,26 +12614,31 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
 #endif
 }
 
-static void decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
+static bool decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
                                      int level, const DynDict *dict, uint16_t cm_bits,
                                      int lr_shift, int apm_rate,
                                      std::unique_ptr<Predictor> &trained,
                                      const ModelGeom &geom = ModelGeom{}) {
+    if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
     trained = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
     Predictor &pred = *trained;
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
+        if (dec.eof_error()) return false;
         pred.start_byte(pos);
         uint8_t b = decode_byte_dispatch(pred, dec);
         out[pos] = b;
         pred.finish_byte(b);
     }
+    return dec.finished_exactly();
 }
 
-static void decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
+static bool decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
                                     const uint8_t *in, size_t in_len,
                                     uint8_t *out, uint32_t blk_len,
                                     const Predictor &seed_pred, SeedMode mode) {
+    if ((!seed && seed_len) || (!in && in_len) || (!out && blk_len) ||
+        in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
     size_t total_len = (size_t)seed_len + blk_len;
     std::unique_ptr<uint8_t[]> work_owner(new uint8_t[total_len]);
     uint8_t *work = work_owner.get();
@@ -12625,6 +12649,7 @@ static void decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
 
     RangeDecoder dec(in, in_len);
     for (uint32_t i = 0; i < blk_len; ++i) {
+        if (dec.eof_error()) return false;
         uint32_t pos = seed_len + i;
         pred.start_byte(pos);
         uint8_t b = decode_byte_dispatch(pred, dec);
@@ -12632,6 +12657,7 @@ static void decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
         out[i] = b;
         pred.finish_byte(b);
     }
+    return dec.finished_exactly();
 }
 
 
@@ -15206,6 +15232,14 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
 }
 #endif // PIPR_EMBEDDED_LIB
 
+static constexpr uint64_t CM_MAX_EXPANSION_RATIO = 65536;
+
+static inline bool cm_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
+    if (comp_len < RangeDecoder::MIN_STREAM_BYTES) return false;
+    const uint64_t scaled = (uint64_t)comp_len * CM_MAX_EXPANSION_RATIO + 65536;
+    return (uint64_t)raw_len <= std::max<uint64_t>(65536, scaled);
+}
+
 struct DecompressResult {
     bool ok = false;
     std::string error;
@@ -15250,6 +15284,10 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
 
     size_t off = 8;
     uint64_t raw_size = read_u64(comp + off); off += 8;
+    if (raw_size > (uint64_t)std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "archive output too large\n");
+        return result;
+    }
     if (ver == 8) {
         if (!use_nctr || use_xfm) {
             std::fprintf(stderr, "inconsistent semantic NCTR archive flags\n");
@@ -15296,8 +15334,26 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         nctr_residual_len = read_u64(comp + off); off += 8;
         if (nctr_residual_len > stream_size) { std::fprintf(stderr, "corrupt NCTR residual length\n"); return result; }
     }
+    if (stream_size > (uint64_t)std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "archive stream too large\n");
+        return result;
+    }
+    if (use_xfm) {
+        const uint64_t dict_scaled = (uint64_t)dict_comp_len * 256;
+        if (dict_raw_len == 0 || dict_raw_len > (64u << 20) || dict_comp_len < RangeDecoder::MIN_STREAM_BYTES ||
+            (uint64_t)dict_comp_len > csize ||
+            (uint64_t)dict_raw_len > std::max<uint64_t>(1u << 20, dict_scaled)) {
+            std::fprintf(stderr, "corrupt dictionary geometry\n");
+            return result;
+        }
+    }
+    if (use_nctr && stream_size > std::max<uint64_t>(65536, (uint64_t)csize * CM_MAX_EXPANSION_RATIO + 65536)) {
+        std::fprintf(stderr, "implausible NCTR stream expansion\n");
+        return result;
+    }
     if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return result; }
     uint32_t nblocks = read_u32(comp + off); off += 4;
+    if (!nblocks) { std::fprintf(stderr, "corrupt block count\n"); return result; }
     uint32_t seed_len = 0;
     SeedMode seed_mode = SeedMode::Full;
     if (ver >= 6) {
@@ -15320,12 +15376,25 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     size_t dict_off = payload_off;
     size_t coff = payload_off + (use_xfm ? (size_t)dict_comp_len : 0);
 
+    if ((use_xfm && (size_t)dict_comp_len > csize - payload_off) || coff > csize) {
+        std::fprintf(stderr, "corrupt dictionary payload bounds\n");
+        return result;
+    }
     for (uint32_t i = 0; i < nblocks; ++i) {
         uint32_t rl = read_u32(comp + off + i * ent_size);
         uint32_t cl = read_u32(comp + off + i * ent_size + 4);
         uint8_t method = (ver == 4) ? METHOD_CM : comp[off + i * ent_size + 8];
         if (method > METHOD_RASTER2D) {
             std::fprintf(stderr, "corrupt archive block method\n");
+            return result;
+        }
+        if ((method == METHOD_STORE && cl != rl) ||
+            ((method == METHOD_CM || method >= METHOD_QRECORD) && !cm_block_geometry_valid(rl, cl))) {
+            std::fprintf(stderr, "implausible archive block geometry\n");
+            return result;
+        }
+        if (rl > stream_size - roff || cl > csize - coff) {
+            std::fprintf(stderr, "corrupt archive block table\n");
             return result;
         }
         metas[i] = {roff, rl, coff, cl, method};
@@ -15340,7 +15409,10 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     DynDict dict;
     if (use_xfm) {
         std::vector<uint8_t> dict_raw(dict_raw_len);
-        decompress_block(comp + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, -1, nullptr, 0, 7, 7);
+        if (!decompress_block(comp + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, -1, nullptr, 0, 7, 7)) {
+            std::fprintf(stderr, "corrupt dictionary payload\n");
+            return result;
+        }
         if (!deserialize_dict(dict_raw.data(), dict_raw.size(), dict)) {
             std::fprintf(stderr, "corrupt dictionary\n");
             return result;
@@ -15363,10 +15435,13 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
         std::unique_ptr<Predictor> seed_pred;
-        decompress_block_capture(comp + metas[0].comp_off, metas[0].comp_len,
-                                 stream_out.data(), seed_len, level,
-                                 use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
-                                 lr_shift, apm_rate, seed_pred, geom);
+        if (!decompress_block_capture(comp + metas[0].comp_off, metas[0].comp_len,
+                                      stream_out.data(), seed_len, level,
+                                      use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
+                                      lr_shift, apm_rate, seed_pred, geom) || !seed_pred) {
+            std::fprintf(stderr, "corrupt seed payload\n");
+            return result;
+        }
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
         std::atomic<uint32_t> next_blk{1};
@@ -15414,10 +15489,13 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                             break;
                         }
                     } else {
-                        decompress_block_seeded(stream_out.data(), seed_len,
-                                                comp + m.comp_off, m.comp_len,
-                                                stream_out.data() + m.raw_off, m.raw_len,
-                                                *seed_pred, seed_mode);
+                        if (!decompress_block_seeded(stream_out.data(), seed_len,
+                                                     comp + m.comp_off, m.comp_len,
+                                                     stream_out.data() + m.raw_off, m.raw_len,
+                                                     *seed_pred, seed_mode)) {
+                            blocks_ok = false;
+                            break;
+                        }
                     }
                 }
             });
@@ -15471,9 +15549,12 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                             break;
                         }
                     } else {
-                        decompress_block(comp + m.comp_off, m.comp_len,
-                                         stream_out.data() + m.raw_off, m.raw_len, level,
-                                         use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom);
+                        if (!decompress_block(comp + m.comp_off, m.comp_len,
+                                              stream_out.data() + m.raw_off, m.raw_len, level,
+                                              use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom)) {
+                            blocks_ok = false;
+                            break;
+                        }
                     }
                 }
             });
@@ -15486,15 +15567,11 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     }
 
     std::vector<uint8_t> final_out;
-    const uint8_t *out_ptr = stream_out.data();
-    size_t out_len = stream_out.size();
     if (use_xfm) {
         if (!inverse_transform(stream_out.data(), stream_out.size(), dict, final_out, raw_size)) {
             std::fprintf(stderr, "inverse transform failed\n");
             return result;
         }
-        out_ptr = final_out.data();
-        out_len = final_out.size();
     } else if (use_nctr) {
         try {
             if (nctr_residual_len > stream_out.size()) throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR residual split");
@@ -15507,11 +15584,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             std::fprintf(stderr, "NCTR inverse transform failed: %s\n", e.what());
             return result;
         }
-        out_ptr = final_out.data();
-        out_len = final_out.size();
     }
 
-    if (out_len > 0) result.data.assign(out_ptr, out_ptr + out_len);
+    if (use_xfm || use_nctr) result.data = std::move(final_out);
+    else result.data = std::move(stream_out);
+    if (result.data.size() != (size_t)raw_size) {
+        std::fprintf(stderr, "decoded output length mismatch\n");
+        return result;
+    }
     result.ok = true;
     result.raw_size = raw_size;
     result.blocks = nblocks;

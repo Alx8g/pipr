@@ -2636,11 +2636,18 @@ struct PpmdMemIn {
     const Byte *data;
     size_t len;
     size_t pos;
+    size_t overread;
+    bool eof_error;
 };
+
+static constexpr size_t PPMD_MAX_OVERREAD_BYTES = 0;
 
 static Byte ppmd_mem_read(IByteInPtr p) {
     PpmdMemIn *self = (PpmdMemIn *)(void *)p;
-    return self->pos < self->len ? self->data[self->pos++] : 0;
+    if (self->pos < self->len) return self->data[self->pos++];
+    ++self->overread;
+    if (self->overread > PPMD_MAX_OVERREAD_BYTES) self->eof_error = true;
+    return 0;
 }
 
 [[maybe_unused]] static constexpr uint32_t MAGIC = 0x455a4c50u; // "EZLP"
@@ -4677,19 +4684,27 @@ static bool decompress_ppm_block_model(const uint8_t *in, size_t in_len, uint8_t
         Ppmd8_Init(&pp, ppm_order, PPMD8_RESTORE_METHOD_RESTART);
     }
 
-    PpmdMemIn mi{{ppmd_mem_read}, (const Byte *)in, in_len, 0};
+    PpmdMemIn mi{{ppmd_mem_read}, (const Byte *)in, in_len, 0, 0, false};
     pp.Stream.In = &mi.vt;
     if (!Ppmd8_Init_RangeDec(&pp)) {
         Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
         return false;
     }
     for (uint32_t i = 0; i < raw_len; ++i) {
+        if (mi.eof_error) {
+            Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+            return false;
+        }
         int sym = Ppmd8_DecodeSymbol(&pp);
         if (sym < 0) {
             Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
             return false;
         }
         out[i] = (uint8_t)sym;
+    }
+    if (mi.eof_error || mi.pos != mi.len) {
+        Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+        return false;
     }
     if (snapshot_out && !ppmd_snapshot_create(pp, *snapshot_out)) {
         Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
@@ -5033,16 +5048,25 @@ struct FastRangeEnc {
 
 struct FastRangeDec {
     static constexpr uint32_t TOP = 1u << 24;
+    static constexpr size_t MAX_OVERREAD_BYTES = 0;
     const uint8_t *p;
     size_t len;
     size_t pos = 0;
+    size_t overread_bytes = 0;
+    bool eof_error = false;
     uint32_t range = 0xffffffffu;
     uint32_t code = 0;
     FastRangeDec(const uint8_t *p_, size_t len_) : p(p_), len(len_) {
         if (len) ++pos;
         for (int i = 0; i < 4; ++i) code = (code << 8) | read();
     }
-    inline uint8_t read() { return pos < len ? p[pos++] : 0; }
+    inline uint8_t read() {
+        if (pos < len) return p[pos++];
+        ++overread_bytes;
+        if (overread_bytes > MAX_OVERREAD_BYTES) eof_error = true;
+        return 0;
+    }
+    inline bool finished_exactly() const { return !eof_error && pos == len && len >= 5; }
     inline uint32_t freq(uint32_t total) const { return code / (range / total); }
     inline void remove(uint32_t cum, uint32_t f, uint32_t total) {
         range /= total;
@@ -5350,7 +5374,7 @@ static bool decompress_u16raster_block(const uint8_t *in, size_t in_len, uint8_t
         out[lo_i] = (uint8_t)s[i];
         out[hi_i] = (uint8_t)(s[i] >> 8);
     }
-    return true;
+    return !lod.eof_error && !hid.eof_error;
 }
 
 
@@ -5970,7 +5994,7 @@ static bool nctr_abit_decode(const uint8_t *in, size_t in_len, uint8_t *out, siz
         out[i] = (uint8_t)x;
         prev = (uint8_t)x;
     }
-    return true;
+    return !dec.eof_error;
 }
 
 // Five-bit categorical symbol coder shared by the DEFLATE length- and
@@ -6036,7 +6060,7 @@ static bool nctr_sym5_decode(const uint8_t *in, size_t in_len, uint8_t *out, siz
         prev2 = prev;
         prev = x;
     }
-    return true;
+    return !dec.eof_error;
 }
 
 // Three-way order-0/order-1/order-2 bitwise byte coder used for the ULEB
@@ -6101,7 +6125,7 @@ static bool nctr_abit3_decode(const uint8_t *in, size_t in_len, uint8_t *out, si
         b = a;
         a = (uint8_t)x;
     }
-    return true;
+    return !dec.eof_error;
 }
 
 // LZ compression of the DEFLATE literal byte stream with entropy-coded
@@ -7689,19 +7713,27 @@ static bool decompress_ppm_block(const uint8_t *in, size_t in_len, uint8_t *out,
     if (!Ppmd8_Alloc(&pp, ppmd_memory_for(raw_len), &PPMD_STD_ALLOC)) return false;
     Ppmd8_Init(&pp, ppm_order, PPMD8_RESTORE_METHOD_RESTART);
 
-    PpmdMemIn mi{{ppmd_mem_read}, (const Byte *)in, in_len, 0};
+    PpmdMemIn mi{{ppmd_mem_read}, (const Byte *)in, in_len, 0, 0, false};
     pp.Stream.In = &mi.vt;
     if (!Ppmd8_Init_RangeDec(&pp)) {
         Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
         return false;
     }
     for (uint32_t i = 0; i < raw_len; ++i) {
+        if (mi.eof_error) {
+            Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+            return false;
+        }
         int sym = Ppmd8_DecodeSymbol(&pp);
         if (sym < 0) {
             Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
             return false;
         }
         out[i] = (uint8_t)sym;
+    }
+    if (mi.eof_error || mi.pos != mi.len) {
+        Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+        return false;
     }
 
     Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
@@ -7958,6 +7990,13 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
 }
 #endif // PIPR_EMBEDDED_LIB
 
+static constexpr uint64_t LZP_ENTROPY_MAX_EXPANSION_RATIO = 65536;
+
+static inline bool entropy_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
+    const uint64_t scaled = (uint64_t)comp_len * LZP_ENTROPY_MAX_EXPANSION_RATIO;
+    return (uint64_t)raw_len <= std::max<uint64_t>(65536, scaled + 65536);
+}
+
 struct DecompressResult {
     bool ok = false;
     std::string error;
@@ -7997,6 +8036,15 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         return result;
     }
 
+    const uint64_t min_entry_bytes = nblocks > 1 ? 3u : 2u;
+    if ((uint64_t)nblocks * min_entry_bytes > (uint64_t)(hend - hp)) {
+        std::fprintf(stderr, "truncated archive block table\n");
+        return result;
+    }
+    if (raw_size > (uint64_t)std::numeric_limits<size_t>::max()) {
+        std::fprintf(stderr, "archive output too large\n");
+        return result;
+    }
     struct BlockMeta { uint64_t raw_off; uint32_t raw_len; size_t comp_off; uint32_t comp_len; uint8_t method; };
     std::vector<BlockMeta> metas(nblocks);
     uint64_t roff = 0;
@@ -8012,9 +8060,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
         const uint8_t method = *hp++;
+        if (method > METHOD_QRECORD || (method == METHOD_STORE && cl64 != rl64) ||
+            (method != METHOD_STORE && method != METHOD_RLE && !entropy_block_geometry_valid((uint32_t)rl64, (uint32_t)cl64)) ||
+            rl64 > raw_size - roff) {
+            std::fprintf(stderr, "corrupt archive block table\n");
+            return result;
+        }
         metas[i] = {roff, (uint32_t)rl64, 0, (uint32_t)cl64, method};
         roff += rl64;
-        if (roff > raw_size) break;
     }
     size_t coff = (size_t)(hp - comp);
     for (uint32_t i = 0; i < nblocks; ++i) {
@@ -8043,9 +8096,8 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         has_dependents[warm_donor[i]] = 1;
     }
 
-    // Decode fills every byte before anything is written out, so avoid the
-    // vector constructor's full zero-initialisation of large outputs.
-    std::unique_ptr<uint8_t[]> out(new uint8_t[(size_t)raw_size]);
+    result.data.resize((size_t)raw_size);
+    uint8_t *out = result.data.data();
     std::atomic<int> decode_error{0};
     int nworkers = (int)std::min<uint32_t>((uint32_t)threads, nblocks);
     std::vector<std::unique_ptr<PpmdModelSnapshot>> snapshots(nblocks);
@@ -8061,15 +8113,15 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         }
         if (m.method == METHOD_STORE) {
             ok = (m.comp_len == m.raw_len);
-            if (ok) std::memcpy(out.get() + m.raw_off, comp + m.comp_off, m.raw_len);
+            if (ok) std::memcpy(out + m.raw_off, comp + m.comp_off, m.raw_len);
         } else if (m.method == METHOD_PPM) {
             if (has_dependents[bi]) {
                 ok = decompress_ppm_block_model(comp + m.comp_off, m.comp_len,
-                                                out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
+                                                out + m.raw_off, m.raw_len, PPMD_ORDER,
                                                 shared_model_mem, nullptr, snap_out);
             } else {
                 ok = decompress_ppm_block(comp + m.comp_off, m.comp_len,
-                                          out.get() + m.raw_off, m.raw_len);
+                                          out + m.raw_off, m.raw_len);
             }
         } else if (m.method == METHOD_PPM_WARM) {
             const uint32_t donor = warm_donor[bi];
@@ -8077,40 +8129,40 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             const PpmdModelSnapshot *warm = donor < nblocks ? snapshots[donor].get() : nullptr;
             ok = warm && skip <= m.comp_len &&
                  decompress_ppm_block_model(comp + m.comp_off + skip, m.comp_len - skip,
-                                            out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
+                                            out + m.raw_off, m.raw_len, PPMD_ORDER,
                                             shared_model_mem, warm, snap_out);
         } else if (m.method == METHOD_RLE) {
             ok = rle_decode(comp + m.comp_off, m.comp_len,
-                            out.get() + m.raw_off, m.raw_len);
+                            out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_PPM_E8E9) {
             ok = decompress_ppm_block(comp + m.comp_off, m.comp_len,
-                                      out.get() + m.raw_off, m.raw_len);
-            if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
+                                      out + m.raw_off, m.raw_len);
+            if (ok) e8e9_transform_in_place(out + m.raw_off, m.raw_len, true);
         } else if (m.method == METHOD_LZ) {
             ok = decompress_lz_block(comp + m.comp_off, m.comp_len,
-                                     out.get() + m.raw_off, m.raw_len);
+                                     out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_HYBRID) {
             ok = decompress_hybrid_zip_block(comp + m.comp_off, m.comp_len,
-                                             out.get() + m.raw_off, m.raw_len);
+                                             out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_LZ_E8E9) {
             ok = decompress_lz_block(comp + m.comp_off, m.comp_len,
-                                     out.get() + m.raw_off, m.raw_len);
-            if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
+                                     out + m.raw_off, m.raw_len);
+            if (ok) e8e9_transform_in_place(out + m.raw_off, m.raw_len, true);
         } else if (m.method == METHOD_ZIPRECOMP) {
             ok = decompress_hybrid_ziprecomp_block(comp + m.comp_off, m.comp_len,
-                                                   out.get() + m.raw_off, m.raw_len, threads);
+                                                   out + m.raw_off, m.raw_len, threads);
         } else if (m.method == METHOD_U16RASTER) {
             ok = decompress_u16raster_block(comp + m.comp_off, m.comp_len,
-                                            out.get() + m.raw_off, m.raw_len);
+                                            out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_COLUMNAR) {
             ok = decompress_columnar_block(comp + m.comp_off, m.comp_len,
-                                           out.get() + m.raw_off, m.raw_len);
+                                           out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_QRECORD) {
             ok = decompress_qrecord_block(comp + m.comp_off, m.comp_len,
-                                          out.get() + m.raw_off, m.raw_len);
+                                          out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_SUBWORD_PPM) {
             ok = decompress_subword_ppm_block(comp + m.comp_off, m.comp_len,
-                                              out.get() + m.raw_off, m.raw_len);
+                                              out + m.raw_off, m.raw_len);
         }
         if (!ok) decode_error.store(1);
     };
@@ -8158,10 +8210,6 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         return result;
     }
 
-    if (raw_size > 0) {
-        result.data.resize((size_t)raw_size);
-        std::memcpy(result.data.data(), out.get(), (size_t)raw_size);
-    }
     result.ok = true;
     result.raw_size = raw_size;
     result.blocks = nblocks;

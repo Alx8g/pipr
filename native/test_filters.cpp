@@ -638,6 +638,28 @@ static void test_speed_probe() {
                 wav.size(), dt, wav.size() / std::max(dt, 1e-9) / 1e6);
 }
 
+
+static void test_jpeg_allocation_bomb() {
+    static const uint8_t bomb[] = {
+        0xff,0xd8,0xff,0xc4,0x00,0x26,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xc0,0x00,0x0b,0x08,0x40,
+        0x00,0x40,0x00,0x01,0x01,0x11,0x00,0xff,0xda,0x00,0x08,0x01,0x01,0x00,0x00,0x3f,
+        0x00
+    };
+    std::vector<uint8_t> out;
+    size_t consumed = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = pipr_jpeg::compress(bomb, sizeof(bomb), out, consumed);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ok, "jpeg 4m-block allocation bomb rejected");
+    CHECK(ms < 20.0, "jpeg 4m-block allocation bomb rejected quickly");
+    pipr_filters::ApplyResult fr = pipr_filters::apply(std::vector<uint8_t>(bomb, bomb + sizeof(bomb)));
+    std::vector<uint8_t> inv;
+    CHECK(pipr_filters::invert(fr.data, fr.metadata, inv), "jpeg bomb filter inversion well-formed");
+    CHECK(inv == std::vector<uint8_t>(bomb, bomb + sizeof(bomb)), "jpeg bomb filter fallback bit-exact");
+}
+
 int main() {
     test_primitive_filters();
     test_media_primitives();
@@ -645,6 +667,7 @@ int main() {
     test_base64_matrix();
     test_fuzz();
     test_speed_probe();
+    test_jpeg_allocation_bomb();
     std::printf("test_filters: checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures == 0) std::printf("PASS\n");
     return g_failures ? 1 : 0;

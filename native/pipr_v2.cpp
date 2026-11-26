@@ -50,14 +50,18 @@ namespace fs = std::filesystem;
 
 static constexpr size_t HEADER_SIZE = 78;
 static constexpr uint8_t FORMAT_VERSION = 1;
+static constexpr uint8_t FORMAT_VERSION_LANES = 2;
 static constexpr uint8_t FLAG_SOLID = 1u << 0;
 static constexpr uint8_t FLAG_FILTERS = 1u << 1;
+static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
 static constexpr unsigned BACKEND_SHIFT = 2;
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2 };
 enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2 };
 
 struct ArchiveInfo {
+    uint8_t container_version = FORMAT_VERSION;
+    bool store_lane = false;
     bool solid = false;
     bool filters = false;
     Backend backend = Backend::Balanced;
@@ -326,12 +330,13 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         error = "invalid archive magic (not a PPR2 archive)";
         return false;
     }
-    if (h[4] != FORMAT_VERSION) {
+    if (h[4] != FORMAT_VERSION && h[4] != FORMAT_VERSION_LANES) {
         error = "unsupported PPR2 container version";
         return false;
     }
+    info.container_version = h[4];
     const uint8_t flags = h[5];
-    if ((flags & 0xf0u) != 0) {
+    if ((flags & 0xe0u) != 0 || (info.container_version == FORMAT_VERSION && (flags & FLAG_STORE_LANE) != 0)) {
         error = "unsupported PPR2 flag bits";
         return false;
     }
@@ -349,6 +354,7 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
 
     info.solid = (flags & FLAG_SOLID) != 0;
     info.filters = (flags & FLAG_FILTERS) != 0;
+    info.store_lane = (flags & FLAG_STORE_LANE) != 0;
     info.backend = (Backend)backend_bits;
     info.raw_size = load_u64le(h + 6);
     std::copy_n(h + 14, 32, info.raw_sha256.begin());
@@ -363,6 +369,10 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
     }
     if (info.filters && info.filter_meta_size == 0) {
         error = "filter flag set with empty metadata";
+        return false;
+    }
+    if (info.store_lane && (!info.solid || info.filters)) {
+        error = "store-lane flag requires an otherwise unfiltered solid archive";
         return false;
     }
     if (info.raw_size > (uint64_t)SIZE_MAX || info.filtered_size > (uint64_t)SIZE_MAX ||
@@ -380,7 +390,12 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         return false;
     }
     const uint64_t expected = (uint64_t)HEADER_SIZE + info.filter_meta_size + info.backend_size;
-    if (expected != archive.size()) {
+    if (info.store_lane) {
+        if (expected > archive.size()) {
+            error = "truncated PPR2 payload";
+            return false;
+        }
+    } else if (expected != archive.size()) {
         error = expected < archive.size() ? "trailing bytes after PPR2 payload" : "truncated PPR2 payload";
         return false;
     }
@@ -397,10 +412,11 @@ inline std::vector<uint8_t> make_header(const ArchiveInfo &info) {
     std::vector<uint8_t> h;
     h.reserve(HEADER_SIZE);
     h.insert(h.end(), {'P', 'P', 'R', '2'});
-    h.push_back(FORMAT_VERSION);
+    h.push_back(info.container_version);
     uint8_t flags = 0;
     if (info.solid) flags |= FLAG_SOLID;
     if (info.filters) flags |= FLAG_FILTERS;
+    if (info.store_lane) flags |= FLAG_STORE_LANE;
     flags |= (uint8_t)(((uint8_t)info.backend & 3u) << BACKEND_SHIFT);
     h.push_back(flags);
     append_u64le(h, info.raw_size);
@@ -425,9 +441,19 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
         out.error = decoded.error;
         return out;
     }
-    if (decoded.bytes.size() != out.info.filtered_size) {
+    const size_t stored_lane_size = archive.size() - out.info.payload_offset - (size_t)out.info.backend_size;
+    if (!out.info.store_lane && decoded.bytes.size() != out.info.filtered_size) {
         out.error = "backend output length does not match PPR2 header";
         return out;
+    }
+    if (out.info.store_lane) {
+        if ((uint64_t)stored_lane_size > out.info.filtered_size ||
+            decoded.bytes.size() != (size_t)(out.info.filtered_size - stored_lane_size)) {
+            out.error = "split solid lane lengths do not match PPR2 header";
+            return out;
+        }
+        const uint8_t *lane = archive.data() + out.info.payload_offset + (size_t)out.info.backend_size;
+        decoded.bytes.insert(decoded.bytes.end(), lane, lane + stored_lane_size);
     }
 
     std::vector<uint8_t> raw;
@@ -485,7 +511,7 @@ inline bool path_is_regular_file_no_symlink(const fs::path &path, bool &is_file,
 }
 
 inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mode mode,
-                                int threads, bool enable_filters,
+                                int threads, bool enable_filters, uint64_t bypass_size,
                                 std::vector<uint8_t> &archive_out, CompressStats &stats,
                                 std::string &error) {
     auto t0 = std::chrono::steady_clock::now();
@@ -506,8 +532,27 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     bool have_encoded = false;
     bool use_filters = false;
     bool fallback = false;
+    bool split_store_lane = solid && enable_filters && bypass_size != 0 && bypass_size < raw.size();
 
-    if (enable_filters) {
+    if (split_store_lane) {
+        const size_t prefix = raw.size() - (size_t)bypass_size;
+        engine_input.assign(raw.begin(), raw.begin() + (ptrdiff_t)prefix);
+        encoded = encode_backend(mode, engine_input, threads);
+        if (!encoded.ok) {
+            error = encoded.error;
+            return false;
+        }
+        encoded.bytes.insert(encoded.bytes.end(), raw.begin() + (ptrdiff_t)prefix, raw.end());
+        // backend_size remains the compressed prefix only; the trailing bytes
+        // are a STORE lane whose length is implicit in the container length.
+        const uint64_t compressed_prefix_size = (uint64_t)encoded.bytes.size() - bypass_size;
+        encoded.bytes.resize((size_t)compressed_prefix_size + (size_t)bypass_size);
+        have_encoded = true;
+        info.container_version = FORMAT_VERSION_LANES;
+        info.store_lane = true;
+    }
+
+    if (!split_store_lane && enable_filters && !solid) {
         pipr_filters::Options fopt;
         pipr_filters::ApplyResult filtered = pipr_filters::apply(raw, fopt);
         if (filtered.active()) {
@@ -559,9 +604,9 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     }
 
     info.filters = use_filters;
-    info.filtered_size = engine_input.size();
+    info.filtered_size = split_store_lane ? raw.size() : engine_input.size();
     info.filter_meta_size = filter_meta.size();
-    info.backend_size = encoded.bytes.size();
+    info.backend_size = encoded.bytes.size() - (split_store_lane ? bypass_size : 0);
     std::vector<uint8_t> header = make_header(info);
     archive_out.clear();
     archive_out.reserve(HEADER_SIZE + filter_meta.size() + encoded.bytes.size());
@@ -571,7 +616,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     stats.filters = use_filters;
     stats.filter_fallback = fallback;
-    stats.filtered_size = engine_input.size();
+    stats.filtered_size = split_store_lane ? raw.size() : engine_input.size();
     stats.meta_size = filter_meta.size();
     stats.archive_size = archive_out.size();
     stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -762,12 +807,18 @@ inline int cmd_compress(int argc, char **argv) {
     std::vector<uint8_t> raw;
     size_t file_count = 0;
     size_t dir_count = 0;
+    uint64_t solid_bypass_size = 0;
+    size_t solid_filtered_files = 0;
     if (solid) {
-        pipr_solid::PackResult packed = pipr_solid::pack_inputs(inputs);
+        pipr_solid::PackOptions solid_options;
+        solid_options.per_file_filters = !opt.no_filter;
+        pipr_solid::PackResult packed = pipr_solid::pack_inputs(inputs, solid_options);
         if (!packed.ok) {
             std::fprintf(stderr, "pipr: solid packing failed: %s\n", packed.error.c_str());
             return 1;
         }
+        solid_bypass_size = packed.manifest.bypass_size;
+        solid_filtered_files = packed.manifest.filtered_files;
         raw = std::move(packed.stream);
         file_count = packed.manifest.file_count;
         dir_count = packed.manifest.directory_count;
@@ -784,12 +835,14 @@ inline int cmd_compress(int argc, char **argv) {
     int threads = opt.threads ? opt.threads : auto_threads(raw.size(), solid, opt.mode);
     std::vector<uint8_t> archive;
     CompressStats st;
-    if (!compress_raw_stream(raw, solid, opt.mode, threads, !opt.no_filter, archive, st, error)) {
+    if (!compress_raw_stream(raw, solid, opt.mode, threads, !opt.no_filter,
+                                solid && !opt.no_filter ? solid_bypass_size : 0, archive, st, error)) {
         std::fprintf(stderr, "pipr: compression failed: %s\n", error.c_str());
         return 1;
     }
     st.file_count = file_count;
     st.directory_count = dir_count;
+    if (solid && !opt.no_filter && solid_filtered_files) st.filters = true;
     if (!write_file(output, archive, error)) {
         std::fprintf(stderr, "pipr: %s\n", error.c_str());
         return 1;

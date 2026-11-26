@@ -225,6 +225,144 @@ static std::vector<uint8_t> embedded_jpeg() {
     return out;
 }
 
+
+static std::vector<uint8_t> embedded_progressive_jpeg() {
+    static const char *encoded =
+        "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"
+        "ayj7EXEZhpFxdWaIdbJ6NzMbE8YlE2KEn//Z";
+    std::vector<uint8_t> out;
+    if (!base64_decode(std::string(encoded), out)) return {};
+    return out;
+}
+
 static std::vector<uint8_t> make_test_csv() {
     std::string s = "date,host,level,latency,worker,message\n";
     for (int i = 0; i < 700; ++i) {
@@ -552,6 +690,43 @@ int main(int argc, char **argv) {
         expect(tc.rc == 0 && td.rc == 0 && compare_files(tin, tout), "media-jpeg-trailing-roundtrip");
     }
 
+    // Per-file filtering inside mixed solid archives: JPEG payloads enter the
+    // bypass lane while CSV/WAV/text remain in the compressible solid lane.
+    {
+        const fs::path mixed = root / "mixed_perfile_src";
+        fs::create_directories(mixed / "nested");
+        expect(write_bytes(mixed / "nested" / "progressive.jpg", embedded_progressive_jpeg()),
+               "mixed-progressive-fixture-write");
+        expect(write_bytes(mixed / "baseline.jpg", embedded_jpeg()), "mixed-baseline-fixture-write");
+        expect(write_bytes(mixed / "logs.csv", make_test_csv()), "mixed-csv-fixture-write");
+        expect(write_bytes(mixed / "audio.wav", make_test_wav()), "mixed-wav-fixture-write");
+        const std::string text = "solid source text\nwith repeated repeated repeated lines\n";
+        expect(write_bytes(mixed / "notes.txt", std::vector<uint8_t>(text.begin(), text.end())), "mixed-text-write");
+
+        pipr_solid::PackOptions pack_options;
+        pack_options.per_file_filters = true;
+        pipr_solid::PackResult packed = pipr_solid::pack_inputs({mixed}, pack_options);
+        expect(packed.ok && packed.manifest.version == 2 && packed.manifest.filtered_files >= 3 &&
+                   packed.manifest.bypass_size > 0 && packed.manifest.compressible_size > 0,
+               "solid-perfile-v2-manifest-lanes");
+        pipr_solid::ParseResult direct_parse = pipr_solid::parse_manifest(packed.stream.data(), packed.stream.size());
+        expect(direct_parse.ok, "solid-perfile-direct-parse");
+        std::string direct_verify_error;
+        expect(direct_parse.ok && pipr_solid::verify_file_crcs(packed.stream.data(), packed.stream.size(), direct_parse, direct_verify_error),
+               "solid-perfile-direct-crc-verify");
+
+        const fs::path arc = root / "mixed_perfile.fast.pipr";
+        const fs::path raw_arc = root / "mixed_perfile.nofilter.pipr";
+        const fs::path dst = root / "mixed_perfile_dst";
+        CmdResult c = run_pipr(pipr, "c --mode fast " + shell_quote(mixed) + " " + shell_quote(arc));
+        CmdResult cn = run_pipr(pipr, "c --mode fast --no-filter " + shell_quote(mixed) + " " + shell_quote(raw_arc));
+        CmdResult d = run_pipr(pipr, "d " + shell_quote(arc) + " " + shell_quote(dst));
+        CmdResult diff = run_cmd("diff -rq " + shell_quote(mixed) + " " + shell_quote(dst));
+        expect(c.rc == 0 && cn.rc == 0 && d.rc == 0, "solid-perfile-mixed-roundtrip");
+        expect(diff.rc == 0, "solid-perfile-mixed-diff-rq");
+        expect(path_size(arc) < path_size(raw_arc), "solid-perfile-filter-shrinks-mixed");
+    }
+
     // Standard six-input matrix in fast and balanced modes.
     const std::vector<std::string> standard_names = {
         "lean1m.bin", "mozilla1m.bin", "xray1m.bin", "enwik1m.bin", "random64k.bin", "zeros1m.bin"
@@ -620,6 +795,32 @@ int main(int argc, char **argv) {
             r = run_pipr(pipr, "t " + shell_quote(root / "random4k.badheader.pipr"));
             expect(r.rc != 0 && contains(r.output, "header CRC-32"), "security-header-crc-reject");
         }
+    }
+
+
+    // Red-team allocation-bomb archives: strict backend geometry must reject
+    // these tiny inputs before pre-allocating attacker-declared outputs.
+    {
+        static const uint8_t stream256_archive[] = {0x50,0x50,0x52,0x32,0x01,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1c,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xde,0x6e,0x69,0x3f,0x50,0x49,0x50,0x52,0x04,0x00,0x00,0x77,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x00};
+        const fs::path stream256_path = root / "stream256.pipr";
+        expect(write_bytes(stream256_path, std::vector<uint8_t>(stream256_archive, stream256_archive + sizeof(stream256_archive))), "bomb-stream256-write");
+        CmdResult stream256_r = run_pipr(pipr, "t " + shell_quote(stream256_path));
+        expect(stream256_r.rc != 0 && stream256_r.seconds * 1000.0 < 100.0, "bomb-stream256-fast-reject");
+        static const uint8_t dict256_archive[] = {0x50,0x50,0x52,0x32,0x01,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x2f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x40,0x3a,0x2b,0x34,0x50,0x49,0x50,0x52,0x05,0x00,0x01,0x77,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+        const fs::path dict256_path = root / "dict256.pipr";
+        expect(write_bytes(dict256_path, std::vector<uint8_t>(dict256_archive, dict256_archive + sizeof(dict256_archive))), "bomb-dict256-write");
+        CmdResult dict256_r = run_pipr(pipr, "t " + shell_quote(dict256_path));
+        expect(dict256_r.rc != 0 && dict256_r.seconds * 1000.0 < 100.0, "bomb-dict256-fast-reject");
+        static const uint8_t ezraw256_archive[] = {0x50,0x50,0x52,0x32,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0d,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x19,0xa2,0x8f,0x6d,0x45,0x5a,0x04,0x00,0x80,0x80,0x80,0x80,0x01,0x01,0x01,0x00,0x00};
+        const fs::path ezraw256_path = root / "ezraw256.pipr";
+        expect(write_bytes(ezraw256_path, std::vector<uint8_t>(ezraw256_archive, ezraw256_archive + sizeof(ezraw256_archive))), "bomb-ezraw256-write");
+        CmdResult ezraw256_r = run_pipr(pipr, "t " + shell_quote(ezraw256_path));
+        expect(ezraw256_r.rc != 0 && ezraw256_r.seconds * 1000.0 < 20.0, "bomb-ezraw256-fast-reject");
+        static const uint8_t ezblocks10m_archive[] = {0x50,0x50,0x52,0x32,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x09,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xac,0xc5,0xe9,0x45,0x5a,0x04,0x00,0x00,0x80,0xad,0xe2,0x04};
+        const fs::path ezblocks10m_path = root / "ezblocks10m.pipr";
+        expect(write_bytes(ezblocks10m_path, std::vector<uint8_t>(ezblocks10m_archive, ezblocks10m_archive + sizeof(ezblocks10m_archive))), "bomb-ezblocks10m-write");
+        CmdResult ezblocks10m_r = run_pipr(pipr, "t " + shell_quote(ezblocks10m_path));
+        expect(ezblocks10m_r.rc != 0 && ezblocks10m_r.seconds * 1000.0 < 20.0, "bomb-ezblocks10m-fast-reject");
     }
 
     // Synthetic path traversal injection into a STORE-backed solid archive.

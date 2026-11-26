@@ -28,6 +28,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "pipr_filters.hpp"
+
 namespace pipr_solid {
 
 namespace fs = std::filesystem;
@@ -206,9 +208,12 @@ struct Entry {
     uint32_t mode = 0;       // permission bits only (0777 mask)
     int64_t mtime_sec = 0;
     uint32_t mtime_nsec = 0;
-    uint64_t size = 0;
-    uint32_t crc32 = 0;
-    uint64_t data_offset = 0; // relative to concatenated file-data area
+    uint64_t size = 0;        // original file size
+    uint32_t crc32 = 0;       // CRC-32 of original file bytes
+    uint64_t data_offset = 0; // relative to concatenated lane-data area
+    uint64_t stored_size = 0; // bytes in the solid stream (size when unfiltered)
+    uint8_t lane = 0;         // 0 compressible lane, 1 store/bypass lane
+    std::vector<uint8_t> filter_meta;
 };
 
 struct Manifest {
@@ -216,6 +221,14 @@ struct Manifest {
     uint64_t data_size = 0;
     size_t file_count = 0;
     size_t directory_count = 0;
+    uint8_t version = 1;
+    size_t filtered_files = 0;
+    uint64_t compressible_size = 0;
+    uint64_t bypass_size = 0;
+};
+
+struct PackOptions {
+    bool per_file_filters = false;
 };
 
 struct PackResult {
@@ -351,8 +364,9 @@ inline bool validate_relative_path(const std::string &path, std::string &error) 
 }
 
 inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
+    const uint8_t version = m.version == 2 ? 2 : 1;
     out.insert(out.end(), {'P', 'S', 'L', 'D'});
-    out.push_back(1); // manifest format version
+    out.push_back(version); // manifest format version
     out.push_back(0); // flags
     out.push_back(0); // reserved
     out.push_back(0); // reserved
@@ -360,7 +374,13 @@ inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
     append_uvar(out, m.data_size);
     for (const Entry &e : m.entries) {
         if (e.path.empty() || e.path.size() > 4096) return false;
-        out.push_back((uint8_t)e.type);
+        uint8_t type_byte = (uint8_t)e.type;
+        if (version == 2 && e.type == EntryType::File) {
+            if (!e.filter_meta.empty()) type_byte |= 0x40u;
+            if (e.lane == 1) type_byte |= 0x80u;
+            else if (e.lane != 0) return false;
+        }
+        out.push_back(type_byte);
         append_uvar(out, e.path.size());
         append_uvar(out, e.mode);
         append_uvar(out, zigzag_encode(e.mtime_sec));
@@ -368,6 +388,13 @@ inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
         append_uvar(out, e.size);
         append_u32(out, e.crc32);
         out.insert(out.end(), e.path.begin(), e.path.end());
+        if (version == 2 && e.type == EntryType::File && !e.filter_meta.empty()) {
+            const uint64_t stored = e.stored_size ? e.stored_size : e.size;
+            if (stored > (uint64_t)INT64_MAX || e.size > (uint64_t)INT64_MAX) return false;
+            append_uvar(out, zigzag_encode((int64_t)stored - (int64_t)e.size));
+            append_uvar(out, e.filter_meta.size());
+            out.insert(out.end(), e.filter_meta.begin(), e.filter_meta.end());
+        }
     }
     return true;
 }
@@ -382,7 +409,8 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         r.error = "invalid solid archive magic";
         return r;
     }
-    if (data[4] != 1) {
+    const uint8_t version = data[4];
+    if (version != 1 && version != 2) {
         r.error = "unsupported solid archive version";
         return r;
     }
@@ -390,6 +418,7 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         r.error = "unsupported solid archive flags";
         return r;
     }
+    r.manifest.version = version;
 
     const uint8_t *p = data + 8;
     const uint8_t *end = data + size;
@@ -403,19 +432,26 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         return r;
     }
     r.manifest.entries.reserve((size_t)count);
-    uint64_t data_cursor = 0;
+    uint64_t lane_cursor[2] = {0, 0};
     for (uint64_t i = 0; i < count; ++i) {
         if (p >= end) {
             r.error = "truncated solid manifest";
             return r;
         }
         const uint8_t type_byte = *p++;
-        if (type_byte != (uint8_t)EntryType::File && type_byte != (uint8_t)EntryType::Directory) {
+        const uint8_t base_type = type_byte & 0x3fu;
+        const bool has_filter = (type_byte & 0x40u) != 0;
+        const uint8_t lane = (type_byte & 0x80u) ? 1 : 0;
+        if (base_type != (uint8_t)EntryType::File && base_type != (uint8_t)EntryType::Directory) {
             r.error = "invalid solid entry type";
             return r;
         }
+        if (version == 1 && (type_byte & 0xc0u) != 0) {
+            r.error = "unsupported v1 solid entry flags";
+            return r;
+        }
         Entry e;
-        e.type = (EntryType)type_byte;
+        e.type = (EntryType)base_type;
         uint64_t path_len = 0, mode = 0, sec_zig = 0, nsec = 0, esize = 0;
         if (!read_uvar(p, end, path_len) || path_len == 0 || path_len > 4096 ||
             !read_uvar(p, end, mode) || mode > 0777 ||
@@ -430,6 +466,7 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         e.mtime_sec = zigzag_decode(sec_zig);
         e.mtime_nsec = (uint32_t)nsec;
         e.size = esize;
+        e.stored_size = esize;
         e.crc32 = load_u32(p);
         p += 4;
         if ((uint64_t)(end - p) < path_len) {
@@ -444,25 +481,72 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
             return r;
         }
         if (e.type == EntryType::Directory) {
-            if (e.size != 0 || e.crc32 != 0) {
+            if ((type_byte & 0xc0u) != 0 || e.size != 0 || e.crc32 != 0) {
                 r.error = "directory entry carries file data metadata";
                 return r;
             }
             ++r.manifest.directory_count;
         } else {
-            e.data_offset = data_cursor;
-            if (UINT64_MAX - data_cursor < e.size) {
+            e.lane = lane;
+            if (lane > 1) {
+                r.error = "invalid solid file lane";
+                return r;
+            }
+            if (has_filter) {
+                if (version != 2) {
+                    r.error = "filter metadata in v1 solid archive";
+                    return r;
+                }
+                uint64_t delta_zig = 0, meta_len = 0;
+                if (!read_uvar(p, end, delta_zig) || !read_uvar(p, end, meta_len) ||
+                    meta_len > (uint64_t)(end - p)) {
+                    r.error = "corrupt per-file filter record";
+                    return r;
+                }
+                const int64_t delta = zigzag_decode(delta_zig);
+                if (delta < 0) {
+                    const uint64_t magnitude = (uint64_t)(-(delta + 1)) + 1;
+                    if (magnitude > e.size) {
+                        r.error = "per-file filtered size overflow";
+                        return r;
+                    }
+                    e.stored_size = e.size - magnitude;
+                } else {
+                    if (UINT64_MAX - e.size < (uint64_t)delta) {
+                        r.error = "per-file filtered size overflow";
+                        return r;
+                    }
+                    e.stored_size = e.size + (uint64_t)delta;
+                }
+                e.filter_meta.assign(p, p + (size_t)meta_len);
+                p += (size_t)meta_len;
+                if (e.filter_meta.empty()) {
+                    r.error = "empty per-file filter metadata";
+                    return r;
+                }
+                ++r.manifest.filtered_files;
+            } else if (version == 2) {
+                e.stored_size = e.size;
+            }
+            e.data_offset = lane_cursor[lane];
+            if (UINT64_MAX - lane_cursor[lane] < e.stored_size) {
                 r.error = "solid data size overflow";
                 return r;
             }
-            data_cursor += e.size;
+            lane_cursor[lane] += e.stored_size;
             ++r.manifest.file_count;
         }
         r.manifest.entries.push_back(std::move(e));
     }
-    if (data_cursor != r.manifest.data_size) {
+    r.manifest.compressible_size = lane_cursor[0];
+    r.manifest.bypass_size = lane_cursor[1];
+    if (UINT64_MAX - lane_cursor[0] < lane_cursor[1] ||
+        lane_cursor[0] + lane_cursor[1] != r.manifest.data_size) {
         r.error = "solid manifest data-size mismatch";
         return r;
+    }
+    for (Entry &e : r.manifest.entries) {
+        if (e.type == EntryType::File && e.lane == 1) e.data_offset += lane_cursor[0];
     }
     const size_t consumed = (size_t)(p - data);
     if (consumed > size || size - consumed != r.manifest.data_size) {
@@ -695,7 +779,8 @@ inline bool set_path_metadata_nofollow(const fs::path &path, uint32_t mode,
 
 } // namespace detail
 
-inline PackResult pack_inputs(const std::vector<fs::path> &inputs) {
+inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
+                              const PackOptions &options = PackOptions()) {
     PackResult result;
     if (inputs.empty()) {
         result.error = "no input paths";
@@ -757,30 +842,28 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs) {
         return a.meta.path < b.meta.path;
     });
 
-    std::vector<uint8_t> file_data;
-    uint64_t total_size = 0;
+    uint64_t total_original = 0;
     for (const detail::ScanEntry &se : files) {
-        if (UINT64_MAX - total_size < se.meta.size) {
+        if (UINT64_MAX - total_original < se.meta.size) {
             result.error = "input data size overflow";
             return result;
         }
-        total_size += se.meta.size;
+        total_original += se.meta.size;
     }
-    if (total_size > (uint64_t)SIZE_MAX) {
-        result.error = "input data too large for in-memory solid stream";
-        return result;
-    }
-    file_data.reserve((size_t)total_size);
 
-    uint64_t data_offset = 0;
+    std::vector<uint8_t> lane0;
+    std::vector<uint8_t> lane1;
+    bool need_v2 = false;
+    size_t filtered_count = 0;
+    uint64_t total_stored = 0;
     for (detail::ScanEntry &se : files) {
-        se.meta.data_offset = data_offset;
-        data_offset += se.meta.size;
         std::ifstream in(se.absolute, std::ios::binary);
         if (!in) {
             result.error = "cannot open input file " + se.absolute.string();
             return result;
         }
+        std::vector<uint8_t> original;
+        original.reserve((size_t)se.meta.size);
         Crc32 crc;
         std::array<char, 1024 * 1024> buf{};
         uint64_t read_total = 0;
@@ -790,7 +873,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs) {
             if (got <= 0) break;
             crc.update((const uint8_t *)buf.data(), (size_t)got);
             const uint8_t *bytes = (const uint8_t *)buf.data();
-            file_data.insert(file_data.end(), bytes, bytes + got);
+            original.insert(original.end(), bytes, bytes + got);
             read_total += (uint64_t)got;
         }
         if (!in.eof() && in.fail()) {
@@ -802,11 +885,58 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs) {
             return result;
         }
         se.meta.crc32 = crc.value();
+        se.meta.stored_size = se.meta.size;
+        se.meta.lane = 0;
+        se.meta.filter_meta.clear();
+
+        std::vector<uint8_t> stored = std::move(original);
+        const bool jpeg_magic = stored.size() >= 4 && stored[0] == 0xff && stored[1] == 0xd8 && stored[2] == 0xff;
+        if (options.per_file_filters && stored.size() >= 32) {
+            pipr_filters::ApplyResult filtered = pipr_filters::apply(stored);
+            if (filtered.active()) {
+                const bool mostly_jpeg = filtered.stats.jpeg_items != 0 &&
+                                         filtered.stats.jpeg_bytes * 2 >= se.meta.size;
+                se.meta.filter_meta = std::move(filtered.metadata);
+                se.meta.stored_size = filtered.data.size();
+                if (mostly_jpeg) se.meta.lane = 1;
+                stored = std::move(filtered.data);
+                need_v2 = true;
+                ++filtered_count;
+            }
+        }
+        // Even a corrupt/unsupported JPEG is already entropy-coded.  Keep it
+        // out of the CM lane rather than wasting time and context on noise.
+        if (jpeg_magic && se.meta.lane == 0) {
+            se.meta.lane = 1;
+            need_v2 = true;
+        }
+        if (stored.size() != se.meta.stored_size) {
+            result.error = "internal per-file stored-size mismatch for " + se.absolute.string();
+            return result;
+        }
+        std::vector<uint8_t> &lane = se.meta.lane ? lane1 : lane0;
+        se.meta.data_offset = lane.size();
+        lane.insert(lane.end(), stored.begin(), stored.end());
+        if (UINT64_MAX - total_stored < se.meta.stored_size) {
+            result.error = "input data size overflow";
+            return result;
+        }
+        total_stored += se.meta.stored_size;
     }
 
-    result.manifest.data_size = total_size;
+    // Lane-1 offsets are relative to the start of the bypass lane in the
+    // canonical stream, which follows the complete compressible lane.
+    for (detail::ScanEntry &se : files) {
+        if (se.meta.lane == 1) se.meta.data_offset += lane0.size();
+    }
+
+    result.manifest.data_size = total_stored;
     result.manifest.file_count = files.size();
     result.manifest.directory_count = dirs.size();
+    result.manifest.version = need_v2 ? 2 : 1;
+    result.manifest.filtered_files = filtered_count;
+    result.manifest.compressible_size = lane0.size();
+    result.manifest.bypass_size = lane1.size();
     result.manifest.entries.reserve(dirs.size() + files.size());
     for (const detail::ScanEntry &se : dirs) result.manifest.entries.push_back(se.meta);
     for (const detail::ScanEntry &se : files) result.manifest.entries.push_back(se.meta);
@@ -816,31 +946,53 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs) {
         result.error = "cannot serialize solid manifest";
         return result;
     }
-    result.stream.reserve(header.size() + file_data.size());
+    result.stream.reserve(header.size() + lane0.size() + lane1.size());
     result.stream.insert(result.stream.end(), header.begin(), header.end());
-    result.stream.insert(result.stream.end(), file_data.begin(), file_data.end());
+    result.stream.insert(result.stream.end(), lane0.begin(), lane0.end());
+    result.stream.insert(result.stream.end(), lane1.begin(), lane1.end());
     result.ok = true;
     return result;
+}
+
+// Reconstruct one file's original bytes.  v1 archives store bytes directly;
+// v2 archives may store a compact reversible per-file filter record instead.
+inline bool decode_entry_bytes(const uint8_t *stream, size_t size, const ParseResult &parsed,
+                               const Entry &e, std::vector<uint8_t> &out, std::string &error) {
+    (void)size;
+    if (e.data_offset > parsed.manifest.data_size ||
+        e.stored_size > parsed.manifest.data_size - e.data_offset) {
+        error = "file data extent outside solid payload: " + e.path;
+        return false;
+    }
+    const uint8_t *base = stream + parsed.data_offset;
+    const uint8_t *stored = base + e.data_offset;
+    if (e.filter_meta.empty()) {
+        out.assign(stored, stored + (size_t)e.stored_size);
+    } else if (!pipr_filters::invert(stored, (size_t)e.stored_size,
+                                     e.filter_meta.data(), e.filter_meta.size(), out)) {
+        error = "per-file filter inversion failed for " + e.path;
+        return false;
+    }
+    if (out.size() != e.size) {
+        error = "per-file original size mismatch for " + e.path;
+        return false;
+    }
+    return true;
 }
 
 // Verify every file CRC in the manifest before extraction writes any bytes.
 inline bool verify_file_crcs(const uint8_t *stream, size_t size, const ParseResult &parsed,
                              std::string &error) {
-    const uint8_t *base = stream + parsed.data_offset;
     for (const Entry &e : parsed.manifest.entries) {
         if (e.type != EntryType::File) continue;
-        if (e.data_offset > parsed.manifest.data_size ||
-            e.size > parsed.manifest.data_size - e.data_offset) {
-            error = "file data extent outside solid payload: " + e.path;
-            return false;
-        }
-        const uint32_t crc = Crc32::compute(base + e.data_offset, (size_t)e.size);
+        std::vector<uint8_t> original;
+        if (!decode_entry_bytes(stream, size, parsed, e, original, error)) return false;
+        const uint32_t crc = Crc32::compute(original.data(), original.size());
         if (crc != e.crc32) {
             error = "CRC-32 mismatch for " + e.path;
             return false;
         }
     }
-    (void)size;
     return true;
 }
 
@@ -913,8 +1065,13 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
             result.error = "cannot create file " + target.string() + ": " + std::strerror(errno);
             return result;
         }
-        const uint8_t *bytes = data_base + e.data_offset;
-        if (!detail::write_all_fd(fd, bytes, (size_t)e.size)) {
+        (void)data_base;
+        std::vector<uint8_t> original;
+        if (!decode_entry_bytes(stream, size, parsed, e, original, result.error)) {
+            ::close(fd);
+            return result;
+        }
+        if (!detail::write_all_fd(fd, original.data(), original.size())) {
             const int saved = errno;
             ::close(fd);
             result.error = "cannot write file " + target.string() + ": " + std::strerror(saved);
