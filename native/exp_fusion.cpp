@@ -12844,6 +12844,16 @@ private:
         } else if (n >= 2 && cls == NctrByteClass::DistanceControl) {
             work_[pos_ - n] = current_len_control_ == 255 ? 0 : (uint8_t)(current_len_control_ + 1);
             if (n >= 3) work_[pos_ - n + 1] = last_dist_control_ == 255 ? 0 : (uint8_t)(last_dist_control_ + 1);
+            if (n >= 4) {
+                auto bits32 = [](uint64_t x) {
+                    unsigned b = 0;
+                    while (x) { ++b; x >>= 1; }
+                    return b;
+                };
+                uint64_t md = std::min<uint64_t>(member_rel_pos_, 32768);
+                uint64_t rem = std::min<uint64_t>(member_expected_size_, 32768);
+                work_[pos_ - n + 2] = (uint8_t)((bits32(md) << 4) | std::min<unsigned>(bits32(rem), 15));
+            }
         }
 #endif
 #if NCTR_VIRT_CONTROL_SALT
@@ -12959,6 +12969,16 @@ private:
         } else if (n >= 2 && cls == NctrByteClass::DistanceControl) {
             work_[pos_ - n] = current_len_control_ == 255 ? 0 : (uint8_t)(current_len_control_ + 1);
             if (n >= 3) work_[pos_ - n + 1] = last_dist_control_ == 255 ? 0 : (uint8_t)(last_dist_control_ + 1);
+            if (n >= 4) {
+                auto bits32 = [](uint64_t x) {
+                    unsigned b = 0;
+                    while (x) { ++b; x >>= 1; }
+                    return b;
+                };
+                uint64_t md = std::min<uint64_t>(member_rel_pos_, 32768);
+                uint64_t rem = std::min<uint64_t>(member_expected_size_, 32768);
+                work_[pos_ - n + 2] = (uint8_t)((bits32(md) << 4) | std::min<unsigned>(bits32(rem), 15));
+            }
         }
 #endif
 #if NCTR_VIRT_CONTROL_SALT
@@ -13017,8 +13037,74 @@ static inline uint64_t nctr_read_uv(NctrDecoderIo &io, NctrByteClass cls) {
     throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR varint too long");
 }
 
+
+static inline void nctr_scan_zlib_tree_ops(const std::vector<uint8_t> &lengths, size_t first, size_t count,
+                                           std::vector<nctr::DynamicOp> &out) {
+    int prevlen = -1;
+    int run = 0;
+    int max_count = 7;
+    int min_count = 4;
+    auto at = [&](size_t i) -> int {
+        return i < first + count ? (int)lengths[i] : 0xffff;
+    };
+    int nextlen = at(first);
+    if (nextlen == 0) { max_count = 138; min_count = 3; }
+    for (size_t n = 0; n < count; ++n) {
+        int curlen = nextlen;
+        nextlen = at(first + n + 1);
+        ++run;
+        if (run < max_count && curlen == nextlen) continue;
+        if (run < min_count) {
+            for (int i = 0; i < run; ++i) out.push_back({(uint8_t)curlen, 0});
+        } else if (curlen != 0) {
+            if (curlen != prevlen) {
+                out.push_back({(uint8_t)curlen, 0});
+                --run;
+            }
+            out.push_back({16, (uint8_t)(run - 3)});
+        } else if (run <= 10) {
+            out.push_back({17, (uint8_t)(run - 3)});
+        } else {
+            out.push_back({18, (uint8_t)(run - 11)});
+        }
+        run = 0;
+        prevlen = curlen;
+        if (nextlen == 0) { max_count = 138; min_count = 3; }
+        else if (curlen == nextlen) { max_count = 6; min_count = 3; }
+        else { max_count = 7; min_count = 4; }
+    }
+}
+
+static inline std::vector<nctr::DynamicOp> nctr_canonical_zlib_ops(const std::vector<uint8_t> &expanded,
+                                                                    uint16_t hlit, uint8_t hdist) {
+    std::vector<nctr::DynamicOp> out;
+    nctr_scan_zlib_tree_ops(expanded, 0, hlit, out);
+    nctr_scan_zlib_tree_ops(expanded, hlit, hdist, out);
+    return out;
+}
+
+
+static inline void nctr_length_to_symbol(uint16_t length, bool alias284, uint16_t &sym, uint8_t &extra) {
+    if (length == 258 && !alias284) {
+        sym = 285;
+        extra = 0;
+        return;
+    }
+    for (int i = 0; i < 28; ++i) {
+        uint32_t base = nctr::LEN_BASE[i];
+        uint32_t width = nctr::LEN_EXTRA[i] ? (1u << nctr::LEN_EXTRA[i]) : 1u;
+        if ((uint32_t)length >= base && (uint32_t)length < base + width) {
+            sym = (uint16_t)(257 + i);
+            extra = (uint8_t)((uint32_t)length - base);
+            return;
+        }
+    }
+    sym = 285;
+    extra = 0;
+}
+
 static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr::ZipMember> &members, bool direct_extra_bits) {
-    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '2'};
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '8'};
     for (uint8_t b : magic) nctr_emit_byte(io, b, NctrByteClass::Metadata);
     nctr_emit_uv(io, members.size(), NctrByteClass::Metadata);
     std::vector<size_t> extended_indices;
@@ -13079,10 +13165,23 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
                 nctr_emit_uv(io, h.hdist, NctrByteClass::Metadata);
                 nctr_emit_uv(io, h.hclen, NctrByteClass::Metadata);
                 for (uint8_t x : h.clen_lengths) nctr_emit_byte(io, x, NctrByteClass::Metadata);
-                nctr_emit_uv(io, h.ops.size(), NctrByteClass::Metadata);
-                for (const nctr::DynamicOp &op : h.ops) {
-                    nctr_emit_byte(io, op.sym, NctrByteClass::Metadata);
-                    nctr_emit_byte(io, op.extra, NctrByteClass::Metadata);
+                std::vector<uint8_t> expanded = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
+                std::vector<nctr::DynamicOp> canon = nctr_canonical_zlib_ops(expanded, h.hlit, h.hdist);
+                bool is_canon = canon.size() == h.ops.size();
+                if (is_canon) {
+                    for (size_t ci = 0; ci < canon.size(); ++ci) {
+                        if (canon[ci].sym != h.ops[ci].sym || canon[ci].extra != h.ops[ci].extra) is_canon = false;
+                    }
+                }
+                nctr_emit_byte(io, is_canon ? 1 : 0, NctrByteClass::Metadata);
+                if (is_canon) {
+                    for (uint8_t x : expanded) nctr_emit_byte(io, x, NctrByteClass::Metadata);
+                } else {
+                    nctr_emit_uv(io, h.ops.size(), NctrByteClass::Metadata);
+                    for (const nctr::DynamicOp &op : h.ops) {
+                        nctr_emit_byte(io, op.sym, NctrByteClass::Metadata);
+                        nctr_emit_byte(io, op.extra, NctrByteClass::Metadata);
+                    }
                 }
             }
             for (const nctr::Token &t : b.tokens) {
@@ -13094,12 +13193,9 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
                 } else {
                     nctr_emit_byte(io, 1, NctrByteClass::TypeControl);
                     uint8_t li = (uint8_t)(t.len_sym - 257);
-                    nctr_emit_byte(io, li, NctrByteClass::LengthControl);
-                    if (direct_extra_bits) {
-                        io.transfer_bits(t.len_extra, nctr::LEN_EXTRA[li]);
-                    } else {
-                        nctr_emit_uv(io, t.len_extra, NctrByteClass::ExtraBits);
-                    }
+                    bool alias284 = (t.length == 258 && t.len_sym == 284 && t.len_extra == 31);
+                    nctr_emit_byte(io, (uint8_t)(t.length - 3), NctrByteClass::LengthControl);
+                    if (t.length == 258) nctr_emit_byte(io, alias284 ? 1 : 0, NctrByteClass::ExtraBits);
                     nctr_emit_byte(io, t.dist_sym, NctrByteClass::DistanceControl);
                     if (direct_extra_bits) {
                         io.transfer_bits(t.dist_extra, nctr::DIST_EXTRA[t.dist_sym]);
@@ -13119,7 +13215,7 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
 }
 
 static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io, bool direct_extra_bits) {
-    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '2'};
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '8'};
     for (int i = 0; i < 8; ++i) {
         if (nctr_read_byte(io, NctrByteClass::Metadata) != (uint8_t)magic[i]) {
             throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR logical magic");
@@ -13212,16 +13308,30 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
                         throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized dynamic header counts");
                     }
                     for (int i = 0; i < 19; ++i) h.clen_lengths[i] = nctr_read_byte(io, NctrByteClass::Metadata);
-                    uint64_t nops = nctr_read_uv(io, NctrByteClass::Metadata);
-                    if (nops > 4 * 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "too many serialized dynamic ops");
-                    for (uint64_t oi = 0; oi < nops; ++oi) {
-                        nctr::DynamicOp op;
-                        op.sym = nctr_read_byte(io, NctrByteClass::Metadata);
-                        op.extra = nctr_read_byte(io, NctrByteClass::Metadata);
-                        if (op.sym > 18) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized dynamic op");
-                        h.ops.push_back(op);
+                    uint8_t is_canon = nctr_read_byte(io, NctrByteClass::Metadata);
+                    std::vector<uint8_t> expanded;
+                    if (is_canon == 1) {
+                        expanded.reserve((size_t)h.hlit + h.hdist);
+                        for (size_t ei = 0; ei < (size_t)h.hlit + h.hdist; ++ei) {
+                            uint8_t x = nctr_read_byte(io, NctrByteClass::Metadata);
+                            if (x > 15) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized expanded code length");
+                            expanded.push_back(x);
+                        }
+                        h.ops = nctr_canonical_zlib_ops(expanded, h.hlit, h.hdist);
+                    } else if (is_canon == 0) {
+                        uint64_t nops = nctr_read_uv(io, NctrByteClass::Metadata);
+                        if (nops > 4 * 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "too many serialized dynamic ops");
+                        for (uint64_t oi = 0; oi < nops; ++oi) {
+                            nctr::DynamicOp op;
+                            op.sym = nctr_read_byte(io, NctrByteClass::Metadata);
+                            op.extra = nctr_read_byte(io, NctrByteClass::Metadata);
+                            if (op.sym > 18) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized dynamic op");
+                            h.ops.push_back(op);
+                        }
+                        expanded = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
+                    } else {
+                        throw nctr::Error(nctr::ErrorKind::Invalid, "invalid dynamic canonical flag");
                     }
-                    std::vector<uint8_t> expanded = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
                     h.litlen_lengths.assign(expanded.begin(), expanded.begin() + h.hlit);
                     h.litlen_lengths.resize(288, 0);
                     h.dist_lengths.assign(expanded.begin() + h.hlit, expanded.end());
@@ -13244,11 +13354,19 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
                         got_eob = true;
                     } else if (type == 1) {
                         t.kind = nctr::TokenKind::Match;
-                        uint8_t li = nctr_read_byte(io, NctrByteClass::LengthControl);
-                        if (li > 28) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized length symbol");
-                        t.len_sym = (uint16_t)257 + li;
+                        uint8_t lcode = nctr_read_byte(io, NctrByteClass::LengthControl);
+                        bool alias284 = false;
+                        if (lcode == 255) {
+                            uint8_t rep = nctr_read_byte(io, NctrByteClass::ExtraBits);
+                            if (rep > 1) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid length-258 representation flag");
+                            alias284 = rep != 0;
+                        }
+                        uint8_t lex = 0;
+                        nctr_length_to_symbol((uint16_t)((uint32_t)lcode + 3), alias284, t.len_sym, lex);
+                        uint8_t li = (uint8_t)(t.len_sym - 257);
+                        uint64_t le = lex;
                         unsigned lw = nctr::LEN_EXTRA[li];
-                        uint64_t le = direct_extra_bits ? io.transfer_bits(lw) : nctr_read_uv(io, NctrByteClass::ExtraBits);
+                        (void)lw;
                         uint8_t ds = nctr_read_byte(io, NctrByteClass::DistanceControl);
                         if (ds > 29) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized distance symbol");
                         unsigned dw = nctr::DIST_EXTRA[ds];
@@ -13317,16 +13435,13 @@ static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &r
                                                    const std::vector<nctr::ZipMember> &members,
                                                    int level, bool use_virtual, bool direct_extra_bits,
                                                    uint64_t &semantic_stream_size) {
-    size_t capacity = residual.size() + logical.size();
+    size_t capacity = residual.size() + logical.size() + 1024 * 1024;
     std::vector<uint8_t> work(capacity, 0);
     std::vector<uint8_t> payload;
     payload.reserve(capacity / 3 + 64);
     NctrEncoderIo io(work.data(), work.size(), level, use_virtual, payload);
     for (uint8_t b : residual) nctr_emit_byte(io, b, NctrByteClass::Residual);
     nctr_encode_logical_events(io, members, direct_extra_bits);
-    if (!direct_extra_bits && io.pos() != capacity) {
-        throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR semantic encoder length mismatch");
-    }
     io.finish();
     semantic_stream_size = io.pos();
     return payload;

@@ -616,6 +616,73 @@ static Counts run_zip_descriptor_tests() {
     return c;
 }
 
+
+static Counts run_v2_parse_invariants() {
+    Counts c;
+    auto expect_true = [&](bool ok, const std::string &name) {
+        if (ok) ++c.pass;
+        else {
+            std::cerr << "FAIL v2 invariant " << name << "\n";
+            ++c.fail;
+        }
+    };
+
+    std::vector<uint8_t> alias = hex_bytes("73747276717573f7f0f41af90000");
+    try {
+        nctr::ParseResult p = nctr::parse_deflate(alias);
+        bool saw_alias = false;
+        for (const nctr::Block &b : p.blocks) {
+            for (const nctr::Token &t : b.tokens) {
+                if (t.kind == nctr::TokenKind::Match && t.length == 258 && t.len_sym == 284 &&
+                    t.len_extra == 31 && t.distance == 1 && t.dist_sym == 0) saw_alias = true;
+            }
+        }
+        expect_true(saw_alias, "length284-extra31 is preserved as exact 258 alias");
+        expect_true(bytes_equal(nctr::encode_deflate(p), alias), "length284 alias re-encodes bit-exactly");
+    } catch (const std::exception &) {
+        expect_true(false, "length284 alias parses");
+    }
+
+    std::vector<uint8_t> hdist32 = hex_bytes("eddf010100100000a06dfd3fd5120000000001");
+    try {
+        nctr::ParseResult p = nctr::parse_deflate(hdist32);
+        bool ok = p.blocks.size() == 1 && p.blocks[0].btype == 2 &&
+                  p.blocks[0].dynamic_header.hlit == 286 && p.blocks[0].dynamic_header.hdist == 32;
+        if (ok) {
+            const auto &h = p.blocks[0].dynamic_header;
+            std::vector<uint8_t> x = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
+            int nonzero = 0;
+            for (uint8_t v : x) nonzero += v != 0;
+            ok = x.size() == 318 && nonzero == 34 && h.ops.size() == 38;
+        }
+        expect_true(ok, "hlit288/hdist32 sparse dynamic geometry is exact");
+        expect_true(bytes_equal(nctr::encode_deflate(p), hdist32), "hlit288/hdist32 re-encodes bit-exactly");
+    } catch (const std::exception &) {
+        expect_true(false, "hlit288/hdist32 parses");
+    }
+
+    std::vector<uint8_t> cross = hex_bytes("05c40701000000c22066ffd01e74");
+    try {
+        nctr::ParseResult p = nctr::parse_deflate(cross);
+        bool ok = p.blocks.size() == 1 && p.blocks[0].btype == 2 &&
+                  p.blocks[0].dynamic_header.hlit == 257 && p.blocks[0].dynamic_header.hdist == 5;
+        if (ok) {
+            const auto &h = p.blocks[0].dynamic_header;
+            std::vector<uint8_t> x = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
+            int nonzero = 0;
+            for (uint8_t v : x) nonzero += v != 0;
+            ok = x.size() == 262 && nonzero == 9 && h.ops.size() == 9 &&
+                 h.ops[0].sym == 1 && h.ops[1].sym == 2 && h.ops[2].sym == 3 &&
+                 h.ops[3].sym == 18 && h.ops[5].sym == 3 && h.ops[6].sym == 16;
+        }
+        expect_true(ok, "op16 crossing litlen/distance boundary stays exact");
+        expect_true(bytes_equal(nctr::encode_deflate(p), cross), "op16-boundary stream re-encodes bit-exactly");
+    } catch (const std::exception &) {
+        expect_true(false, "op16-boundary stream parses");
+    }
+    return c;
+}
+
 int main(int argc, char **argv) {
     fs::path golden = argc > 1 ? fs::path(argv[1]) : fs::path("/tmp/pipr2/nctr_oracle/cmp_artifacts");
     if (!fs::is_directory(golden)) {
@@ -631,6 +698,7 @@ int main(int argc, char **argv) {
     Counts zlib_c = run_zlib_container_tests();
     Counts png_c = run_png_container_tests();
     Counts zipdd_c = run_zip_descriptor_tests();
+    Counts v2_c = run_v2_parse_invariants();
 
     std::cout << "golden_bitexact: " << golden_c.pass << " pass, " << golden_c.fail << " fail\n";
     std::cout << "positive_edges: " << positive_c.pass << " pass, " << positive_c.fail << " fail\n";
@@ -643,8 +711,9 @@ int main(int argc, char **argv) {
     std::cout << "zlib_containers: " << zlib_c.pass << " pass, " << zlib_c.fail << " fail\n";
     std::cout << "png_containers: " << png_c.pass << " pass, " << png_c.fail << " fail\n";
     std::cout << "zip_descriptors: " << zipdd_c.pass << " pass, " << zipdd_c.fail << " fail\n";
-    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail;
-    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass;
+    std::cout << "v2_parse_invariants: " << v2_c.pass << " pass, " << v2_c.fail << " fail\n";
+    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail + v2_c.fail;
+    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass + v2_c.pass;
     std::cout << "TOTAL: " << total_pass << " pass, " << total_fail << " fail\n";
     return total_fail ? 1 : 0;
 }
