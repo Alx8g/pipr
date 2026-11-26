@@ -2653,6 +2653,9 @@ static constexpr uint8_t METHOD_LZ_E8E9 = 6;
 static constexpr uint8_t METHOD_SUBWORD_PPM = 7;
 static constexpr uint8_t METHOD_U16RASTER = 8;
 static constexpr uint8_t METHOD_ZIPRECOMP = 9;
+static constexpr uint8_t METHOD_COLUMNAR = 10;
+static constexpr uint8_t METHOD_PPM_WARM = 11;
+static constexpr uint8_t METHOD_QRECORD = 12;
 
 struct EncodedBlock {
     uint8_t method;
@@ -4175,8 +4178,16 @@ struct LzArithDec {
 
 struct LzBitModel {
     static constexpr int SHIFT = 4;
-    std::unordered_map<uint64_t, uint16_t> prob;
-    LzBitModel() { prob.reserve(32768); }
+    static constexpr size_t TABLE_BITS = 18;
+    static constexpr size_t TABLE_SIZE = size_t(1) << TABLE_BITS;
+    static constexpr size_t TABLE_MASK = TABLE_SIZE - 1;
+    // The sequence coder performs hundreds of thousands of context lookups per
+    // block.  A direct open-addressed table avoids the large allocation and
+    // pointer-chasing cost of unordered_map while preserving exact per-key
+    // probabilities (and therefore the exact bitstream).
+    std::vector<uint64_t> keys;
+    std::vector<uint16_t> probs;
+    LzBitModel() : keys(TABLE_SIZE, 0), probs(TABLE_SIZE, 0) {}
     static inline uint64_t key4(unsigned domain, unsigned a, unsigned b, uint64_t c) noexcept {
         // Collisions are benign to correctness because encoder and decoder use
         // the same deterministic context state; they merely blend statistics.
@@ -4186,8 +4197,22 @@ struct LzBitModel {
         x ^= c * 0xd6e8feb86659fd93ULL;
         return x;
     }
+    inline uint16_t &ref(uint64_t key) noexcept {
+        const uint64_t stored = key + 1;
+        size_t h = (size_t)((key * 0x9e3779b97f4a7c15ULL) >> (64 - TABLE_BITS));
+        for (;;) {
+            const uint64_t cur = keys[h];
+            if (cur == stored) return probs[h];
+            if (!cur) {
+                keys[h] = stored;
+                probs[h] = 0;
+                return probs[h];
+            }
+            h = (h + 1) & TABLE_MASK;
+        }
+    }
     inline void encode_bit(LzArithEnc &e, uint64_t key, unsigned bit, int shift = SHIFT) {
-        uint16_t &pr = prob[key];
+        uint16_t &pr = ref(key);
         if (!pr) pr = 2048;
         uint32_t p0 = pr;
         if (bit) e.encode(p0, 4096 - p0, 4096);
@@ -4198,7 +4223,7 @@ struct LzBitModel {
         if (pr > 4080) pr = 4080;
     }
     inline unsigned decode_bit(LzArithDec &d, uint64_t key, int shift = SHIFT) {
-        uint16_t &pr = prob[key];
+        uint16_t &pr = ref(key);
         if (!pr) pr = 2048;
         const uint32_t p0 = pr;
         const unsigned bit = d.freq(4096) >= p0;
@@ -4380,8 +4405,8 @@ static inline uint32_t lz_read_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static std::vector<uint8_t> compress_lz_block(const uint8_t *in, uint32_t len) {
-    std::vector<LzToken> tokens = lz_parse_block(in, len);
+static std::vector<uint8_t> compress_lz_block_chain(const uint8_t *in, uint32_t len, int chain_limit) {
+    std::vector<LzToken> tokens = lz_parse_block(in, len, chain_limit);
     std::vector<uint8_t> token_bits;
     lz_encode_tokens(tokens, token_bits);
 
@@ -4406,6 +4431,10 @@ static std::vector<uint8_t> compress_lz_block(const uint8_t *in, uint32_t len) {
     out.insert(out.end(), token_bits.begin(), token_bits.end());
     out.insert(out.end(), literals.begin(), literals.end());
     return out;
+}
+
+static std::vector<uint8_t> compress_lz_block(const uint8_t *in, uint32_t len) {
+    return compress_lz_block_chain(in, len, 512);
 }
 
 static bool decompress_lz_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
@@ -4547,6 +4576,125 @@ static std::vector<uint8_t> compress_ppm_block(const uint8_t *in, uint32_t len, 
 }
 
 
+struct PpmdModelSnapshot {
+    CPpmd8 hdr{};
+    uint32_t min_off = 0, max_off = 0, found_off = 0;
+    uint32_t lo_off = 0, hi_off = 0, text_off = 0, units_off = 0;
+    uint32_t lo_len = 0, hi_len = 0, total_len = 0;
+    std::vector<uint8_t> bytes;
+};
+
+static inline bool ppmd_snapshot_offset(const CPpmd8 &p, const void *ptr, uint32_t &off) {
+    const Byte *q = (const Byte *)ptr;
+    if (!p.Base || q < p.Base || q > p.Base + p.AlignOffset + p.Size) return false;
+    off = (uint32_t)(q - p.Base);
+    return true;
+}
+
+static bool ppmd_snapshot_create(const CPpmd8 &p, PpmdModelSnapshot &s) {
+    if (!p.Base || !p.LoUnit || !p.HiUnit || !p.Text || !p.UnitsStart) return false;
+    const uint32_t total = p.AlignOffset + p.Size;
+    if (!ppmd_snapshot_offset(p, p.MinContext, s.min_off) ||
+        !ppmd_snapshot_offset(p, p.MaxContext, s.max_off) ||
+        !ppmd_snapshot_offset(p, p.FoundState, s.found_off) ||
+        !ppmd_snapshot_offset(p, p.LoUnit, s.lo_off) ||
+        !ppmd_snapshot_offset(p, p.HiUnit, s.hi_off) ||
+        !ppmd_snapshot_offset(p, p.Text, s.text_off) ||
+        !ppmd_snapshot_offset(p, p.UnitsStart, s.units_off)) return false;
+    if (s.lo_off > s.hi_off || s.hi_off > total) return false;
+    s.hdr = p;
+    s.lo_len = s.lo_off;
+    s.hi_len = total - s.hi_off;
+    s.total_len = total;
+    s.bytes.resize((size_t)s.lo_len + s.hi_len);
+    if (s.lo_len) std::memcpy(s.bytes.data(), p.Base, s.lo_len);
+    if (s.hi_len) std::memcpy(s.bytes.data() + s.lo_len, p.Base + s.hi_off, s.hi_len);
+    return true;
+}
+
+static bool ppmd_snapshot_clone(const PpmdModelSnapshot &s, CPpmd8 &p) {
+    Ppmd8_Construct(&p);
+    if (!Ppmd8_Alloc(&p, s.hdr.Size, &PPMD_STD_ALLOC)) return false;
+    Byte *base = p.Base;
+    p = s.hdr;
+    p.Base = base;
+    if (s.hi_off > s.total_len || s.lo_len > s.hi_off ||
+        (uint64_t)s.lo_len + s.hi_len != s.bytes.size() || s.total_len != p.AlignOffset + p.Size) {
+        Ppmd8_Free(&p, &PPMD_STD_ALLOC);
+        return false;
+    }
+    if (s.lo_len) std::memcpy(p.Base, s.bytes.data(), s.lo_len);
+    if (s.hi_len) std::memcpy(p.Base + s.hi_off, s.bytes.data() + s.lo_len, s.hi_len);
+    p.MinContext = (CPpmd8_Context *)(void *)(p.Base + s.min_off);
+    p.MaxContext = (CPpmd8_Context *)(void *)(p.Base + s.max_off);
+    p.FoundState = (CPpmd_State *)(void *)(p.Base + s.found_off);
+    p.LoUnit = p.Base + s.lo_off;
+    p.HiUnit = p.Base + s.hi_off;
+    p.Text = p.Base + s.text_off;
+    p.UnitsStart = p.Base + s.units_off;
+    return true;
+}
+
+static std::vector<uint8_t> compress_ppm_block_model(const uint8_t *in, uint32_t len, unsigned ppm_order,
+                                                     uint32_t memsize, const PpmdModelSnapshot *warm,
+                                                     PpmdModelSnapshot *snapshot_out) {
+    std::vector<uint8_t> out;
+    out.reserve(len / 6 + 64);
+    CPpmd8 pp;
+    if (warm) {
+        if (!ppmd_snapshot_clone(*warm, pp)) return {};
+    } else {
+        Ppmd8_Construct(&pp);
+        if (!Ppmd8_Alloc(&pp, memsize, &PPMD_STD_ALLOC)) return {};
+        Ppmd8_Init(&pp, ppm_order, PPMD8_RESTORE_METHOD_RESTART);
+    }
+    PpmdVecOut vo{{ppmd_vec_write}, &out};
+    pp.Stream.Out = &vo.vt;
+    Ppmd8_Init_RangeEnc(&pp);
+    for (uint32_t i = 0; i < len; ++i) Ppmd8_EncodeSymbol(&pp, in[i]);
+    Ppmd8_Flush_RangeEnc(&pp);
+    if (snapshot_out && !ppmd_snapshot_create(pp, *snapshot_out)) {
+        Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+        return {};
+    }
+    Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+    return out;
+}
+
+static bool decompress_ppm_block_model(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
+                                       unsigned ppm_order, uint32_t memsize, const PpmdModelSnapshot *warm,
+                                       PpmdModelSnapshot *snapshot_out) {
+    CPpmd8 pp;
+    if (warm) {
+        if (!ppmd_snapshot_clone(*warm, pp)) return false;
+    } else {
+        Ppmd8_Construct(&pp);
+        if (!Ppmd8_Alloc(&pp, memsize, &PPMD_STD_ALLOC)) return false;
+        Ppmd8_Init(&pp, ppm_order, PPMD8_RESTORE_METHOD_RESTART);
+    }
+
+    PpmdMemIn mi{{ppmd_mem_read}, (const Byte *)in, in_len, 0};
+    pp.Stream.In = &mi.vt;
+    if (!Ppmd8_Init_RangeDec(&pp)) {
+        Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+        return false;
+    }
+    for (uint32_t i = 0; i < raw_len; ++i) {
+        int sym = Ppmd8_DecodeSymbol(&pp);
+        if (sym < 0) {
+            Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+            return false;
+        }
+        out[i] = (uint8_t)sym;
+    }
+    if (snapshot_out && !ppmd_snapshot_create(pp, *snapshot_out)) {
+        Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+        return false;
+    }
+    Ppmd8_Free(&pp, &PPMD_STD_ALLOC);
+    return true;
+}
+
 static bool decompress_ppm_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, unsigned ppm_order = PPMD_ORDER);
 
 
@@ -4619,6 +4767,617 @@ static bool decompress_subword_ppm_block(const uint8_t *in, size_t in_len, uint8
     return true;
 }
 
+
+
+struct ColumnarDetect {
+    unsigned stride = 0;
+    unsigned base = 0;
+    std::vector<uint8_t> modes;
+};
+
+static inline double columnar_entropy0(const uint8_t *d, size_t n) {
+    uint32_t hist[256] = {};
+    for (size_t i = 0; i < n; ++i) ++hist[d[i]];
+    double bits = 0.0;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (!hist[i]) continue;
+        bits += (double)hist[i] * std::log2((double)n / (double)hist[i]);
+    }
+    return bits / (double)n;
+}
+
+static inline double columnar_entropy1(const uint8_t *d, size_t n) {
+    uint32_t ctx[256][256]{};
+    uint32_t tot[256]{};
+    for (size_t i = 1; i < n; ++i) {
+        ++ctx[d[i - 1]][d[i]];
+        ++tot[d[i - 1]];
+    }
+    double bits = 0.0;
+    for (unsigned a = 0; a < 256; ++a) {
+        if (!tot[a]) continue;
+        for (unsigned b = 0; b < 256; ++b) {
+            const uint32_t c = ctx[a][b];
+            if (c) bits += (double)c * std::log2((double)tot[a] / (double)c);
+        }
+    }
+    return bits / (double)n;
+}
+
+static inline uint8_t columnar_filter_byte(uint8_t v, unsigned mode, uint8_t p0, uint8_t p1) noexcept {
+    if (mode == 1) return (uint8_t)(v - p0);
+    if (mode == 2) return (uint8_t)(v ^ p0);
+    if (mode == 3) return (uint8_t)(v - 2u * p0 + p1);
+    return v;
+}
+
+static inline uint8_t columnar_unfilter_byte(uint8_t x, unsigned mode, uint8_t p0, uint8_t p1) noexcept {
+    if (mode == 1) return (uint8_t)(x + p0);
+    if (mode == 2) return (uint8_t)(x ^ p0);
+    if (mode == 3) return (uint8_t)(x + 2u * p0 - p1);
+    return x;
+}
+
+static void columnar_transform(const uint8_t *in, size_t n, unsigned stride, unsigned base,
+                               const std::vector<uint8_t> &modes, uint8_t *out) {
+    const size_t avail = n > base ? n - base : 0;
+    const size_t q = stride ? avail / stride : 0;
+    uint8_t *dst = out;
+    for (unsigned lane = 0; lane < stride; ++lane) {
+        uint8_t p0 = 0, p1 = 0;
+        const unsigned mode = lane < modes.size() ? modes[lane] : 0;
+        for (size_t r = 0; r < q; ++r) {
+            const uint8_t v = in[base + r * stride + lane];
+            *dst++ = columnar_filter_byte(v, mode, p0, p1);
+            p1 = p0;
+            p0 = v;
+        }
+    }
+    if (base) {
+        std::memcpy(dst, in, base);
+        dst += base;
+    }
+    const size_t tail = base + q * stride;
+    if (tail < n) std::memcpy(dst, in + tail, n - tail);
+}
+
+static bool columnar_inverse(const uint8_t *in, size_t n, unsigned stride, unsigned base,
+                             const std::vector<uint8_t> &modes, uint8_t *out) {
+    if (!stride || base >= stride || base > n) return false;
+    const size_t q = (n - base) / stride;
+    const size_t matrix = q * stride;
+    const size_t tail_len = n - base - matrix;
+    if ((uint64_t)matrix + base + tail_len != n) return false;
+    const uint8_t *src = in;
+    for (unsigned lane = 0; lane < stride; ++lane) {
+        uint8_t p0 = 0, p1 = 0;
+        const unsigned mode = lane < modes.size() ? modes[lane] : 0;
+        for (size_t r = 0; r < q; ++r) {
+            const uint8_t v = columnar_unfilter_byte(*src++, mode, p0, p1);
+            out[base + r * stride + lane] = v;
+            p1 = p0;
+            p0 = v;
+        }
+    }
+    if (base) {
+        std::memcpy(out, src, base);
+        src += base;
+    }
+    if (tail_len) std::memcpy(out + base + matrix, src, tail_len);
+    return true;
+}
+
+static unsigned columnar_choose_mode(const uint8_t *in, size_t n, unsigned stride, unsigned base, unsigned lane) {
+    const size_t q = (n - base) / stride;
+    if (q < 16) return 0;
+    std::vector<uint8_t> x(q);
+    double best = 1e100;
+    unsigned best_mode = 0;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        uint8_t p0 = 0, p1 = 0;
+        for (size_t r = 0; r < q; ++r) {
+            const uint8_t v = in[base + r * stride + lane];
+            x[r] = columnar_filter_byte(v, mode, p0, p1);
+            p1 = p0;
+            p0 = v;
+        }
+        double e = 0.55 * columnar_entropy0(x.data(), q) + 0.45 * columnar_entropy1(x.data(), q);
+        if (mode == 3) e += 0.04;
+        if (e < best) {
+            best = e;
+            best_mode = mode;
+        }
+    }
+    return best_mode;
+}
+
+static ColumnarDetect detect_columnar_records(const uint8_t *in, size_t len) {
+    ColumnarDetect result;
+    const size_t n = std::min<size_t>(len, 65536);
+    if (n < 8192) return result;
+    struct Cand { unsigned st, hits; };
+    Cand top[4] = {{0,0},{0,0},{0,0},{0,0}};
+    for (unsigned st = 4; st <= 128; ++st) {
+        if (st * 8 >= n) continue;
+        unsigned hits = 0;
+        for (size_t i = st; i < n; ++i) hits += (in[i] == in[i - st]);
+        const unsigned scaled = (unsigned)((uint64_t)hits * 1000000u / (n - st));
+        if (scaled < 150000) continue;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (scaled > top[k].hits) {
+                for (unsigned j = 3; j > k; --j) top[j] = top[j - 1];
+                top[k] = {st, scaled};
+                break;
+            }
+        }
+    }
+    if (!top[0].st) return result;
+    const double base_entropy = columnar_entropy1(in, n);
+    if (!(base_entropy > 0.0)) return result;
+    double best_ratio = 1.0;
+    ColumnarDetect best;
+    std::vector<uint8_t> sample_xfm(n);
+    for (const Cand &cand : top) {
+        if (!cand.st) continue;
+        ColumnarDetect d;
+        d.stride = cand.st;
+        d.base = 0;
+        d.modes.resize(cand.st);
+        for (unsigned lane = 0; lane < cand.st; ++lane)
+            d.modes[lane] = columnar_choose_mode(in, n, cand.st, 0, lane);
+        columnar_transform(in, n, cand.st, 0, d.modes, sample_xfm.data());
+        const double ratio = columnar_entropy1(sample_xfm.data(), n) / base_entropy;
+        if (ratio < best_ratio) {
+            best_ratio = ratio;
+            best = std::move(d);
+        }
+    }
+    if (best.stride && best_ratio < 0.58) return best;
+    return result;
+}
+
+static std::vector<uint8_t> compress_columnar_block(const uint8_t *in, uint32_t len, const ColumnarDetect &det) {
+    if (!det.stride || det.stride > 128 || det.modes.size() != det.stride) return {};
+    std::vector<uint8_t> xfm(len);
+    columnar_transform(in, len, det.stride, det.base, det.modes, xfm.data());
+    std::vector<uint8_t> lz = compress_lz_block(xfm.data(), len);
+    if (lz.empty()) return {};
+    std::vector<uint8_t> out;
+    const size_t mode_bytes = (det.stride * 2 + 7) / 8;
+    out.reserve(lz.size() + mode_bytes + 8);
+    write_uleb128_u32(out, det.stride);
+    write_uleb128_u32(out, det.base);
+    out.push_back(0);
+    for (size_t i = 0; i < mode_bytes; ++i) {
+        uint8_t v = 0;
+        for (unsigned bit = 0; bit < 4; ++bit) {
+            const unsigned lane = (unsigned)(i * 4 + bit);
+            if (lane < det.stride) v |= (uint8_t)((det.modes[lane] & 3u) << (bit * 2));
+        }
+        out.push_back(v);
+    }
+    out.insert(out.end(), lz.begin(), lz.end());
+    return out;
+}
+
+static bool decompress_columnar_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    const uint8_t *p = in;
+    const uint8_t *end = in + in_len;
+    uint32_t stride = 0, base = 0;
+    if (!read_uleb128_u32(p, end, stride) || !read_uleb128_u32(p, end, base) ||
+        stride < 4 || stride > 128 || base >= stride || p >= end) return false;
+    const uint8_t flags = *p++;
+    if (flags != 0) return false;
+    const size_t mode_bytes = (stride * 2 + 7) / 8;
+    if ((size_t)(end - p) < mode_bytes) return false;
+    std::vector<uint8_t> modes(stride);
+    for (size_t i = 0; i < mode_bytes; ++i) {
+        const uint8_t v = *p++;
+        for (unsigned bit = 0; bit < 4; ++bit) {
+            const unsigned lane = (unsigned)(i * 4 + bit);
+            if (lane < stride) modes[lane] = (uint8_t)((v >> (bit * 2)) & 3u);
+        }
+    }
+    std::vector<uint8_t> xfm(raw_len);
+    if (!decompress_lz_block(p, (size_t)(end - p), xfm.data(), raw_len)) return false;
+    return columnar_inverse(xfm.data(), raw_len, stride, base, modes, out);
+}
+
+
+struct QRecordField {
+    unsigned col = 0;
+    double unit = 0.0;
+    double benefit = 0.0;
+};
+
+struct QRecordDetect {
+    unsigned stride = 0;
+    unsigned base = 0;
+    std::vector<QRecordField> fields;
+};
+
+static inline uint64_t qr_load_u64le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+
+static inline void qr_store_u64le(std::vector<uint8_t> &out, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+}
+
+static inline double qr_bits_to_double(uint64_t bits) {
+    double v;
+    std::memcpy(&v, &bits, 8);
+    return v;
+}
+
+static inline uint64_t qr_double_to_bits(double v) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, 8);
+    return bits;
+}
+
+static void qr_write_zz(std::vector<uint8_t> &out, int64_t x) {
+    uint64_t v = ((uint64_t)x << 1) ^ (uint64_t)(x >> 63);
+    while (v >= 128) {
+        out.push_back((uint8_t)((v & 0x7f) | 0x80));
+        v >>= 7;
+    }
+    out.push_back((uint8_t)v);
+}
+
+static bool qr_read_u64(const uint8_t *&p, const uint8_t *end, uint64_t &v) {
+    v = 0;
+    unsigned shift = 0;
+    for (unsigned i = 0;; ++i) {
+        if (p >= end || i == 10) return false;
+        const uint8_t x = *p++;
+        if (i == 9 && x > 1) return false;
+        v |= (uint64_t)(x & 0x7f) << shift;
+        if (!(x & 0x80)) return true;
+        shift += 7;
+    }
+}
+
+static bool qr_read_zz(const uint8_t *&p, const uint8_t *end, int64_t &v) {
+    uint64_t z;
+    if (!qr_read_u64(p, end, z)) return false;
+    v = (int64_t)(z >> 1) ^ -(int64_t)(z & 1);
+    return true;
+}
+
+static bool qr_analyze_double_field(const uint8_t *in, size_t len, unsigned stride, unsigned base0,
+                                    unsigned col, QRecordField &out, unsigned &base_out) {
+    if (col + 8 > stride || base0 >= len) return false;
+    size_t rows0 = (len - base0) / stride;
+    if (rows0 < 256) return false;
+    auto value_at = [&](size_t r, double &x, uint64_t &bits) {
+        const uint8_t *p = in + base0 + r * stride + col;
+        bits = qr_load_u64le(p);
+        x = qr_bits_to_double(bits);
+    };
+    size_t skip = 0;
+    while (skip < rows0 && skip < 16) {
+        double x;
+        uint64_t bits;
+        value_at(skip, x, bits);
+        if (std::isfinite(x) && std::isnormal(x) && x > 0.0) break;
+        ++skip;
+    }
+    if (skip >= rows0 || rows0 - skip < 256) return false;
+    const size_t rows = rows0 - skip;
+    const size_t sample_rows = std::min<size_t>(rows, 8192);
+    const size_t base = base0 + skip * stride;
+    const size_t pre_rows = std::min<size_t>(rows, 128);
+    size_t pre_valid = 0;
+    for (size_t r = 0; r < pre_rows; ++r) {
+        const uint8_t *p = in + base + r * stride + col;
+        const double x = qr_bits_to_double(qr_load_u64le(p));
+        pre_valid += std::isfinite(x) && std::isnormal(x) && x > 0.0;
+    }
+    if (pre_valid * 20 < pre_rows * 19) return false;
+    std::vector<double> vals;
+    vals.reserve(sample_rows);
+    size_t valid = 0;
+    for (size_t r = 0; r < sample_rows; ++r) {
+        const uint8_t *p = in + base + r * stride + col;
+        const uint64_t bits = qr_load_u64le(p);
+        const double x = qr_bits_to_double(bits);
+        if (!std::isfinite(x) || !std::isnormal(x) || x <= 0.0) continue;
+        vals.push_back(x);
+        ++valid;
+    }
+    if (valid * 20 < sample_rows * 19 || vals.size() < 192) return false;
+    std::vector<double> uv = vals;
+    std::sort(uv.begin(), uv.end());
+    uv.erase(std::unique(uv.begin(), uv.end()), uv.end());
+    if (uv.size() < vals.size() / 2 || uv.size() < 128) return false;
+    std::vector<double> diffs;
+    for (size_t i = 1; i < uv.size(); ++i) {
+        const double d = uv[i] - uv[i - 1];
+        if (d > 0.0) diffs.push_back(d);
+    }
+    if (diffs.size() < 64) return false;
+    const double mn = *std::min_element(diffs.begin(), diffs.end());
+    if (!(mn > 0.0) || !std::isfinite(mn)) return false;
+    long double dsum = 0.0;
+    long double ksum = 0.0;
+    size_t used = 0;
+    for (double d : diffs) {
+        const double ratio = d / mn;
+        const double kdr = std::floor(ratio + 0.5);
+        if (kdr < 1.0 || kdr > 1000000.0) return false;
+        const double err = std::fabs(ratio / kdr - 1.0);
+        if (err > 2e-5) return false;
+        dsum += d;
+        ksum += kdr;
+        ++used;
+    }
+    if (!used || ksum <= 0.0) return false;
+    const double unit = (double)(dsum / ksum);
+    if (!(unit > 0.0) || !std::isfinite(unit)) return false;
+    for (double d : diffs) {
+        const double ratio = d / unit;
+        const double kdr = std::floor(ratio + 0.5);
+        if (kdr < 1.0 || std::fabs(ratio - kdr) > 2e-5 * std::max(1.0, kdr)) return false;
+    }
+    int64_t max_abs_index = 0;
+    int64_t max_abs_residual = 0;
+    long double delta_cost = 0.0;
+    int64_t prev_idx = 0;
+    bool have_prev = false;
+    for (double x : vals) {
+        const double zf = x / unit;
+        const double zr = std::floor(zf + 0.5);
+        if (std::fabs(zf - zr) > 2e-5 || zr > 9.007199254740992e15) return false;
+        const int64_t idx = (int64_t)zr;
+        max_abs_index = std::max(max_abs_index, (int64_t)std::llabs(idx));
+        const double pred = (double)idx * unit;
+        const uint64_t pred_bits = qr_double_to_bits(pred);
+        const uint64_t actual_bits = qr_double_to_bits(x);
+        const int64_t residual = (int64_t)actual_bits - (int64_t)pred_bits;
+        max_abs_residual = std::max(max_abs_residual, (int64_t)std::llabs(residual));
+        if (have_prev) {
+            const int64_t delta = idx - prev_idx;
+            const uint64_t mag = delta < 0 ? (uint64_t)-delta : (uint64_t)delta;
+            delta_cost += 1.0 + (double)(mag ? 64 - __builtin_clzll(mag) : 0);
+        }
+        prev_idx = idx;
+        have_prev = true;
+    }
+    if (max_abs_index >= (int64_t)1 << 48 || max_abs_residual > 4096) return false;
+    const double raw_cost = (double)vals.size() * 64.0;
+    const double benefit = (raw_cost - delta_cost) / (double)vals.size();
+    if (benefit < 12.0) return false;
+    out.col = col;
+    out.unit = unit;
+    out.benefit = benefit;
+    base_out = (unsigned)base;
+    return true;
+}
+
+static QRecordDetect detect_qrecord(const uint8_t *in, size_t len) {
+    QRecordDetect result;
+    const size_t n = std::min<size_t>(len, 65536);
+    if (n < 8192) return result;
+    unsigned hitrate[129] = {};
+    for (unsigned st = 4; st <= 128; ++st) {
+        if (st * 8 >= n) continue;
+        unsigned hits = 0;
+        for (size_t i = st; i < n; ++i) hits += (in[i] == in[i - st]);
+        hitrate[st] = (unsigned)((uint64_t)hits * 1000000u / (n - st));
+    }
+    struct Cand { unsigned st, hits; };
+    Cand top[4] = {{0,0},{0,0},{0,0},{0,0}};
+    for (unsigned st = 4; st <= 128; ++st) {
+        const unsigned scaled = hitrate[st];
+        if (scaled < 150000) continue;
+        bool harmonic = false;
+        for (unsigned d = 4; d < st; ++d) {
+            if (st % d == 0 && hitrate[d] >= scaled * 9 / 10) {
+                harmonic = true;
+                break;
+            }
+        }
+        if (harmonic) continue;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (scaled > top[k].hits) {
+                for (unsigned j = 3; j > k; --j) top[j] = top[j - 1];
+                top[k] = {st, scaled};
+                break;
+            }
+        }
+    }
+    double best_score = 0.0;
+    for (const Cand &cand : top) {
+        if (!cand.st) continue;
+        std::vector<QRecordField> fields;
+        unsigned common_base = 0;
+        bool have_base = false;
+        for (unsigned col = 0; col + 8 <= cand.st; ++col) {
+            QRecordField f;
+            unsigned base = 0;
+            if (qr_analyze_double_field(in, len, cand.st, 0, col, f, base)) {
+                if (!have_base) {
+                    common_base = base;
+                    have_base = true;
+                }
+                if (base == common_base) fields.push_back(f);
+            }
+        }
+        if (fields.empty()) continue;
+        std::sort(fields.begin(), fields.end(), [](const QRecordField &a, const QRecordField &b) {
+            return a.benefit > b.benefit;
+        });
+        std::vector<QRecordField> selected;
+        bool used[128] = {};
+        double score = 0.0;
+        for (const QRecordField &f : fields) {
+            bool overlap = false;
+            for (unsigned i = 0; i < 8; ++i) overlap = overlap || used[f.col + i];
+            if (overlap) continue;
+            for (unsigned i = 0; i < 8; ++i) used[f.col + i] = true;
+            score += f.benefit;
+            selected.push_back(f);
+            if (selected.size() == 4) break;
+        }
+        if (!selected.empty() && score > best_score) {
+            best_score = score;
+            result.stride = cand.st;
+            result.base = common_base;
+            result.fields = std::move(selected);
+        }
+    }
+    return result;
+}
+
+static bool qrecord_build_xfm(const uint8_t *in, size_t len, const QRecordDetect &det, std::vector<uint8_t> &xfm) {
+    if (!det.stride || det.base >= len || det.fields.empty() || det.fields.size() > 4) return false;
+    const size_t rows = (len - det.base) / det.stride;
+    if (!rows) return false;
+    bool consumed[128] = {};
+    for (const QRecordField &f : det.fields) {
+        if (f.col + 8 > det.stride) return false;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (consumed[f.col + i]) return false;
+            consumed[f.col + i] = true;
+        }
+    }
+    for (const QRecordField &f : det.fields) {
+        int64_t prev = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t *p = in + det.base + r * det.stride + f.col;
+            const uint64_t actual_bits = qr_load_u64le(p);
+            const double x = qr_bits_to_double(actual_bits);
+            if (!std::isfinite(x) || !std::isnormal(x) || x <= 0.0) return false;
+            const double zf = x / f.unit;
+            const double zr = std::floor(zf + 0.5);
+            if (std::fabs(zf - zr) > 2e-5) return false;
+            const int64_t idx = (int64_t)zr;
+            if (!r) qr_write_zz(xfm, idx);
+            else qr_write_zz(xfm, idx - prev);
+            prev = idx;
+        }
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t *p = in + det.base + r * det.stride + f.col;
+            const uint64_t actual_bits = qr_load_u64le(p);
+            const double x = qr_bits_to_double(actual_bits);
+            const int64_t idx = (int64_t)std::floor(x / f.unit + 0.5);
+            const double pred = (double)idx * f.unit;
+            const uint64_t pred_bits = qr_double_to_bits(pred);
+            qr_write_zz(xfm, (int64_t)actual_bits - (int64_t)pred_bits);
+        }
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        for (unsigned c = 0; c < det.stride; ++c) {
+            if (!consumed[c]) xfm.push_back(in[det.base + r * det.stride + c]);
+        }
+    }
+    if (det.base) xfm.insert(xfm.end(), in, in + det.base);
+    const size_t tail = det.base + rows * det.stride;
+    if (tail < len) xfm.insert(xfm.end(), in + tail, in + len);
+    return true;
+}
+
+static bool qrecord_inverse(const uint8_t *xfm, size_t xfm_len, size_t raw_len,
+                            unsigned stride, unsigned base, const std::vector<QRecordField> &fields,
+                            uint8_t *out) {
+    if (!stride || base >= raw_len || fields.empty()) return false;
+    const size_t rows = (raw_len - base) / stride;
+    const uint8_t *p = xfm;
+    const uint8_t *end = xfm + xfm_len;
+    bool consumed[128] = {};
+    for (const QRecordField &f : fields) {
+        if (f.col + 8 > stride) return false;
+        for (unsigned i = 0; i < 8; ++i) {
+            if (consumed[f.col + i]) return false;
+            consumed[f.col + i] = true;
+        }
+    }
+    std::vector<std::vector<int64_t>> indexes(fields.size());
+    for (size_t fi = 0; fi < fields.size(); ++fi) {
+        const QRecordField &f = fields[fi];
+        indexes[fi].resize(rows);
+        int64_t cur = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            int64_t z;
+            if (!qr_read_zz(p, end, z)) return false;
+            if (!r) cur = z;
+            else cur += z;
+            indexes[fi][r] = cur;
+        }
+        for (size_t r = 0; r < rows; ++r) {
+            int64_t residual;
+            if (!qr_read_zz(p, end, residual)) return false;
+            const double pred = (double)indexes[fi][r] * f.unit;
+            const uint64_t pred_bits = qr_double_to_bits(pred);
+            const uint64_t actual_bits = pred_bits + (uint64_t)residual;
+            uint8_t *dst = out + base + r * stride + f.col;
+            for (unsigned i = 0; i < 8; ++i) dst[i] = (uint8_t)(actual_bits >> (8 * i));
+        }
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        for (unsigned c = 0; c < stride; ++c) {
+            if (consumed[c]) continue;
+            if (p >= end) return false;
+            out[base + r * stride + c] = *p++;
+        }
+    }
+    if ((size_t)(end - p) != base + (raw_len - base - rows * stride)) return false;
+    if (base) {
+        std::memcpy(out, p, base);
+        p += base;
+    }
+    const size_t tail_len = raw_len - base - rows * stride;
+    if (tail_len) {
+        std::memcpy(out + base + rows * stride, p, tail_len);
+        p += tail_len;
+    }
+    return p == end;
+}
+
+static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len, const QRecordDetect &det) {
+    std::vector<uint8_t> xfm;
+    xfm.reserve(len);
+    if (!qrecord_build_xfm(in, len, det, xfm)) return {};
+    std::vector<uint8_t> lz = compress_lz_block_chain(xfm.data(), (uint32_t)xfm.size(), 16);
+    if (lz.empty()) return {};
+    std::vector<uint8_t> out;
+    out.reserve(lz.size() + 96);
+    write_uleb128_u32(out, det.stride);
+    write_uleb128_u32(out, det.base);
+    write_uleb128_u32(out, (uint32_t)det.fields.size());
+    write_uleb128_u32(out, (uint32_t)xfm.size());
+    for (const QRecordField &f : det.fields) {
+        write_uleb128_u32(out, f.col);
+        qr_store_u64le(out, qr_double_to_bits(f.unit));
+    }
+    out.insert(out.end(), lz.begin(), lz.end());
+    return out;
+}
+
+static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    const uint8_t *p = in;
+    const uint8_t *end = in + in_len;
+    uint32_t stride, base, nfields, xfm_len;
+    if (!read_uleb128_u32(p, end, stride) || !read_uleb128_u32(p, end, base) ||
+        !read_uleb128_u32(p, end, nfields) || !read_uleb128_u32(p, end, xfm_len) ||
+        stride < 4 || stride > 128 || !nfields || nfields > 4) return false;
+    std::vector<QRecordField> fields(nfields);
+    for (uint32_t i = 0; i < nfields; ++i) {
+        uint32_t col;
+        if (!read_uleb128_u32(p, end, col) || col + 8 > stride || (size_t)(end - p) < 8) return false;
+        uint64_t bits = 0;
+        for (unsigned k = 0; k < 8; ++k) bits |= (uint64_t)*p++ << (8 * k);
+        fields[i].col = col;
+        fields[i].unit = qr_bits_to_double(bits);
+        if (!(fields[i].unit > 0.0) || !std::isfinite(fields[i].unit)) return false;
+    }
+    std::vector<uint8_t> xfm(xfm_len);
+    if (!decompress_lz_block(p, (size_t)(end - p), xfm.data(), xfm_len)) return false;
+    return qrecord_inverse(xfm.data(), xfm_len, raw_len, stride, base, fields, out);
+}
 
 // ---------------------------------------------------------------------------
 // Fast adaptive range-coder primitives used by the raster-residual lane.
@@ -6236,7 +6995,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
 
     size_t best_size = len;
     uint8_t best_method = METHOD_STORE;
-    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r;
+    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r, columnar, qrecord;
 
     const U16DetectResult u16det = detect_u16_raster(in, len);
 
@@ -6257,7 +7016,31 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         analyze_block_sample(in + zstart, zend - zstart, zentropy, znul, zctrl, zbranch);
     }
     const bool fast_container = has_zip && (uint64_t)(zend - zstart) * 3 >= (uint64_t)len && zentropy > 7.3;
-    const bool need_ppm = !u16det.ok && !fast_container && !random_like;
+    bool qrecord_lock = false;
+    if (len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
+        const QRecordDetect qdet = detect_qrecord(in, len);
+        if (qdet.stride) {
+            qrecord = compress_qrecord_block(in, len, qdet);
+            qrecord_lock = !qrecord.empty() && qrecord.size() * 2 < len;
+            if (qrecord_lock) {
+                best_size = qrecord.size();
+                best_method = METHOD_QRECORD;
+            }
+        }
+    }
+    bool columnar_lock = false;
+    if (!qrecord_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
+        const ColumnarDetect coldet = detect_columnar_records(in, len);
+        if (coldet.stride) {
+            columnar = compress_columnar_block(in, len, coldet);
+            columnar_lock = !columnar.empty() && columnar.size() * 2 < len;
+            if (columnar_lock) {
+                best_size = columnar.size();
+                best_method = METHOD_COLUMNAR;
+            }
+        }
+    }
+    const bool need_ppm = !u16det.ok && !fast_container && !random_like && !columnar_lock && !qrecord_lock;
     if (need_ppm) {
         ppm = compress_ppm_block(in, len);
         if (ppm.size() < best_size) {
@@ -6273,9 +7056,19 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
             best_method = METHOD_ZIPRECOMP;
         }
     }
+    if (!columnar.empty() && !columnar_lock && columnar.size() < best_size) {
+        best_size = columnar.size();
+        best_method = METHOD_COLUMNAR;
+    }
+
+    if (!qrecord.empty() && !qrecord_lock && qrecord.size() < best_size) {
+        best_size = qrecord.size();
+        best_method = METHOD_QRECORD;
+    }
+
     const bool ziprecomp_active = best_method == METHOD_ZIPRECOMP;
 
-    const bool try_lz = !ziprecomp_active && !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
+    const bool try_lz = !ziprecomp_active && !qrecord_lock && !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
     if (len >= 4096 && try_lz) {
         lz = compress_lz_block(in, len);
         if (!lz.empty() && lz.size() < best_size) {
@@ -6326,6 +7119,8 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
     if (best_method == METHOD_PPM_E8E9) return EncodedBlock{METHOD_PPM_E8E9, std::move(eppm)};
     if (best_method == METHOD_LZ_E8E9) return EncodedBlock{METHOD_LZ_E8E9, std::move(elz)};
     if (best_method == METHOD_U16RASTER) return EncodedBlock{METHOD_U16RASTER, std::move(u16r)};
+    if (best_method == METHOD_COLUMNAR) return EncodedBlock{METHOD_COLUMNAR, std::move(columnar)};
+    if (best_method == METHOD_QRECORD) return EncodedBlock{METHOD_QRECORD, std::move(qrecord)};
     if (best_method == METHOD_PPM) return EncodedBlock{METHOD_PPM, std::move(ppm)};
     return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
 }
@@ -6413,40 +7208,115 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     auto t0 = std::chrono::steady_clock::now();
 
     uint32_t nblocks = 1;
+    uint32_t seed_len = 0;
+    uint32_t data_blocks = 0;
+    bool seeded_layout = false;
     if (fsize > 0 && block_size > 0) {
         nblocks = (uint32_t)((fsize + block_size - 1) / block_size);
     } else if (fsize > 0 && threads > 1) {
         uint64_t max_blk = std::max<uint64_t>(1, fsize / (1024 * 1024));
-        nblocks = (uint32_t)std::min<uint64_t>(threads, max_blk);
+        data_blocks = (uint32_t)std::min<uint64_t>(threads, max_blk);
+        // A shared seeded block is serial on both sides.  Using three quarters
+        // of the worker count for payload blocks recovers most of the lost
+        // parallelism while keeping the per-block contexts large enough that
+        // the warm-model ratio gain dominates the extra serial seed cost.
+        if (data_blocks >= 4) data_blocks = std::max<uint32_t>(1, (data_blocks * 3) / 4);
+        double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
+        analyze_block_sample(data.data(), (uint32_t)std::min<uint64_t>(fsize, 65536),
+                             entropy, nul_frac, ctrl_frac, branch_frac);
+        const bool text_like = nul_frac == 0.0 && ctrl_frac < 0.02 && entropy < 7.2;
+        if (text_like && data_blocks > 1 && fsize >= (8u << 20)) {
+            seed_len = (uint32_t)(fsize / 10);
+            if (seed_len >= 65536 && (fsize - seed_len) / data_blocks >= 262144) {
+                seeded_layout = true;
+                nblocks = data_blocks + 1;
+            } else {
+                seed_len = 0;
+            }
+        }
+        if (!seeded_layout) nblocks = data_blocks;
     }
 
     struct BlockRange { uint64_t off; uint32_t len; };
     std::vector<BlockRange> ranges(nblocks);
-    for (uint32_t i = 0; i < nblocks; ++i) {
-        uint64_t s = (fsize * i) / nblocks;
-        uint64_t e = (fsize * (i + 1)) / nblocks;
-        ranges[i] = {s, (uint32_t)(e - s)};
+    if (seeded_layout) {
+        ranges[0] = {0, seed_len};
+        const uint64_t rem = fsize - seed_len;
+        for (uint32_t i = 0; i < data_blocks; ++i) {
+            uint64_t s = seed_len + (rem * i) / data_blocks;
+            uint64_t e = seed_len + (rem * (i + 1)) / data_blocks;
+            ranges[i + 1] = {s, (uint32_t)(e - s)};
+        }
+    } else {
+        for (uint32_t i = 0; i < nblocks; ++i) {
+            uint64_t s = (fsize * i) / nblocks;
+            uint64_t e = (fsize * (i + 1)) / nblocks;
+            ranges[i] = {s, (uint32_t)(e - s)};
+        }
     }
 
     std::vector<EncodedBlock> comp_blocks(nblocks);
-    std::atomic<uint32_t> next_blk{0};
     int nworkers = (int)std::min<uint32_t>((uint32_t)threads, nblocks);
-    auto compress_worker = [&]() {
-        while (true) {
-            uint32_t bi = next_blk.fetch_add(1);
-            if (bi >= nblocks) break;
-            const uint8_t *src = data.data() + ranges[bi].off;
-            uint32_t len = ranges[bi].len;
-            comp_blocks[bi] = compress_block(src, len);
+    if (seeded_layout) {
+        std::atomic<int> compress_error{0};
+        const uint32_t model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(fsize, 0xffffffffULL));
+        PpmdModelSnapshot root_snapshot;
+        std::vector<uint8_t> root = compress_ppm_block_model(data.data(), ranges[0].len, PPMD_ORDER,
+                                                             model_mem, nullptr, &root_snapshot);
+        if (root.empty()) compress_error.store(1);
+        comp_blocks[0] = EncodedBlock{METHOD_PPM, std::move(root)};
+        std::atomic<uint32_t> next_blk{1};
+        auto compress_worker = [&]() {
+            while (!compress_error.load()) {
+                uint32_t bi = next_blk.fetch_add(1);
+                if (bi >= nblocks) break;
+                const uint8_t *src = data.data() + ranges[bi].off;
+                const uint32_t len = ranges[bi].len;
+                std::vector<uint8_t> bits = compress_ppm_block_model(src, len, PPMD_ORDER, model_mem,
+                                                                     &root_snapshot, nullptr);
+                if (bits.empty()) {
+                    compress_error.store(1);
+                    break;
+                }
+                std::vector<uint8_t> payload;
+                payload.reserve(bits.size() + 2);
+                write_uleb128_u32(payload, 1);
+                payload.insert(payload.end(), bits.begin(), bits.end());
+                comp_blocks[bi] = EncodedBlock{METHOD_PPM_WARM, std::move(payload)};
+            }
+        };
+        nworkers = (int)std::min<uint32_t>((uint32_t)threads, data_blocks);
+        if (nworkers == 1) {
+            compress_worker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) workers.emplace_back(compress_worker);
+            for (auto &th : workers) th.join();
         }
-    };
-    if (nworkers == 1) {
-        compress_worker();
+        if (compress_error.load()) {
+            std::fprintf(stderr, "compression model allocation failed\n");
+            return 1;
+        }
     } else {
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) workers.emplace_back(compress_worker);
-        for (auto &th : workers) th.join();
+        std::atomic<uint32_t> next_blk{0};
+        auto compress_worker = [&]() {
+            while (true) {
+                uint32_t bi = next_blk.fetch_add(1);
+                if (bi >= nblocks) break;
+                const uint8_t *src = data.data() + ranges[bi].off;
+                uint32_t len = ranges[bi].len;
+                comp_blocks[bi] = compress_block(src, len);
+            }
+        };
+        if (nworkers == 1) {
+            compress_worker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) workers.emplace_back(compress_worker);
+            for (auto &th : workers) th.join();
+        }
     }
 
     // Compact format-v4 framing.  One-block archives (the common case) omit
@@ -6548,61 +7418,132 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
         return 1;
     }
 
+    std::vector<uint32_t> warm_donor(nblocks, 0xffffffffu);
+    std::vector<uint32_t> warm_skip(nblocks, 0);
+    std::vector<uint8_t> has_dependents(nblocks, 0);
+    for (uint32_t i = 0; i < nblocks; ++i) {
+        if (metas[i].method != METHOD_PPM_WARM) continue;
+        const uint8_t *p = comp.data() + metas[i].comp_off;
+        const uint8_t *end = p + metas[i].comp_len;
+        uint32_t tag = 0;
+        if (!read_uleb128_u32(p, end, tag) || tag == 0 || tag - 1 >= i) {
+            std::fprintf(stderr, "corrupt archive block table\n");
+            return 1;
+        }
+        warm_donor[i] = tag - 1;
+        warm_skip[i] = (uint32_t)(p - (comp.data() + metas[i].comp_off));
+        has_dependents[warm_donor[i]] = 1;
+    }
+
     // Decode fills every byte before anything is written out, so avoid the
     // vector constructor's full zero-initialisation of large outputs.
     std::unique_ptr<uint8_t[]> out(new uint8_t[(size_t)raw_size]);
-    std::atomic<uint32_t> next_blk{0};
     std::atomic<int> decode_error{0};
     int nworkers = (int)std::min<uint32_t>((uint32_t)threads, nblocks);
-    auto decode_worker = [&]() {
-        while (true) {
-            uint32_t bi = next_blk.fetch_add(1);
-            if (bi >= nblocks) break;
-            const auto &m = metas[bi];
-            bool ok = false;
-            if (m.method == METHOD_STORE) {
-                ok = (m.comp_len == m.raw_len);
-                if (ok) std::memcpy(out.get() + m.raw_off, comp.data() + m.comp_off, m.raw_len);
-            } else if (m.method == METHOD_PPM) {
-                ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
-                                          out.get() + m.raw_off, m.raw_len);
-            } else if (m.method == METHOD_RLE) {
-                ok = rle_decode(comp.data() + m.comp_off, m.comp_len,
-                                out.get() + m.raw_off, m.raw_len);
-            } else if (m.method == METHOD_PPM_E8E9) {
-                ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
-                                          out.get() + m.raw_off, m.raw_len);
-                if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
-            } else if (m.method == METHOD_LZ) {
-                ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
-                                         out.get() + m.raw_off, m.raw_len);
-            } else if (m.method == METHOD_HYBRID) {
-                ok = decompress_hybrid_zip_block(comp.data() + m.comp_off, m.comp_len,
-                                                 out.get() + m.raw_off, m.raw_len);
-            } else if (m.method == METHOD_LZ_E8E9) {
-                ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
-                                         out.get() + m.raw_off, m.raw_len);
-                if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
-            } else if (m.method == METHOD_ZIPRECOMP) {
-                ok = decompress_hybrid_ziprecomp_block(comp.data() + m.comp_off, m.comp_len,
-                                                       out.get() + m.raw_off, m.raw_len, threads);
-            } else if (m.method == METHOD_U16RASTER) {
-                ok = decompress_u16raster_block(comp.data() + m.comp_off, m.comp_len,
-                                                out.get() + m.raw_off, m.raw_len);
-            } else if (m.method == METHOD_SUBWORD_PPM) {
-                ok = decompress_subword_ppm_block(comp.data() + m.comp_off, m.comp_len,
-                                                  out.get() + m.raw_off, m.raw_len);
-            }
-            if (!ok) decode_error.store(1);
+    std::vector<std::unique_ptr<PpmdModelSnapshot>> snapshots(nblocks);
+    const uint32_t shared_model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(raw_size, 0xffffffffULL));
+
+    auto decode_one = [&](uint32_t bi) {
+        const auto &m = metas[bi];
+        bool ok = false;
+        PpmdModelSnapshot *snap_out = nullptr;
+        if (has_dependents[bi]) {
+            snapshots[bi] = std::make_unique<PpmdModelSnapshot>();
+            snap_out = snapshots[bi].get();
         }
+        if (m.method == METHOD_STORE) {
+            ok = (m.comp_len == m.raw_len);
+            if (ok) std::memcpy(out.get() + m.raw_off, comp.data() + m.comp_off, m.raw_len);
+        } else if (m.method == METHOD_PPM) {
+            if (has_dependents[bi]) {
+                ok = decompress_ppm_block_model(comp.data() + m.comp_off, m.comp_len,
+                                                out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
+                                                shared_model_mem, nullptr, snap_out);
+            } else {
+                ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
+                                          out.get() + m.raw_off, m.raw_len);
+            }
+        } else if (m.method == METHOD_PPM_WARM) {
+            const uint32_t donor = warm_donor[bi];
+            const uint32_t skip = warm_skip[bi];
+            const PpmdModelSnapshot *warm = donor < nblocks ? snapshots[donor].get() : nullptr;
+            ok = warm && skip <= m.comp_len &&
+                 decompress_ppm_block_model(comp.data() + m.comp_off + skip, m.comp_len - skip,
+                                            out.get() + m.raw_off, m.raw_len, PPMD_ORDER,
+                                            shared_model_mem, warm, snap_out);
+        } else if (m.method == METHOD_RLE) {
+            ok = rle_decode(comp.data() + m.comp_off, m.comp_len,
+                            out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_PPM_E8E9) {
+            ok = decompress_ppm_block(comp.data() + m.comp_off, m.comp_len,
+                                      out.get() + m.raw_off, m.raw_len);
+            if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
+        } else if (m.method == METHOD_LZ) {
+            ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
+                                     out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_HYBRID) {
+            ok = decompress_hybrid_zip_block(comp.data() + m.comp_off, m.comp_len,
+                                             out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_LZ_E8E9) {
+            ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
+                                     out.get() + m.raw_off, m.raw_len);
+            if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
+        } else if (m.method == METHOD_ZIPRECOMP) {
+            ok = decompress_hybrid_ziprecomp_block(comp.data() + m.comp_off, m.comp_len,
+                                                   out.get() + m.raw_off, m.raw_len, threads);
+        } else if (m.method == METHOD_U16RASTER) {
+            ok = decompress_u16raster_block(comp.data() + m.comp_off, m.comp_len,
+                                            out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_COLUMNAR) {
+            ok = decompress_columnar_block(comp.data() + m.comp_off, m.comp_len,
+                                           out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_QRECORD) {
+            ok = decompress_qrecord_block(comp.data() + m.comp_off, m.comp_len,
+                                          out.get() + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_SUBWORD_PPM) {
+            ok = decompress_subword_ppm_block(comp.data() + m.comp_off, m.comp_len,
+                                              out.get() + m.raw_off, m.raw_len);
+        }
+        if (!ok) decode_error.store(1);
     };
-    if (nworkers == 1) {
-        decode_worker();
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) workers.emplace_back(decode_worker);
-        for (auto &th : workers) th.join();
+
+    std::vector<uint8_t> done(nblocks, 0);
+    uint32_t done_count = 0;
+    bool dependency_error = false;
+    while (done_count < nblocks && !decode_error.load()) {
+        std::vector<uint32_t> ready;
+        for (uint32_t i = 0; i < nblocks; ++i) {
+            if (done[i]) continue;
+            if (metas[i].method == METHOD_PPM_WARM && !done[warm_donor[i]]) continue;
+            ready.push_back(i);
+        }
+        if (ready.empty()) {
+            dependency_error = true;
+            break;
+        }
+        std::atomic<uint32_t> next_ready{0};
+        auto decode_worker = [&]() {
+            while (!decode_error.load()) {
+                const uint32_t ri = next_ready.fetch_add(1);
+                if (ri >= ready.size()) break;
+                decode_one(ready[ri]);
+            }
+        };
+        const int wave_workers = (int)std::min<size_t>((size_t)nworkers, ready.size());
+        if (wave_workers == 1) {
+            decode_worker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(wave_workers);
+            for (int w = 0; w < wave_workers; ++w) workers.emplace_back(decode_worker);
+            for (auto &th : workers) th.join();
+        }
+        for (uint32_t bi : ready) done[bi] = 1;
+        done_count += (uint32_t)ready.size();
+    }
+    if (dependency_error) {
+        std::fprintf(stderr, "corrupt archive block table\n");
+        return 1;
     }
     if (decode_error.load()) {
         std::fprintf(stderr, "corrupt compressed payload\n");
