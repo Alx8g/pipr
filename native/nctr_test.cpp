@@ -226,6 +226,396 @@ static Counts run_truncation_prefixes() {
     return c;
 }
 
+
+static void append_le16(std::vector<uint8_t> &out, uint16_t v) {
+    out.push_back((uint8_t)v);
+    out.push_back((uint8_t)(v >> 8));
+}
+
+static void append_le32(std::vector<uint8_t> &out, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+}
+
+static void append_le64(std::vector<uint8_t> &out, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+}
+
+static void append_be32(std::vector<uint8_t> &out, uint32_t v) {
+    for (int i = 3; i >= 0; --i) out.push_back((uint8_t)(v >> (8 * i)));
+}
+
+static uint32_t crc32_bytes(const std::vector<uint8_t> &v) {
+    return nctr::Crc32::compute(v.data(), v.size());
+}
+
+static std::vector<uint8_t> pattern_bytes(size_t n, unsigned seed) {
+    std::vector<uint8_t> out;
+    out.reserve(n);
+    uint32_t x = 0x9e3779b9u ^ seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        uint8_t b = (uint8_t)((x >> 24) ^ (i * 37) ^ (i >> 3));
+        if ((i % 11) == 0) b = (uint8_t)("etaoinshrdlu"[i % 12]);
+        out.push_back(b);
+    }
+    return out;
+}
+
+static std::vector<uint8_t> fixed_literal_deflate(const std::vector<uint8_t> &payload, bool nonzero_padding = false) {
+    nctr::ParseResult pr;
+    nctr::Block b;
+    b.bfinal = 1;
+    b.btype = 1;
+    b.tokens.reserve(payload.size() + 1);
+    for (uint8_t x : payload) {
+        nctr::Token t;
+        t.kind = nctr::TokenKind::Literal;
+        t.literal = x;
+        b.tokens.push_back(t);
+    }
+    nctr::Token eob;
+    eob.kind = nctr::TokenKind::EndOfBlock;
+    b.tokens.push_back(eob);
+    pr.blocks.push_back(std::move(b));
+    std::vector<uint8_t> out = nctr::encode_deflate(pr);
+    if (nonzero_padding) {
+        nctr::ParseResult parsed = nctr::parse_deflate(out);
+        for (size_t i = 0; i < parsed.trailing_bits.size(); ++i) {
+            size_t bit = parsed.final_end_bit + i;
+            out[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+        }
+    }
+    return out;
+}
+
+static std::vector<uint8_t> gzip_wrap(const std::vector<uint8_t> &payload,
+                                      const std::vector<uint8_t> &deflate,
+                                      bool fname = false, bool comment = false,
+                                      bool extra = false, bool hcrc = false) {
+    std::vector<uint8_t> out;
+    uint8_t flg = (uint8_t)((extra ? 4 : 0) | (fname ? 8 : 0) | (comment ? 16 : 0) | (hcrc ? 2 : 0));
+    out.insert(out.end(), {0x1f, 0x8b, 8, flg, 0x78, 0x56, 0x34, 0x12, 2, 3});
+    if (extra) {
+        append_le16(out, 7);
+        out.insert(out.end(), {'X', 'T', 0, 3, 'a', 'b', 'c'});
+    }
+    if (fname) out.insert(out.end(), {'n', 'a', 'm', 'e', '.', 'b', 'i', 'n', 0});
+    if (comment) out.insert(out.end(), {'c', 'o', 'm', 'm', 'e', 'n', 't', 0});
+    if (hcrc) append_le16(out, (uint16_t)(crc32_bytes(out) & 0xffffu));
+    out.insert(out.end(), deflate.begin(), deflate.end());
+    append_le32(out, crc32_bytes(payload));
+    append_le32(out, (uint32_t)payload.size());
+    return out;
+}
+
+static std::vector<uint8_t> zlib_wrap(const std::vector<uint8_t> &payload,
+                                      const std::vector<uint8_t> &deflate) {
+    std::vector<uint8_t> out = {0x78, 0x9c};
+    out.insert(out.end(), deflate.begin(), deflate.end());
+    append_be32(out, nctr::adler32(payload.data(), payload.size()));
+    return out;
+}
+
+static void png_chunk(std::vector<uint8_t> &out, const char type[4], const std::vector<uint8_t> &payload) {
+    append_be32(out, (uint32_t)payload.size());
+    size_t crc_start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    append_be32(out, nctr::Crc32::compute(out.data() + crc_start, 4 + payload.size()));
+}
+
+static std::vector<uint8_t> make_png(unsigned width, unsigned height, unsigned channels,
+                                     const std::vector<size_t> &idat_splits,
+                                     bool insert_text_inside_idats = false) {
+    std::vector<uint8_t> raw;
+    size_t row_bytes = 1 + width * channels;
+    raw.reserve(row_bytes * height);
+    for (unsigned y = 0; y < height; ++y) {
+        raw.push_back(0);
+        for (unsigned x = 0; x < width * channels; ++x) {
+            raw.push_back((uint8_t)((x * 17 + y * 29 + (x / channels) * 3) & 255));
+        }
+    }
+    std::vector<uint8_t> z = zlib_wrap(raw, fixed_literal_deflate(raw, true));
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    std::vector<uint8_t> ihdr;
+    append_be32(ihdr, width);
+    append_be32(ihdr, height);
+    uint8_t color = channels == 1 ? 0 : channels == 3 ? 2 : 6;
+    ihdr.insert(ihdr.end(), {8, color, 0, 0, 0});
+    png_chunk(out, "IHDR", ihdr);
+    size_t pos = 0;
+    size_t split_index = 0;
+    bool first_piece = true;
+    while (pos < z.size()) {
+        size_t n = idat_splits.empty() ? z.size() : idat_splits[split_index++ % idat_splits.size()];
+        if (n == 0) n = 1;
+        n = std::min(n, z.size() - pos);
+        std::vector<uint8_t> piece(z.begin() + (ptrdiff_t)pos, z.begin() + (ptrdiff_t)(pos + n));
+        png_chunk(out, "IDAT", piece);
+        pos += n;
+        if (insert_text_inside_idats && first_piece && pos < z.size()) {
+            png_chunk(out, "tEXt", {'k', 0, 'v'});
+        }
+        first_piece = false;
+    }
+    png_chunk(out, "IEND", {});
+    return out;
+}
+
+static std::vector<uint8_t> make_zip_bit3(bool zip64, bool corrupt_descriptor = false, bool include_central = true) {
+    struct Ent { std::string name; std::vector<uint8_t> payload; std::vector<uint8_t> comp; uint32_t crc; size_t off; };
+    std::vector<Ent> ents;
+    for (int i = 0; i < 2; ++i) {
+        Ent e;
+        e.name = i ? "second.bin" : "first.txt";
+        e.payload = pattern_bytes(900 + 300 * i, 100 + i);
+        e.comp = fixed_literal_deflate(e.payload, i == 0);
+        e.crc = crc32_bytes(e.payload);
+        ents.push_back(std::move(e));
+    }
+    std::vector<uint8_t> out;
+    for (Ent &e : ents) {
+        e.off = out.size();
+        append_le32(out, 0x04034b50u);
+        append_le16(out, zip64 ? 45 : 20);
+        append_le16(out, 8);
+        append_le16(out, 8);
+        append_le16(out, 0x1234);
+        append_le16(out, 0x5678);
+        append_le32(out, 0);
+        append_le32(out, 0);
+        append_le32(out, 0);
+        append_le16(out, (uint16_t)e.name.size());
+        append_le16(out, 0);
+        out.insert(out.end(), e.name.begin(), e.name.end());
+        out.insert(out.end(), e.comp.begin(), e.comp.end());
+        append_le32(out, 0x08074b50u);
+        append_le32(out, corrupt_descriptor ? e.crc + 1 : e.crc);
+        if (zip64) {
+            append_le64(out, e.comp.size());
+            append_le64(out, e.payload.size());
+        } else {
+            append_le32(out, (uint32_t)e.comp.size());
+            append_le32(out, (uint32_t)e.payload.size());
+        }
+    }
+    if (include_central) {
+        size_t cdstart = out.size();
+        for (const Ent &e : ents) {
+            std::vector<uint8_t> xtra;
+            uint32_t cs = (uint32_t)e.comp.size();
+            uint32_t us = (uint32_t)e.payload.size();
+            if (zip64) {
+                append_le16(xtra, 1);
+                append_le16(xtra, 16);
+                append_le64(xtra, e.payload.size());
+                append_le64(xtra, e.comp.size());
+                cs = us = 0xffffffffu;
+            }
+            append_le32(out, 0x02014b50u);
+            append_le16(out, zip64 ? 45 : 20);
+            append_le16(out, zip64 ? 45 : 20);
+            append_le16(out, 8);
+            append_le16(out, 8);
+            append_le16(out, 0x1234);
+            append_le16(out, 0x5678);
+            append_le32(out, e.crc);
+            append_le32(out, cs);
+            append_le32(out, us);
+            append_le16(out, (uint16_t)e.name.size());
+            append_le16(out, (uint16_t)xtra.size());
+            append_le16(out, 0);
+            append_le16(out, 0);
+            append_le16(out, 0);
+            append_le32(out, 0);
+            append_le32(out, (uint32_t)e.off);
+            out.insert(out.end(), e.name.begin(), e.name.end());
+            out.insert(out.end(), xtra.begin(), xtra.end());
+        }
+        size_t cdlen = out.size() - cdstart;
+        append_le32(out, 0x06054b50u);
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le16(out, (uint16_t)ents.size());
+        append_le16(out, (uint16_t)ents.size());
+        append_le32(out, (uint32_t)cdlen);
+        append_le32(out, (uint32_t)cdstart);
+        append_le16(out, 0);
+    }
+    return out;
+}
+
+static void expect_container_roundtrip(const std::vector<uint8_t> &data, const std::string &name,
+                                       size_t expected_members, nctr::ContainerKind kind,
+                                       Counts &c, size_t min_fragments = 1, uint32_t expected_row = 0) {
+    try {
+        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(data.data(), data.size());
+        if (scan.members.size() != expected_members) {
+            std::cerr << "FAIL container count " << name << " got=" << scan.members.size()
+                      << " want=" << expected_members << " rejected=" << scan.rejected_method8 << "\n";
+            ++c.fail;
+            return;
+        }
+        if (expected_members == 0) {
+            ++c.pass;
+            return;
+        }
+        bool kind_ok = true;
+        bool frag_ok = true;
+        bool row_ok = true;
+        for (const nctr::ZipMember &m : scan.members) {
+            if (m.container != kind) kind_ok = false;
+            if (m.fragments.size() < min_fragments) frag_ok = false;
+            if (expected_row && m.png_row_bytes != expected_row) row_ok = false;
+        }
+        if (!kind_ok || !frag_ok || !row_ok) {
+            std::cerr << "FAIL container metadata " << name << "\n";
+            ++c.fail;
+            return;
+        }
+        std::vector<uint8_t> residual = nctr::excise_deflate_residual(data.data(), data.size(), scan.members);
+        std::vector<uint8_t> rebuilt = nctr::reconstruct_outer_bytes(residual.data(), residual.size(), data.size(), scan.members);
+        std::vector<uint8_t> logical = nctr::serialize_nctr_logical(scan.members);
+        std::vector<nctr::ZipMember> decoded = nctr::deserialize_nctr_logical(logical.data(), logical.size());
+        std::vector<uint8_t> rebuilt2 = nctr::reconstruct_outer_bytes(residual.data(), residual.size(), data.size(), decoded);
+        if (!bytes_equal(rebuilt, data) || !bytes_equal(rebuilt2, data)) {
+            std::cerr << "FAIL container reconstruction " << name << "\n";
+            ++c.fail;
+            return;
+        }
+        ++c.pass;
+    } catch (const std::exception &e) {
+        std::cerr << "FAIL container exception " << name << ": " << e.what() << "\n";
+        ++c.fail;
+    }
+}
+
+static Counts run_gzip_container_tests() {
+    Counts c;
+    std::vector<uint8_t> a = pattern_bytes(1800, 1);
+    std::vector<uint8_t> b = pattern_bytes(1300, 2);
+    std::vector<uint8_t> d = pattern_bytes(900, 3);
+    std::vector<uint8_t> da = fixed_literal_deflate(a, true);
+    std::vector<uint8_t> db = fixed_literal_deflate(b, false);
+    std::vector<uint8_t> dd = fixed_literal_deflate(d, true);
+    std::vector<uint8_t> g1 = gzip_wrap(a, da, true, true, true, true);
+    expect_container_roundtrip(g1, "gzip-full-header-flags", 1, nctr::ContainerKind::Gzip, c);
+
+    std::vector<uint8_t> g2 = gzip_wrap(b, db, true, false, true, false);
+    std::vector<uint8_t> g3 = gzip_wrap(d, dd, false, true, false, true);
+    std::vector<uint8_t> multi = g1;
+    multi.insert(multi.end(), g2.begin(), g2.end());
+    multi.insert(multi.end(), g3.begin(), g3.end());
+    expect_container_roundtrip(multi, "gzip-three-member-concatenated", 3, nctr::ContainerKind::Gzip, c);
+
+    std::vector<uint8_t> corrupt_crc = g1;
+    corrupt_crc[corrupt_crc.size() - 8] ^= 1;
+    expect_container_roundtrip(corrupt_crc, "gzip-crc-fallback", 0, nctr::ContainerKind::Gzip, c);
+    std::vector<uint8_t> corrupt_isize = g1;
+    corrupt_isize[corrupt_isize.size() - 1] ^= 1;
+    expect_container_roundtrip(corrupt_isize, "gzip-isize-fallback", 0, nctr::ContainerKind::Gzip, c);
+    std::vector<uint8_t> corrupt_hcrc = g1;
+    corrupt_hcrc[15] ^= 1;
+    expect_container_roundtrip(corrupt_hcrc, "gzip-header-crc-fallback", 0, nctr::ContainerKind::Gzip, c);
+    std::vector<uint8_t> truncated = g1;
+    truncated.resize(truncated.size() - 3);
+    expect_container_roundtrip(truncated, "gzip-truncated-fallback", 0, nctr::ContainerKind::Gzip, c);
+
+    std::vector<uint8_t> badsecond = g1;
+    badsecond.insert(badsecond.end(), g2.begin(), g2.end());
+    badsecond[g1.size() + g2.size() - 8] ^= 1;
+    expect_container_roundtrip(badsecond, "gzip-atomic-valid-first-corrupt-second", 1, nctr::ContainerKind::Gzip, c);
+
+    nctr::ParseResult invalid_pr;
+    nctr::Block ib;
+    ib.bfinal = 1;
+    ib.btype = 1;
+    ib.tokens.push_back(match_token(3, 1, 257, 0, 0, 0));
+    nctr::Token ieob;
+    ieob.kind = nctr::TokenKind::EndOfBlock;
+    ib.tokens.push_back(ieob);
+    invalid_pr.blocks.push_back(ib);
+    std::vector<uint8_t> invalid_cross = gzip_wrap(a, nctr::encode_deflate(invalid_pr));
+    std::vector<uint8_t> cross = g1;
+    cross.insert(cross.end(), invalid_cross.begin(), invalid_cross.end());
+    expect_container_roundtrip(cross, "gzip-window-reset-rejects-cross-member-match", 1, nctr::ContainerKind::Gzip, c);
+    return c;
+}
+
+static Counts run_zlib_container_tests() {
+    Counts c;
+    std::vector<uint8_t> payload = pattern_bytes(2400, 9);
+    std::vector<uint8_t> z = zlib_wrap(payload, fixed_literal_deflate(payload, true));
+    expect_container_roundtrip(z, "zlib-strict-valid", 1, nctr::ContainerKind::Zlib, c);
+    std::vector<uint8_t> bad_adler = z;
+    bad_adler[bad_adler.size() - 1] ^= 1;
+    expect_container_roundtrip(bad_adler, "zlib-adler-fallback", 0, nctr::ContainerKind::Zlib, c);
+    std::vector<uint8_t> trailing = z;
+    trailing.push_back(0);
+    expect_container_roundtrip(trailing, "zlib-trailing-byte-fallback", 0, nctr::ContainerKind::Zlib, c);
+    std::vector<uint8_t> fdict = z;
+    for (unsigned flg = 0; flg < 256; ++flg) {
+        if ((flg & 0x20u) && ((unsigned)fdict[0] * 256u + flg) % 31u == 0) {
+            fdict[1] = (uint8_t)flg;
+            break;
+        }
+    }
+    expect_container_roundtrip(fdict, "zlib-fdict-fallback", 0, nctr::ContainerKind::Zlib, c);
+    std::vector<uint8_t> random_fake = {0x78, 0x9c};
+    for (int i = 0; i < 5000; ++i) {
+        random_fake.push_back((uint8_t)(i * 37 + 11));
+        if ((i % 13) == 0) random_fake.insert(random_fake.end(), {0x78, 0x9c});
+    }
+    expect_container_roundtrip(random_fake, "zlib-random-fake-78-9c-no-false-positive", 0, nctr::ContainerKind::Zlib, c);
+    return c;
+}
+
+static Counts run_png_container_tests() {
+    Counts c;
+    std::vector<uint8_t> rgb = make_png(17, 9, 3, {1, 2, 5, 7, 11});
+    expect_container_roundtrip(rgb, "png-rgb-multi-idat", 1, nctr::ContainerKind::Png, c, 2, 52);
+    std::vector<uint8_t> rgba = make_png(13, 8, 4, {3, 4, 5});
+    expect_container_roundtrip(rgba, "png-rgba-multi-idat", 1, nctr::ContainerKind::Png, c, 2, 53);
+    std::vector<uint8_t> gray = make_png(19, 7, 1, {2, 3});
+    expect_container_roundtrip(gray, "png-gray-multi-idat", 1, nctr::ContainerKind::Png, c, 2, 20);
+
+    std::vector<uint8_t> corrupt = rgb;
+    for (size_t i = 8; i + 12 < corrupt.size();) {
+        uint32_t len = ((uint32_t)corrupt[i] << 24) | ((uint32_t)corrupt[i + 1] << 16) |
+                       ((uint32_t)corrupt[i + 2] << 8) | corrupt[i + 3];
+        if (std::memcmp(corrupt.data() + i + 4, "IDAT", 4) == 0) {
+            corrupt[i + 8 + len] ^= 1;
+            break;
+        }
+        i += 12 + len;
+    }
+    expect_container_roundtrip(corrupt, "png-corrupt-chunk-crc-fallback", 0, nctr::ContainerKind::Png, c);
+    std::vector<uint8_t> split_order = make_png(11, 6, 3, {2, 5, 7}, true);
+    expect_container_roundtrip(split_order, "png-nonconsecutive-idat-fallback", 0, nctr::ContainerKind::Png, c);
+    std::vector<uint8_t> truncated = rgb;
+    truncated.resize(truncated.size() - 5);
+    expect_container_roundtrip(truncated, "png-truncated-fallback", 0, nctr::ContainerKind::Png, c);
+    return c;
+}
+
+static Counts run_zip_descriptor_tests() {
+    Counts c;
+    expect_container_roundtrip(make_zip_bit3(false), "zip-bit3-data-descriptor", 2, nctr::ContainerKind::Zip, c);
+    expect_container_roundtrip(make_zip_bit3(true), "zip64-bit3-data-descriptor", 2, nctr::ContainerKind::Zip, c);
+    expect_container_roundtrip(make_zip_bit3(false, true), "zip-bit3-corrupt-descriptor-fallback", 0, nctr::ContainerKind::Zip, c);
+    expect_container_roundtrip(make_zip_bit3(false, false, false), "zip-bit3-without-central-fallback", 0, nctr::ContainerKind::Zip, c);
+    std::vector<uint8_t> atomic_zip = make_zip_bit3(false);
+    for (size_t i = 0; i + 4 < atomic_zip.size(); ++i) {
+        if (std::memcmp(atomic_zip.data() + i, "PK\x07\x08", 4) == 0) {
+            atomic_zip[i + 4] ^= 1;
+            break;
+        }
+    }
+    expect_container_roundtrip(atomic_zip, "zip-bit3-atomic-valid-second-after-corrupt-first", 1, nctr::ContainerKind::Zip, c);
+    return c;
+}
+
 int main(int argc, char **argv) {
     fs::path golden = argc > 1 ? fs::path(argv[1]) : fs::path("/tmp/pipr2/nctr_oracle/cmp_artifacts");
     if (!fs::is_directory(golden)) {
@@ -237,13 +627,24 @@ int main(int argc, char **argv) {
     Counts positive_c = run_positive_edges();
     Counts negative_c = run_negative_edges();
     Counts trunc_c = run_truncation_prefixes();
+    Counts gzip_c = run_gzip_container_tests();
+    Counts zlib_c = run_zlib_container_tests();
+    Counts png_c = run_png_container_tests();
+    Counts zipdd_c = run_zip_descriptor_tests();
 
     std::cout << "golden_bitexact: " << golden_c.pass << " pass, " << golden_c.fail << " fail\n";
     std::cout << "positive_edges: " << positive_c.pass << " pass, " << positive_c.fail << " fail\n";
     std::cout << "negative_rejected: " << negative_c.pass << " pass, " << negative_c.fail << " fail\n";
     std::cout << "truncation_prefixes: " << trunc_c.pass << " pass, " << trunc_c.fail << " fail\n";
-    int total_fail = golden_c.fail + positive_c.fail + negative_c.fail + trunc_c.fail;
-    int total_pass = golden_c.pass + positive_c.pass + negative_c.pass + trunc_c.pass;
+    int legacy_fail = golden_c.fail + positive_c.fail + negative_c.fail + trunc_c.fail;
+    int legacy_pass = golden_c.pass + positive_c.pass + negative_c.pass + trunc_c.pass;
+    std::cout << "LEGACY_TOTAL: " << legacy_pass << " pass, " << legacy_fail << " fail\n";
+    std::cout << "gzip_containers: " << gzip_c.pass << " pass, " << gzip_c.fail << " fail\n";
+    std::cout << "zlib_containers: " << zlib_c.pass << " pass, " << zlib_c.fail << " fail\n";
+    std::cout << "png_containers: " << png_c.pass << " pass, " << png_c.fail << " fail\n";
+    std::cout << "zip_descriptors: " << zipdd_c.pass << " pass, " << zipdd_c.fail << " fail\n";
+    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail;
+    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass;
     std::cout << "TOTAL: " << total_pass << " pass, " << total_fail << " fail\n";
     return total_fail ? 1 : 0;
 }

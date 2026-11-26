@@ -6742,6 +6742,15 @@ static bool read_varint(const uint8_t *p, size_t len, size_t &off, uint32_t &out
 #ifndef NCTR_VIRT_CONTROL_SALT
 #define NCTR_VIRT_CONTROL_SALT 1
 #endif
+#ifndef NCTR_PNG_ROW_CONTEXT
+#define NCTR_PNG_ROW_CONTEXT 1
+#endif
+#ifndef NCTR_CONTROL_FEATURES
+#define NCTR_CONTROL_FEATURES 1
+#endif
+#ifndef NCTR_CONTROL_VIRT_BYTES
+#define NCTR_CONTROL_VIRT_BYTES 4
+#endif
 
 enum class NctrByteClass : uint8_t {
     Residual,
@@ -6804,13 +6813,40 @@ public:
         work_[pos_] = v;
         pred_.finish_byte(v);
         if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
-        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) virt_.append(v);
+        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) {
+            virt_.append(v);
+            ++member_rel_pos_;
+        }
+#if NCTR_CONTROL_FEATURES
+        if (cls == NctrByteClass::TypeControl) last_type_control_ = v;
+        else if (cls == NctrByteClass::LengthControl) { last_len_control_ = v; current_len_control_ = v; }
+        else if (cls == NctrByteClass::DistanceControl) last_dist_control_ = v;
+#endif
         ++pos_;
         return v;
     }
 
     inline void complete_match(uint32_t len, uint32_t dist) {
+        if ((uint64_t)len > member_expected_size_ - std::min(member_rel_pos_, member_expected_size_)) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member output exceeds declared size");
+        }
         virt_.copy_match(len, dist);
+        member_rel_pos_ += len;
+    }
+
+    inline void begin_member(uint32_t row_stride, uint64_t expected_size) {
+        current_row_stride_ = row_stride;
+        member_rel_pos_ = 0;
+        member_expected_size_ = expected_size;
+    }
+
+    inline void end_member() {
+        if (member_rel_pos_ != member_expected_size_) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member output position mismatch");
+        }
+        current_row_stride_ = 0;
+        member_rel_pos_ = 0;
+        member_expected_size_ = 0;
     }
 
     inline void transfer_bits(uint32_t v, unsigned width) {
@@ -6822,12 +6858,31 @@ public:
 
 private:
     inline size_t prime_virtual(std::array<uint8_t, NCTR_VIRT_BYTES> &saved, NctrByteClass cls) noexcept {
-        uint64_t n64 = std::min<uint64_t>(NCTR_VIRT_BYTES, std::min<uint64_t>(pos_, virt_.pos));
+        uint64_t virt_limit = (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput)
+                              ? (uint64_t)NCTR_VIRT_BYTES : (uint64_t)NCTR_CONTROL_VIRT_BYTES;
+        uint64_t n64 = std::min<uint64_t>(virt_limit, std::min<uint64_t>(pos_, virt_.pos));
         size_t n = (size_t)n64;
-        for (size_t i = 0; i < n; ++i) {
-            saved[i] = work_[pos_ - n + i];
-            work_[pos_ - n + i] = virt_.byte_back(n - i);
+        bool use_row = NCTR_PNG_ROW_CONTEXT &&
+                       (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) &&
+                       current_row_stride_ > 1 && current_row_stride_ <= 32768 &&
+                       member_rel_pos_ >= current_row_stride_ && n >= 2;
+        for (size_t i = 0; i < n; ++i) saved[i] = work_[pos_ - n + i];
+        if (use_row) {
+            work_[pos_ - n] = virt_.byte_back(current_row_stride_);
+            for (size_t i = 1; i < n; ++i) work_[pos_ - n + i] = virt_.byte_back(n - i);
+        } else {
+            for (size_t i = 0; i < n; ++i) work_[pos_ - n + i] = virt_.byte_back(n - i);
         }
+#if NCTR_CONTROL_FEATURES
+        if (n >= 2 && cls == NctrByteClass::TypeControl) {
+            work_[pos_ - n] = last_type_control_ == 255 ? 0 : (uint8_t)(last_type_control_ + 1);
+        } else if (n >= 2 && cls == NctrByteClass::LengthControl) {
+            work_[pos_ - n] = last_len_control_ == 255 ? 0 : (uint8_t)(last_len_control_ + 1);
+        } else if (n >= 2 && cls == NctrByteClass::DistanceControl) {
+            work_[pos_ - n] = current_len_control_ == 255 ? 0 : (uint8_t)(current_len_control_ + 1);
+            if (n >= 3) work_[pos_ - n + 1] = last_dist_control_ == 255 ? 0 : (uint8_t)(last_dist_control_ + 1);
+        }
+#endif
 #if NCTR_VIRT_CONTROL_SALT
         if (n) {
             if (cls == NctrByteClass::TypeControl) work_[pos_ - 1] ^= 0x5a;
@@ -6844,6 +6899,13 @@ private:
     bool use_virtual_;
     size_t pos_ = 0;
     NctrVirtualHistory virt_;
+    uint32_t current_row_stride_ = 0;
+    uint64_t member_rel_pos_ = 0;
+    uint64_t member_expected_size_ = 0;
+    uint8_t last_type_control_ = 255;
+    uint8_t last_len_control_ = 255;
+    uint8_t last_dist_control_ = 255;
+    uint8_t current_len_control_ = 255;
     Predictor pred_;
     RangeEncoder enc_;
 };
@@ -6865,13 +6927,40 @@ public:
         work_[pos_] = b;
         pred_.finish_byte(b);
         if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
-        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) virt_.append(b);
+        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) {
+            virt_.append(b);
+            ++member_rel_pos_;
+        }
+#if NCTR_CONTROL_FEATURES
+        if (cls == NctrByteClass::TypeControl) last_type_control_ = b;
+        else if (cls == NctrByteClass::LengthControl) { last_len_control_ = b; current_len_control_ = b; }
+        else if (cls == NctrByteClass::DistanceControl) last_dist_control_ = b;
+#endif
         ++pos_;
         return b;
     }
 
     inline void complete_match(uint32_t len, uint32_t dist) {
+        if ((uint64_t)len > member_expected_size_ - std::min(member_rel_pos_, member_expected_size_)) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member output exceeds declared size");
+        }
         virt_.copy_match(len, dist);
+        member_rel_pos_ += len;
+    }
+
+    inline void begin_member(uint32_t row_stride, uint64_t expected_size) {
+        current_row_stride_ = row_stride;
+        member_rel_pos_ = 0;
+        member_expected_size_ = expected_size;
+    }
+
+    inline void end_member() {
+        if (member_rel_pos_ != member_expected_size_) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member output position mismatch");
+        }
+        current_row_stride_ = 0;
+        member_rel_pos_ = 0;
+        member_expected_size_ = 0;
     }
 
     inline uint32_t transfer_bits(unsigned width) {
@@ -6884,12 +6973,31 @@ public:
 
 private:
     inline size_t prime_virtual(std::array<uint8_t, NCTR_VIRT_BYTES> &saved, NctrByteClass cls) noexcept {
-        uint64_t n64 = std::min<uint64_t>(NCTR_VIRT_BYTES, std::min<uint64_t>(pos_, virt_.pos));
+        uint64_t virt_limit = (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput)
+                              ? (uint64_t)NCTR_VIRT_BYTES : (uint64_t)NCTR_CONTROL_VIRT_BYTES;
+        uint64_t n64 = std::min<uint64_t>(virt_limit, std::min<uint64_t>(pos_, virt_.pos));
         size_t n = (size_t)n64;
-        for (size_t i = 0; i < n; ++i) {
-            saved[i] = work_[pos_ - n + i];
-            work_[pos_ - n + i] = virt_.byte_back(n - i);
+        bool use_row = NCTR_PNG_ROW_CONTEXT &&
+                       (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) &&
+                       current_row_stride_ > 1 && current_row_stride_ <= 32768 &&
+                       member_rel_pos_ >= current_row_stride_ && n >= 2;
+        for (size_t i = 0; i < n; ++i) saved[i] = work_[pos_ - n + i];
+        if (use_row) {
+            work_[pos_ - n] = virt_.byte_back(current_row_stride_);
+            for (size_t i = 1; i < n; ++i) work_[pos_ - n + i] = virt_.byte_back(n - i);
+        } else {
+            for (size_t i = 0; i < n; ++i) work_[pos_ - n + i] = virt_.byte_back(n - i);
         }
+#if NCTR_CONTROL_FEATURES
+        if (n >= 2 && cls == NctrByteClass::TypeControl) {
+            work_[pos_ - n] = last_type_control_ == 255 ? 0 : (uint8_t)(last_type_control_ + 1);
+        } else if (n >= 2 && cls == NctrByteClass::LengthControl) {
+            work_[pos_ - n] = last_len_control_ == 255 ? 0 : (uint8_t)(last_len_control_ + 1);
+        } else if (n >= 2 && cls == NctrByteClass::DistanceControl) {
+            work_[pos_ - n] = current_len_control_ == 255 ? 0 : (uint8_t)(current_len_control_ + 1);
+            if (n >= 3) work_[pos_ - n + 1] = last_dist_control_ == 255 ? 0 : (uint8_t)(last_dist_control_ + 1);
+        }
+#endif
 #if NCTR_VIRT_CONTROL_SALT
         if (n) {
             if (cls == NctrByteClass::TypeControl) work_[pos_ - 1] ^= 0x5a;
@@ -6906,6 +7014,13 @@ private:
     bool use_virtual_;
     size_t pos_ = 0;
     NctrVirtualHistory virt_;
+    uint32_t current_row_stride_ = 0;
+    uint64_t member_rel_pos_ = 0;
+    uint64_t member_expected_size_ = 0;
+    uint8_t last_type_control_ = 255;
+    uint8_t last_len_control_ = 255;
+    uint8_t last_dist_control_ = 255;
+    uint8_t current_len_control_ = 255;
     Predictor pred_;
     RangeDecoder dec_;
 };
@@ -6940,9 +7055,34 @@ static inline uint64_t nctr_read_uv(NctrDecoderIo &io, NctrByteClass cls) {
 }
 
 static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr::ZipMember> &members, bool direct_extra_bits) {
-    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'H', 'Y', 'B', '2'};
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '2'};
     for (uint8_t b : magic) nctr_emit_byte(io, b, NctrByteClass::Metadata);
     nctr_emit_uv(io, members.size(), NctrByteClass::Metadata);
+    std::vector<size_t> extended_indices;
+    for (size_t i = 0; i < members.size(); ++i) {
+        std::vector<nctr::DeflateFragment> frags = nctr::effective_fragments(members[i]);
+        bool simple_single = members[i].png_row_bytes == 0 && frags.size() == 1 &&
+                             frags[0].outer_offset == members[i].data_start &&
+                             frags[0].size == members[i].compressed_size;
+        if (!simple_single) extended_indices.push_back(i);
+    }
+    nctr_emit_uv(io, extended_indices.size(), NctrByteClass::Metadata);
+    for (size_t idx : extended_indices) {
+        const nctr::ZipMember &m = members[idx];
+        if (!nctr::validate_member_fragments(m)) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid NCTR member fragment map");
+        nctr_emit_uv(io, idx, NctrByteClass::Metadata);
+        nctr_emit_uv(io, (uint64_t)m.container, NctrByteClass::Metadata);
+        nctr_emit_uv(io, m.png_row_bytes, NctrByteClass::Metadata);
+        std::vector<nctr::DeflateFragment> frags = nctr::effective_fragments(m);
+        nctr_emit_uv(io, frags.size(), NctrByteClass::Metadata);
+        size_t previous_fragment_offset = m.data_start;
+        for (const nctr::DeflateFragment &f : frags) {
+            if (f.outer_offset < previous_fragment_offset) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR fragments are not in scan order");
+            nctr_emit_uv(io, f.outer_offset - previous_fragment_offset, NctrByteClass::Metadata);
+            nctr_emit_uv(io, f.size, NctrByteClass::Metadata);
+            previous_fragment_offset = f.outer_offset;
+        }
+    }
     nctr::BitWriter trailing_writer;
     nctr::BitWriter stored_pad_writer;
     size_t previous_start = 0;
@@ -6956,6 +7096,7 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
         previous_start = m.data_start;
         nctr_emit_uv(io, m.compressed_size, NctrByteClass::Metadata);
         nctr_emit_uv(io, m.uncompressed_size, NctrByteClass::Metadata);
+        io.begin_member(m.png_row_bytes, m.uncompressed_size);
         nctr_emit_uv(io, m.parse.blocks.size(), NctrByteClass::Metadata);
         nctr_emit_uv(io, m.parse.trailing_bits.size(), NctrByteClass::Metadata);
         trailing_writer.write_bit_list(m.parse.trailing_bits);
@@ -7008,13 +7149,14 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
                 }
             }
         }
+        io.end_member();
     }
     for (uint8_t b : trailing_writer.to_bytes()) nctr_emit_byte(io, b, NctrByteClass::PackedBits);
     for (uint8_t b : stored_pad_writer.to_bytes()) nctr_emit_byte(io, b, NctrByteClass::PackedBits);
 }
 
 static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io, bool direct_extra_bits) {
-    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'H', 'Y', 'B', '2'};
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '2'};
     for (int i = 0; i < 8; ++i) {
         if (nctr_read_byte(io, NctrByteClass::Metadata) != (uint8_t)magic[i]) {
             throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR logical magic");
@@ -7024,6 +7166,31 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
     if (nmembers > 100000) throw nctr::Error(nctr::ErrorKind::Resource, "too many NCTR members");
     std::vector<nctr::ZipMember> members;
     members.reserve((size_t)nmembers);
+    std::vector<nctr::ContainerKind> extension_kind((size_t)nmembers, nctr::ContainerKind::Zip);
+    std::vector<uint32_t> extension_rows((size_t)nmembers, 0);
+    std::vector<std::vector<nctr::DeflateFragment>> extension_fragments((size_t)nmembers);
+    uint64_t nextended = nctr_read_uv(io, NctrByteClass::Metadata);
+    if (nextended > nmembers) throw nctr::Error(nctr::ErrorKind::Invalid, "too many NCTR member extensions");
+    for (uint64_t ei = 0; ei < nextended; ++ei) {
+        uint64_t idx = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (idx >= nmembers) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member extension index out of range");
+        uint64_t kind = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (kind > 3) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized container kind");
+        uint64_t row_bytes = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (row_bytes > 0xffffffffull) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized PNG row stride");
+        uint64_t nfrag = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (nfrag == 0 || nfrag > 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "unreasonable NCTR fragment count");
+        extension_kind[(size_t)idx] = (nctr::ContainerKind)kind;
+        extension_rows[(size_t)idx] = (uint32_t)row_bytes;
+        for (uint64_t fi = 0; fi < nfrag; ++fi) {
+            uint64_t fdelta = nctr_read_uv(io, NctrByteClass::Metadata);
+            uint64_t fsize = nctr_read_uv(io, NctrByteClass::Metadata);
+            if (fdelta > std::numeric_limits<size_t>::max() || fsize > std::numeric_limits<size_t>::max()) {
+                throw nctr::Error(nctr::ErrorKind::Resource, "NCTR fragment metadata overflow");
+            }
+            extension_fragments[(size_t)idx].push_back({(size_t)fdelta, (size_t)fsize});
+        }
+    }
     uint64_t total_trailing_bits = 0;
     uint64_t total_stored_pad_bits = 0;
     size_t current_start = 0;
@@ -7038,6 +7205,19 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
         m.data_start = current_start;
         m.compressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
         m.uncompressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
+        m.container = extension_kind[(size_t)mi];
+        m.png_row_bytes = extension_rows[(size_t)mi];
+        size_t fragment_offset = m.data_start;
+        for (const nctr::DeflateFragment &stored : extension_fragments[(size_t)mi]) {
+            if (stored.outer_offset > std::numeric_limits<size_t>::max() - fragment_offset ||
+                stored.size > std::numeric_limits<size_t>::max() - fragment_offset) {
+                throw nctr::Error(nctr::ErrorKind::Resource, "NCTR fragment offset overflow");
+            }
+            fragment_offset += stored.outer_offset;
+            m.fragments.push_back({fragment_offset, stored.size});
+        }
+        if (!nctr::validate_member_fragments(m)) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized NCTR fragment map");
+        io.begin_member(m.png_row_bytes, m.uncompressed_size);
         uint64_t nblocks = nctr_read_uv(io, NctrByteClass::Metadata);
         uint64_t trailing_count = nctr_read_uv(io, NctrByteClass::Metadata);
         if (nblocks > 1024 * 1024 || trailing_count > 7) throw nctr::Error(nctr::ErrorKind::Resource, "unreasonable NCTR block/trailing count");
@@ -7127,6 +7307,7 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
             }
             m.parse.blocks.push_back(std::move(b));
         }
+        io.end_member();
         m.parse.trailing_bits.assign((size_t)trailing_count, 0);
         members.push_back(std::move(m));
     }
@@ -7162,6 +7343,7 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
     for (nctr::ZipMember &m : members) {
         nctr::finalize_output_stats(m.parse);
         if (m.parse.output_size != m.uncompressed_size) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member uncompressed size mismatch");
+        if (!nctr::validate_member_fragments(m)) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid final NCTR fragment map");
         m.parse.compressed_size = m.compressed_size;
     }
     return members;
@@ -8119,10 +8301,10 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     std::vector<uint8_t> nctr_residual;
     std::vector<uint8_t> nctr_logical;
     std::vector<uint8_t> nctr_stream;
-    if (fsize >= 4096) {
+    if (fsize >= 7) {
         try {
-            nctr_scan = nctr::scan_zip_deflate_members(data.data(), data.size());
-            if (nctr_scan.deflate_bytes >= 4096 && !nctr_scan.members.empty()) {
+            nctr_scan = nctr::scan_universal_deflate_members(data.data(), data.size());
+            if (!nctr_scan.members.empty()) {
                 nctr_residual = nctr::excise_deflate_residual(data.data(), data.size(), nctr_scan.members);
                 nctr_logical = nctr::serialize_nctr_logical(nctr_scan.members);
                 nctr_stream.reserve(nctr_residual.size() + nctr_logical.size());
