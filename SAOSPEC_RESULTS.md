@@ -1,3 +1,5 @@
+> **grand-v15 integration note:** this is the p150 branch-local measurement report. Its branch-local byte17-0x40/slot-116 allocation was not retained; grand-v15 centrally assigns byte18 0x10 and mixer lanes 144..151. See `V15INT_RESULTS.md` for integrated measurements.
+
 # SAOSPEC / p150 results
 
 Status: **positive / integrated candidate**.  The strict sleeping sao

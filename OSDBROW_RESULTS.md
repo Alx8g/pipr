@@ -1,3 +1,5 @@
+> **grand-v15 integration note:** this is the p143/p158 branch-local measurement report. Its branch-local byte17-0x40/slot-116 allocation was not retained; grand-v15 centrally assigns byte18 0x08 and mixer lanes 134..143. See `V15INT_RESULTS.md` for integrated measurements.
+
 # OSDBROW / p143 results
 
 Status: positive at the osdb 1 MiB frontier; canonical integration implemented and byte-exact decode verified.  The final source is the grand-v13+u16res line plus a canonical default-on sleeping MyISAM dynamic-row/schema expert family.

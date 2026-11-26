@@ -1,3 +1,5 @@
+> **grand-v15 integration note:** this is the p158 branch-local measurement report. Its branch-local byte17-0x40/slot-116 allocation was not retained; grand-v15 centrally assigns byte18 0x08 and mixer lanes 134..143. See `V15INT_RESULTS.md` for integrated measurements.
+
 # OSDB2 / p158 results
 
 Status: positive at the osdb 1 MiB frontier.  The p158 branch extends the p143 OSDBROW family with two additional sleeping schema lanes and passes the thousands-of-bytes kill gate: the raw 1 MiB arithmetic payload improves by **3,831 B** relative to final p143 OSDBROW, with exact decode/cmp verification.

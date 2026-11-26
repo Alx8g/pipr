@@ -1,3 +1,5 @@
+> **grand-v15 integration note:** this is the p149 branch-local measurement report. Its branch-local byte17-0x40/slot-116 allocation was not retained; grand-v15 centrally assigns byte18 0x20 and mixer lanes 152..159. See `V15INT_RESULTS.md` for integrated measurements.
+
 # p149 ZIPSTRUCT results
 
 ## Implementation
