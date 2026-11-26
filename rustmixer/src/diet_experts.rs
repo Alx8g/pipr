@@ -39,6 +39,9 @@ pub struct DenseOrder2Counts {
     // Contiguous row arena, row-major [materialized_rows][256].
     rows: Vec<u8>,
     row_total: Vec<u16>,
+    // Exact nonzero continuation-bin count per materialized row.  Derived
+    // metadata maintained at increment/rescale/victim-clear time.
+    row_nonzero: Vec<u16>,
     // Bounded circular replacement metadata.  Owner contexts fit in u16
     // because the perfect-index order-2 context itself is sixteen bits.
     row_owner: Vec<u16>,
@@ -68,6 +71,7 @@ impl DenseOrder2Counts {
             row_index: vec![NO_ROW; 65536],
             rows: Vec::new(),
             row_total: Vec::new(),
+            row_nonzero: Vec::new(),
             row_owner: Vec::new(),
             row_limit,
             next_victim: 0,
@@ -96,6 +100,16 @@ impl DenseOrder2Counts {
     }
 
     #[inline]
+    pub fn distinct(&self, context: usize) -> u32 {
+        let row = self.row_index[context];
+        if row == NO_ROW {
+            0
+        } else {
+            self.row_nonzero[row as usize] as u32
+        }
+    }
+
+    #[inline]
     pub fn allocated_rows(&self) -> usize {
         self.row_total.len()
     }
@@ -106,6 +120,7 @@ impl DenseOrder2Counts {
         self.row_index.len() * 2
             + self.rows.len()
             + self.row_total.len() * 2
+            + self.row_nonzero.len() * 2
             + self.row_owner.len() * 2
     }
 
@@ -118,6 +133,7 @@ impl DenseOrder2Counts {
                 self.row_index[context] = row;
                 self.rows.resize(self.rows.len() + 256, 0);
                 self.row_total.push(0);
+                self.row_nonzero.push(0);
                 self.row_owner.push(context as u16);
             } else {
                 // Deterministic circular replacement.  The victim row storage
@@ -131,6 +147,7 @@ impl DenseOrder2Counts {
                 let base = victim << 8;
                 self.rows[base..base + 256].fill(0);
                 self.row_total[victim] = 0;
+                self.row_nonzero[victim] = 0;
                 self.row_owner[victim] = context as u16;
                 self.row_index[context] = victim as u16;
                 self.next_victim = (self.next_victim + 1) % self.row_limit;
@@ -142,11 +159,19 @@ impl DenseOrder2Counts {
         let idx = base + byte as usize;
         if self.rows[idx] == self.count_max {
             let mut sum = 0u32;
+            let mut nonzero = 0u16;
             for x in &mut self.rows[base..base + 256] {
                 *x >>= 1;
                 sum += *x as u32;
+                if *x != 0 {
+                    nonzero += 1;
+                }
             }
             self.row_total[rowi] = sum as u16;
+            self.row_nonzero[rowi] = nonzero;
+        }
+        if self.rows[idx] == 0 {
+            self.row_nonzero[rowi] += 1;
         }
         self.rows[idx] = self.rows[idx].wrapping_add(1);
         self.row_total[rowi] = self.row_total[rowi].wrapping_add(1);
@@ -162,60 +187,6 @@ impl DenseOrder2Counts {
 /// positions u32.  Those width reductions are part of the evolved format for
 /// adversarially huge counts/positions, but are value-identical for ordinary
 /// streams below those bounds.
-#[derive(Clone)]
-enum KeyStore {
-    U32(Vec<u32>),
-    U64(Vec<u64>),
-}
-
-impl KeyStore {
-    fn new(bits: u8, slots: usize) -> Self {
-        if bits <= 32 {
-            Self::U32(vec![0u32; slots])
-        } else {
-            Self::U64(vec![0u64; slots])
-        }
-    }
-
-    #[inline]
-    fn get(&self, slot: usize) -> u64 {
-        // KeyStore is private to SparseCountTable and every caller supplies a
-        // slot already masked into the fixed table extent.  Keeping this proof
-        // here removes repeated panic paths from probe and update scans.
-        debug_assert!(match self {
-            Self::U32(v) => slot < v.len(),
-            Self::U64(v) => slot < v.len(),
-        });
-        unsafe {
-            match self {
-                Self::U32(v) => *v.get_unchecked(slot) as u64,
-                Self::U64(v) => *v.get_unchecked(slot),
-            }
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, slot: usize, key: u64) {
-        debug_assert!(match self {
-            Self::U32(v) => slot < v.len(),
-            Self::U64(v) => slot < v.len(),
-        });
-        unsafe {
-            match self {
-                Self::U32(v) => *v.get_unchecked_mut(slot) = key as u32,
-                Self::U64(v) => *v.get_unchecked_mut(slot) = key,
-            }
-        }
-    }
-
-    fn memory_bytes(&self) -> usize {
-        match self {
-            Self::U32(v) => v.len() * 4,
-            Self::U64(v) => v.len() * 8,
-        }
-    }
-}
-
 /// Compact exact inverse index used once an open-addressed context table is
 /// completely occupied.  The table itself remains the source of truth: index
 /// cells store only candidate table slots, and every candidate is verified
@@ -650,19 +621,22 @@ pub struct SparseCountTable {
     cap: usize,
     count_max: u8,
     key_mask: u64,
-    keys: KeyStore,
-    total: Vec<u16>,
-    nentry: Vec<u8>,
-    // Row-major [slots][cap].
-    ebytes: Vec<u8>,
-    ecount: Vec<u8>,
+    // Packed per-slot rows.  Layout is internal-only and therefore not part of
+    // the compressed format: key bytes first, then total/nentry, optional match
+    // metadata, and byte/count continuation pairs.  Rows are deliberately
+    // unpadded for cache capacity; scalar field accesses use unaligned reads
+    // and writes.  `cells` is a u64 arena merely to provide naturally aligned
+    // backing storage; all logical addressing is in bytes.
+    key_bytes: usize,
+    match_metadata: bool,
+    cell_stride: usize,
+    cell_entries: usize,
+    cell_len: usize,
+    cells: Vec<u64>,
     // Per-slot continuation entries in insertion order, stored only for slots
     // that actually overflow their inline cap.  Removing the original
     // Vec<Option<Box<_>>> saves eight bytes in every slot.
     overflow: OverflowStore,
-    positions: Option<Vec<u32>>,
-    confirmations: Option<Vec<u8>>,
-    nextbytes: Option<Vec<u8>>,
 
     occupied: usize,
     // Once the open-addressed table is completely occupied this side index
@@ -704,21 +678,35 @@ impl SparseCountTable {
         } else {
             (1u64 << key_bits) - 1
         };
+        let key_bytes = if key_bits <= 32 { 4usize } else { 8usize };
+        // Fixed-field layout within one packed row:
+        //   key (key_bytes), total u16, nentry u8,
+        //   optional confirmations/next/position, then cap byte/count pairs.
+        // The continuation pair order is byte,count for each logical inline
+        // entry; insertion order is a logical property and is unchanged.  The
+        // stride is deliberately unpadded: sparse tables are large enough that
+        // cache capacity matters more than natural field alignment, while one
+        // small row still almost always lies in one cache line (occasionally
+        // two).  AArch64/x86 handle the resulting unaligned scalar accesses in
+        // hardware; layout remains completely internal to the codec.
+        let cell_entries = key_bytes + if match_metadata { 9usize } else { 3usize };
+        let raw_stride = cell_entries + 2 * cap;
+        let cell_stride = raw_stride;
+        let cell_len = slots * cell_stride;
+        let cells = vec![0u64; cell_len.div_ceil(8)];
         Self {
             slots,
             mask: slots - 1,
             cap,
             count_max,
             key_mask,
-            keys: KeyStore::new(key_bits, slots),
-            total: vec![0u16; slots],
-            nentry: vec![0u8; slots],
-            ebytes: vec![0u8; slots * cap],
-            ecount: vec![0u8; slots * cap],
+            key_bytes,
+            match_metadata,
+            cell_stride,
+            cell_entries,
+            cell_len,
+            cells,
             overflow: OverflowStore::new(),
-            positions: match_metadata.then(|| vec![0u32; slots]),
-            confirmations: match_metadata.then(|| vec![0u8; slots]),
-            nextbytes: match_metadata.then(|| vec![0u8; slots]),
             occupied: 0,
             full_index: None,
             full_index_complete: false,
@@ -731,21 +719,124 @@ impl SparseCountTable {
         }
     }
 
+    #[inline]
+    fn cell_base(&self, slot: usize) -> usize {
+        debug_assert!(slot < self.slots);
+        slot * self.cell_stride
+    }
+
+    #[inline]
+    fn cell_ptr(&self, byte_index: usize) -> *const u8 {
+        debug_assert!(byte_index < self.cell_len);
+        unsafe { (self.cells.as_ptr() as *const u8).add(byte_index) }
+    }
+
+    #[inline]
+    fn cell_ptr_mut(&mut self, byte_index: usize) -> *mut u8 {
+        debug_assert!(byte_index < self.cell_len);
+        unsafe { (self.cells.as_mut_ptr() as *mut u8).add(byte_index) }
+    }
+
+    #[inline]
+    fn key(&self, slot: usize) -> u64 {
+        let base = self.cell_base(slot);
+        unsafe {
+            let p = self.cell_ptr(base);
+            if self.key_bytes == 4 {
+                (p as *const u32).read_unaligned() as u64
+            } else {
+                (p as *const u64).read_unaligned()
+            }
+        }
+    }
+
+    #[inline]
+    fn set_key(&mut self, slot: usize, key: u64) {
+        let base = self.cell_base(slot);
+        unsafe {
+            let p = self.cell_ptr_mut(base);
+            if self.key_bytes == 4 {
+                (p as *mut u32).write_unaligned(key as u32);
+            } else {
+                (p as *mut u64).write_unaligned(key);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_u16_cell(&self, byte_index: usize) -> u16 {
+        unsafe {
+            let p = self.cell_ptr(byte_index);
+            (p as *const u16).read_unaligned()
+        }
+    }
+
+    #[inline]
+    fn write_u16_cell(&mut self, byte_index: usize, value: u16) {
+        unsafe {
+            let p = self.cell_ptr_mut(byte_index);
+            (p as *mut u16).write_unaligned(value);
+        }
+    }
+
+    #[inline]
+    fn read_u32_cell_unaligned(&self, byte_index: usize) -> u32 {
+        unsafe { (self.cell_ptr(byte_index) as *const u32).read_unaligned() }
+    }
+
+    #[inline]
+    fn write_u32_cell_unaligned(&mut self, byte_index: usize, value: u32) {
+        unsafe {
+            (self.cell_ptr_mut(byte_index) as *mut u32).write_unaligned(value);
+        }
+    }
+
+    #[inline]
+    fn u8_cell(&self, byte_index: usize) -> u8 {
+        unsafe { *self.cell_ptr(byte_index) }
+    }
+
+    #[inline]
+    fn set_u8_cell(&mut self, byte_index: usize, value: u8) {
+        unsafe {
+            *self.cell_ptr_mut(byte_index) = value;
+        }
+    }
+
+    #[inline]
+    fn total_index(&self, slot: usize) -> usize {
+        self.cell_base(slot) + self.key_bytes
+    }
+
+    #[inline]
+    fn nentry_index(&self, slot: usize) -> usize {
+        self.cell_base(slot) + self.key_bytes + 2
+    }
+
+    #[inline]
+    fn entry_byte_index(&self, slot: usize, index: usize) -> usize {
+        debug_assert!(index < self.cap);
+        self.cell_base(slot) + self.cell_entries + 2 * index
+    }
+
+    #[inline]
+    fn write_total(&mut self, slot: usize, value: u16) {
+        let idx = self.total_index(slot);
+        self.write_u16_cell(idx, value);
+    }
+
+    #[inline]
+    fn write_nentry(&mut self, slot: usize, value: u8) {
+        let idx = self.nentry_index(slot);
+        self.set_u8_cell(idx, value);
+    }
+
     /// Logical fixed-array bytes, excluding dynamic overflow and the full-table
-    /// side index.  This is the per-stream memory floor used for diet pareto
-    /// comparisons; allocator overhead is not included.
+    /// side index.  The unpadded packed rows occupy exactly the same logical
+    /// fixed bytes as the previous parallel arrays; allocator overhead is not
+    /// included.
     pub fn fixed_memory_bytes(&self) -> usize {
-        let mut bytes = self.keys.memory_bytes() + self.slots * (2 + 1 + self.cap + self.cap);
-        if self.positions.is_some() {
-            bytes += self.slots * 4;
-        }
-        if self.confirmations.is_some() {
-            bytes += self.slots;
-        }
-        if self.nextbytes.is_some() {
-            bytes += self.slots;
-        }
-        bytes
+        self.cell_len
     }
 
     pub fn overflow_entry_count(&self) -> usize {
@@ -773,11 +864,14 @@ impl SparseCountTable {
     /// `total != 0` test there.
     #[inline]
     fn cell_occupied(&self, slot: usize) -> bool {
-        self.total[slot] != 0
-            || self
-                .positions
-                .as_ref()
-                .map_or(false, |positions| positions[slot] != 0)
+        if self.total(slot) != 0 {
+            return true;
+        }
+        if !self.match_metadata {
+            return false;
+        }
+        let posidx = self.cell_base(slot) + self.key_bytes + 5;
+        self.read_u32_cell_unaligned(posidx) != 0
     }
 
     /// Enable an exact inverse probe index and occupancy bitset from table
@@ -789,7 +883,7 @@ impl SparseCountTable {
             let mut index = FullIndex::new(self.slots);
             for slot in 0..self.slots {
                 if self.cell_occupied(slot) {
-                    index.insert(self.keys.get(slot), slot);
+                    index.insert(self.key(slot), slot);
                 }
             }
             self.full_index = Some(index);
@@ -853,7 +947,7 @@ impl SparseCountTable {
             // around and choosing deterministic replacement at i0.  The
             // compact inverse index returns only verified exact-key slots.
             let index = self.full_index.as_ref().unwrap();
-            if let Some(slot) = index.get_with(key, |s| self.keys.get(s)) {
+            if let Some(slot) = index.get_with(key, |s| self.key(s)) {
                 self.probe_valid = true;
                 self.probe_key = key;
                 self.probe_slot = slot as isize;
@@ -876,7 +970,7 @@ impl SparseCountTable {
             // bitset finds exactly the same first empty primary slot that the
             // scalar scan below would find.
             let index = self.full_index.as_ref().unwrap();
-            if let Some(slot) = index.get_with(key, |s| self.keys.get(s)) {
+            if let Some(slot) = index.get_with(key, |s| self.key(s)) {
                 self.probe_valid = true;
                 self.probe_key = key;
                 self.probe_slot = slot as isize;
@@ -913,7 +1007,7 @@ impl SparseCountTable {
                 self.probe_replace = false;
                 return -1;
             }
-            if self.keys.get(i) == key {
+            if self.key(i) == key {
                 self.probe_valid = true;
                 self.probe_key = key;
                 self.probe_slot = i as isize;
@@ -944,7 +1038,7 @@ impl SparseCountTable {
         let mut index = FullIndex::new(self.slots);
         for slot in 0..self.slots {
             if self.cell_occupied(slot) {
-                let key = self.keys.get(slot);
+                let key = self.key(slot);
                 index.insert(key, slot);
             }
         }
@@ -967,10 +1061,14 @@ impl SparseCountTable {
         if self.probe_replace {
             self.overflow.clear_slot(slot);
             if self.full_index.is_some() {
-                let old_key = self.keys.get(slot);
-                let index = self.full_index.as_mut().unwrap();
-                index.remove_with(old_key, |s| self.keys.get(s));
+                let old_key = self.key(slot);
+                // Take the side index while updating it so the key-verification
+                // closure can immutably read the disjoint packed row arena.
+                // The index is restored before any other table operation.
+                let mut index = self.full_index.take().unwrap();
+                index.remove_with(old_key, |s| self.key(s));
                 index.insert(key, slot);
+                self.full_index = Some(index);
             }
         } else {
             self.occupied += 1;
@@ -980,17 +1078,14 @@ impl SparseCountTable {
                 index.insert(key, slot);
             }
         }
-        self.keys.set(slot, key);
-        self.total[slot] = 0;
-        self.nentry[slot] = 0;
-        if let Some(positions) = &mut self.positions {
-            positions[slot] = 0;
-        }
-        if let Some(confirmations) = &mut self.confirmations {
-            confirmations[slot] = 0;
-        }
-        if let Some(nextbytes) = &mut self.nextbytes {
-            nextbytes[slot] = 0;
+        self.set_key(slot, key);
+        self.write_total(slot, 0);
+        self.write_nentry(slot, 0);
+        if self.match_metadata {
+            let base = self.cell_base(slot);
+            self.write_u32_cell_unaligned(base + self.key_bytes + 5, 0);
+            self.set_u8_cell(base + self.key_bytes + 3, 0);
+            self.set_u8_cell(base + self.key_bytes + 4, 0);
         }
         if self.occupied == self.slots {
             self.build_full_index();
@@ -1002,26 +1097,20 @@ impl SparseCountTable {
 
     #[inline]
     pub fn total(&self, slot: usize) -> u32 {
-        debug_assert!(slot < self.total.len());
-        unsafe { *self.total.get_unchecked(slot) as u32 }
+        let idx = self.total_index(slot);
+        self.read_u16_cell(idx) as u32
     }
 
     #[inline]
     pub fn nentry(&self, slot: usize) -> usize {
-        debug_assert!(slot < self.nentry.len());
-        unsafe { *self.nentry.get_unchecked(slot) as usize }
+        let idx = self.nentry_index(slot);
+        self.u8_cell(idx) as usize
     }
 
     #[inline]
     pub fn inline_entry(&self, slot: usize, index: usize) -> (u8, u8) {
-        let base = slot * self.cap;
-        debug_assert!(index < self.cap && base + self.cap <= self.ebytes.len());
-        unsafe {
-            (
-                *self.ebytes.get_unchecked(base + index),
-                *self.ecount.get_unchecked(base + index),
-            )
-        }
+        let idx = self.entry_byte_index(slot, index);
+        (self.u8_cell(idx), self.u8_cell(idx + 1))
     }
 
     #[inline]
@@ -1031,17 +1120,29 @@ impl SparseCountTable {
 
     #[inline]
     pub fn position(&self, slot: usize) -> u64 {
-        self.positions.as_ref().map_or(0, |p| p[slot] as u64)
+        if !self.match_metadata {
+            return 0;
+        }
+        let idx = self.cell_base(slot) + self.key_bytes + 5;
+        self.read_u32_cell_unaligned(idx) as u64
     }
 
     #[inline]
     pub fn confirmations(&self, slot: usize) -> u8 {
-        self.confirmations.as_ref().map_or(0, |c| c[slot])
+        if !self.match_metadata {
+            return 0;
+        }
+        let idx = self.cell_base(slot) + self.key_bytes + 3;
+        self.u8_cell(idx)
     }
 
     #[inline]
     pub fn next_byte(&self, slot: usize) -> u8 {
-        self.nextbytes.as_ref().map_or(0, |c| c[slot])
+        if !self.match_metadata {
+            return 0;
+        }
+        let idx = self.cell_base(slot) + self.key_bytes + 4;
+        self.u8_cell(idx)
     }
 
     #[inline]
@@ -1052,23 +1153,20 @@ impl SparseCountTable {
         confirmations: u8,
         next_byte: u8,
     ) {
-        if let Some(positions) = &mut self.positions {
-            positions[slot] = position as u32;
-        }
-        if let Some(confirm) = &mut self.confirmations {
-            confirm[slot] = confirmations;
-        }
-        if let Some(next) = &mut self.nextbytes {
-            next[slot] = next_byte;
+        if self.match_metadata {
+            let base = self.cell_base(slot);
+            self.write_u32_cell_unaligned(base + self.key_bytes + 5, position as u32);
+            self.set_u8_cell(base + self.key_bytes + 3, confirmations);
+            self.set_u8_cell(base + self.key_bytes + 4, next_byte);
         }
     }
 
     pub fn entry_count(&self, slot: usize, byte: u8) -> u32 {
-        let m = self.nentry[slot] as usize;
-        let base = slot * self.cap;
+        let m = self.nentry(slot);
         for r in 0..m {
-            if self.ebytes[base + r] == byte {
-                return self.ecount[base + r] as u32;
+            let idx = self.entry_byte_index(slot, r);
+            if self.u8_cell(idx) == byte {
+                return self.u8_cell(idx + 1) as u32;
             }
         }
         self.overflow.entry_count(slot, byte)
@@ -1077,60 +1175,67 @@ impl SparseCountTable {
     /// Halve all counts in one context, dropping zero-count entries while
     /// preserving deterministic inline and overflow insertion order.
     fn rescale(&mut self, slot: usize) {
-        let m = self.nentry[slot] as usize;
-        let base = slot * self.cap;
+        let m = self.nentry(slot);
         let mut write = 0usize;
         let mut newtotal = 0u32;
         for r in 0..m {
-            let c = self.ecount[base + r] >> 1;
+            let readidx = self.entry_byte_index(slot, r);
+            let c = self.u8_cell(readidx + 1) >> 1;
             if c != 0 {
+                let writeidx = self.entry_byte_index(slot, write);
                 if write != r {
-                    self.ebytes[base + write] = self.ebytes[base + r];
+                    let b = self.u8_cell(readidx);
+                    self.set_u8_cell(writeidx, b);
                 }
-                self.ecount[base + write] = c;
+                self.set_u8_cell(writeidx + 1, c);
                 newtotal += c as u32;
                 write += 1;
             }
         }
-        self.nentry[slot] = write as u8;
+        self.write_nentry(slot, write as u8);
 
         newtotal += self.overflow.rescale(slot);
 
         // A rescale is triggered by a maximum inline count, so newtotal cannot
         // be zero.  u16 wrapping is part of the evolved bounded-counter format.
-        self.total[slot] = newtotal as u16;
+        self.write_total(slot, newtotal as u16);
     }
 
     /// Add one observation of `byte` in an already occupied slot.
     pub fn increment(&mut self, slot: usize, byte: u8) {
-        let m = self.nentry[slot] as usize;
-        let base = slot * self.cap;
+        let m = self.nentry(slot);
         for r in 0..m {
-            if self.ebytes[base + r] == byte {
-                if self.ecount[base + r] == self.count_max {
+            let idx = self.entry_byte_index(slot, r);
+            if self.u8_cell(idx) == byte {
+                if self.u8_cell(idx + 1) == self.count_max {
                     self.rescale(slot);
                     self.increment(slot, byte);
                     return;
                 }
-                self.ecount[base + r] += 1;
-                self.total[slot] = self.total[slot].wrapping_add(1);
+                let c = self.u8_cell(idx + 1).wrapping_add(1);
+                self.set_u8_cell(idx + 1, c);
+                let total = self.total(slot).wrapping_add(1) as u16;
+                self.write_total(slot, total);
                 return;
             }
         }
 
         if self.overflow.increment_existing(slot, byte) {
-            self.total[slot] = self.total[slot].wrapping_add(1);
+            let total = self.total(slot).wrapping_add(1) as u16;
+            self.write_total(slot, total);
             return;
         }
 
         if m < self.cap {
-            self.ebytes[base + m] = byte;
-            self.ecount[base + m] = 1;
-            self.nentry[slot] = (m + 1) as u8;
+            let idx = self.entry_byte_index(slot, m);
+            self.set_u8_cell(idx, byte);
+            self.set_u8_cell(idx + 1, 1);
+            self.write_nentry(slot, (m + 1) as u8);
         } else {
             self.overflow.append_new(slot, byte);
         }
-        self.total[slot] = self.total[slot].wrapping_add(1);
+        let total = self.total(slot).wrapping_add(1) as u16;
+        self.write_total(slot, total);
     }
 }
 
@@ -1452,6 +1557,8 @@ pub struct BackoffNGramExpert {
     max_order: usize,
     pub(crate) count1: Vec<u8>,
     n1: Vec<u32>,
+    // Exact nonzero-bin count for each order-1 row.
+    d1: Vec<u16>,
     pub table3: SparseCountTable,
     pub k1: usize,
     pub k2: usize,
@@ -1496,6 +1603,7 @@ impl BackoffNGramExpert {
             max_order,
             count1: vec![0u8; 256 * 256],
             n1: vec![0u32; 256],
+            d1: vec![0u16; 256],
             table3: SparseCountTable::with_key_bits(sparse_slots, sparse_cap, false, 24, count_max),
             k1: 0,
             k2: 0,
@@ -1658,16 +1766,34 @@ impl BackoffNGramExpert {
         p
     }
 
+    #[inline]
+    pub fn order1_total(&self, context: usize) -> u32 {
+        self.n1[context]
+    }
+
+    #[inline]
+    pub fn order1_distinct(&self, context: usize) -> u32 {
+        self.d1[context] as u32
+    }
+
     fn bump_count1(&mut self, context: usize, byte: u8) {
         let base = context << 8;
         let idx = base + byte as usize;
         if self.count1[idx] == self.count_max {
             let mut sum = 0u32;
+            let mut nonzero = 0u16;
             for x in &mut self.count1[base..base + 256] {
                 *x >>= 1;
                 sum += *x as u32;
+                if *x != 0 {
+                    nonzero += 1;
+                }
             }
             self.n1[context] = sum;
+            self.d1[context] = nonzero;
+        }
+        if self.count1[idx] == 0 {
+            self.d1[context] += 1;
         }
         self.count1[idx] = self.count1[idx].wrapping_add(1);
         self.n1[context] = self.n1[context].wrapping_add(1);
@@ -1711,5 +1837,92 @@ impl BackoffNGramExpert {
                 self.table3.increment(slot, byte);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SparseCountTable;
+
+    #[test]
+    fn sparse_count_table_preserves_counts_order_metadata_and_memory_extent() {
+        let mut table = SparseCountTable::with_key_bits(16, 2, true, 32, 5);
+        assert_eq!(table.fixed_memory_bytes(), 16 * (4 + 9 + 2 * 2));
+
+        let key = 0x1234_5678u64;
+        let slot = table.slot_for_update(key);
+        assert_eq!(table.probe(key), slot as isize);
+        table.set_match_metadata(slot, 1234, 2, 0x41);
+
+        for byte in [3u8, 7, 3, 11, 3, 3, 3] {
+            table.increment(slot, byte);
+        }
+        assert_eq!(table.total(slot), 7);
+        assert_eq!(table.nentry(slot), 2);
+        assert_eq!(table.inline_entry(slot, 0), (3, 5));
+        assert_eq!(table.inline_entry(slot, 1), (7, 1));
+        assert_eq!(table.entry_count(slot, 11), 1);
+        assert_eq!(table.position(slot), 1234);
+        assert_eq!(table.confirmations(slot), 2);
+        assert_eq!(table.next_byte(slot), 0x41);
+
+        // The next increment hits count_max=5.  Rescaling halves counts,
+        // drops zero-count entries in both inline and overflow order, and then
+        // retries the increment exactly as before the layout change.
+        table.increment(slot, 3);
+        assert_eq!(table.total(slot), 3);
+        assert_eq!(table.nentry(slot), 1);
+        assert_eq!(table.inline_entry(slot, 0), (3, 3));
+        assert_eq!(table.entry_count(slot, 7), 0);
+        assert_eq!(table.entry_count(slot, 11), 0);
+        assert_eq!(table.position(slot), 1234);
+        assert_eq!(table.confirmations(slot), 2);
+        assert_eq!(table.next_byte(slot), 0x41);
+
+        table.increment(slot, 7);
+        assert_eq!(table.inline_entry(slot, 0), (3, 3));
+        assert_eq!(table.inline_entry(slot, 1), (7, 1));
+    }
+
+    #[test]
+    fn sparse_overflow_lists_preserve_insertion_order_across_rescale_and_reuse() {
+        let mut table = SparseCountTable::with_key_bits(16, 1, false, 32, 31);
+        let slot = table.slot_for_update(77);
+        for byte in [10u8, 20, 30, 10, 20, 40, 10] {
+            table.increment(slot, byte);
+        }
+        let mut entries = Vec::new();
+        table.for_each_overflow(slot, |byte, count| entries.push((byte, count)));
+        assert_eq!(entries, vec![(20, 2), (30, 1), (40, 1)]);
+
+        // Bring the inline count to the rescale threshold, then cross it.  The
+        // count-1 overflow entries drop in order, the count-2 entry survives
+        // with count one, and the retry increments the inline entry.
+        for _ in 0..28 {
+            table.increment(slot, 10);
+        }
+        table.increment(slot, 10);
+        assert_eq!(table.inline_entry(slot, 0), (10, 16));
+        entries.clear();
+        table.for_each_overflow(slot, |byte, count| entries.push((byte, count)));
+        assert_eq!(entries, vec![(20, 1)]);
+        assert_eq!(table.entry_count(slot, 30), 0);
+        assert_eq!(table.entry_count(slot, 40), 0);
+
+        // Reusing recycled nodes must still append at the logical FIFO tail.
+        table.increment(slot, 30);
+        entries.clear();
+        table.for_each_overflow(slot, |byte, count| entries.push((byte, count)));
+        assert_eq!(entries, vec![(20, 1), (30, 1)]);
+    }
+
+    #[test]
+    fn sparse_count_table_unpadded_extent_matches_logical_parallel_bytes() {
+        let plain32 = SparseCountTable::with_key_bits(16, 1, false, 32, 31);
+        assert_eq!(plain32.fixed_memory_bytes(), 16 * (4 + 3 + 2));
+        let plain64 = SparseCountTable::with_key_bits(16, 2, false, 64, 31);
+        assert_eq!(plain64.fixed_memory_bytes(), 16 * (8 + 3 + 4));
+        let meta64 = SparseCountTable::with_key_bits(16, 1, true, 64, 31);
+        assert_eq!(meta64.fixed_memory_bytes(), 16 * (8 + 9 + 2));
     }
 }

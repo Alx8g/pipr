@@ -117,10 +117,30 @@ fn ascii_printable(byte: u8) -> bool {
 // prior (one count unit per side) expresses the structural prior that these
 // schema-aligned small-cardinality contexts are usually low entropy, while
 // still adapting to genuinely ambiguous first-character/length collisions.
-const HIST_SLOTS: usize = 16384;
+//
+// p170 representation note: the p158 counts are already u8 saturating counts;
+// there is no free u16->u8 narrowing left to harvest.  The sparse modes below
+// instead exploit the measured fact that most rows have only one or a few
+// nonzero byte counts.  They are exact logical representations: zero counts
+// are implicit in the inline small row, and rows which exceed the inline
+// width spill to a dense 256-count side row without changing the visible
+// count sequence.  SparseLazy additionally allocates a backing entry only the
+// first time a direct-mapped logical slot is touched; untouched slots are
+// exactly the zero/empty entries of the dense direct-mapped table.
+pub const OSDBHIST_DENSE: u8 = 0;
+pub const OSDBHIST_SPARSE: u8 = 1;
+pub const OSDBHIST_LAZYSPARSE: u8 = 2;
+pub const OSDBHIST_DEFAULT_SLOTS: usize = 16384;
 const HIST_UNIT: u8 = 8;
 const HIST_TOTAL_LIMIT: u16 = 1024;
 const HIST_PRIOR: u64 = 1;
+const SPARSE_K: usize = 4;
+const NO_DENSE_ROW: u32 = u32::MAX;
+const NO_SPARSE_SLOT: u32 = u32::MAX;
+// Logical field bytes in SparseHistEntry, excluding Rust alignment padding.
+// This parallels the long-standing logical-table accounting used elsewhere in
+// the codec; allocated capacity is reported separately for dynamic lazy rows.
+const SPARSE_ENTRY_LOGICAL_BYTES: usize = 8 + 4 + 2 + 1 + SPARSE_K + SPARSE_K;
 
 #[derive(Clone)]
 struct ByteHistEntry {
@@ -139,31 +159,139 @@ impl ByteHistEntry {
     }
 }
 
+#[derive(Clone)]
+struct SparseHistEntry {
+    key: u64,
+    dense_index: u32,
+    total: u16,
+    len: u8,
+    syms: [u8; SPARSE_K],
+    counts: [u8; SPARSE_K],
+}
+
+impl SparseHistEntry {
+    fn empty() -> Self {
+        Self {
+            key: 0,
+            dense_index: NO_DENSE_ROW,
+            total: 0,
+            len: 0,
+            syms: [0; SPARSE_K],
+            counts: [0; SPARSE_K],
+        }
+    }
+}
+
+enum HistStorage {
+    Dense(Vec<ByteHistEntry>),
+    SparseDirect(Vec<SparseHistEntry>),
+    SparseLazy {
+        slot_entries: Vec<u32>,
+        entries: Vec<SparseHistEntry>,
+    },
+}
+
+/// Optional encoder/decoder-neutral census for the memory mission.  It is
+/// allocated only under PIPR_OSDBHIST_CENSUS=1, is never used by predictions,
+/// and is excluded from osdbrowmem logical model accounting.
+struct HistCensus {
+    touched: Vec<u64>,
+    updates: Vec<u32>,
+    prepares: u64,
+    participating: u64,
+    firstuse: u64,
+    replacements_live: u64,
+    replacements_dead: u64,
+    replacements_created: u64,
+}
+
+impl HistCensus {
+    fn new(slots: usize) -> Self {
+        Self {
+            touched: vec![0; slots.div_ceil(64)],
+            updates: vec![0; slots],
+            prepares: 0,
+            participating: 0,
+            firstuse: 0,
+            replacements_live: 0,
+            replacements_dead: 0,
+            replacements_created: 0,
+        }
+    }
+
+    #[inline]
+    fn mark_update(&mut self, slot: usize) {
+        self.touched[slot / 64] |= 1u64 << (slot & 63);
+        self.updates[slot] = self.updates[slot].saturating_add(1);
+    }
+
+    fn touched_slots(&self) -> usize {
+        self.touched
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+}
+
 /// Exact-key direct-mapped byte histogram with a cumulative snapshot for the
-/// currently prepared context.  The table is write-only with respect to the
-/// detector and is replayed identically by encoder and decoder.
+/// currently prepared dense context.  The table is write-only with respect to
+/// the detector and is replayed identically by encoder and decoder.
 struct ByteHistogramTable {
-    entries: Vec<ByteHistEntry>,
+    storage: HistStorage,
     mask: usize,
     active_context: bool,
     participating: bool,
     update_index: usize,
+    // Cache the lazy backing-entry ordinal for the currently prepared context.
+    // Without this, every one of the eight bit probes repeated the slot->entry
+    // indirection; the cache is representation-only and does not alter the
+    // logical direct-mapped table.
+    active_entry_index: u32,
     pending_key: u64,
     cum: [u32; 257],
+    dense_rows: Vec<[u8; 256]>,
+    census: Option<Box<HistCensus>>,
 }
 
 impl ByteHistogramTable {
-    fn new(slots: usize) -> Self {
+    fn with_config(slots: usize, mode: u8, census: bool) -> Self {
         assert!(slots.is_power_of_two() && slots >= 16);
+        let storage = match mode {
+            OSDBHIST_DENSE => HistStorage::Dense(vec![ByteHistEntry::empty(); slots]),
+            OSDBHIST_SPARSE => HistStorage::SparseDirect(vec![SparseHistEntry::empty(); slots]),
+            OSDBHIST_LAZYSPARSE => HistStorage::SparseLazy {
+                slot_entries: vec![NO_SPARSE_SLOT; slots],
+                entries: Vec::new(),
+            },
+            _ => panic!("unknown osdb byte-histogram mode {mode}"),
+        };
         Self {
-            entries: vec![ByteHistEntry::empty(); slots],
+            storage,
             mask: slots - 1,
             active_context: false,
             participating: false,
             update_index: 0,
+            active_entry_index: NO_SPARSE_SLOT,
             pending_key: 0,
             cum: [0; 257],
+            dense_rows: Vec::new(),
+            census: census.then(|| Box::new(HistCensus::new(slots))),
         }
+    }
+
+    fn slots(&self) -> usize {
+        self.mask + 1
+    }
+
+    fn cum_from_dense(counts: &[u8; 256]) -> [u32; 257] {
+        let mut cum = [0u32; 257];
+        let mut acc = 0u32;
+        for v in 0..256usize {
+            cum[v] = acc;
+            acc += counts[v] as u32;
+        }
+        cum[256] = acc;
+        cum
     }
 
     /// Byte-boundary exact-context probe.  First-use contexts deliberately do
@@ -173,6 +301,7 @@ impl ByteHistogramTable {
         self.active_context = active;
         self.participating = false;
         self.update_index = 0;
+        self.active_entry_index = NO_SPARSE_SLOT;
         self.pending_key = 0;
         if !active {
             return;
@@ -181,17 +310,70 @@ impl ByteHistogramTable {
         let home = (mix64(key) as usize) & self.mask;
         self.update_index = home;
         self.pending_key = key;
-        let entry = &self.entries[home];
-        if entry.key != key || entry.total == 0 {
+        if let Some(census) = self.census.as_mut() {
+            census.prepares += 1;
+        }
+
+        let mut dense_row_for_hit = None;
+        let hit = match &self.storage {
+            HistStorage::Dense(entries) => {
+                let entry = &entries[home];
+                entry.key == key && entry.total != 0
+            }
+            HistStorage::SparseDirect(entries) => {
+                let entry = &entries[home];
+                self.active_entry_index = home as u32;
+                if entry.key == key && entry.total != 0 {
+                    if entry.dense_index != NO_DENSE_ROW {
+                        dense_row_for_hit = Some(entry.dense_index as usize);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            HistStorage::SparseLazy {
+                slot_entries,
+                entries,
+            } => {
+                let entry_index = slot_entries[home];
+                self.active_entry_index = entry_index;
+                if entry_index != NO_SPARSE_SLOT {
+                    let entry = &entries[entry_index as usize];
+                    if entry.key == key && entry.total != 0 {
+                        if entry.dense_index != NO_DENSE_ROW {
+                            dense_row_for_hit = Some(entry.dense_index as usize);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if !hit {
+            if let Some(census) = self.census.as_mut() {
+                census.firstuse += 1;
+            }
             return;
         }
-        let mut acc = 0u32;
-        for v in 0..256usize {
-            self.cum[v] = acc;
-            acc += entry.counts[v] as u32;
+
+        match &self.storage {
+            HistStorage::Dense(entries) => {
+                self.cum = Self::cum_from_dense(&entries[home].counts);
+            }
+            HistStorage::SparseDirect(_) | HistStorage::SparseLazy { .. } => {
+                if let Some(row_index) = dense_row_for_hit {
+                    self.cum = Self::cum_from_dense(&self.dense_rows[row_index]);
+                }
+            }
         }
-        self.cum[256] = acc;
         self.participating = true;
+        if let Some(census) = self.census.as_mut() {
+            census.participating += 1;
+        }
     }
 
     #[inline]
@@ -208,6 +390,34 @@ impl ByteHistogramTable {
         (n0, n1)
     }
 
+    #[inline]
+    fn sparse_bit_window_masses(
+        &self,
+        entry: &SparseHistEntry,
+        bitpos: usize,
+        partial: u8,
+    ) -> (u64, u64) {
+        if entry.dense_index != NO_DENSE_ROW {
+            return self.bit_window_masses(bitpos, partial);
+        }
+        let mut n0 = 0u64;
+        let mut n1 = 0u64;
+        for i in 0..entry.len as usize {
+            let sym = entry.syms[i] as usize;
+            let prefix_matches = bitpos == 0 || (sym >> (8 - bitpos)) == partial as usize;
+            if !prefix_matches {
+                continue;
+            }
+            let count = entry.counts[i] as u64;
+            if ((sym >> (7 - bitpos)) & 1) == 0 {
+                n0 += count;
+            } else {
+                n1 += count;
+            }
+        }
+        (n0, n1)
+    }
+
     /// Return a q12 probability for the next bit in the coherent byte
     /// distribution.  `bitctx` is the codec's leading-one partial-byte form.
     fn input_q12(&self, bitctx: u8) -> Option<u16> {
@@ -221,9 +431,104 @@ impl ByteHistogramTable {
         } else {
             bitctx & ((1u8 << bitpos) - 1)
         };
-        let (n0, n1) = self.bit_window_masses(bitpos, partial);
+        let (n0, n1) = match &self.storage {
+            HistStorage::Dense(_) => self.bit_window_masses(bitpos, partial),
+            HistStorage::SparseDirect(entries) => {
+                self.sparse_bit_window_masses(&entries[self.update_index], bitpos, partial)
+            }
+            HistStorage::SparseLazy { entries, .. } => {
+                let idx = self.active_entry_index;
+                debug_assert_ne!(idx, NO_SPARSE_SLOT);
+                self.sparse_bit_window_masses(&entries[idx as usize], bitpos, partial)
+            }
+        };
         let q = ((n1 + HIST_PRIOR) * 4095) / (n0 + n1 + 2 * HIST_PRIOR);
         Some(q.min(4095) as u16)
+    }
+
+    /// Apply the exact bounded-count update sequence to one sparse logical row.
+    /// The visible count vector is bit-for-bit the dense [u8;256] vector:
+    /// absent small-row symbols are zero, while oversubscribed rows spill to a
+    /// dense side row and continue under exactly the dense rules.
+    fn update_sparse_entry(
+        entry: &mut SparseHistEntry,
+        dense_rows: &mut Vec<[u8; 256]>,
+        key: u64,
+        byte: u8,
+    ) -> (bool, bool) {
+        let mut replacement_live = false;
+        let mut replacement_dead = false;
+        if entry.key != key {
+            replacement_live = entry.total != 0;
+            replacement_dead = entry.key != 0 && entry.total == 0;
+            entry.key = key;
+            entry.total = 0;
+            entry.len = 0;
+            entry.syms = [0; SPARSE_K];
+            entry.counts = [0; SPARSE_K];
+            if entry.dense_index != NO_DENSE_ROW {
+                dense_rows[entry.dense_index as usize] = [0; 256];
+            }
+        }
+        if entry.total + HIST_UNIT as u16 >= HIST_TOTAL_LIMIT {
+            if entry.dense_index != NO_DENSE_ROW {
+                let row = &mut dense_rows[entry.dense_index as usize];
+                let mut total = 0u16;
+                for count in row.iter_mut() {
+                    *count >>= 1;
+                    total += *count as u16;
+                }
+                entry.total = total;
+            } else {
+                let mut write = 0usize;
+                let mut total = 0u16;
+                for read in 0..entry.len as usize {
+                    let count = entry.counts[read] >> 1;
+                    if count != 0 {
+                        entry.syms[write] = entry.syms[read];
+                        entry.counts[write] = count;
+                        total += count as u16;
+                        write += 1;
+                    }
+                }
+                entry.len = write as u8;
+                entry.total = total;
+            }
+        }
+
+        if entry.dense_index != NO_DENSE_ROW {
+            let row = &mut dense_rows[entry.dense_index as usize];
+            row[byte as usize] = row[byte as usize].saturating_add(HIST_UNIT);
+        } else {
+            let mut found = None;
+            for i in 0..entry.len as usize {
+                if entry.syms[i] == byte {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                entry.counts[i] = entry.counts[i].saturating_add(HIST_UNIT);
+            } else if (entry.len as usize) < SPARSE_K {
+                let i = entry.len as usize;
+                entry.syms[i] = byte;
+                entry.counts[i] = HIST_UNIT;
+                entry.len += 1;
+            } else {
+                let mut row = [0u8; 256];
+                for i in 0..entry.len as usize {
+                    row[entry.syms[i] as usize] = entry.counts[i];
+                }
+                row[byte as usize] = row[byte as usize].saturating_add(HIST_UNIT);
+                dense_rows.push(row);
+                entry.dense_index = (dense_rows.len() - 1) as u32;
+                entry.len = 0;
+                entry.syms = [0; SPARSE_K];
+                entry.counts = [0; SPARSE_K];
+            }
+        }
+        entry.total = entry.total.saturating_add(HIST_UNIT as u16);
+        (replacement_live, replacement_dead)
     }
 
     /// Reveal the complete byte for the prepared context.  Key replacement is
@@ -234,26 +539,242 @@ impl ByteHistogramTable {
             return;
         }
         let idx = self.update_index;
-        let entry = &mut self.entries[idx];
-        if entry.key != self.pending_key {
-            entry.key = self.pending_key;
-            entry.total = 0;
-            entry.counts = [0; 256];
-        }
-        if entry.total + HIST_UNIT as u16 >= HIST_TOTAL_LIMIT {
-            let mut total = 0u16;
-            for count in &mut entry.counts {
-                *count >>= 1;
-                total += *count as u16;
+        let mut replacement_live = false;
+        let mut replacement_dead = false;
+        let mut created = false;
+        match &mut self.storage {
+            HistStorage::Dense(entries) => {
+                let entry = &mut entries[idx];
+                if entry.key != self.pending_key {
+                    replacement_live = entry.total != 0;
+                    replacement_dead = entry.key != 0 && entry.total == 0;
+                    entry.key = self.pending_key;
+                    entry.total = 0;
+                    entry.counts = [0; 256];
+                }
+                if entry.total + HIST_UNIT as u16 >= HIST_TOTAL_LIMIT {
+                    let mut total = 0u16;
+                    for count in &mut entry.counts {
+                        *count >>= 1;
+                        total += *count as u16;
+                    }
+                    entry.total = total;
+                }
+                entry.counts[byte as usize] = entry.counts[byte as usize].saturating_add(HIST_UNIT);
+                entry.total = entry.total.saturating_add(HIST_UNIT as u16);
             }
-            entry.total = total;
+            HistStorage::SparseDirect(entries) => {
+                let (live, dead) = Self::update_sparse_entry(
+                    &mut entries[idx],
+                    &mut self.dense_rows,
+                    self.pending_key,
+                    byte,
+                );
+                replacement_live = live;
+                replacement_dead = dead;
+            }
+            HistStorage::SparseLazy {
+                slot_entries,
+                entries,
+            } => {
+                let entry_index = if slot_entries[idx] == NO_SPARSE_SLOT {
+                    created = true;
+                    let new_index = entries.len() as u32;
+                    slot_entries[idx] = new_index;
+                    entries.push(SparseHistEntry::empty());
+                    new_index as usize
+                } else {
+                    slot_entries[idx] as usize
+                };
+                let (live, dead) = Self::update_sparse_entry(
+                    &mut entries[entry_index],
+                    &mut self.dense_rows,
+                    self.pending_key,
+                    byte,
+                );
+                replacement_live = live;
+                replacement_dead = dead;
+            }
         }
-        entry.counts[byte as usize] = entry.counts[byte as usize].saturating_add(HIST_UNIT);
-        entry.total = entry.total.saturating_add(HIST_UNIT as u16);
+        if let Some(census) = self.census.as_mut() {
+            census.mark_update(idx);
+            census.replacements_live += u64::from(replacement_live);
+            census.replacements_dead += u64::from(replacement_dead);
+            census.replacements_created += u64::from(created);
+        }
     }
 
     fn memory_bytes(&self) -> usize {
-        self.entries.len() * (8 + 2 + 256) + self.cum.len() * 4
+        let base = match &self.storage {
+            // Keep p158's field-logical dense accounting for direct comparison
+            // with the published 13,797,576B osdbrowmem number.
+            HistStorage::Dense(entries) => entries.len() * (8 + 2 + 256),
+            HistStorage::SparseDirect(entries) => entries.len() * SPARSE_ENTRY_LOGICAL_BYTES,
+            HistStorage::SparseLazy {
+                slot_entries,
+                entries,
+            } => slot_entries.len() * 4 + entries.len() * SPARSE_ENTRY_LOGICAL_BYTES,
+        };
+        base + self.dense_rows.len() * 256 + self.cum.len() * 4
+    }
+
+    /// Conservative allocated backing memory for dynamically growing vectors.
+    /// For exact preallocated geometries this equals memory_bytes; lazy rows
+    /// can temporarily have Vec capacity larger than their live entry count.
+    fn allocated_memory_bytes(&self) -> usize {
+        let base = match &self.storage {
+            HistStorage::Dense(entries) => entries.capacity() * (8 + 2 + 256),
+            HistStorage::SparseDirect(entries) => entries.capacity() * SPARSE_ENTRY_LOGICAL_BYTES,
+            HistStorage::SparseLazy {
+                slot_entries,
+                entries,
+            } => slot_entries.capacity() * 4 + entries.capacity() * SPARSE_ENTRY_LOGICAL_BYTES,
+        };
+        base + self.dense_rows.capacity() * 256 + self.cum.len() * 4
+    }
+
+    fn census_report(&self, label: &str) -> String {
+        let Some(census) = self.census.as_ref() else {
+            return String::new();
+        };
+        let slots = self.slots();
+        let mut nonzero_buckets = [0u64; 8];
+        let mut end_nonempty = 0u64;
+        let mut end_count_mass = 0u64;
+        fn bucket(nonzero: usize) -> usize {
+            match nonzero {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5..=8 => 5,
+                9..=16 => 6,
+                _ => 7,
+            }
+        }
+        fn scan_dense_counts(
+            counts: &[u8; 256],
+            nonzero_buckets: &mut [u64; 8],
+            end_nonempty: &mut u64,
+            end_count_mass: &mut u64,
+            total: u16,
+        ) {
+            if total != 0 {
+                *end_nonempty += 1;
+                *end_count_mass += total as u64;
+                let nz = counts.iter().filter(|&&c| c != 0).count();
+                nonzero_buckets[bucket(nz)] += 1;
+            }
+        }
+        match &self.storage {
+            HistStorage::Dense(entries) => {
+                for entry in entries {
+                    scan_dense_counts(
+                        &entry.counts,
+                        &mut nonzero_buckets,
+                        &mut end_nonempty,
+                        &mut end_count_mass,
+                        entry.total,
+                    );
+                }
+            }
+            HistStorage::SparseDirect(entries) => {
+                for entry in entries {
+                    if entry.total == 0 {
+                        continue;
+                    }
+                    end_nonempty += 1;
+                    end_count_mass += entry.total as u64;
+                    let nz = if entry.dense_index != NO_DENSE_ROW {
+                        self.dense_rows[entry.dense_index as usize]
+                            .iter()
+                            .filter(|&&c| c != 0)
+                            .count()
+                    } else {
+                        entry.len as usize
+                    };
+                    nonzero_buckets[bucket(nz)] += 1;
+                }
+            }
+            HistStorage::SparseLazy { entries, .. } => {
+                for entry in entries {
+                    if entry.total == 0 {
+                        continue;
+                    }
+                    end_nonempty += 1;
+                    end_count_mass += entry.total as u64;
+                    let nz = if entry.dense_index != NO_DENSE_ROW {
+                        self.dense_rows[entry.dense_index as usize]
+                            .iter()
+                            .filter(|&&c| c != 0)
+                            .count()
+                    } else {
+                        entry.len as usize
+                    };
+                    nonzero_buckets[bucket(nz)] += 1;
+                }
+            }
+        }
+
+        let mut ranked_updates = census.updates.clone();
+        ranked_updates.sort_unstable_by(|a, b| b.cmp(a));
+        let total_updates: u64 = ranked_updates.iter().map(|&x| x as u64).sum();
+        let share_permille = |n: usize| -> u64 {
+            if total_updates == 0 {
+                0
+            } else {
+                ranked_updates
+                    .iter()
+                    .take(n)
+                    .map(|&x| x as u64)
+                    .sum::<u64>()
+                    * 1000
+                    / total_updates
+            }
+        };
+        let cover = |pct: u64| -> usize {
+            if total_updates == 0 {
+                return 0;
+            }
+            let mut acc = 0u64;
+            for (i, &u) in ranked_updates.iter().enumerate() {
+                acc += u as u64;
+                if acc * 100 >= total_updates * pct {
+                    return i + 1;
+                }
+            }
+            ranked_updates.len()
+        };
+        let top1n = (slots / 100).max(1);
+        let top10n = (slots / 10).max(1);
+        format!(
+            " {label}hist slots={} touched={}({:.2}%) endnonempty={} prep={} part={} firstuse={} repllive={} repldead={} created={} updtop1pm={} updtop10pm={} cover50={} cover90={} endmass={} nz={}/{}/{}/{}/{}/{}/{}/{} denseoverflow={}",
+            slots,
+            census.touched_slots(),
+            census.touched_slots() as f64 * 100.0 / slots as f64,
+            end_nonempty,
+            census.prepares,
+            census.participating,
+            census.firstuse,
+            census.replacements_live,
+            census.replacements_dead,
+            census.replacements_created,
+            share_permille(top1n),
+            share_permille(top10n),
+            cover(50),
+            cover(90),
+            end_count_mass,
+            nonzero_buckets[0],
+            nonzero_buckets[1],
+            nonzero_buckets[2],
+            nonzero_buckets[3],
+            nonzero_buckets[4],
+            nonzero_buckets[5],
+            nonzero_buckets[6],
+            nonzero_buckets[7],
+            self.dense_rows.len(),
+        )
     }
 }
 
@@ -296,7 +817,12 @@ pub struct OsdbRowExperts {
     lane_mask: u16,
     tables: Vec<BinaryContextTable>,
     strbyte_hist: ByteHistogramTable,
-    numtext_hist: ByteHistogramTable,
+    // Present only in the canonical two-table geometry.  In the raw shared-row
+    // probe both temporal lane families use strbyte_hist as one exact-key
+    // backing table; NAME/ADDRESS and DECIMAL/DATE roles are mutually exclusive
+    // at every byte, so a single prepared view is sufficient.
+    numtext_hist: Option<ByteHistogramTable>,
+    shared_hists: bool,
 
     stat_bytes: u64,
     stat_awake_bytes: u64,
@@ -317,10 +843,35 @@ impl OsdbRowExperts {
         Self::new_with_mask(OSDBROW_CANONICAL_MASK)
     }
 
-    /// Raw-research lane ablation constructor.  Canonical containers always use
+    /// Lane constructor used by canonical containers and raw lane ablations.
+    /// The backing byte histograms use the exact lazy sparse representation;
+    /// this is an internal representation swap, not a wire-visible mode.
+    /// Canonical containers always use
     /// mask 0x3ff; masked-off lanes are inactive and therefore neither mix nor train.
     /// Mask 0xff exactly selects the original eight p143 binary-context lanes.
     pub fn new_with_mask(lane_mask: u16) -> Self {
+        Self::new_with_config(lane_mask, OSDBHIST_LAZYSPARSE, OSDBHIST_DEFAULT_SLOTS)
+    }
+
+    /// p170 raw-research representation constructor.  The dense/16,384-slot
+    /// geometry is the canonical p158 behavior; sparse modes are exact logical
+    /// representations of that same geometry, while noncanonical slot counts
+    /// deliberately price changed collision behavior.
+    pub fn new_with_config(lane_mask: u16, hist_mode: u8, hist_slots: usize) -> Self {
+        Self::new_with_representation(lane_mask, hist_mode, hist_slots, false)
+    }
+
+    /// Shared-histogram research probe.  The two lane families are temporally
+    /// disjoint by construction, but sharing one backing table changes direct-
+    /// mapped collision behavior across families and is therefore deliberately
+    /// raw-only/non-bitstream-neutral.
+    pub fn new_with_representation(
+        lane_mask: u16,
+        hist_mode: u8,
+        hist_slots: usize,
+        shared_hists: bool,
+    ) -> Self {
+        let hist_census = std::env::var_os("PIPR_OSDBHIST_CENSUS").is_some();
         Self {
             block_phase: BP_TYPE,
             block_type: 0,
@@ -359,8 +910,10 @@ impl OsdbRowExperts {
                 BinaryContextTable::new(1 << 16, 2), // string order-2 predecessor
                 BinaryContextTable::new(1 << 14, 2), // schema lengths
             ],
-            strbyte_hist: ByteHistogramTable::new(HIST_SLOTS),
-            numtext_hist: ByteHistogramTable::new(HIST_SLOTS),
+            strbyte_hist: ByteHistogramTable::with_config(hist_slots, hist_mode, hist_census),
+            numtext_hist: (!shared_hists)
+                .then(|| ByteHistogramTable::with_config(hist_slots, hist_mode, hist_census)),
+            shared_hists,
             stat_bytes: 0,
             stat_awake_bytes: 0,
             stat_lane_active: [0; OSDBROW_LANES],
@@ -487,7 +1040,9 @@ impl OsdbRowExperts {
         self.keys = [0; OSDBROW_LANES];
         if !self.detector_live() {
             self.strbyte_hist.prepare(0, false);
-            self.numtext_hist.prepare(0, false);
+            if let Some(numtext) = self.numtext_hist.as_mut() {
+                numtext.prepare(0, false);
+            }
             return;
         }
         self.stat_awake_bytes += 1;
@@ -708,10 +1263,22 @@ impl OsdbRowExperts {
                 self.stat_lane_active[lane] += 1;
             }
         }
-        self.strbyte_hist
-            .prepare(self.keys[OSDBROW_STRBYTE], self.active[OSDBROW_STRBYTE]);
-        self.numtext_hist
-            .prepare(self.keys[OSDBROW_NUMTEXT], self.active[OSDBROW_NUMTEXT]);
+        if self.shared_hists {
+            debug_assert!(!(self.active[OSDBROW_STRBYTE] && self.active[OSDBROW_NUMTEXT]));
+            let shared_active = self.active[OSDBROW_STRBYTE] || self.active[OSDBROW_NUMTEXT];
+            let shared_key = if self.active[OSDBROW_STRBYTE] {
+                self.keys[OSDBROW_STRBYTE]
+            } else {
+                self.keys[OSDBROW_NUMTEXT]
+            };
+            self.strbyte_hist.prepare(shared_key, shared_active);
+        } else {
+            self.strbyte_hist
+                .prepare(self.keys[OSDBROW_STRBYTE], self.active[OSDBROW_STRBYTE]);
+            if let Some(numtext) = self.numtext_hist.as_mut() {
+                numtext.prepare(self.keys[OSDBROW_NUMTEXT], self.active[OSDBROW_NUMTEXT]);
+            }
+        }
     }
 
     #[inline]
@@ -720,10 +1287,13 @@ impl OsdbRowExperts {
         if lane < OSDBROW_BINARY_LANES {
             self.tables[lane].prepare(self.keys[lane], self.active[lane], bitctx);
             self.tables[lane].prediction_q12()
-        } else if lane == OSDBROW_STRBYTE {
+        } else if lane == OSDBROW_STRBYTE || self.shared_hists {
             self.strbyte_hist.input_q12(bitctx)
         } else {
-            self.numtext_hist.input_q12(bitctx)
+            self.numtext_hist
+                .as_ref()
+                .expect("canonical separate NUMTEXT histogram")
+                .input_q12(bitctx)
         }
     }
 
@@ -975,7 +1545,9 @@ impl OsdbRowExperts {
         // prepared contexts describe the byte just coded; inactive/sleeping
         // contexts are no-ops inside the table implementations.
         self.strbyte_hist.update(byte);
-        self.numtext_hist.update(byte);
+        if let Some(numtext) = self.numtext_hist.as_mut() {
+            numtext.update(byte);
+        }
         self.stat_bytes += 1;
     }
 
@@ -1050,14 +1622,49 @@ impl OsdbRowExperts {
             .map(BinaryContextTable::memory_bytes)
             .sum::<usize>()
             + self.strbyte_hist.memory_bytes()
-            + self.numtext_hist.memory_bytes()
+            + self
+                .numtext_hist
+                .as_ref()
+                .map_or(0, ByteHistogramTable::memory_bytes)
             + self.row.len()
     }
 
+    pub fn allocated_memory_bytes(&self) -> usize {
+        self.tables
+            .iter()
+            .map(BinaryContextTable::memory_bytes)
+            .sum::<usize>()
+            + self.strbyte_hist.allocated_memory_bytes()
+            + self
+                .numtext_hist
+                .as_ref()
+                .map_or(0, ByteHistogramTable::allocated_memory_bytes)
+            + self.row.len()
+    }
+
+    pub fn histogram_memory_bytes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.strbyte_hist.memory_bytes(),
+            self.numtext_hist
+                .as_ref()
+                .map_or(0, ByteHistogramTable::memory_bytes),
+            self.strbyte_hist.allocated_memory_bytes(),
+            self.numtext_hist
+                .as_ref()
+                .map_or(0, ByteHistogramTable::allocated_memory_bytes),
+        )
+    }
+
     pub fn report(&self) -> String {
-        format!(
-            "osdbrowmem={}B mask=0x{:03x} awake={} poisoned={} validrun={} validrows={} invalidrows={} bytes={} active={} lanes={}/{}/{}/{}/{}/{}/{}/{}/{}/{} roles={}/{}/{}/{}/{}/{}/{}/{}/{}",
+        let (strhistmem, numhistmem, strhistalloc, numhistalloc) = self.histogram_memory_bytes();
+        let mut out = format!(
+            "osdbrowmem={}B osdbrowmemalloc={}B osdbhistmem={}/{}B osdbhistalloc={}/{}B mask=0x{:03x} awake={} poisoned={} validrun={} validrows={} invalidrows={} bytes={} active={} lanes={}/{}/{}/{}/{}/{}/{}/{}/{}/{} roles={}/{}/{}/{}/{}/{}/{}/{}/{}",
             self.memory_bytes(),
+            self.allocated_memory_bytes(),
+            strhistmem,
+            numhistmem,
+            strhistalloc,
+            numhistalloc,
             self.lane_mask,
             self.detector_live(),
             self.poisoned,
@@ -1085,7 +1692,12 @@ impl OsdbRowExperts {
             self.stat_role_counts[ROLE_ADDR_LEN as usize],
             self.stat_role_counts[ROLE_ADDR as usize],
             self.stat_role_counts[ROLE_ROW_EXTRA as usize],
-        )
+        );
+        out.push_str(&self.strbyte_hist.census_report("strbyte"));
+        if let Some(numtext) = self.numtext_hist.as_ref() {
+            out.push_str(&numtext.census_report("numtext"));
+        }
+        out
     }
 }
 
@@ -1247,6 +1859,55 @@ mod tests {
         );
         h.prepare(42, false);
         assert_eq!(h.input_q12(1), None, "inactive/masked context abstains");
+    }
+
+    #[test]
+    fn sparse_byte_histograms_are_exact_dense_logical_representations() {
+        let mut dense = ByteHistogramTable::with_config(64, OSDBHIST_DENSE, false);
+        let mut sparse = ByteHistogramTable::with_config(64, OSDBHIST_SPARSE, false);
+        let mut lazy = ByteHistogramTable::with_config(64, OSDBHIST_LAZYSPARSE, false);
+        for step in 0..2800usize {
+            // Recurring contexts with deliberately varying bytes exercise
+            // first-use neutrality, direct-mapped replacement, and spill beyond
+            // the four-symbol inline rows.  The first 320 steps concentrate on
+            // one context so the 1024-unit rescale path and u8 saturation edge
+            // are covered exactly as well.
+            let (context, byte) = if step < 320 {
+                let byte = if step < 220 {
+                    42u8
+                } else {
+                    ((step * 37) & 0xff) as u8
+                };
+                (777u64, byte)
+            } else {
+                let context = ((step * 11 + (step / 7) * 3) % 31) as u64;
+                let byte = ((step * 73 + context as usize * 19 + (step / 11)) & 0xff) as u8;
+                (context, byte)
+            };
+            dense.prepare(context, true);
+            sparse.prepare(context, true);
+            lazy.prepare(context, true);
+            for bitctx in [1u8, 2, 3, 5, 17, 64, 128, 255] {
+                let want = dense.input_q12(bitctx);
+                assert_eq!(
+                    sparse.input_q12(bitctx),
+                    want,
+                    "sparse step {step} bitctx {bitctx}"
+                );
+                assert_eq!(
+                    lazy.input_q12(bitctx),
+                    want,
+                    "lazy step {step} bitctx {bitctx}"
+                );
+            }
+            dense.update(byte);
+            sparse.update(byte);
+            lazy.update(byte);
+        }
+        assert!(
+            !sparse.dense_rows.is_empty() && !lazy.dense_rows.is_empty(),
+            "differential test must exercise dense-overflow spill rows"
+        );
     }
 
     #[test]

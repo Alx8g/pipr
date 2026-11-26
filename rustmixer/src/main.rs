@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pipr::balance_experts::{BALANCE_ALL, BALANCE_OFF};
+use pipr::chunked::{CandidatePolicy, ChunkPolicy, ParcDecodeOptions, ParcEncodeOptions};
 use pipr::diet_mixer::DietProfile;
 use pipr::domainkey_experts::{DOMAINKEY_ALL, DOMAINKEY_OFF};
 use pipr::fixed::{
@@ -312,8 +313,8 @@ const LEGACY_SSE_FLAG_ZOO32: u8 = 1;
 const LEGACY_SSE_FLAG_SSE: u8 = 2;
 
 const USAGE: &str = "usage:
-  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride N] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--xray2d|--no-xray2d] [--xray2d-mask N] [--numcol|--numcolmask N|--no-numcol] [--domainkey|--domainkeymask N|--no-domainkey] [--osdbrow|--osdbrow-lanes N|--no-osdbrow] [--saospec|--saospecmask N|--no-saospec] [--zipstruct|--zipstructmask N|--no-zipstruct] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] <input> <output>
-  pipr d [same model options] [--raw --length N] <input> <output>
+  pipr c [--level 1..9] [--zoo32|--no-zoo32] [--match|--no-match] [--align|--no-align] [--align4|--no-align4] [--align16|--no-align16] [--sse|--no-sse] [--textmask N|--no-text] [--confskip 64|128|--no-confskip] [--ppmd|--no-ppmd] [--wordmatch|--dblind|--wordind|--mixer2l|--dblind3|--crown2|--no-crown2] [--diet2|--no-diet2] [--copypost off|simple|full|--no-copypost] [--cp-ablate N] [--precond|--no-precond] [--precond-stride N] [--text-prior 0|7] [--auto-text-prior] [--infomass 36|--no-infomass] [--wikictx 7|--no-wikictx] [--decay95|--no-decay95] [--sse-cascade-geom N|--no-sse-cascade] [--sse-cascade-qbits N|--sse-cascade-stage-bits A[,B[,C]]|--ssegeom12|--ssegeom13|--no-ssegeom13] [--reanchor|--no-reanchor] [--cm2conf|--no-cm2conf] [--subshadow|--no-subshadow] [--confrows-ppmd|--no-confrows-ppmd] [--sparsematch|--no-sparsematch] [--record|--no-record] [--pos2lite N|--no-pos2lite] [--dmc|--no-dmc] [--dmcgate|--no-dmcgate] [--dmc-geom N] [--synskel N|--no-synskel] [--balance|--balancemask N|--no-balance] [--utf8|--utf8mask N|--no-utf8] [--u16res|--no-u16res] [--xray2d|--no-xray2d] [--xray2d-mask N] [--numcol|--numcolmask N|--no-numcol] [--domainkey|--domainkeymask N|--no-domainkey] [--osdbrow|--osdbrow-lanes N|--no-osdbrow] [--saospec|--saospecmask N|--no-saospec] [--zipstruct|--zipstructmask N|--no-zipstruct] [--numeric|--no-numeric] [--numeric-lms|--no-numeric-lms] [--numeric-hand|--no-numeric-hand] [--linemodel|--no-linemodel] [--capstate|--no-capstate] [--linecap|--no-linecap] [--gapjoint|--no-gapjoint] [--xword|--no-xword] [--gapxword|--no-gapxword] [--xmlattr2|--no-xmlattr2] [--typestream2|--no-typestream2] [--xmltype|--no-xmltype] [--preproc|--no-preproc] [--e8e9|--no-e8e9] [--cand-threads 1|2|3] [--costdiag] [--grand|--legacy] [--raw] [--match-window N] [--parallel [N]|--threads N] [--chunk-policy fixed|balanced|throughput] [--chunk-size N[KiB|MiB]] [--candidate-policy raw-store|filtered|exhaustive] [--parallel-memory-mib N] [--worker-memory-mib N] [--parallel-reserve-mib N] <input> <output>
+  pipr d [same model options] [--raw --length N] [--parallel [N]|--threads N] [--extract-chunk N] <input> <output>
 
 Default files are self-describing grand-v15 streams: grand-v14 plus sleeping
 OSDBROW, SAOSPEC, and ZIPSTRUCT structured-domain experts, with independent
@@ -343,7 +344,23 @@ grand-v2.  --level 1..9 selects the legacy speed/ratio ladder exactly (level
 9 is grand-v2, not the v8 default) and implicitly disables preprocessing.
 --raw research streams do not use preprocessing because they are not
 self-describing.  --match-window N is a non-canonical experiment accepted only
-with --raw; windowed raw encode/decode invocations must use the same N.";
+with --raw; windowed raw encode/decode invocations must use the same N.
+--cand-threads N is a pure encode-time scheduling control: the raw, PP41, and
+E8E9 candidates are independent complete encodings whose compressed outputs do
+not depend on execution order or concurrency, so N never changes the emitted
+stream.  1 forces the historical sequential schedule, while 2 or 3 overlap the
+candidate encodes on that many threads.  Without the flag, inputs up to 32 MiB
+use 3 threads and larger inputs use 1, because parallel candidates multiply
+peak memory by the thread count.
+
+PIPRPARC parallel chunked containers are strictly opt-in: `pipr c --parallel`
+(or --threads N) emits the distinct PIPRPARC v1 outer format.  Chunking uses
+the balanced adaptive policy unless --chunk-policy/--chunk-size is given;
+--candidate-policy selects raw-store, filtered, or exhaustive per-chunk
+RAW/STORE/E8E9/PP41 evaluation.  `pipr d` detects PIPRPARC by magic, decodes
+sequentially by default, uses independent workers with --parallel, and
+--extract-chunk N performs front-table random access of one chunk.  Canonical
+single-stream encode/decode remains the default when --parallel is absent.";
 
 struct Args {
     mode: String,
@@ -360,7 +377,26 @@ struct Args {
     preproc: bool,
     e8e9: bool,
     costdiag: bool,
+    cand_threads: Option<usize>,
+    parallel: bool,
+    parallel_threads: Option<usize>,
+    chunk_policy: ChunkPolicy,
+    chunk_size: Option<u64>,
+    candidate_policy: CandidatePolicy,
+    parallel_memory_mib: Option<u64>,
+    worker_memory_mib: Option<u64>,
+    parallel_reserve_mib: u64,
+    extract_chunk: Option<usize>,
 }
+
+/// Input-length ceiling for the automatic parallel-candidate policy.  At or
+/// below this size the raw/PP41/E8E9 candidate encodes run concurrently (one
+/// thread each, three total); above it they run sequentially exactly as the
+/// pre-PARCAND encoder did.  Candidate outputs are pure functions of the input
+/// bytes and selection consumes only their lengths, so this value can never
+/// change the emitted stream; it only trades wall time for peak memory.
+/// `--cand-threads` overrides the policy in both directions.
+const CAND_PARALLEL_MAX_INPUT: usize = 32 * 1024 * 1024;
 
 fn parse_confskip(value: &str) -> Result<u16, String> {
     let parsed = value
@@ -379,6 +415,42 @@ fn parse_copypost(value: &str) -> Result<u8, String> {
         "full" | "2" => Ok(COPYPOST_FULL),
         _ => Err("--copypost must be one of off, simple, or full".to_string()),
     }
+}
+
+fn parse_byte_size(value: &str, flag: &str) -> Result<u64, String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let multipliers: [(&str, u64); 6] = [
+        ("kib", 1024),
+        ("mib", 1024 * 1024),
+        ("gib", 1024 * 1024 * 1024),
+        ("k", 1024),
+        ("m", 1024 * 1024),
+        ("g", 1024 * 1024 * 1024),
+    ];
+    for (suffix, multiplier) in multipliers {
+        if let Some(number) = lower.strip_suffix(suffix) {
+            let parsed = number.parse::<u64>().map_err(|_| {
+                format!("{flag} must be a positive byte size, optionally suffixed KiB/MiB/GiB")
+            })?;
+            return parsed
+                .checked_mul(multiplier)
+                .filter(|&x| x != 0)
+                .ok_or_else(|| format!("{flag} byte size overflows or is zero"));
+        }
+    }
+    lower
+        .parse::<u64>()
+        .ok()
+        .filter(|&x| x != 0)
+        .ok_or_else(|| {
+            format!("{flag} must be a positive byte size, optionally suffixed KiB/MiB/GiB")
+        })
+}
+
+fn mib_to_bytes(value: u64, flag: &str) -> Result<u64, String> {
+    value
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("{flag} is too large"))
 }
 
 fn parse_diet(value: &str) -> Result<DietProfile, String> {
@@ -585,8 +657,8 @@ fn parse_args() -> Result<Args, String> {
     features.xword = true;
     features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
     features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
-    // grand-v13 canonical passengers and the initially selected ratio-first
-    // q4 uniform SSE geometry.  The alternate validated hetero geometry remains
+    // grand-v13 canonical passengers and the measured ratio-first q4 uniform
+    // SSE geometry.  The alternate validated hetero geometry remains
     // self-describing through byte17 for measurement/ablation.
     features.synskel_mode = SYNSKEL_CANONICAL;
     features.balance_mask = BALANCE_ALL;
@@ -627,7 +699,17 @@ fn parse_args() -> Result<Args, String> {
     // exact grand-v10/PP41 reproduction while leaving PP41 active.
     let mut e8e9 = true;
     let mut costdiag = false;
-    let mut it = env::args().skip(1);
+    let mut cand_threads = None;
+    let mut parallel = false;
+    let mut parallel_threads = None;
+    let mut chunk_policy = ChunkPolicy::Balanced;
+    let mut chunk_size = None;
+    let mut candidate_policy = CandidatePolicy::RawStore;
+    let mut parallel_memory_mib = None;
+    let mut worker_memory_mib = None;
+    let mut parallel_reserve_mib = 0u64;
+    let mut extract_chunk = None;
+    let mut it = env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--raw" => raw = true,
@@ -1042,6 +1124,81 @@ fn parse_args() -> Result<Args, String> {
                 features.typestream_mask = 0;
             }
             "--costdiag" => costdiag = true,
+            "--parallel" => {
+                parallel = true;
+                // Optional positional numeric form: --parallel 4.  Use the
+                // unambiguous --threads 4 form when an input filename itself
+                // happens to be numeric.
+                if let Some(next) = it.peek() {
+                    if let Ok(n) = next.parse::<usize>() {
+                        if n == 0 {
+                            return Err("--parallel worker count must be positive".into());
+                        }
+                        parallel_threads = Some(n);
+                        it.next();
+                    }
+                }
+            }
+            "--threads" => {
+                let value = it.next().ok_or("--threads requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--threads must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--threads must be a positive integer".into());
+                }
+                parallel = true;
+                parallel_threads = Some(parsed);
+            }
+            "--chunk-policy" => {
+                let value = it.next().ok_or("--chunk-policy requires a value")?;
+                chunk_policy = ChunkPolicy::parse(&value)?;
+            }
+            "--chunk-size" => {
+                let value = it.next().ok_or("--chunk-size requires a value")?;
+                chunk_size = Some(parse_byte_size(&value, "--chunk-size")?);
+                chunk_policy = ChunkPolicy::Fixed;
+            }
+            "--candidate-policy" => {
+                let value = it.next().ok_or("--candidate-policy requires a value")?;
+                candidate_policy = CandidatePolicy::parse(&value)?;
+            }
+            "--parallel-memory-mib" => {
+                let value = it.next().ok_or("--parallel-memory-mib requires a value")?;
+                parallel_memory_mib = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--parallel-memory-mib must be a positive integer")?,
+                );
+                if parallel_memory_mib == Some(0) {
+                    return Err("--parallel-memory-mib must be positive".into());
+                }
+            }
+            "--worker-memory-mib" => {
+                let value = it.next().ok_or("--worker-memory-mib requires a value")?;
+                worker_memory_mib = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--worker-memory-mib must be a positive integer")?,
+                );
+                if worker_memory_mib == Some(0) {
+                    return Err("--worker-memory-mib must be positive".into());
+                }
+            }
+            "--parallel-reserve-mib" => {
+                let value = it.next().ok_or("--parallel-reserve-mib requires a value")?;
+                parallel_reserve_mib = value
+                    .parse::<u64>()
+                    .map_err(|_| "--parallel-reserve-mib must be a nonnegative integer")?;
+            }
+            "--extract-chunk" => {
+                let value = it.next().ok_or("--extract-chunk requires a value")?;
+                extract_chunk = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| "--extract-chunk must be a nonnegative integer")?,
+                );
+            }
             "--preproc" => {
                 preproc = true;
                 preproc_explicit = true;
@@ -1052,6 +1209,16 @@ fn parse_args() -> Result<Args, String> {
             }
             "--e8e9" => e8e9 = true,
             "--no-e8e9" => e8e9 = false,
+            "--cand-threads" => {
+                let value = it.next().ok_or("--cand-threads requires a value")?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--cand-threads must be an integer in 1..=3")?;
+                if !(1..=3).contains(&parsed) {
+                    return Err("--cand-threads must be an integer in 1..=3".into());
+                }
+                cand_threads = Some(parsed);
+            }
             "--level" => {
                 let value = it.next().ok_or("--level requires a value")?;
                 let parsed = value
@@ -1099,6 +1266,17 @@ fn parse_args() -> Result<Args, String> {
                 history_window = Some(parsed);
             }
             "--help" | "-h" => return Err(USAGE.to_string()),
+            _ if arg.starts_with("--parallel=") => {
+                let value = &arg["--parallel=".len()..];
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "--parallel=N worker count must be a positive integer")?;
+                if parsed == 0 {
+                    return Err("--parallel=N worker count must be positive".into());
+                }
+                parallel = true;
+                parallel_threads = Some(parsed);
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}\n{USAGE}")),
             _ => positional.push(arg),
         }
@@ -1122,8 +1300,32 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     validate_dmc_copy_gate(&features)?;
+    let mode = positional[0].clone();
+    if parallel && raw {
+        return Err("--parallel requires self-describing canonical model metadata and is incompatible with --raw".into());
+    }
+    if parallel && history_window.is_some() {
+        return Err("--parallel is canonical-model chunking and is incompatible with experimental --match-window".into());
+    }
+    if mode == "c" && extract_chunk.is_some() {
+        return Err("--extract-chunk is a decode operation".into());
+    }
+    if mode == "d" && raw && extract_chunk.is_some() {
+        return Err("--extract-chunk applies only to self-describing PIPRPARC containers".into());
+    }
+    if mode == "c" && !parallel {
+        if chunk_size.is_some()
+            || chunk_policy != ChunkPolicy::Balanced
+            || candidate_policy != CandidatePolicy::RawStore
+        {
+            return Err(
+                "--chunk-size/--chunk-policy/--candidate-policy require opt-in --parallel encoding"
+                    .into(),
+            );
+        }
+    }
     Ok(Args {
-        mode: positional[0].clone(),
+        mode,
         input: positional[1].clone(),
         output: positional[2].clone(),
         raw,
@@ -1137,6 +1339,16 @@ fn parse_args() -> Result<Args, String> {
         preproc,
         e8e9,
         costdiag,
+        cand_threads,
+        parallel,
+        parallel_threads,
+        chunk_policy,
+        chunk_size,
+        candidate_policy,
+        parallel_memory_mib,
+        worker_memory_mib,
+        parallel_reserve_mib,
+        extract_chunk,
     })
 }
 
@@ -1213,6 +1425,7 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         copypost_mode: COPYPOST_OFF,
         copypost_ablate: 0,
         preconditioner: false,
+        precond_stride: 1,
         text_prior_mode: 0,
         info_mass: pipr::fixed::INFOMASS_OFF,
         wiki_mask: 0,
@@ -1247,7 +1460,6 @@ fn features_from_flags(flags: u16) -> Result<FixedFeatureOptions, String> {
         osdbrow_mask: OSDBROW_CANONICAL_MASK,
         saospec_mask: SAOSPEC_OFF,
         zipstruct_mask: ZIPSTRUCT_OFF,
-        precond_stride: 1,
         numeric_hand: false,
         linemodel: false,
         capstate: false,
@@ -1589,6 +1801,105 @@ fn apply_third_chained_extension_byte(
         features.precond_stride = 4;
     }
     Ok(())
+}
+
+/// Construct the nested canonical model descriptor required by PIPRPARC:
+/// the exact canonical header byte sequence at arithmetic length zero with no
+/// whole-file preprocessing selection, followed by any chained registry bytes.
+fn canonical_length_zero_model_meta(
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    level: Option<u8>,
+) -> Result<Vec<u8>, String> {
+    let header = header_bytes_with_preproc(0, zoo32, features, level, PreprocContainer::None)?;
+    let chained = chained_extension_bytes(features, PreprocContainer::None)?;
+    let mut meta = Vec::with_capacity(HEADER_LEN + chained.len());
+    meta.extend_from_slice(&header);
+    meta.extend_from_slice(&chained);
+    Ok(meta)
+}
+
+/// Parse PIPRPARC nested model metadata with the same central registry logic
+/// as canonical decode, plus the outer format's strict length-zero and
+/// no-representation-selection rules.
+fn parse_canonical_model_meta(meta: &[u8]) -> Result<(bool, FixedFeatureOptions), String> {
+    if meta.len() < HEADER_LEN {
+        return Err(format!(
+            "PIPRPARC nested model metadata is {} bytes; canonical headers require at least {HEADER_LEN}",
+            meta.len()
+        ));
+    }
+    let mut fixed = [0u8; HEADER_LEN];
+    fixed.copy_from_slice(&meta[..HEADER_LEN]);
+    let (nested_len, zoo32, mut features, preproc) = parse_header_bytes(&fixed)
+        .map_err(|e| format!("invalid PIPRPARC nested canonical model header: {e}"))?;
+    if nested_len != 0 {
+        return Err(format!(
+            "PIPRPARC nested model metadata must have arithmetic length zero, got {nested_len}"
+        ));
+    }
+    if preproc == PreprocContainer::Pp41 {
+        return Err("PIPRPARC nested model metadata must not select whole-file PP41".into());
+    }
+    let mut pos = HEADER_LEN;
+    if header_has_chained_extension(&fixed) {
+        if pos >= meta.len() {
+            return Err("truncated PIPRPARC nested chained extension byte".into());
+        }
+        let x16 = meta[pos];
+        pos += 1;
+        let has_byte17 = x16 & EXTC_MORE != 0;
+        let chained_preproc = if has_byte17 {
+            // The single-byte applier rejects a dangling chain marker.  Strip
+            // the marker only because the chained byte is physically present
+            // and strictly validated immediately below.
+            let base = x16 & !EXTC_MORE;
+            if base == 0 {
+                PreprocContainer::None
+            } else {
+                apply_chained_extension_byte(base, &mut features)
+                    .map_err(|e| format!("invalid PIPRPARC nested chained registry: {e}"))?
+            }
+        } else {
+            apply_chained_extension_byte(x16, &mut features)
+                .map_err(|e| format!("invalid PIPRPARC nested chained registry: {e}"))?
+        };
+        if chained_preproc != PreprocContainer::None {
+            return Err(
+                "PIPRPARC nested model metadata must not select whole-file E8E9 or STORE".into(),
+            );
+        }
+        if has_byte17 {
+            if pos >= meta.len() {
+                return Err("truncated PIPRPARC nested second chained extension byte".into());
+            }
+            let x17 = meta[pos];
+            pos += 1;
+            let has_byte18 = x17 & EXTC2_MORE != 0;
+            let base17 = x17 & !EXTC2_MORE;
+            if base17 == 0 {
+                return Err("byte16 further-chain marker with an empty byte17".into());
+            }
+            apply_second_chained_extension_byte(base17, &mut features)
+                .map_err(|e| format!("invalid PIPRPARC nested byte17 registry: {e}"))?;
+            if has_byte18 {
+                if pos >= meta.len() {
+                    return Err("truncated PIPRPARC nested third chained extension byte".into());
+                }
+                apply_third_chained_extension_byte(meta[pos], &mut features)
+                    .map_err(|e| format!("invalid PIPRPARC nested byte18 registry: {e}"))?;
+                pos += 1;
+            }
+        }
+    }
+    if pos != meta.len() {
+        return Err(format!(
+            "PIPRPARC nested model metadata has {} trailing bytes after the canonical registry chain",
+            meta.len() - pos
+        ));
+    }
+    validate_dmc_copy_gate(&features)?;
+    Ok((zoo32, features))
 }
 
 fn header_has_chained_extension(header: &[u8; HEADER_LEN]) -> bool {
@@ -2097,6 +2408,7 @@ fn feature_string(features: FixedFeatureOptions) -> String {
 fn codec_label(features: FixedFeatureOptions) -> &'static str {
     if features.copypost_mode != COPYPOST_OFF
         || features.preconditioner
+        || features.precond_stride != 1
         || features.text_prior_mode != 0
         || features.info_mass != INFOMASS_OFF
         || features.wiki_mask != 0
@@ -2415,6 +2727,346 @@ fn files_have_same_bytes(a: &str, b: &Path) -> Result<bool, String> {
     }
 }
 
+/// Completed raw arithmetic candidate.  The temporary payload file must stay
+/// alive until the selection copy finishes; the guard therefore travels with
+/// the outcome.
+struct RawCandidate {
+    guard: TempFileGuard,
+    payload_len: usize,
+    report: String,
+}
+
+struct Pp41Candidate {
+    guard: TempFileGuard,
+    bundle_len: usize,
+    payload_len: usize,
+    report: String,
+}
+
+struct E8e9Candidate {
+    guard: Option<TempFileGuard>,
+    identical: bool,
+    payload_len: usize,
+    report: Option<String>,
+}
+
+/// Encode the raw arithmetic candidate from a fresh streaming handle on the
+/// input.  This is byte-exact with the historical sequential path, which fed
+/// the encoder the already-open input handle (optionally chained behind the
+/// 4 KiB auto-text-prior replay prefix): that chained reconstruction emits
+/// exactly the input file's bytes, so reopening the same regular file yields
+/// the identical byte stream.
+fn encode_raw_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<RawCandidate, String> {
+    let input = File::open(input_path)
+        .map_err(|e| format!("cannot reopen {input_path} for the raw candidate: {e}"))?;
+    let (guard, input_bytes, payload_len, report) = encode_candidate_to_temp(
+        input,
+        output_path,
+        "raw",
+        zoo32,
+        features,
+        Some(expected_len),
+    )?;
+    if input_bytes != expected_len {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but streamed {} bytes",
+            input_path, expected_len, input_bytes
+        ));
+    }
+    Ok(RawCandidate {
+        guard,
+        payload_len,
+        report,
+    })
+}
+
+/// Build the PP41 identifier-substitution bundle and encode it as a complete
+/// arithmetic candidate.  This is the same work as the historical sequential
+/// path: the transform is a global two-pass dictionary transform, so the input
+/// is read fully, transformed, spooled, and the in-memory copies dropped before
+/// the arithmetic encode streams the bundle back from its temporary file.
+fn encode_pp41_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<Pp41Candidate, String> {
+    let data = fs::read(input_path)
+        .map_err(|e| format!("cannot reread {input_path} for PP41 transform: {e}"))?;
+    if data.len() != expected_len {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but reread {} bytes",
+            input_path,
+            expected_len,
+            data.len()
+        ));
+    }
+    let bundle = pipr::preproc::transform_ident512(&data)
+        .map_err(|e| format!("PP41 forward transform failed: {e}"))?;
+    let bundle_len = bundle.len();
+    drop(data);
+    let (mut bundle_file, bundle_guard) = create_temp_file(output_path, "bundle")?;
+    bundle_file
+        .write_all(&bundle)
+        .map_err(|e| format!("cannot write temporary PP41 bundle: {e}"))?;
+    drop(bundle_file);
+    drop(bundle);
+    let (pp_guard, pp_input_bytes, pp_payload_len, pp_report) = {
+        let bundle_input = File::open(&bundle_guard.path).map_err(|e| {
+            format!(
+                "cannot reopen temporary PP41 bundle {}: {e}",
+                bundle_guard.path.display()
+            )
+        })?;
+        encode_candidate_to_temp(
+            bundle_input,
+            output_path,
+            "pp41",
+            zoo32,
+            features,
+            Some(bundle_len),
+        )?
+    };
+    if pp_input_bytes != bundle_len {
+        return Err(format!(
+            "internal PP41 bundle streaming mismatch: expected {bundle_len} but streamed {pp_input_bytes} bytes"
+        ));
+    }
+    drop(bundle_guard);
+    Ok(Pp41Candidate {
+        guard: pp_guard,
+        bundle_len,
+        payload_len: pp_payload_len,
+        report: pp_report,
+    })
+}
+
+/// Run the length-preserving E8E9 forward transform and, unless the transform
+/// is byte-identical to the input, encode the transformed stream as a complete
+/// arithmetic candidate.  A byte-identical transform skips the encode exactly
+/// as the historical sequential path did: its bitstream would equal the raw
+/// candidate's while paying one extra chained-extension byte, so it can never
+/// win the strict complete-container comparison.
+fn encode_e8e9_candidate(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+) -> Result<E8e9Candidate, String> {
+    let e8_input = File::open(input_path)
+        .map_err(|e| format!("cannot reopen {input_path} for E8E9 transform: {e}"))?;
+    let (mut e8_data_file, e8_data_guard) = create_temp_file(output_path, "e8e9-input")?;
+    let e8_copied =
+        pipr::e8e9::copy_transformed(e8_input, &mut e8_data_file, pipr::e8e9::Direction::Forward)
+            .map_err(|e| format!("E8E9 forward transform failed: {e}"))?;
+    if e8_copied != expected_len as u64 {
+        return Err(format!(
+            "input {} changed while encoding: stat length {} but E8E9 transformed {} bytes",
+            input_path, expected_len, e8_copied
+        ));
+    }
+    drop(e8_data_file);
+    let identical = files_have_same_bytes(input_path, &e8_data_guard.path)?;
+    if identical {
+        return Ok(E8e9Candidate {
+            guard: None,
+            identical: true,
+            payload_len: 0,
+            report: None,
+        });
+    }
+    let (guard, e8_input_bytes, payload_len, report) = {
+        let e8_transformed_input = File::open(&e8_data_guard.path).map_err(|e| {
+            format!(
+                "cannot reopen temporary E8E9 input {}: {e}",
+                e8_data_guard.path.display()
+            )
+        })?;
+        encode_candidate_to_temp(
+            e8_transformed_input,
+            output_path,
+            "e8e9",
+            zoo32,
+            features,
+            Some(expected_len),
+        )?
+    };
+    if e8_input_bytes != expected_len {
+        return Err(format!(
+            "internal E8E9 streaming mismatch: expected {expected_len} but streamed {e8_input_bytes} bytes"
+        ));
+    }
+    drop(e8_data_guard);
+    Ok(E8e9Candidate {
+        guard: Some(guard),
+        identical: false,
+        payload_len,
+        report: Some(report),
+    })
+}
+
+/// Encode the arithmetic candidates.  They are independent complete encodings
+/// of independent inputs (the raw bytes, the PP41 bundle, and optionally the
+/// E8E9-transformed bytes): each constructs a fresh model instance, the codec
+/// carries no shared mutable model state (immutable const tables, one
+/// deterministically initialized `OnceLock` table, and write-only diagnostic
+/// atomics are the only statics), and selection consumes only the resulting
+/// lengths.  Execution order and concurrency therefore cannot influence the
+/// emitted stream, which makes the parallel schedule bit-exact by construction.
+///
+/// `cand_threads == 1` is the exact historical sequential order raw, PP41,
+/// E8E9.  `2`/`3` run a greedy work queue over scoped threads.  Candidates are
+/// issued in canonical order and each worker pulls the next one as soon as it
+/// frees, so at most `cand_threads` model instances exist concurrently.  The
+/// main thread is always one worker.  Errors keep canonical candidate
+/// precedence independent of completion order, and thread-spawn failure
+/// degrades to fewer workers rather than failing the encode.
+fn encode_candidates(
+    input_path: &str,
+    output_path: &str,
+    zoo32: bool,
+    features: FixedFeatureOptions,
+    expected_len: usize,
+    include_e8e9: bool,
+    cand_threads: usize,
+) -> Result<(RawCandidate, Pp41Candidate, Option<E8e9Candidate>), String> {
+    if cand_threads <= 1 {
+        let raw = encode_raw_candidate(input_path, output_path, zoo32, features, expected_len)?;
+        let pp41 = encode_pp41_candidate(input_path, output_path, zoo32, features, expected_len)?;
+        let e8e9 = if include_e8e9 {
+            Some(encode_e8e9_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )?)
+        } else {
+            None
+        };
+        return Ok((raw, pp41, e8e9));
+    }
+
+    // Candidate slots in canonical order: 0 = raw, 1 = PP41, 2 = E8E9.  The
+    // queue carries each enabled index exactly once, and each result slot is
+    // written exactly once before the worker loops terminate.
+    enum Slot {
+        Raw(Result<RawCandidate, String>),
+        Pp41(Result<Pp41Candidate, String>),
+        E8e9(Result<E8e9Candidate, String>),
+    }
+
+    let run_one = |index: u8| -> Slot {
+        match index {
+            0 => Slot::Raw(encode_raw_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+            1 => Slot::Pp41(encode_pp41_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+            _ => Slot::E8e9(encode_e8e9_candidate(
+                input_path,
+                output_path,
+                zoo32,
+                features,
+                expected_len,
+            )),
+        }
+    };
+
+    let indices: Vec<u8> = if include_e8e9 {
+        vec![0, 1, 2]
+    } else {
+        vec![0, 1]
+    };
+    let queue: std::sync::Mutex<std::collections::VecDeque<u8>> =
+        std::sync::Mutex::new(indices.into());
+    let results: std::sync::Mutex<Vec<Option<Slot>>> =
+        std::sync::Mutex::new(vec![None, None, None]);
+
+    // One worker loop shared by the main thread and every spawned worker:
+    // pull the next unstarted candidate, run it without holding any lock, and
+    // publish its outcome.  Workers exit when the queue is empty.
+    let worker = || loop {
+        let next = queue
+            .lock()
+            .expect("candidate queue lock poisoned")
+            .pop_front();
+        let Some(index) = next else { break };
+        let outcome = run_one(index);
+        results.lock().expect("candidate results lock poisoned")[index as usize] = Some(outcome);
+    };
+
+    std::thread::scope(|scope| {
+        // cand_threads total workers including the main thread, so at most
+        // cand_threads - 1 extra OS threads are needed.
+        let mut handles = Vec::new();
+        for ordinal in 1..cand_threads {
+            let name = format!("pipr-cand-{ordinal}");
+            match std::thread::Builder::new()
+                .name(name)
+                .spawn_scoped(scope, &worker)
+            {
+                Ok(handle) => handles.push(handle),
+                // Thread creation failed: keep the remaining workers and let
+                // the main thread absorb the work inline.
+                Err(_) => break,
+            }
+        }
+        worker();
+        for handle in handles {
+            // With panic=abort a panicking worker terminates the process
+            // exactly as a sequential panic would; this join arm only exists
+            // for unwind-configured builds, where a lost candidate result is
+            // reported as an encode error rather than silently dropped.
+            handle
+                .join()
+                .unwrap_or_else(|_| panic!("candidate worker thread panicked"));
+        }
+    });
+
+    let mut slots = results
+        .into_inner()
+        .expect("candidate results lock poisoned");
+    // Canonical error precedence matches the sequential schedule: raw first,
+    // then PP41, then E8E9, independent of completion order.
+    let raw = match slots[0].take().expect("raw candidate always executes") {
+        Slot::Raw(result) => result?,
+        _ => unreachable!("raw slot carries only the raw outcome"),
+    };
+    let pp41 = match slots[1].take().expect("PP41 candidate always executes") {
+        Slot::Pp41(result) => result?,
+        _ => unreachable!("PP41 slot carries only the PP41 outcome"),
+    };
+    let e8e9 = if include_e8e9 {
+        Some(
+            match slots[2].take().expect("E8E9 candidate always executes") {
+                Slot::E8e9(result) => result?,
+                _ => unreachable!("E8E9 slot carries only the E8E9 outcome"),
+            },
+        )
+    } else {
+        None
+    };
+    Ok((raw, pp41, e8e9))
+}
+
 fn run() -> Result<(), String> {
     let mut args = parse_args()?;
     if args.history_window.is_some() && !args.raw {
@@ -2473,6 +3125,80 @@ fn run() -> Result<(), String> {
                 // preprocessing selection.
                 let _ = chained_extension_bytes(args.features, PreprocContainer::None)?;
             }
+
+            if args.parallel {
+                // PIPRPARC is an explicitly opted-in outer container.  The nested
+                // metadata is exactly the canonical registry image at arithmetic
+                // length zero; only representation selection moves to per-chunk
+                // outer-table opcodes.
+                let model_meta =
+                    canonical_length_zero_model_meta(args.zoo32, args.features, args.level)?;
+                let (meta_zoo32, meta_features) = parse_canonical_model_meta(&model_meta)?;
+                if meta_zoo32 != args.zoo32 || meta_features != args.features {
+                    return Err("internal PIPRPARC model metadata roundtrip mismatch".into());
+                }
+                let memory_budget_bytes = args
+                    .parallel_memory_mib
+                    .map(|v| mib_to_bytes(v, "--parallel-memory-mib"))
+                    .transpose()?;
+                let worker_memory_bytes = args
+                    .worker_memory_mib
+                    .map(|v| mib_to_bytes(v, "--worker-memory-mib"))
+                    .transpose()?;
+                let user_reserve_bytes =
+                    mib_to_bytes(args.parallel_reserve_mib, "--parallel-reserve-mib")?;
+                let options = ParcEncodeOptions {
+                    threads: args.parallel_threads,
+                    chunk_policy: args.chunk_policy,
+                    chunk_size: args.chunk_size,
+                    candidate_policy: args.candidate_policy,
+                    user_reserve_bytes,
+                    worker_memory_bytes,
+                    memory_budget_bytes,
+                };
+                let summary = pipr::chunked::encode_parc_container(
+                    Path::new(&args.input),
+                    Path::new(&args.output),
+                    &model_meta,
+                    args.zoo32,
+                    args.features,
+                    options,
+                )?;
+                eprintln!(
+                    "codec={} zoo32={} {} piprparc=1 chunk_class=0x{:02x} chunk_policy={} candidate_policy={} chunks={} nominal_chunk={} workers={} requested_workers={} physical_cores={} memory_cap={} repr_raw={} repr_store={} repr_e8e9={} repr_pp41={} compressed={} payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    codec_label(args.features),
+                    args.zoo32,
+                    feature_string(args.features),
+                    summary.size_class,
+                    args.chunk_policy.label(),
+                    args.candidate_policy.label(),
+                    summary.chunk_count,
+                    summary.nominal_chunk_len,
+                    summary.worker_plan.workers,
+                    summary.worker_plan.requested,
+                    summary.worker_plan.core_cap,
+                    summary.worker_plan.memory_cap,
+                    summary.representation_counts[0],
+                    summary.representation_counts[1],
+                    summary.representation_counts[2],
+                    summary.representation_counts[3],
+                    summary.container_bytes,
+                    summary.payload_bytes,
+                    if summary.total_input_len == 0 {
+                        0.0
+                    } else {
+                        8.0 * summary.container_bytes as f64 / summary.total_input_len as f64
+                    },
+                    summary.wall_seconds,
+                    if summary.wall_seconds > 0.0 {
+                        summary.total_input_len as f64 / summary.wall_seconds / 1_000_000.0
+                    } else {
+                        0.0
+                    },
+                );
+                return Ok(());
+            }
+
             if !args.raw && args.preproc {
                 // Reversible preprocessing selection is deliberately exhaustive
                 // rather than heuristic: raw, PP41, and optionally E8E9
@@ -2491,126 +3217,61 @@ fn run() -> Result<(), String> {
                     PreprocContainer::None,
                 )?;
                 let started = Instant::now();
-                let (raw_guard, input_bytes, raw_payload_len, raw_report) =
-                    encode_candidate_to_temp(
-                        input_stream,
-                        &args.output,
-                        "raw",
-                        args.zoo32,
-                        args.features,
-                        Some(expected_len),
-                    )?;
-                if input_bytes != expected_len {
-                    return Err(format!(
-                        "input {} changed while encoding: stat length {} but streamed {} bytes",
-                        args.input, expected_len, input_bytes
-                    ));
-                }
+                // The arithmetic candidates are independent complete encodings;
+                // `encode_candidates` may overlap them on scoped threads without
+                // any influence on their outputs.  The thread count is a pure
+                // scheduling control: `--cand-threads` overrides, otherwise
+                // inputs up to CAND_PARALLEL_MAX_INPUT overlap candidates and
+                // larger inputs keep the exact historical sequential schedule
+                // as a memory precaution (parallel candidates multiply peak memory).
+                let cand_threads = args.cand_threads.unwrap_or_else(|| {
+                    if expected_len <= CAND_PARALLEL_MAX_INPUT {
+                        3
+                    } else {
+                        1
+                    }
+                });
+                let (raw, pp41, e8) = encode_candidates(
+                    &args.input,
+                    &args.output,
+                    args.zoo32,
+                    args.features,
+                    expected_len,
+                    args.e8e9,
+                    cand_threads,
+                )?;
+                let raw_guard = raw.guard;
+                let raw_payload_len = raw.payload_len;
+                let raw_report = raw.report;
+                // The raw worker already verified exact input length; the log
+                // denominator is therefore the same value the sequential path
+                // returned after streaming the complete input.
+                let input_bytes = expected_len;
+                let pp_guard = pp41.guard;
+                let bundle_len = pp41.bundle_len;
+                let pp_payload_len = pp41.payload_len;
+                let pp_report = pp41.report;
 
-                // The identifier transform is a global two-pass dictionary
-                // transform, so it is the one non-streaming part of the PP41
-                // encode path.  The input snapshot is dropped before the
-                // second arithmetic encode, and the bundle itself is spooled
-                // to a temporary file before compression.
-                let data = fs::read(&args.input)
-                    .map_err(|e| format!("cannot reread {} for PP41 transform: {e}", args.input))?;
-                if data.len() != expected_len {
-                    return Err(format!(
-                        "input {} changed while encoding: stat length {} but reread {} bytes",
-                        args.input,
-                        expected_len,
-                        data.len()
-                    ));
-                }
-                let bundle = pipr::preproc::transform_ident512(&data)
-                    .map_err(|e| format!("PP41 forward transform failed: {e}"))?;
-                let bundle_len = bundle.len();
-                drop(data);
-                let (mut bundle_file, bundle_guard) = create_temp_file(&args.output, "bundle")?;
-                bundle_file
-                    .write_all(&bundle)
-                    .map_err(|e| format!("cannot write temporary PP41 bundle: {e}"))?;
-                drop(bundle_file);
-                drop(bundle);
-                let bundle_input = File::open(&bundle_guard.path).map_err(|e| {
-                    format!(
-                        "cannot reopen temporary PP41 bundle {}: {e}",
-                        bundle_guard.path.display()
-                    )
-                })?;
-                let (pp_guard, pp_input_bytes, pp_payload_len, pp_report) =
-                    encode_candidate_to_temp(
-                        bundle_input,
-                        &args.output,
-                        "pp41",
-                        args.zoo32,
-                        args.features,
-                        Some(bundle_len),
-                    )?;
-                if pp_input_bytes != bundle_len {
-                    return Err(format!(
-                        "internal PP41 bundle streaming mismatch: expected {bundle_len} but streamed {pp_input_bytes} bytes"
-                    ));
-                }
-
-                // E8E9 is length-preserving and needs only a four-byte lookahead.
-                // Build the transformed plaintext as a spooled temporary stream,
-                // then compress that temporary exactly like the other candidates.
-                // If the transform is byte-identity, the candidate would be a
-                // bit-exact duplicate of raw and is not compressed again; using
-                // raw's measured length here cannot alter selection because ties
-                // prefer raw.  This saves a full large-file encode on text inputs
-                // with zero effective x86 branch hits without changing the wire.
+                // Byte-identical E8E9 transforms skip their encode inside the
+                // candidate worker.  Their payload length equals raw's, but the
+                // extra chained byte means they can never win; the strict
+                // selection logic below nevertheless receives the same length
+                // input as the historical sequential implementation.
                 let mut e8e9_payload_len = None;
                 let mut e8e9_candidate: Option<(TempFileGuard, usize, String)> = None;
-                let mut _e8e9_transformed_guard: Option<TempFileGuard> = None;
-                if args.e8e9 {
-                    let e8_input = File::open(&args.input).map_err(|e| {
-                        format!("cannot reopen {} for E8E9 transform: {e}", args.input)
-                    })?;
-                    let (mut e8_data_file, e8_data_guard) =
-                        create_temp_file(&args.output, "e8e9-input")?;
-                    let e8_copied = pipr::e8e9::copy_transformed(
-                        e8_input,
-                        &mut e8_data_file,
-                        pipr::e8e9::Direction::Forward,
-                    )
-                    .map_err(|e| format!("E8E9 forward transform failed: {e}"))?;
-                    if e8_copied != expected_len as u64 {
-                        return Err(format!(
-                            "input {} changed while encoding: stat length {} but E8E9 transformed {} bytes",
-                            args.input, expected_len, e8_copied
-                        ));
-                    }
-                    drop(e8_data_file);
-                    if files_have_same_bytes(&args.input, &e8_data_guard.path)? {
+                if let Some(e8) = e8 {
+                    if e8.identical {
                         e8e9_payload_len = Some(raw_payload_len);
                     } else {
-                        let e8_transformed_input =
-                            File::open(&e8_data_guard.path).map_err(|e| {
-                                format!(
-                                    "cannot reopen temporary E8E9 input {}: {e}",
-                                    e8_data_guard.path.display()
-                                )
-                            })?;
-                        let (e8_guard, e8_input_bytes, e8_payload_len, e8_report) =
-                            encode_candidate_to_temp(
-                                e8_transformed_input,
-                                &args.output,
-                                "e8e9",
-                                args.zoo32,
-                                args.features,
-                                Some(expected_len),
-                            )?;
-                        if e8_input_bytes != expected_len {
-                            return Err(format!(
-                                "internal E8E9 streaming mismatch: expected {expected_len} but streamed {e8_input_bytes} bytes"
-                            ));
-                        }
-                        e8e9_payload_len = Some(e8_payload_len);
-                        e8e9_candidate = Some((e8_guard, e8_payload_len, e8_report));
+                        let guard = e8
+                            .guard
+                            .expect("non-identical E8E9 candidate carries a payload file");
+                        let report = e8
+                            .report
+                            .expect("non-identical E8E9 candidate carries its encode report");
+                        e8e9_payload_len = Some(e8.payload_len);
+                        e8e9_candidate = Some((guard, e8.payload_len, report));
                     }
-                    _e8e9_transformed_guard = Some(e8_data_guard);
                 }
 
                 // Select by projected total container size, not arithmetic
@@ -2720,12 +3381,13 @@ fn run() -> Result<(), String> {
                 let output_len = HEADER_LEN + extension_bytes.len() + payload_len;
                 let e8e9_payload_log = e8e9_payload_len.map(|v| v as i128).unwrap_or(-1);
                 eprintln!(
-                    "codec={} zoo32={} {} raw={} preproc={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} e8e9_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
+                    "codec={} zoo32={} {} raw={} preproc={} candthreads={} compressed={} payload={} raw_payload={} pp41_bundle={} pp41_payload={} e8e9_payload={} bpb={:.6} seconds={:.3} mbps={:.3}",
                     codec_label(args.features),
                     args.zoo32,
                     feature_string(args.features),
                     args.raw,
                     selection.label(),
+                    cand_threads,
                     output_len,
                     payload_len,
                     raw_payload_len,
@@ -2846,6 +3508,72 @@ fn run() -> Result<(), String> {
                         args.input
                     )
                 })?;
+                if &header[..8] == pipr::chunked::PARC_MAGIC {
+                    // PIPRPARC is self-describing.  Decode it sequentially by
+                    // default (preserving canonical CLI behavior); --parallel/N
+                    // opts into independent worker scheduling.  --extract-chunk
+                    // uses the front table for single-chunk random access either way.
+                    let input_path = Path::new(&args.input);
+                    let output_path = Path::new(&args.output);
+                    let outer = pipr::chunked::parse_container_metadata(input_path)?;
+                    let (parc_zoo32, parc_features) =
+                        parse_canonical_model_meta(&outer.model_meta)?;
+                    let memory_budget_bytes = args
+                        .parallel_memory_mib
+                        .map(|v| mib_to_bytes(v, "--parallel-memory-mib"))
+                        .transpose()?;
+                    let worker_memory_bytes = args
+                        .worker_memory_mib
+                        .map(|v| mib_to_bytes(v, "--worker-memory-mib"))
+                        .transpose()?;
+                    let user_reserve_bytes =
+                        mib_to_bytes(args.parallel_reserve_mib, "--parallel-reserve-mib")?;
+                    let threads = if args.parallel {
+                        args.parallel_threads
+                    } else {
+                        Some(1)
+                    };
+                    let options = ParcDecodeOptions {
+                        threads,
+                        extract_chunk: args.extract_chunk,
+                        user_reserve_bytes,
+                        worker_memory_bytes,
+                        memory_budget_bytes,
+                    };
+                    let summary = pipr::chunked::decode_parc_container(
+                        input_path,
+                        output_path,
+                        parc_zoo32,
+                        parc_features,
+                        options,
+                    )?;
+                    eprintln!(
+                        "decoded={} piprparc=1 chunks={} extracted_chunk={} workers={} requested_workers={} physical_cores={} memory_cap={} seconds={:.3} mbps={:.3}",
+                        summary.decoded_len,
+                        summary.chunk_count,
+                        summary
+                            .extracted_chunk
+                            .map(|x| x as i128)
+                            .unwrap_or(-1),
+                        summary.worker_plan.workers,
+                        summary.worker_plan.requested,
+                        summary.worker_plan.core_cap,
+                        summary.worker_plan.memory_cap,
+                        summary.wall_seconds,
+                        if summary.wall_seconds > 0.0 {
+                            summary.decoded_len as f64 / summary.wall_seconds / 1_000_000.0
+                        } else {
+                            0.0
+                        },
+                    );
+                    return Ok(());
+                }
+                if args.parallel || args.extract_chunk.is_some() {
+                    return Err(
+                        "--parallel/--extract-chunk decoding requires a PIPRPARC input container"
+                            .into(),
+                    );
+                }
                 let (n, zoo32, mut features, mut preproc) = parse_header_bytes(&header)?;
                 let mut prefix_len = HEADER_LEN;
                 if header_has_chained_extension(&header) {
@@ -3628,5 +4356,135 @@ mod tests {
         let (len, _, _, _) = parse_header_bytes(&header).expect("parse max v8 length");
         assert_eq!(len, max);
         assert!(header_bytes(1usize << 40, true, features, None).is_err());
+    }
+
+    fn grandv12_like_features() -> FixedFeatureOptions {
+        let mut features = v5_features();
+        features.info_mass = INFOMASS_PRESET36;
+        features.wiki_mask = WIKI_ALL;
+        features.count_decay95 = true;
+        features.sse_cascade_geometry = 2;
+        features.reanchor = true;
+        features.cm2_confidence = true;
+        features.confrows_ppmd = true;
+        features.sparsematch = true;
+        features.record = true;
+        features.pos2lite = CANONICAL_POS2LITE_SPEC;
+        features.dmc = true;
+        features.dmc_node_bits = CANONICAL_DMC_NODE_BITS;
+        features.subshadow = SUBSHADOW_CANONICAL;
+        features.dmc_copy_gate = true;
+        features.numeric_lms = true;
+        features.numeric_hand = true;
+        features.linemodel = true;
+        features.capstate = true;
+        features.gapjoint = true;
+        features.xword = true;
+        features.xmlattr_mask = pipr::wikictx_experts::XMLATTR2_ALL;
+        features.typestream_mask = pipr::wikictx_experts::TYPESTREAM2_ALL;
+        features
+    }
+
+    #[test]
+    fn parc_nested_model_metadata_is_exact_length_zero_and_representation_free() {
+        let features = grandv12_like_features();
+        let meta = canonical_length_zero_model_meta(true, features, None)
+            .expect("build grand-v12 nested metadata");
+        assert_eq!(
+            meta.len(),
+            17,
+            "grand-v12-style chained registry must be M=17"
+        );
+        let (zoo32, decoded) = parse_canonical_model_meta(&meta).expect("valid nested metadata");
+        assert!(zoo32);
+        assert_eq!(decoded, features);
+
+        // grand-v13 canonical metadata carries a second chained registry byte.
+        // PIPRPARC must preserve the exact 18-byte canonical image and roundtrip
+        // SYNSKEL/BALANCE/UTF8 plus the uniform q4 SSE geometry through byte17.
+        let mut v13_features = features;
+        v13_features.synskel_mode = SYNSKEL_CANONICAL;
+        v13_features.balance_mask = BALANCE_ALL;
+        v13_features.utf8_mask = UTF8_ALL;
+        v13_features.sse_cascade_qbits = SSE13_QBITS;
+        v13_features.sse_cascade_stage_bits = SSE13_UNIFORM_STAGE_BITS;
+        let meta13 = canonical_length_zero_model_meta(true, v13_features, None)
+            .expect("build grand-v13 nested metadata");
+        assert_eq!(meta13.len(), 18, "grand-v13 chained registry must be M=18");
+        assert_eq!(meta13[16] & EXTC_MORE, EXTC_MORE);
+        assert_eq!(meta13[17] & EXTC2_SSE_Q4UNIFORM, EXTC2_SSE_Q4UNIFORM);
+        let (zoo32_13, decoded13) =
+            parse_canonical_model_meta(&meta13).expect("valid grand-v13 nested metadata");
+        assert!(zoo32_13);
+        assert_eq!(decoded13, v13_features);
+        let err = parse_canonical_model_meta(&meta13[..17])
+            .expect_err("truncated grand-v13 byte17 must reject");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+
+        // grand-v15 canonical metadata carries the full byte18 chain.  The
+        // strict nested parser must strip both chain markers exactly like
+        // canonical streaming decode and roundtrip the byte18 feature registry.
+        let mut v15_features = v13_features;
+        v15_features.u16res = true;
+        v15_features.xray2d_mask = XRAY2D_CANONICAL_MASK;
+        v15_features.numcol_mask = NUMCOL_ALL;
+        v15_features.domainkey_mask = DOMAINKEY_ALL;
+        v15_features.osdbrow = true;
+        v15_features.osdbrow_mask = OSDBROW_CANONICAL_MASK;
+        v15_features.saospec_mask = SAOSPEC_ALL;
+        v15_features.zipstruct_mask = ZIPSTRUCT_ALL;
+        v15_features.precond_stride = 4;
+        let meta15 = canonical_length_zero_model_meta(true, v15_features, None)
+            .expect("build grand-v15 nested metadata");
+        assert_eq!(meta15.len(), 19, "grand-v15 chained registry must be M=19");
+        assert_eq!(meta15[16] & EXTC_MORE, EXTC_MORE);
+        assert_eq!(meta15[17] & EXTC2_MORE, EXTC2_MORE);
+        assert_eq!(meta15[18], 0x3f);
+        let (zoo32_15, decoded15) =
+            parse_canonical_model_meta(&meta15).expect("valid grand-v15 nested metadata");
+        assert!(zoo32_15);
+        assert_eq!(decoded15, v15_features);
+        let err = parse_canonical_model_meta(&meta15[..18])
+            .expect_err("truncated grand-v15 byte18 must reject");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+
+        let mut nonzero_len = meta.clone();
+        nonzero_len[15] = 1;
+        let err = parse_canonical_model_meta(&nonzero_len)
+            .expect_err("nonzero nested arithmetic length must reject");
+        assert!(err.contains("length zero"), "unexpected error: {err}");
+
+        let truncated = &meta[..16];
+        let err = parse_canonical_model_meta(truncated)
+            .expect_err("truncated chained registry must reject");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+
+        let mut trailing = meta.clone();
+        trailing.push(0);
+        let err = parse_canonical_model_meta(&trailing)
+            .expect_err("trailing nested metadata must reject");
+        assert!(err.contains("trailing bytes"), "unexpected error: {err}");
+
+        let mut pp41 = meta.clone();
+        pp41[10] |= EXTV8_PP41;
+        let err = parse_canonical_model_meta(&pp41).expect_err("nested PP41 selection must reject");
+        assert!(err.contains("PP41"), "unexpected error: {err}");
+
+        let mut e8e9 = meta.clone();
+        e8e9[16] |= EXTC_E8E9;
+        let err = parse_canonical_model_meta(&e8e9).expect_err("nested E8E9 selection must reject");
+        assert!(
+            err.contains("E8E9") || err.contains("STORE"),
+            "unexpected error: {err}"
+        );
+
+        let mut store = meta.clone();
+        store[16] |= EXTC_STORE;
+        let err =
+            parse_canonical_model_meta(&store).expect_err("nested STORE selection must reject");
+        assert!(
+            err.contains("E8E9") || err.contains("STORE"),
+            "unexpected error: {err}"
+        );
     }
 }

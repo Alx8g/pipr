@@ -870,18 +870,27 @@ mod tests {
 /// a 64-bit context fingerprint and two nonstationary saturating bit counts.
 /// Unlike the byte-continuation experts above, this table is consulted once
 /// per bit-tree node; the bit position and partial byte are part of the key.
-/// This is the bounded-memory analogue of cmix's context->bit-history indirect
-/// models.
-enum BinaryCountStore {
-    Compact { n0: Vec<u8>, n1: Vec<u8> },
-    Scaled { n0: Vec<u16>, n1: Vec<u16> },
+///
+/// p113 memory-layout experiment: keys and counts are packed together in one
+/// unpadded byte arena rather than split across parallel key/n0/n1 arrays.
+/// Entry order and all integer arithmetic are unchanged; this is purely an
+/// internal layout change.  A compact entry is key64+n0u8+n1u8 (10 bytes) and
+/// a scaled entry is key64+n0u16+n1u16 (12 bytes), so the two-way set usually
+/// resides in one 128-byte Apple Silicon cache line instead of three distant
+/// lines.  Unaligned scalar accesses are deliberate and exact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BinaryCountKind {
+    Compact,
+    Scaled,
 }
 
 pub struct BinaryContextTable {
     ways: usize,
     mask: usize,
-    keys: Vec<u64>,
-    counts: BinaryCountStore,
+    kind: BinaryCountKind,
+    entry_stride: usize,
+    cell_len: usize,
+    cells: Vec<u64>,
     active_context: bool,
     participating: bool,
     update_index: usize,
@@ -974,27 +983,115 @@ impl BinaryContextTable {
         assert!(slots.is_power_of_two() && slots >= 16);
         assert!(ways == 2);
         let entries = slots * ways;
-        let counts = if decay95 {
-            BinaryCountStore::Scaled {
-                n0: vec![0; entries],
-                n1: vec![0; entries],
-            }
+        let kind = if decay95 {
+            BinaryCountKind::Scaled
         } else {
-            BinaryCountStore::Compact {
-                n0: vec![0; entries],
-                n1: vec![0; entries],
-            }
+            BinaryCountKind::Compact
         };
+        let count_bytes = if kind == BinaryCountKind::Scaled {
+            2
+        } else {
+            1
+        };
+        let entry_stride = 8 + 2 * count_bytes;
+        let cell_len = entries * entry_stride;
         Self {
             ways,
             mask: slots - 1,
-            keys: vec![0; entries],
-            counts,
+            kind,
+            entry_stride,
+            cell_len,
+            cells: vec![0u64; cell_len.div_ceil(8)],
             active_context: false,
             participating: false,
             update_index: 0,
             q12: 0,
             pending_key: 0,
+        }
+    }
+
+    #[inline]
+    fn mem_scaled(&self) -> bool {
+        self.kind == BinaryCountKind::Scaled
+    }
+
+    #[inline]
+    fn entry_ptr(&self, index: usize) -> *const u8 {
+        let byte_index = index * self.entry_stride;
+        debug_assert!(byte_index + self.entry_stride <= self.cell_len);
+        unsafe { (self.cells.as_ptr() as *const u8).add(byte_index) }
+    }
+
+    #[inline]
+    fn entry_ptr_mut(&mut self, index: usize) -> *mut u8 {
+        let byte_index = index * self.entry_stride;
+        debug_assert!(byte_index + self.entry_stride <= self.cell_len);
+        unsafe { (self.cells.as_mut_ptr() as *mut u8).add(byte_index) }
+    }
+
+    #[inline]
+    fn key_at(&self, index: usize) -> u64 {
+        unsafe { (self.entry_ptr(index) as *const u64).read_unaligned() }
+    }
+
+    #[inline]
+    fn set_key_at(&mut self, index: usize, key: u64) {
+        unsafe { (self.entry_ptr_mut(index) as *mut u64).write_unaligned(key) };
+    }
+
+    #[inline]
+    fn count0(&self, index: usize) -> u32 {
+        unsafe {
+            let p = self.entry_ptr(index).add(8);
+            if self.mem_scaled() {
+                (p as *const u16).read_unaligned() as u32
+            } else {
+                *p as u32
+            }
+        }
+    }
+
+    #[inline]
+    fn count1(&self, index: usize) -> u32 {
+        unsafe {
+            let p = if self.mem_scaled() {
+                self.entry_ptr(index).add(10)
+            } else {
+                self.entry_ptr(index).add(9)
+            };
+            if self.mem_scaled() {
+                (p as *const u16).read_unaligned() as u32
+            } else {
+                *p as u32
+            }
+        }
+    }
+
+    #[inline]
+    fn set_count0(&mut self, index: usize, value: u32) {
+        unsafe {
+            let p = self.entry_ptr_mut(index).add(8);
+            if self.mem_scaled() {
+                (p as *mut u16).write_unaligned(value as u16);
+            } else {
+                *p = value as u8;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_count1(&mut self, index: usize, value: u32) {
+        unsafe {
+            let p = if self.mem_scaled() {
+                self.entry_ptr_mut(index).add(10)
+            } else {
+                self.entry_ptr_mut(index).add(9)
+            };
+            if self.mem_scaled() {
+                (p as *mut u16).write_unaligned(value as u16);
+            } else {
+                *p = value as u8;
+            }
         }
     }
 
@@ -1026,11 +1123,12 @@ impl BinaryContextTable {
         let mut empty_ways = 0usize;
         for w in 0..self.ways {
             let idx = home * self.ways + w;
-            if self.keys[idx] == key {
+            let resident = self.key_at(idx);
+            if resident == key {
                 found = idx;
                 break;
             }
-            if self.keys[idx] == 0 {
+            if resident == 0 {
                 #[cfg(feature = "match-diagnostics")]
                 {
                     empty_ways += 1;
@@ -1043,26 +1141,19 @@ impl BinaryContextTable {
         if found != usize::MAX {
             #[cfg(feature = "match-diagnostics")]
             binary_probe_stats::bump(&binary_probe_stats::FOUND);
-            match &self.counts {
-                BinaryCountStore::Compact { n0, n1 } => {
-                    let z = n0[found] as usize;
-                    let o = n1[found] as usize;
-                    let total = z + o;
-                    if total != 0 {
-                        debug_assert!(z < 32 && o < 32);
-                        self.q12 = COMPACT_Q12[z][o];
-                        self.participating = true;
-                    }
+            let z = self.count0(found) as usize;
+            let o = self.count1(found) as usize;
+            let total = z + o;
+            if total != 0 {
+                if self.mem_scaled() {
+                    let z = z as u32;
+                    let o = o as u32;
+                    self.q12 = (((o + 256) * 4095) / (z + o + 512)) as u16;
+                } else {
+                    debug_assert!(z < 32 && o < 32);
+                    self.q12 = COMPACT_Q12[z][o];
                 }
-                BinaryCountStore::Scaled { n0, n1 } => {
-                    let z = n0[found] as u32;
-                    let o = n1[found] as u32;
-                    let total = z + o;
-                    if total != 0 {
-                        self.q12 = (((o + 256) * 4095) / (total + 512)) as u16;
-                        self.participating = true;
-                    }
-                }
+                self.participating = true;
             }
             #[cfg(feature = "match-diagnostics")]
             if self.participating {
@@ -1100,42 +1191,38 @@ impl BinaryContextTable {
             return;
         }
         let idx = self.update_index;
-        if self.keys[idx] != self.pending_key {
-            self.keys[idx] = self.pending_key;
-            match &mut self.counts {
-                BinaryCountStore::Compact { n0, n1 } => {
-                    n0[idx] = 0;
-                    n1[idx] = 0;
-                }
-                BinaryCountStore::Scaled { n0, n1 } => {
-                    n0[idx] = 0;
-                    n1[idx] = 0;
-                }
-            }
+        if self.key_at(idx) != self.pending_key {
+            self.set_key_at(idx, self.pending_key);
+            self.set_count0(idx, 0);
+            self.set_count1(idx, 0);
         }
-        match &mut self.counts {
-            BinaryCountStore::Compact { n0, n1 } => {
-                let total = n0[idx] as u32 + n1[idx] as u32;
-                if total >= 31 {
-                    n0[idx] >>= 1;
-                    n1[idx] >>= 1;
-                }
-                if bit == 0 {
-                    n0[idx] = n0[idx].saturating_add(1);
-                } else {
-                    n1[idx] = n1[idx].saturating_add(1);
-                }
+        if self.mem_scaled() {
+            let mut n0 = self.count0(idx);
+            let mut n1 = self.count1(idx);
+            if bit == 0 {
+                n0 = (n0 + 256).min(u16::MAX as u32);
+            } else {
+                n1 = (n1 + 256).min(u16::MAX as u32);
             }
-            BinaryCountStore::Scaled { n0, n1 } => {
-                if bit == 0 {
-                    n0[idx] = n0[idx].saturating_add(256);
-                } else {
-                    n1[idx] = n1[idx].saturating_add(256);
-                }
-                // Exact deterministic 0.95 post-update decay in Q8 counts.
-                n0[idx] = ((n0[idx] as u32 * 19 + 10) / 20) as u16;
-                n1[idx] = ((n1[idx] as u32 * 19 + 10) / 20) as u16;
+            // Exact deterministic 0.95 post-update decay in Q8 counts.
+            n0 = (n0 * 19 + 10) / 20;
+            n1 = (n1 * 19 + 10) / 20;
+            self.set_count0(idx, n0);
+            self.set_count1(idx, n1);
+        } else {
+            let mut n0 = self.count0(idx);
+            let mut n1 = self.count1(idx);
+            if n0 + n1 >= 31 {
+                n0 >>= 1;
+                n1 >>= 1;
             }
+            if bit == 0 {
+                n0 = (n0 + 1).min(u8::MAX as u32);
+            } else {
+                n1 = (n1 + 1).min(u8::MAX as u32);
+            }
+            self.set_count0(idx, n0);
+            self.set_count1(idx, n1);
         }
     }
 
@@ -1144,10 +1231,6 @@ impl BinaryContextTable {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.keys.len() * 8
-            + match &self.counts {
-                BinaryCountStore::Compact { n0, n1 } => n0.len() + n1.len(),
-                BinaryCountStore::Scaled { n0, n1 } => n0.len() * 2 + n1.len() * 2,
-            }
+        self.cell_len
     }
 }

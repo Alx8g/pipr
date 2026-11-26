@@ -105,21 +105,18 @@ fn cascade_sparse_level(
     *mass *= ESCW * d as f64 / den;
 }
 
-/// Apply one dense-row cascade level (orders 1 and 2, u8 counts).
-fn cascade_dense_level_u8(row: &[u8], valid: bool, dist: &mut [f64; 256], mass: &mut f64) {
-    if !valid {
-        return;
-    }
-    let mut n = 0u32;
-    let mut d = 0u32;
-    for b in 0..256usize {
-        let c = row[b];
-        if c != 0 {
-            n += c as u32;
-            d += 1;
-        }
-    }
-    if n == 0 {
+/// Apply one dense-row cascade level (orders 1 and 2, u8 counts).  `n` and
+/// `d` are exact incrementally maintained row total/distinct metadata; passing
+/// them in avoids a redundant 256-bin reduction scan.
+fn cascade_dense_level_u8(
+    row: &[u8],
+    valid: bool,
+    n: u32,
+    d: u32,
+    dist: &mut [f64; 256],
+    mass: &mut f64,
+) {
+    if !valid || n == 0 {
         return;
     }
     let den = n as f64 + ESCW * d as f64;
@@ -128,17 +125,15 @@ fn cascade_dense_level_u8(row: &[u8], valid: bool, dist: &mut [f64; 256], mass: 
     *mass *= ESCW * d as f64 / den;
 }
 
-/// Apply the order-0 cascade level (u32 zero-order counts).
-fn cascade_dense_level_u32(row: &[u32; 256], dist: &mut [f64; 256], mass: &mut f64) {
-    let mut n = 0u32;
-    let mut d = 0u32;
-    for b in 0..256usize {
-        let c = row[b];
-        if c != 0 {
-            n = n.wrapping_add(c);
-            d += 1;
-        }
-    }
+/// Apply the order-0 cascade level (u32 zero-order counts), using exact
+/// order-zero total/distinct metadata already maintained with those counts.
+fn cascade_dense_level_u32(
+    row: &[u32; 256],
+    n: u32,
+    d: u32,
+    dist: &mut [f64; 256],
+    mass: &mut f64,
+) {
     if n == 0 {
         return;
     }
@@ -296,15 +291,35 @@ impl PpmdExpert {
         );
         {
             let row = bm.dense2.row_slice(contexts.1 as usize);
-            cascade_dense_level_u8(row, pos >= 2, &mut dist, &mut mass);
+            cascade_dense_level_u8(
+                row,
+                pos >= 2,
+                bm.dense2.total(contexts.1 as usize),
+                bm.dense2.distinct(contexts.1 as usize),
+                &mut dist,
+                &mut mass,
+            );
         }
         {
             let base = bm.backoff.k1 << 8;
             // backoff.k1 is prepared by prepare_keys_only before this call.
             let row = &bm.backoff.count1[base..base + 256];
-            cascade_dense_level_u8(row, pos >= 1, &mut dist, &mut mass);
+            cascade_dense_level_u8(
+                row,
+                pos >= 1,
+                bm.backoff.order1_total(bm.backoff.k1),
+                bm.backoff.order1_distinct(bm.backoff.k1),
+                &mut dist,
+                &mut mass,
+            );
         }
-        cascade_dense_level_u32(&bm.zero_counts, &mut dist, &mut mass);
+        cascade_dense_level_u32(
+            &bm.zero_counts,
+            bm.zero_total,
+            bm.zero_distinct,
+            &mut dist,
+            &mut mass,
+        );
 
         // Order minus one: remaining escape mass is uniform over the alphabet,
         // keeping the distribution strictly positive on every symbol.
