@@ -109,6 +109,56 @@
 #define FUS_USE_APM3 1
 #endif
 
+// Structural text/code lane family switches.  The shipping geometry adds one
+// eight-lane experimental block (mixer inputs 32..39); disabling a family
+// makes its inputs exactly zero and skips its per-bit update work.
+#ifndef FUS_TL_TEXT
+#define FUS_TL_TEXT 1
+#endif
+#ifndef FUS_TL_GAP
+#define FUS_TL_GAP 1
+#endif
+#ifndef FUS_TL_SYNSKEL
+#define FUS_TL_SYNSKEL 1
+#endif
+#ifndef FUS_TL_BALANCE
+#define FUS_TL_BALANCE 1
+#endif
+#ifndef FUS_TL_UTF8
+#define FUS_TL_UTF8 1
+#endif
+#ifndef FUS_TL_DMC
+#define FUS_TL_DMC 1
+#endif
+#ifndef FUS_SYN_NEED
+#define FUS_SYN_NEED 3
+#endif
+#ifndef FUS_DMC_NODE_BITS
+#define FUS_DMC_NODE_BITS 18
+#endif
+#ifndef FUS_DMC_THRESHOLD
+#define FUS_DMC_THRESHOLD 128
+#endif
+
+// Number of first-stage mixers that see the eight experimental lanes.  The
+// remaining mixers keep the proven 32-lane geometry, reducing weight-row cache
+// pressure while preserving orthogonal context views of the new evidence.
+#ifndef FUS_WIDE_MIXERS
+#define FUS_WIDE_MIXERS 6
+#endif
+
+// Adaptive subword-transform gate as an exact rational shrinkage test on
+// xfm bytes plus half the serialized dictionary (the pre-existing dictionary
+// cost estimate).  The canonical 7/4 gate keeps strongly compressible token
+// streams such as code/math text, while rejecting weak wiki/XML shrinkage
+// where tokenization perturbs the structural byte lanes.
+#ifndef FUS_XFM_GATE_NUM
+#define FUS_XFM_GATE_NUM 7
+#endif
+#ifndef FUS_XFM_GATE_DEN
+#define FUS_XFM_GATE_DEN 4
+#endif
+
 // Adaptive first-stage mixer LR schedule, in CMTurbo's Q15/vqrdmulh units.
 // lr=8192 is exactly equivalent to the pre-transform codec's fixed lr_shift=8.
 #ifndef FUS_MIX_SCALE
@@ -848,6 +898,211 @@ private:
 #endif
 };
 
+
+// Eight-byte-continuation companion bank for structural text/code contexts.
+// This is the same top-3-successor discipline as Top3Bank16, narrowed to one
+// NEON half-vector and extended with per-lane activity gates.  Inactive lanes
+// emit exactly zero logits and do not insert/train contexts, reproducing the
+// sleeping-expert discipline of the Rust structural lanes.
+class Top3Bank8 {
+public:
+    static constexpr int N = 8;
+
+    void init(const uint32_t (&l2)[N]) {
+        for (int m = 0; m < N; ++m) {
+            mask_[m] = (1u << l2[m]) - 1u;
+            tab_[m] = ZeroBuf<Top3Bucket4>(1u << l2[m]);
+        }
+    }
+
+    size_t mem_bytes() const noexcept {
+        size_t s = 0;
+        for (int m = 0; m < N; ++m) s += tab_[m].bytes();
+        return s;
+    }
+
+    void reset_transient() noexcept {
+        for (int m = 0; m < N; ++m) { cur_b_[m] = nullptr; cur_w_[m] = 0; }
+        hit_mask_ = 0;
+    }
+
+    inline void prefetch(const uint64_t *h, uint32_t active_mask) const noexcept {
+        for (int m = 0; m < N; ++m) {
+            if ((active_mask >> m) & 1u) __builtin_prefetch(&tab_[m][h[m] & mask_[m]], 0, 3);
+        }
+    }
+
+    inline void set_byte(const uint64_t *h, uint32_t active_mask) noexcept {
+        alignas(8) uint8_t b0[8], b1[8], b2[8];
+        alignas(8) uint8_t c0[8], c1[8], c2[8];
+        alignas(16) uint16_t ev[8];
+        uint32_t hmask = 0;
+
+        for (int m = 0; m < N; ++m) {
+            if (((active_mask >> m) & 1u) == 0) {
+                b0[m] = b1[m] = b2[m] = 0;
+                c0[m] = c1[m] = c2[m] = 0;
+                ev[m] = 0;
+                cur_b_[m] = nullptr;
+                cur_w_[m] = 0;
+                continue;
+            }
+            uint64_t hm = h[m];
+            uint32_t idx = (uint32_t)(hm & mask_[m]);
+            uint8_t tag = (uint8_t)((hm >> 24) ^ (hm >> 32));
+            tag += (tag == 0);
+            Top3Bucket4 &bk = tab_[m][idx];
+            uint32_t t4;
+            std::memcpy(&t4, bk.tags, 4);
+            uint32_t x = t4 ^ ((uint32_t)tag * 0x01010101u);
+            uint32_t hit = (x - 0x01010101u) & ~x & 0x80808080u;
+            int w;
+            if (__builtin_expect(hit != 0, 1)) {
+                w = __builtin_ctz(hit) >> 3;
+                b0[m] = bk.b[w][0]; b1[m] = bk.b[w][1]; b2[m] = bk.b[w][2];
+                c0[m] = bk.c[w][0]; c1[m] = bk.c[w][1]; c2[m] = bk.c[w][2];
+                ev[m] = (uint16_t)(1u + (bk.esc[w] >> 1));
+                hmask |= (1u << m);
+            } else {
+                w = 0;
+                uint32_t bp = bk.tags[0] ? (uint32_t)bk.c[0][0] + bk.c[0][1] + bk.c[0][2] + 1u : 0u;
+                for (int k = 1; k < 4; ++k) {
+                    uint32_t pk = bk.tags[k] ? (uint32_t)bk.c[k][0] + bk.c[k][1] + bk.c[k][2] + 1u : 0u;
+                    if (pk < bp) { bp = pk; w = k; }
+                }
+                bk.tags[w] = tag;
+                bk.esc[w] = 0;
+                bk.b[w][0] = bk.b[w][1] = bk.b[w][2] = 0;
+                bk.c[w][0] = bk.c[w][1] = bk.c[w][2] = 0;
+                b0[m] = b1[m] = b2[m] = 0;
+                c0[m] = c1[m] = c2[m] = 0;
+                ev[m] = 1;
+            }
+            cur_b_[m] = &bk;
+            cur_w_[m] = (uint8_t)w;
+        }
+        hit_mask_ = hmask;
+#if PIPR_NEON
+        vtb0_ = vld1_u8(b0); vtb1_ = vld1_u8(b1); vtb2_ = vld1_u8(b2);
+        vac0_ = vld1_u8(c0); vac1_ = vld1_u8(c1); vac2_ = vld1_u8(c2);
+        ve_ = vld1q_u16(ev);
+#else
+        std::memcpy(sb0_, b0, 8); std::memcpy(sb1_, b1, 8); std::memcpy(sb2_, b2, 8);
+        std::memcpy(sc0_, c0, 8); std::memcpy(sc1_, c1, 8); std::memcpy(sc2_, c2, 8);
+        std::memcpy(sev_, ev, 16);
+#endif
+    }
+
+    inline void decay_esc() noexcept {
+#if PIPR_NEON
+        ve_ = vmaxq_u16(vshrq_n_u16(ve_, 1), vdupq_n_u16(1));
+#else
+        for (int m = 0; m < N; ++m) sev_[m] = std::max<uint16_t>(1, sev_[m] >> 1);
+#endif
+    }
+
+#if PIPR_NEON
+    inline int16x8_t predict_vec() const noexcept {
+        uint8x8_t m0 = vreinterpret_u8_s8(vshr_n_s8(vreinterpret_s8_u8(vtb0_), 7));
+        uint8x8_t m1 = vreinterpret_u8_s8(vshr_n_s8(vreinterpret_s8_u8(vtb1_), 7));
+        uint8x8_t m2 = vreinterpret_u8_s8(vshr_n_s8(vreinterpret_s8_u8(vtb2_), 7));
+        uint8x8_t a0 = vand_u8(vac0_, m0), a1 = vand_u8(vac1_, m1), a2 = vand_u8(vac2_, m2);
+        uint8x8_t z0 = vbic_u8(vac0_, m0), z1 = vbic_u8(vac1_, m1), z2 = vbic_u8(vac2_, m2);
+
+        uint16x8_t w1 = vaddq_u16(vaddw_u8(vaddl_u8(a0, a1), a2), ve_);
+        uint16x8_t w0 = vaddq_u16(vaddw_u8(vaddl_u8(z0, z1), z2), ve_);
+        return neon_logit8(w1, w0);
+    }
+#else
+    inline void predict_scalar(int16_t *out) const noexcept {
+        for (int m = 0; m < N; ++m) {
+            uint32_t m0 = (sb0_[m] >> 7), m1 = (sb1_[m] >> 7), m2 = (sb2_[m] >> 7);
+            uint32_t w1 = (m0 ? sc0_[m] : 0) + (m1 ? sc1_[m] : 0) + (m2 ? sc2_[m] : 0) + sev_[m];
+            uint32_t w0 = (m0 ? 0 : sc0_[m]) + (m1 ? 0 : sc1_[m]) + (m2 ? 0 : sc2_[m]) + sev_[m];
+            int d = (int)G_TAB.log256[std::min<uint32_t>(w1, 1023)] - (int)G_TAB.log256[std::min<uint32_t>(w0, 1023)];
+            out[m] = (int16_t)std::clamp(d, -2048, 2047);
+        }
+    }
+#endif
+
+    inline void predict_all(int16_t *out) const noexcept {
+#if PIPR_NEON
+        vst1q_s16(out, predict_vec());
+#else
+        predict_scalar(out);
+#endif
+    }
+
+    inline void update_bit(int bit) noexcept {
+#if PIPR_NEON
+        uint8x8_t v80 = vdup_n_u8(0x80u);
+        uint8x8_t vbit = vdup_n_u8(bit ? 0x80u : 0x00u);
+        vac0_ = vand_u8(vac0_, vceq_u8(vand_u8(vtb0_, v80), vbit));
+        vac1_ = vand_u8(vac1_, vceq_u8(vand_u8(vtb1_, v80), vbit));
+        vac2_ = vand_u8(vac2_, vceq_u8(vand_u8(vtb2_, v80), vbit));
+        vtb0_ = vshl_n_u8(vtb0_, 1);
+        vtb1_ = vshl_n_u8(vtb1_, 1);
+        vtb2_ = vshl_n_u8(vtb2_, 1);
+#else
+        for (int m = 0; m < N; ++m) {
+            if (((sb0_[m] >> 7) & 1) != bit) sc0_[m] = 0;
+            if (((sb1_[m] >> 7) & 1) != bit) sc1_[m] = 0;
+            if (((sb2_[m] >> 7) & 1) != bit) sc2_[m] = 0;
+            sb0_[m] <<= 1; sb1_[m] <<= 1; sb2_[m] <<= 1;
+        }
+#endif
+    }
+
+    inline void finish_byte(uint8_t nb) noexcept {
+        for (int m = 0; m < N; ++m) {
+            if (!cur_b_[m]) continue;
+            Top3Bucket4 &bk = *cur_b_[m];
+            int w = cur_w_[m];
+            uint8_t *b = bk.b[w];
+            uint8_t *c = bk.c[w];
+            if (c[0] && b[0] == nb) {
+                if (c[0] < 246) c[0] += 3;
+                else { c[0] >>= 1; c[1] >>= 1; c[2] >>= 1; bk.esc[w] >>= 1; }
+            } else if (c[1] && b[1] == nb) {
+                if (c[1] < 246) c[1] += 3;
+                else { c[0] >>= 1; c[1] >>= 1; c[2] >>= 1; bk.esc[w] >>= 1; }
+                if (c[1] > c[0]) { std::swap(b[0], b[1]); std::swap(c[0], c[1]); }
+            } else if (c[2] && b[2] == nb) {
+                if (c[2] < 246) c[2] += 3;
+                else { c[0] >>= 1; c[1] >>= 1; c[2] >>= 1; bk.esc[w] >>= 1; }
+                if (c[2] > c[1]) { std::swap(b[1], b[2]); std::swap(c[1], c[2]); }
+            } else {
+                if (bk.esc[w] < 250) ++bk.esc[w];
+                else { c[0] >>= 1; c[1] >>= 1; c[2] >>= 1; bk.esc[w] >>= 1; }
+                if (c[0] == 0) { b[0] = nb; c[0] = 3; }
+                else if (c[1] == 0) { b[1] = nb; c[1] = 3; }
+                else if (c[2] == 0) { b[2] = nb; c[2] = 3; }
+                else {
+                    if (c[2] <= 3) { b[2] = nb; c[2] = 3; }
+                    else { c[2] >>= 1; }
+                }
+            }
+        }
+    }
+
+    inline uint32_t hit_mask() const noexcept { return hit_mask_; }
+
+private:
+    uint32_t mask_[N] = {};
+    ZeroBuf<Top3Bucket4> tab_[N];
+    Top3Bucket4 *cur_b_[N] = {};
+    uint8_t cur_w_[N] = {};
+    uint32_t hit_mask_ = 0;
+#if PIPR_NEON
+    uint8x8_t vtb0_{}, vtb1_{}, vtb2_{}, vac0_{}, vac1_{}, vac2_{};
+    uint16x8_t ve_{};
+#else
+    uint8_t sb0_[8]={}, sb1_[8]={}, sb2_[8]={};
+    uint8_t sc0_[8]={}, sc1_[8]={}, sc2_[8]={};
+    uint16_t sev_[8]={};
+#endif
+};
+
 class MatchModel {
 public:
     MatchModel(const uint8_t *buf, uint32_t log2_ht8 = 21, uint32_t log2_ht4 = 19,
@@ -1030,20 +1285,21 @@ private:
     uint32_t idx_ = 0;
 };
 
-static constexpr int NUM_MODELS = 32;
+static constexpr int NUM_MODELS = 40;
 
 class Mixer {
 public:
-    Mixer(int num_contexts, int lr_shift = 7)
-        : lr_shift_(lr_shift), weights_(num_contexts * NUM_MODELS, (FUS_USE_TOP3 ? FUS_MIX_INIT : 128)), cnt_(num_contexts, 0) {}
+    Mixer(int num_contexts, int lr_shift = 7, int nmodels = NUM_MODELS)
+        : lr_shift_(lr_shift), nmodels_(nmodels),
+          weights_(num_contexts * nmodels, (FUS_USE_TOP3 ? FUS_MIX_INIT : 128)), cnt_(num_contexts, 0) {}
 
     inline int predict(int cx, const int16_t *inputs) noexcept {
         cxt_ = cx;
-        const int16_t *w = &weights_[cx * NUM_MODELS];
+        const int16_t *w = &weights_[cx * nmodels_];
         int32_t sum = 0;
 #if PIPR_NEON
         int32x4_t acc = vdupq_n_s32(0);
-        for (int k = 0; k < NUM_MODELS / 8; ++k) {
+        for (int k = 0; k < nmodels_ / 8; ++k) {
             int16x8_t xv = vld1q_s16(inputs + k * 8);
             int16x8_t wv = vld1q_s16(w + k * 8);
             acc = vmlal_s16(acc, vget_low_s16(xv), vget_low_s16(wv));
@@ -1051,13 +1307,25 @@ public:
         }
         sum = vaddvq_s32(acc);
 #else
-        for (int i = 0; i < NUM_MODELS; ++i) sum += (int32_t)inputs[i] * (int32_t)w[i];
+        for (int i = 0; i < nmodels_; ++i) sum += (int32_t)inputs[i] * (int32_t)w[i];
 #endif
         int d = sum >> 11;
         if (d < -2048) d = -2048;
         if (d > 2047) d = 2047;
         last_p16_ = G_TAB.squash(d);
         return d;
+    }
+
+    // New experimental evidence lanes start exactly neutral in every mixer
+    // context.  Useful lanes can grow weights through the ordinary input-driven
+    // gradient, but noisy structural evidence does not tax the cold start.
+    inline void zero_input_weights_from(int first) noexcept {
+        if (first >= NUM_MODELS) return;
+        const int rows = (int)weights_.size() / nmodels_;
+        for (int c = 0; c < rows; ++c) {
+            int16_t *w = &weights_[c * nmodels_];
+            for (int i = first; i < nmodels_; ++i) w[i] = 0;
+        }
     }
 
     inline void update(int bit, const int16_t *inputs) noexcept {
@@ -1068,17 +1336,17 @@ public:
         int32_t err32 = (((bit ? 65536 : 0) - (int32_t)last_p16_) * lr) >> 16;
         if (err32 == 0) return;
         int16_t err16 = (int16_t)std::clamp(err32, -32767, 32767);
-        int16_t *w = &weights_[cxt_ * NUM_MODELS];
+        int16_t *w = &weights_[cxt_ * nmodels_];
 #if PIPR_NEON
         int16x8_t verr = vdupq_n_s16(err16);
-        for (int k = 0; k < NUM_MODELS / 8; ++k) {
+        for (int k = 0; k < nmodels_ / 8; ++k) {
             int16x8_t xv = vld1q_s16(inputs + k * 8);
             int16x8_t wv = vld1q_s16(w + k * 8);
             wv = vqaddq_s16(wv, vqrdmulhq_s16(xv, verr));
             vst1q_s16(w + k * 8, wv);
         }
 #else
-        for (int i = 0; i < NUM_MODELS; ++i) {
+        for (int i = 0; i < nmodels_; ++i) {
             int32_t delta = ((int32_t)inputs[i] * err16 + 16384) >> 15;
             w[i] = (int16_t)std::clamp<int32_t>((int32_t)w[i] + delta, -32768, 32767);
         }
@@ -1086,10 +1354,10 @@ public:
 #else
         int32_t err = ((bit ? 65536 : 0) - (int32_t)last_p16_) >> lr_shift_;
         if (err == 0) return;
-        int16_t *w = &weights_[cxt_ * NUM_MODELS];
+        int16_t *w = &weights_[cxt_ * nmodels_];
 #if PIPR_NEON
         int32x4_t verr = vdupq_n_s32(err);
-        for (int k = 0; k < NUM_MODELS / 8; ++k) {
+        for (int k = 0; k < nmodels_ / 8; ++k) {
             int16x8_t xv = vld1q_s16(inputs + k * 8);
             int16x8_t wv = vld1q_s16(w + k * 8);
             int32x4_t lo = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(xv)), verr), 10);
@@ -1099,7 +1367,7 @@ public:
             vst1q_s16(w + k * 8, wv);
         }
 #else
-        for (int i = 0; i < NUM_MODELS; ++i) {
+        for (int i = 0; i < nmodels_; ++i) {
             int32_t delta = ((int32_t)inputs[i] * err) >> 10;
             int32_t nw = (int32_t)w[i] + delta;
             if (nw < -32768) nw = -32768;
@@ -1112,6 +1380,7 @@ public:
 
 private:
     int lr_shift_;
+    int nmodels_ = NUM_MODELS;
     int cxt_ = 0;
     uint16_t last_p16_ = 32768;
     std::vector<int16_t> weights_;
@@ -1407,6 +1676,598 @@ struct DynDict {
     }
 };
 
+
+// ---------------------------------------------------------------------------
+// General structural text/code state used by the experimental lane block.
+// The state is deliberately language-mechanical rather than corpus-specific:
+// alphanumeric word/gap identity, punctuation landmarks, exact delimiter and
+// quote nesting, and strict byte-fallback UTF-8 sequence state.  It is advanced
+// only with already-revealed plaintext bytes, so encoder and decoder replay it
+// exactly.  When the subword transform is active these bytes are reconstructed
+// plaintext; otherwise they are simply the coded byte stream.
+// ---------------------------------------------------------------------------
+static inline uint64_t tl_combine2(uint64_t a, uint64_t b, uint64_t ns) noexcept {
+    return hash64(hash64(a ^ ns) + b + ((ns << 17) | (ns >> 47)));
+}
+static inline uint64_t tl_combine3(uint64_t a, uint64_t b, uint64_t c, uint64_t ns) noexcept {
+    return hash64(hash64(a ^ ns) + b * 0x9e3779b97f4a7c15ULL +
+                  c * 0xc2b2ae3d27d4eb4fULL + ((ns << 23) | (ns >> 41)));
+}
+static inline uint64_t tl_combine4(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t ns) noexcept {
+    return hash64(hash64(a ^ ns) + b * 0x9e3779b97f4a7c15ULL +
+                  c * 0xc2b2ae3d27d4eb4fULL + d * 0x165667b19e3779f9ULL +
+                  ((ns << 29) | (ns >> 35)));
+}
+
+struct StructuralState {
+    static inline bool word_byte_kind(uint8_t c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c >= 0x80;
+    }
+    static inline uint8_t lower_byte(uint8_t c) noexcept {
+        return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+    }
+    static inline uint64_t word_hash_update(uint64_t h, uint8_t c) noexcept {
+        return h * (263u * 32u) + c;
+    }
+    static inline uint64_t lenclass(uint32_t n) noexcept {
+        if (n == 0) return 0;
+        if (n <= 3) return n;
+        if (n <= 5) return 4;
+        if (n <= 9) return 5;
+        if (n <= 17) return 6;
+        return 7;
+    }
+    static inline bool ascii_punct(uint8_t c) noexcept {
+        return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+               (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+    }
+    static inline bool ascii_space(uint8_t c) noexcept {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    }
+    static inline uint64_t byte_class8(uint8_t c) noexcept {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return 1;
+        if (c >= '0' && c <= '9') return 2;
+        if (c == ' ') return 3;
+        if (c == '\n' || c == '\r' || c == '\t') return 4;
+        if (c == '<' || c == '>' || c == '/' || c == '=' || c == '"') return 5;
+        if (ascii_punct(c)) return 6;
+        if (c >= 0x80) return 7;
+        return 0;
+    }
+    static inline uint64_t distclass(uint64_t d) noexcept {
+        if (d <= 4) return d;
+        if (d <= 8) return 5;
+        if (d <= 16) return 6;
+        return 7;
+    }
+    static inline uint64_t open_distclass(uint64_t d) noexcept {
+        if (d <= 4) return d;
+        if (d <= 7) return 5;
+        if (d <= 11) return 6;
+        if (d <= 15) return 7;
+        if (d <= 23) return 8;
+        if (d <= 31) return 9;
+        if (d <= 47) return 10;
+        if (d <= 63) return 11;
+        if (d <= 95) return 12;
+        if (d <= 127) return 13;
+        if (d <= 191) return 14;
+        return 15;
+    }
+    static inline uint64_t depthclass(size_t d) noexcept {
+        if (d <= 4) return d;
+        if (d <= 7) return 5;
+        if (d <= 11) return 6;
+        return 7;
+    }
+    static inline bool landmark(uint8_t c) noexcept { return ascii_space(c) || ascii_punct(c); }
+    static inline bool delimiter_landmark(uint8_t c) noexcept {
+        switch (c) {
+            case '(': case ')': case '[': case ']': case '{': case '}':
+            case '<': case '>': case '/': case '\\': case '|': case '=':
+            case ':': case ';': case ',': case '.': case '\n': return true;
+            default: return false;
+        }
+    }
+
+    // Lexical/gap state (cmix/paq-style rolling lowercase word identity).
+    uint64_t cur_hash = 0, prev1 = 0, prev2 = 0;
+    uint64_t gap0 = 0, gap1 = 0;
+    uint32_t cur_len = 0, gap_len = 0;
+    bool gap_prev_ws = false;
+    uint8_t last_byte = 0;
+    bool have_last = false;
+
+    // Sixteen-byte syntax trailing window.
+    static constexpr size_t TRAIL_CAP = 16;
+    std::array<uint8_t, TRAIL_CAP> trail{};
+    size_t trail_len = 0;
+
+    // Exact bounded delimiter stack and mechanical quote/bar state.
+    static constexpr size_t MAX_DEPTH = 24;
+    static constexpr uint8_t K_PAREN = 1, K_SQUARE = 2, K_BRACE = 3;
+    std::array<uint8_t, MAX_DEPTH> kinds{};
+    std::array<uint64_t, MAX_DEPTH> open_pos{};
+    std::array<uint64_t, MAX_DEPTH> seq_hashes{};
+    size_t depth = 0;
+    uint8_t quote = 0; // 0 none, 1 single, 2 double
+    bool quote_escape = false;
+    bool bar_open = false;
+    uint64_t struct_pos = 0;
+
+    // Strict byte-fallback UTF-8 state.
+    uint8_t open_len = 0, open_consumed = 0, open_lead_class = 0;
+    uint32_t open_cp = 0;
+    uint8_t cont_min = 0x80, cont_max = 0xbf, constraint_class = 0;
+    uint16_t cp_recency = 255, ascii_run = 0;
+    uint64_t valid_mb_seen = 0, invalid_events = 0;
+    uint32_t cp_events = 0;
+    std::array<uint32_t, 64> low6_last_cp{};
+    uint8_t last_cp_low6 = 0, last_cp_low_age = 0, last_cp_len = 0;
+    uint8_t mb_run_len = 0, mb_run_count = 0;
+    uint8_t prev_block = 0, last_block = 0;
+
+    // cmix/paq-style additive punctuation and character-class nesting state.
+    int64_t nest_ic = 0, nest_pc = 0, nest_qc = 0;
+    uint64_t nest_vc = 0, nest_wc = 0, nest_last_vc = 0;
+    uint32_t nest_bc = 0;
+
+    // Minimal XML/wiki tag-name recognizer: only the first alphanumeric run
+    // after '<' forms identity, so attributes do not pollute the context.
+    bool in_tag = false, tag_reading_name = false, tag_closing = false, last_tag_closing = false;
+    uint64_t tag_hash = 0, last_tag_hash = 0;
+    uint32_t tag_len = 0, tag_pos = 0;
+
+    // Byte-invariant lane keys/activity, snapshotted before each coded byte.
+    uint64_t k_text_cur = 0, k_text_curprev = 0, k_gap_cur = 0, k_gap_joint = 0, k_text_nest = 0;
+    uint64_t k_syn = 0, k_syn2 = 0, k_balance = 0, k_balance2 = 0, k_utf8 = 0;
+    bool a_text_cur = false, a_text_curprev = false, a_gap_cur = false, a_gap_joint = false, a_text_nest = false;
+    bool a_syn = false, a_syn2 = false, a_balance = false, a_balance2 = false, a_utf8 = false;
+
+    static inline uint64_t seq_hash(uint64_t parent, uint8_t kind, size_t depth1) noexcept {
+        return hash64(parent ^ (uint64_t)kind * 0x9e3779b97f4a7c15ULL ^
+                      (uint64_t)depth1 * 0xc2b2ae3d27d4eb4fULL);
+    }
+    inline uint8_t top_kind() const noexcept { return depth ? kinds[depth - 1] : 0; }
+    void push_kind(uint8_t kind) noexcept {
+        if (depth >= MAX_DEPTH) return;
+        uint64_t parent = depth ? seq_hashes[depth - 1] : 0;
+        kinds[depth] = kind;
+        open_pos[depth] = struct_pos;
+        seq_hashes[depth] = seq_hash(parent, kind, depth + 1);
+        ++depth;
+    }
+    void close_kind(uint8_t kind) noexcept {
+        for (size_t i = depth; i > 0; --i) {
+            if (kinds[i - 1] == kind) {
+                depth = i - 1;
+                return;
+            }
+        }
+    }
+
+    static inline uint8_t lead_len(uint8_t c) noexcept {
+        if (c >= 0xc2 && c <= 0xdf) return 2;
+        if (c >= 0xe0 && c <= 0xef) return 3;
+        if (c >= 0xf0 && c <= 0xf4) return 4;
+        return 0;
+    }
+    static inline uint8_t lead_class(uint8_t c) noexcept {
+        if (c >= 0x80 && c <= 0xbf) return 1;
+        if (c == 0xc0 || c == 0xc1) return 2;
+        if (c >= 0xc2 && c <= 0xdf) return (uint8_t)(8 + c - 0xc2);
+        if (c >= 0xe0 && c <= 0xef) return (uint8_t)(40 + c - 0xe0);
+        if (c >= 0xf0 && c <= 0xf4) return (uint8_t)(56 + c - 0xf0);
+        if (c >= 0xf5) return 3;
+        return 0;
+    }
+    static inline uint8_t unicode_block_class(uint32_t cp) noexcept {
+        if (cp <= 0x007f) return 0;
+        if (cp <= 0x00ff) return 1;
+        if (cp <= 0x024f) return 2;
+        if (cp <= 0x02ff) return 3;
+        if (cp <= 0x03ff) return 4;
+        if (cp <= 0x052f) return 5;
+        if (cp <= 0x058f) return 6;
+        if (cp <= 0x06ff) return 7;
+        if (cp <= 0x0fff) return 8;
+        if (cp <= 0x1cff) return 9;
+        if (cp <= 0x1fff) return 10;
+        if (cp <= 0x206f) return 11;
+        if (cp <= 0x22ff) return 12;
+        if (cp <= 0x2fff) return 13;
+        if (cp <= 0x9fff) return 14;
+        if (cp >= 0xac00 && cp <= 0xd7af) return 14;
+        if (cp >= 0x1f000 && cp <= 0x1faff) return 15;
+        return 9;
+    }
+    static inline uint8_t ageclass(uint32_t age) noexcept {
+        if (age == 0) return 0;
+        if (age <= 2) return 1;
+        if (age <= 4) return 2;
+        if (age <= 8) return 3;
+        if (age <= 16) return 4;
+        if (age <= 32) return 5;
+        if (age <= 64) return 6;
+        return 7;
+    }
+    static inline uint8_t ascii_run_class(uint16_t n) noexcept {
+        if (n == 0) return 0;
+        if (n <= 3) return 1;
+        if (n <= 15) return 2;
+        return 3;
+    }
+    inline bool utf8_awake() const noexcept { return valid_mb_seen != 0 && invalid_events == 0; }
+
+    inline void reset_utf8_open() noexcept {
+        open_len = 0; open_consumed = 0; open_cp = 0; open_lead_class = 0;
+        cont_min = 0x80; cont_max = 0xbf; constraint_class = 0;
+    }
+    static inline void utf8_first_constraint(uint8_t c, uint8_t &lo, uint8_t &hi, uint8_t &cc) noexcept {
+        if (c == 0xe0) { lo = 0xa0; hi = 0xbf; cc = 1; }
+        else if (c == 0xed) { lo = 0x80; hi = 0x9f; cc = 2; }
+        else if (c == 0xf0) { lo = 0x90; hi = 0xbf; cc = 3; }
+        else if (c == 0xf4) { lo = 0x80; hi = 0x8f; cc = 4; }
+        else { lo = 0x80; hi = 0xbf; cc = 0; }
+    }
+    inline void complete_codepoint(uint32_t cp, uint8_t len) noexcept {
+        uint8_t low = (uint8_t)(cp & 63u);
+        uint32_t stored = low6_last_cp[low];
+        uint32_t age = stored ? (cp_events - (stored - 1)) : 0;
+        last_cp_low6 = low;
+        last_cp_low_age = (uint8_t)ageclass(age);
+        low6_last_cp[low] = cp_events + 1;
+        ++cp_events;
+        last_cp_len = len;
+        uint8_t block = unicode_block_class(cp);
+        prev_block = last_block;
+        last_block = block;
+        if (len > 1) {
+            ++valid_mb_seen;
+            if (mb_run_len == len) mb_run_count = (uint8_t)std::min<int>(7, mb_run_count + 1);
+            else { mb_run_len = len; mb_run_count = 1; }
+        } else {
+            mb_run_len = 0; mb_run_count = 0;
+        }
+    }
+    inline void invalid_utf8_token() noexcept {
+        ++invalid_events;
+        mb_run_len = 0; mb_run_count = 0;
+        prev_block = last_block;
+        last_block = 9;
+        last_cp_len = 0;
+    }
+    inline void start_utf8_byte(uint8_t c) noexcept {
+        if (c < 0x80) {
+            complete_codepoint(c, 1);
+            return;
+        }
+        uint8_t len = lead_len(c);
+        if (!len) { invalid_utf8_token(); return; }
+        open_len = len;
+        open_consumed = 1;
+        open_cp = (len == 2) ? (c & 0x1f) : ((len == 3) ? (c & 0x0f) : (c & 0x07));
+        open_lead_class = lead_class(c);
+        utf8_first_constraint(c, cont_min, cont_max, constraint_class);
+    }
+    inline void update_utf8(uint8_t c) noexcept {
+        bool completed_mb = false;
+        if (open_consumed) {
+            bool valid = (c & 0xc0) == 0x80 && c >= cont_min && c <= cont_max;
+            if (valid) {
+                open_cp = (open_cp << 6) | (c & 0x3f);
+                ++open_consumed;
+                cont_min = 0x80; cont_max = 0xbf; constraint_class = 0;
+                if (open_consumed == open_len) {
+                    uint32_t cp = open_cp;
+                    uint8_t len = open_len;
+                    reset_utf8_open();
+                    complete_codepoint(cp, len);
+                    completed_mb = true;
+                }
+            } else {
+                invalid_utf8_token();
+                reset_utf8_open();
+                start_utf8_byte(c);
+            }
+        } else {
+            start_utf8_byte(c);
+        }
+        if (c < 0x80) ascii_run = (uint16_t)std::min<int>(255, ascii_run + 1);
+        else ascii_run = 0;
+        if (completed_mb) cp_recency = 0;
+        else cp_recency = (uint16_t)std::min<int>(255, cp_recency + 1);
+    }
+
+    // Snapshot lane keys while all state describes only bytes before the byte
+    // about to be coded.
+    inline void prepare() noexcept {
+        uint64_t lc = lenclass(cur_len);
+        a_text_cur = cur_len >= 2;
+        k_text_cur = a_text_cur ? tl_combine2(cur_hash, lc, 0xa57e11d00a57e11ULL) : 0;
+        a_text_curprev = cur_len >= 2 && prev1 != 0;
+        k_text_curprev = a_text_curprev ? tl_combine3(cur_hash, prev1, lc, 0xd00df00d00d00dULL) : 0;
+
+        uint64_t lastf = have_last ? (uint64_t)last_byte : 0;
+        a_gap_cur = cur_len != 0;
+        k_gap_cur = a_gap_cur ? tl_combine3(cur_hash, lastf, gap1, 0x6a019a60a0000001ULL) : 0;
+        a_gap_joint = cur_len != 0 && prev1 != 0;
+        k_gap_joint = a_gap_joint ? tl_combine4(cur_hash, prev1, gap1, lc, 0x6a039a60a0000003ULL) : 0;
+
+        // Additive punctuation/class nesting: complementary to exact delimiter
+        // balance because it remains nonzero across markup, pipes, quotes and
+        // punctuation that are not strict stack disciplines.
+        a_text_nest = have_last;
+        if (a_text_nest) {
+            uint64_t nf = (nest_vc & 0x3ffffULL) | ((uint64_t)byte_class8(last_byte) << 18) |
+                          ((uint64_t)std::min<uint32_t>(nest_bc, 63) << 21);
+            k_text_nest = tl_combine4((uint64_t)nest_ic, (uint64_t)nest_pc, (uint64_t)nest_qc, nf,
+                                      0xe5e1e5e1e5e1e5ULL);
+        } else k_text_nest = 0;
+
+        // Landmark-only syntax frame: exact whitespace/punctuation landmarks
+        // plus quantized backward distances and delimiter-ness.  FUS_SYN_NEED
+        // selects the compact canonical lane's landmark order (default 3).
+        uint64_t lm_byte[TRAIL_CAP], lm_dist[TRAIL_CAP];
+        bool lm_delim[TRAIL_CAP];
+        size_t nlm = 0;
+        for (size_t i = 0; i < trail_len; ++i) {
+            uint8_t b = trail[i];
+            if (landmark(b)) {
+                lm_byte[nlm] = b;
+                lm_dist[nlm] = trail_len - i;
+                lm_delim[nlm] = delimiter_landmark(b);
+                ++nlm;
+            }
+        }
+        auto syn_key_for = [&](size_t need, uint64_t salt, uint64_t &key) -> bool {
+            if (nlm < need) { key = 0; return false; }
+            uint64_t h = 0x5159000300000000ULL + need + salt;
+            for (size_t j = nlm - need; j < nlm; ++j) {
+                uint64_t item = lm_byte[j] | (distclass(lm_dist[j]) << 8) | ((uint64_t)lm_delim[j] << 11);
+                h = h * 0x100000001b3ULL + item + 0xc2b2ae3d27d4eb4fULL;
+            }
+            key = hash64(h ^ ((0x5159000300000000ULL + need + salt) << 27));
+            return true;
+        };
+        constexpr size_t need = FUS_SYN_NEED;
+        a_syn = syn_key_for(need, 0, k_syn);
+        a_syn2 = syn_key_for(2, 0x2000000000ULL, k_syn2);
+
+        // Closure/quote state: innermost opener type, bounded nesting depth,
+        // quantized age of that open span, and mechanical quote/bar phase.
+        uint8_t top = top_kind();
+        uint64_t dc = depthclass(depth);
+        uint64_t dist = depth ? open_distclass(struct_pos - open_pos[depth - 1]) : 0;
+        uint64_t qstate = (quote == 0) ? 0 : (quote + (quote_escape ? 2 : 0));
+        uint64_t nest = dc | ((uint64_t)top << 4) | ((uint64_t)bar_open << 8) |
+                        ((uint64_t)byte_class8(last_byte) << 9);
+        a_balance = depth != 0 || quote != 0 || bar_open;
+        k_balance = a_balance ? tl_combine4(qstate, nest, dist, 0xba1a0000d157e004ULL,
+                                            0xba1a0000c105e001ULL) : 0;
+
+        // Bracket-type sequence lane, separate from distance/quote phase.
+        a_balance2 = depth != 0;
+        if (a_balance2) {
+            uint64_t seq = 0x6d2b79f500000000ULL + depth;
+            size_t st = (depth > 4) ? (depth - 4) : 0;
+            for (size_t j = st; j < depth; ++j) seq = seq * 33u + (uint64_t)kinds[j] + 17u;
+            k_balance2 = hash64(seq ^ ((uint64_t)byte_class8(last_byte) << 56) ^ 0xba1a2c3d00000000ULL);
+        } else k_balance2 = 0;
+
+    }
+
+    // Reveal one already-coded plaintext byte and advance every causal machine.
+    inline void update_byte(uint8_t c) noexcept {
+        const uint8_t prior_last = last_byte;
+        // Word/gap lexical state.  Newline and carriage return normalize to a
+        // space in gap identity, and consecutive whitespace is one gap element.
+        bool isw = word_byte_kind(c);
+        if (isw) {
+            if (cur_len == 0) {
+                gap1 = gap0;
+                gap0 = 0;
+                gap_len = 0;
+                gap_prev_ws = false;
+            }
+            cur_hash = word_hash_update(cur_hash, lower_byte(c));
+            cur_len = std::min<uint32_t>(255, cur_len + 1);
+        } else {
+            if (cur_len != 0) {
+                prev2 = prev1;
+                prev1 = cur_hash;
+                cur_hash = 0;
+                cur_len = 0;
+            }
+            uint8_t norm = (c == '\n' || c == '\r') ? (uint8_t)' ' : c;
+            bool ws = norm == ' ' || norm == '\t';
+            if (!(ws && gap_prev_ws)) gap0 = word_hash_update(gap0, norm);
+            gap_prev_ws = ws;
+            gap_len = std::min<uint32_t>(255, gap_len + 1);
+        }
+        last_byte = c;
+        have_last = true;
+
+        uint8_t lc2 = lower_byte(c);
+        uint64_t vv;
+        if (lc2=='a'||lc2=='e'||lc2=='i'||lc2=='o'||lc2=='u') vv=1;
+        else if (lc2>='a'&&lc2<='z') vv=2;
+        else if (lc2==' '||lc2=='.'||lc2==','||lc2=='!'||lc2=='?'||lc2=='\n') vv=3;
+        else if (lc2>='0'&&lc2<='9') vv=4;
+        else if (lc2=='\'') vv=6;
+        else if (c & 32) vv=7;
+        else vv=0;
+        nest_vc=((nest_vc<<3)|vv)&((1ULL<<48)-1);
+        if (vv!=nest_last_vc) { nest_wc=((nest_wc<<3)|vv)&((1ULL<<48)-1); nest_last_vc=vv; }
+        bool matched=true;
+        switch(c) {
+            case ' ': nest_qc=0; break;
+            case '(': nest_ic+=31; break;
+            case ')': nest_ic-=31; break;
+            case '[': nest_ic+=11; break;
+            case ']': nest_ic-=11; break;
+            case '<': nest_ic+=23; nest_qc+=34; break;
+            case '>': nest_ic-=23; nest_qc/=5; break;
+            case ':': nest_pc=20; break;
+            case '{': nest_ic+=17; break;
+            case '}': nest_ic-=17; break;
+            case '|': nest_pc+=223; break;
+            case '"': nest_pc+=0x40; break;
+            case '\'': nest_pc+=0x42; break;
+            case '\n': nest_pc=0; nest_qc=0; break;
+            case '.': case '!': case '?': nest_pc=0; break;
+            case '#': nest_pc+=0x08; break;
+            case '%': nest_pc+=0x76; break;
+            case '$': nest_pc+=0x45; break;
+            case '*': nest_pc+=0x35; break;
+            case '-': nest_pc+=0x3; break;
+            case '@': nest_pc+=0x72; break;
+            case '&': nest_qc+=0x12; break;
+            case ';': nest_qc/=3; break;
+            case '\\': nest_pc+=0x29; break;
+            case '/': nest_pc+=0x11; if (prior_last=='<') nest_qc+=74; break;
+            case '=': nest_pc+=87; break;
+            default: matched=false; break;
+        }
+        nest_bc = matched ? 0 : std::min<uint32_t>(301, nest_bc+1);
+        if (nest_bc>300) { nest_ic=0; nest_pc=0; nest_qc=0; }
+
+        if (trail_len < TRAIL_CAP) trail[trail_len++] = c;
+        else {
+            std::memmove(trail.data(), trail.data() + 1, TRAIL_CAP - 1);
+            trail[TRAIL_CAP - 1] = c;
+        }
+
+        // Exact generic delimiter stack.  Mismatched closes repair top-down or
+        // are ignored when absent, so malformed/binary input cannot trap state.
+        switch (c) {
+            case '(': push_kind(K_PAREN); break;
+            case '[': push_kind(K_SQUARE); break;
+            case '{': push_kind(K_BRACE); break;
+            case ')': close_kind(K_PAREN); break;
+            case ']': close_kind(K_SQUARE); break;
+            case '}': close_kind(K_BRACE); break;
+            default: break;
+        }
+        if (quote) {
+            if (quote_escape) quote_escape = false;
+            else if (c == '\\') quote_escape = true;
+            else if ((quote == 1 && c == '\'') || (quote == 2 && c == '"')) quote = 0;
+        } else if (c == '\'') quote = 1;
+        else if (c == '"') quote = 2;
+        if (c == '|' && quote == 0) bar_open = !bar_open;
+        ++struct_pos;
+
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Lightweight deterministic Dynamic Markov Compression bit-graph lane.
+// This is a compact single-model reduction of the paq/pipr DMC forest: fixed
+// point decaying counts, order-1 bytewise initial forest, edge-target cloning,
+// and deterministic reset when the bounded graph is mature/full.
+// ---------------------------------------------------------------------------
+struct DmcNodeLite {
+    uint32_t nx0 = 0, nx1 = 0;
+    uint16_t c0 = 0, c1 = 0;
+};
+static_assert(sizeof(DmcNodeLite) == 12);
+
+class DmcModelLite {
+public:
+    explicit DmcModelLite(uint32_t threshold = FUS_DMC_THRESHOLD, int node_bits = FUS_DMC_NODE_BITS)
+        : nodes_((size_t)1 << node_bits), threshold_(threshold), initial_threshold_(threshold) {
+        initial_count_ = threshold < 1024 ? 2048 : 512;
+        reset_graph();
+    }
+
+    inline void prepare_byte() noexcept {
+        if ((extra_ >> 7) > nodes_.size()) reset_graph();
+    }
+
+    inline uint16_t input_q12() const noexcept {
+        const DmcNodeLite &n = nodes_[curr_];
+        if (n.c0 == n.c1) return 2048;
+        uint32_t n0 = n.c0 + 1u;
+        uint32_t n1 = n.c1 + 1u;
+        return (uint16_t)((n1 << 12) / (n0 + n1));
+    }
+
+    inline void update_bit(int bit) noexcept {
+        uint32_t curr = curr_;
+        DmcNodeLite &cur = nodes_[curr];
+        uint32_t old0 = cur.c0, old1 = cur.c1;
+        uint32_t n = bit ? old1 : old0;
+        cur.c0 = (uint16_t)((((old0 << 6) - old0) >> 6) + ((1 - bit) << 10));
+        cur.c1 = (uint16_t)((((old1 << 6) - old1) >> 6) + ((uint32_t)bit << 10));
+
+        if (n > threshold_) {
+            uint32_t next = bit ? cur.nx1 : cur.nx0;
+            uint32_t target0 = nodes_[next].c0;
+            uint32_t target1 = nodes_[next].c1;
+            uint32_t nn = target0 + target1;
+            if (nn > n + threshold_) {
+                if (top_ < nodes_.size()) {
+                    uint32_t clone0 = (uint32_t)((uint64_t)target0 * n / nn);
+                    uint32_t clone1 = (uint32_t)((uint64_t)target1 * n / nn);
+                    nodes_[top_].c0 = (uint16_t)clone0;
+                    nodes_[top_].c1 = (uint16_t)clone1;
+                    nodes_[top_].nx0 = nodes_[next].nx0;
+                    nodes_[top_].nx1 = nodes_[next].nx1;
+                    nodes_[next].c0 = (uint16_t)(target0 - clone0);
+                    nodes_[next].c1 = (uint16_t)(target1 - clone1);
+                    if (bit) cur.nx1 = (uint32_t)top_;
+                    else cur.nx0 = (uint32_t)top_;
+                    ++top_;
+                    if (threshold_ < 8192) {
+                        ++threshold_fine_;
+                        threshold_ = threshold_fine_ >> 11;
+                    }
+                } else {
+                    extra_ += nn >> 10;
+                }
+            }
+        }
+        curr_ = bit ? nodes_[curr].nx1 : nodes_[curr].nx0;
+    }
+
+private:
+    void reset_graph() noexcept {
+        constexpr int TREE_NODES = 255;
+        constexpr int INITIAL_TREES = 256;
+        top_ = 0;
+        curr_ = 0;
+        threshold_ = initial_threshold_;
+        threshold_fine_ = initial_threshold_ << 11;
+        extra_ = 0;
+        for (int tree = 0; tree < INITIAL_TREES; ++tree) {
+            for (int i = 0; i < TREE_NODES; ++i) {
+                size_t idx = top_;
+                if (i < 127) {
+                    nodes_[idx].nx0 = (uint32_t)(top_ + i + 1);
+                    nodes_[idx].nx1 = (uint32_t)(top_ + i + 2);
+                } else {
+                    int leaf = i - 127;
+                    uint32_t linked_root = (uint32_t)(leaf * 2 * TREE_NODES);
+                    nodes_[idx].nx0 = linked_root;
+                    nodes_[idx].nx1 = linked_root + TREE_NODES;
+                }
+                nodes_[idx].c0 = initial_count_;
+                nodes_[idx].c1 = initial_count_;
+                ++top_;
+            }
+        }
+    }
+
+    std::vector<DmcNodeLite> nodes_;
+    size_t top_ = 0;
+    uint32_t curr_ = 0;
+    uint32_t threshold_ = 0, threshold_fine_ = 0, extra_ = 0;
+    uint32_t initial_threshold_ = 0;
+    uint16_t initial_count_ = 2048;
+};
+
 // ---------------------------------------------------------------------------
 // Complete Byte-Level Context-Mixing Predictor (with bitmaskable CM-aware features)
 // cm_bits:
@@ -1460,14 +2321,18 @@ public:
           sp13_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
           sp24_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
           rec0_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
+          synskel_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
+          synskel2_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
+          balance_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
+          balance2_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
           match_(buf, level < 0 ? 13 : (20 + level), level < 0 ? 12 : (18 + level), (bits_ & 1) != 0, (bits_ & 128) != 0),
           icm_(level < 0 ? 14 : 19),
-          mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift),
-          mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift),
-          mix2_(64 * 16, lr_shift),
-          mix3_(16 * 16 * 8, lr_shift),
-          mix4_(16 * 16 * 8, lr_shift),
-          mix5_(8 * 16 * 8, lr_shift),
+          mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift, (FUS_WIDE_MIXERS >= 1) ? 40 : 32),
+          mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift, (FUS_WIDE_MIXERS >= 2) ? 40 : 32),
+          mix2_(64 * 16, lr_shift, (FUS_WIDE_MIXERS >= 3) ? 40 : 32),
+          mix3_(16 * 16 * 8, lr_shift, (FUS_WIDE_MIXERS >= 4) ? 40 : 32),
+          mix4_(16 * 16 * 8, lr_shift, (FUS_WIDE_MIXERS >= 5) ? 40 : 32),
+          mix5_(8 * 16 * 8, lr_shift, (FUS_WIDE_MIXERS >= 6) ? 40 : 32),
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate),
           meta_(8 * 2 * 4 * 8, FUS_USE_EXTRA_MIXERS != 0),
@@ -1495,6 +2360,23 @@ public:
         };
         top_.init(tl2);
 #endif
+        {
+            const int xlv = (level < 0) ? -4 : level;
+            const uint32_t xl2[8] = {
+                (uint32_t)(14 + xlv), // current partial word
+                (uint32_t)(14 + xlv), // current x previous word
+                (uint32_t)(14 + xlv), // current word x introducing gap
+                (uint32_t)(14 + xlv), // current/previous/gap joint
+                0, 0, 0, 0            // upper lanes are direct bit experts
+            };
+            topx_.init(xl2);
+        }
+        mix0_.zero_input_weights_from(32);
+        mix1_.zero_input_weights_from(32);
+        mix2_.zero_input_weights_from(32);
+        mix3_.zero_input_weights_from(32);
+        mix4_.zero_input_weights_from(32);
+        mix5_.zero_input_weights_from(32);
 #if FUS_USE_O2D
         o2d_mask_ = (level < 0 ? (1 << 14) : (1 << 21)) - 1;
 #endif
@@ -1725,6 +2607,37 @@ public:
                              ((bits_ & 16384) ? p_salt : st_salt) ^ 0xccccULL);
         }
 
+        // Snapshot the causal plaintext-structure state after the previous
+        // transformed byte has been fully interpreted.  The byte-continuation
+        // lanes occupy mixer inputs 32..35; direct bit lanes occupy 36..39.
+        sstate_.prepare();
+        xh_[0] = sstate_.k_text_cur;
+        xh_[1] = sstate_.k_text_curprev;
+        xh_[2] = sstate_.k_text_nest;
+        xh_[3] = sstate_.k_gap_joint;
+        xact_top_ = 0;
+        if (FUS_TL_TEXT && sstate_.a_text_cur) xact_top_ |= 1u;
+        if (FUS_TL_TEXT && sstate_.a_text_curprev) xact_top_ |= 2u;
+        if (FUS_TL_TEXT && sstate_.a_text_nest) xact_top_ |= 4u;
+        // Lane 35 is reserved for the complementary syntax-skeleton order.
+        // The sparser gap-joint byte lane was dominated by the direct lanes.
+
+#if FUS_TL_TEXT || FUS_TL_GAP
+        topx_.prefetch(xh_, xact_top_);
+        topx_.set_byte(xh_, xact_top_);
+#endif
+        xk_syn_ = sstate_.k_syn;
+        xk_syn2_ = sstate_.k_syn2;
+        xk_balance_ = sstate_.k_balance;
+        xk_balance2_ = sstate_.k_balance2;
+        syn_act_ = (FUS_TL_SYNSKEL != 0) && sstate_.a_syn;
+        syn2_act_ = (FUS_TL_SYNSKEL != 0) && sstate_.a_syn2;
+        balance_act_ = (FUS_TL_BALANCE != 0) && sstate_.a_balance;
+        balance2_act_ = (FUS_TL_BALANCE != 0) && sstate_.a_balance2;
+#if FUS_TL_DMC
+        dmc_.prepare_byte();
+#endif
+
 #if FUS_USE_TOP3
         // Raw-order hashes are independent of the cm_bits feature switches.  The
         // remaining lanes deliberately reuse the proven transform-aware hashes.
@@ -1820,6 +2733,10 @@ public:
             sp13_.set_nibble_context(bh_[9]);
             sp24_.set_nibble_context(bh_[10]);
             rec0_.set_nibble_context(bh_[11]);
+            if (syn_act_) synskel_.set_nibble_context(xk_syn_);
+            if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_);
+            if (balance_act_) balance_.set_nibble_context(xk_balance_);
+            if (balance2_act_) balance2_.set_nibble_context(xk_balance2_);
             nib_ctx = 1;
         } else if (bit_idx == 4) {
             uint64_t hn = (uint64_t)c0_ * 0x9e3779b97f4a7c15ULL;
@@ -1848,6 +2765,10 @@ public:
             sp13_.set_nibble_context(bh_[9] ^ hn);
             sp24_.set_nibble_context(bh_[10] ^ hn);
             rec0_.set_nibble_context(bh_[11] ^ hn);
+            if (syn_act_) synskel_.set_nibble_context(xk_syn_ ^ hn);
+            if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_ ^ hn);
+            if (balance_act_) balance_.set_nibble_context(xk_balance_ ^ hn);
+            if (balance2_act_) balance2_.set_nibble_context(xk_balance2_ ^ hn);
             nib_ctx = 1;
         } else {
             nib_ctx = (bit_idx < 4) ? c0_ : (c0_ - ((c0_ >> (bit_idx - 4)) << (bit_idx - 4)) + (1 << (bit_idx - 4)));
@@ -1915,6 +2836,50 @@ public:
         for (int i = 0; i < 16; ++i) {
             if ((FUS_INPUT_MASK & (1u << i)) == 0) in_[i] = 0;
         }
+
+#if FUS_TL_TEXT || FUS_TL_GAP
+        topx_.predict_all(in_ + 32);
+#else
+        in_[32] = in_[33] = in_[34] = in_[35] = 0;
+#endif
+#if FUS_TL_SYNSKEL
+        if (syn2_act_) {
+            int q = synskel2_.predict(nib_ctx);
+            in_[35] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        } else {
+            in_[35] = 0;
+        }
+#else
+        in_[35] = 0;
+#endif
+        in_[36] = 0;
+        in_[37] = 0;
+        in_[38] = 0;
+        in_[39] = 0;
+#if FUS_TL_SYNSKEL
+        if (syn_act_) {
+            int q = synskel_.predict(nib_ctx);
+            in_[36] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_BALANCE
+        if (balance_act_) {
+            int q = balance_.predict(nib_ctx);
+            in_[37] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_BALANCE
+        if (balance2_act_) {
+            int q = balance2_.predict(nib_ctx);
+            in_[38] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_DMC
+        {
+            uint16_t q = dmc_.input_q12();
+            in_[39] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
 
         int ml = match_.length();
         int mb = dict_
@@ -2021,6 +2986,21 @@ public:
         top_.update_bit(bit);
         if (bit_idx == 1 || bit_idx == 3 || bit_idx == 5) top_.decay_esc();
 #endif
+#if FUS_TL_TEXT || FUS_TL_GAP
+        topx_.update_bit(bit);
+        if (bit_idx == 1 || bit_idx == 3 || bit_idx == 5) topx_.decay_esc();
+#endif
+#if FUS_TL_SYNSKEL
+        if (syn_act_) synskel_.update(bit);
+        if (syn2_act_) synskel2_.update(bit);
+#endif
+#if FUS_TL_BALANCE
+        if (balance_act_) balance_.update(bit);
+        if (balance2_act_) balance2_.update(bit);
+#endif
+#if FUS_TL_DMC
+        dmc_.update_bit(bit);
+#endif
 
         mix0_.update(bit, in_);
         mix1_.update(bit, in_);
@@ -2047,6 +3027,9 @@ public:
         top_.finish_byte(b);
 #else
         (void)b;
+#endif
+#if FUS_TL_TEXT || FUS_TL_GAP
+        topx_.finish_byte(b);
 #endif
     }
 
@@ -2078,6 +3061,7 @@ private:
                 if (col_ < 1023) ++col_;
             }
         }
+        sstate_.update_byte(ch);
     }
 
     inline void push_token_event(uint32_t tok_id, uint32_t stem_hash, uint8_t last_b,
@@ -2193,6 +3177,14 @@ private:
     NibbleHashModel o2_, o3_, o4_, o6_, o8_, o12_;
     NibbleHashModel word0_, word1_, word2_;
     NibbleHashModel sp13_, sp24_, rec0_;
+    NibbleHashModel synskel_, synskel2_, balance_, balance2_;
+    StructuralState sstate_;
+    uint64_t xh_[8] = {};
+    uint64_t xk_syn_ = 0, xk_syn2_ = 0, xk_balance_ = 0, xk_balance2_ = 0;
+    uint32_t xact_top_ = 0;
+    bool syn_act_ = false, syn2_act_ = false, balance_act_ = false, balance2_act_ = false;
+    Top3Bank8 topx_;
+    DmcModelLite dmc_;
     Top3Bank16 top_;
     MatchModel match_;
     IndirectModel icm_;
@@ -3203,7 +4195,8 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
         bool ok = build_and_encode_subword(data.data(), fsize, cfg, dict, xfm_data);
         if (ok && !xfm_data.empty()) {
             dict_raw = serialize_dict(dict);
-            if (xfm_data.size() + dict_raw.size() / 2 < (size_t)(fsize * 0.90)) {
+            const size_t effective_xfm = xfm_data.size() + dict_raw.size() / 2;
+            if ((__uint128_t)effective_xfm * FUS_XFM_GATE_NUM <= (__uint128_t)fsize * FUS_XFM_GATE_DEN) {
                 dict_comp = compress_block(dict_raw.data(), (uint32_t)dict_raw.size(), -1, nullptr, 0, 7, 7);
                 use_xfm = true;
             } else {
