@@ -23,6 +23,7 @@
 #include <numeric>
 #include <string_view>
 #include "nctr_deflate.hpp"
+#include "pipr_qrecord.hpp"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define LZPFINAL_HAVE_NEON 1
@@ -4987,401 +4988,6 @@ static bool decompress_columnar_block(const uint8_t *in, size_t in_len, uint8_t 
 }
 
 
-struct QRecordField {
-    unsigned col = 0;
-    double unit = 0.0;
-    double benefit = 0.0;
-};
-
-struct QRecordDetect {
-    unsigned stride = 0;
-    unsigned base = 0;
-    std::vector<QRecordField> fields;
-};
-
-static inline uint64_t qr_load_u64le(const uint8_t *p) {
-    uint64_t v = 0;
-    for (unsigned i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i);
-    return v;
-}
-
-static inline void qr_store_u64le(std::vector<uint8_t> &out, uint64_t v) {
-    for (unsigned i = 0; i < 8; ++i) out.push_back((uint8_t)(v >> (8 * i)));
-}
-
-static inline double qr_bits_to_double(uint64_t bits) {
-    double v;
-    std::memcpy(&v, &bits, 8);
-    return v;
-}
-
-static inline uint64_t qr_double_to_bits(double v) {
-    uint64_t bits;
-    std::memcpy(&bits, &v, 8);
-    return bits;
-}
-
-static void qr_write_zz(std::vector<uint8_t> &out, int64_t x) {
-    uint64_t v = ((uint64_t)x << 1) ^ (uint64_t)(x >> 63);
-    while (v >= 128) {
-        out.push_back((uint8_t)((v & 0x7f) | 0x80));
-        v >>= 7;
-    }
-    out.push_back((uint8_t)v);
-}
-
-static bool qr_read_u64(const uint8_t *&p, const uint8_t *end, uint64_t &v) {
-    v = 0;
-    unsigned shift = 0;
-    for (unsigned i = 0;; ++i) {
-        if (p >= end || i == 10) return false;
-        const uint8_t x = *p++;
-        if (i == 9 && x > 1) return false;
-        v |= (uint64_t)(x & 0x7f) << shift;
-        if (!(x & 0x80)) return true;
-        shift += 7;
-    }
-}
-
-static bool qr_read_zz(const uint8_t *&p, const uint8_t *end, int64_t &v) {
-    uint64_t z;
-    if (!qr_read_u64(p, end, z)) return false;
-    v = (int64_t)(z >> 1) ^ -(int64_t)(z & 1);
-    return true;
-}
-
-static bool qr_analyze_double_field(const uint8_t *in, size_t len, unsigned stride, unsigned base0,
-                                    unsigned col, QRecordField &out, unsigned &base_out) {
-    if (col + 8 > stride || base0 >= len) return false;
-    size_t rows0 = (len - base0) / stride;
-    if (rows0 < 256) return false;
-    auto value_at = [&](size_t r, double &x, uint64_t &bits) {
-        const uint8_t *p = in + base0 + r * stride + col;
-        bits = qr_load_u64le(p);
-        x = qr_bits_to_double(bits);
-    };
-    size_t skip = 0;
-    while (skip < rows0 && skip < 16) {
-        double x;
-        uint64_t bits;
-        value_at(skip, x, bits);
-        if (std::isfinite(x) && std::isnormal(x) && x > 0.0) break;
-        ++skip;
-    }
-    if (skip >= rows0 || rows0 - skip < 256) return false;
-    const size_t rows = rows0 - skip;
-    const size_t sample_rows = std::min<size_t>(rows, 8192);
-    const size_t base = base0 + skip * stride;
-    const size_t pre_rows = std::min<size_t>(rows, 128);
-    size_t pre_valid = 0;
-    for (size_t r = 0; r < pre_rows; ++r) {
-        const uint8_t *p = in + base + r * stride + col;
-        const double x = qr_bits_to_double(qr_load_u64le(p));
-        pre_valid += std::isfinite(x) && std::isnormal(x) && x > 0.0;
-    }
-    if (pre_valid * 20 < pre_rows * 19) return false;
-    std::vector<double> vals;
-    vals.reserve(sample_rows);
-    size_t valid = 0;
-    for (size_t r = 0; r < sample_rows; ++r) {
-        const uint8_t *p = in + base + r * stride + col;
-        const uint64_t bits = qr_load_u64le(p);
-        const double x = qr_bits_to_double(bits);
-        if (!std::isfinite(x) || !std::isnormal(x) || x <= 0.0) continue;
-        vals.push_back(x);
-        ++valid;
-    }
-    if (valid * 20 < sample_rows * 19 || vals.size() < 192) return false;
-    std::vector<double> uv = vals;
-    std::sort(uv.begin(), uv.end());
-    uv.erase(std::unique(uv.begin(), uv.end()), uv.end());
-    if (uv.size() < vals.size() / 2 || uv.size() < 128) return false;
-    std::vector<double> diffs;
-    for (size_t i = 1; i < uv.size(); ++i) {
-        const double d = uv[i] - uv[i - 1];
-        if (d > 0.0) diffs.push_back(d);
-    }
-    if (diffs.size() < 64) return false;
-    const double mn = *std::min_element(diffs.begin(), diffs.end());
-    if (!(mn > 0.0) || !std::isfinite(mn)) return false;
-    long double dsum = 0.0;
-    long double ksum = 0.0;
-    size_t used = 0;
-    for (double d : diffs) {
-        const double ratio = d / mn;
-        const double kdr = std::floor(ratio + 0.5);
-        if (kdr < 1.0 || kdr > 1000000.0) return false;
-        const double err = std::fabs(ratio / kdr - 1.0);
-        if (err > 2e-5) return false;
-        dsum += d;
-        ksum += kdr;
-        ++used;
-    }
-    if (!used || ksum <= 0.0) return false;
-    const double unit = (double)(dsum / ksum);
-    if (!(unit > 0.0) || !std::isfinite(unit)) return false;
-    for (double d : diffs) {
-        const double ratio = d / unit;
-        const double kdr = std::floor(ratio + 0.5);
-        if (kdr < 1.0 || std::fabs(ratio - kdr) > 2e-5 * std::max(1.0, kdr)) return false;
-    }
-    int64_t max_abs_index = 0;
-    int64_t max_abs_residual = 0;
-    long double delta_cost = 0.0;
-    int64_t prev_idx = 0;
-    bool have_prev = false;
-    for (double x : vals) {
-        const double zf = x / unit;
-        const double zr = std::floor(zf + 0.5);
-        if (std::fabs(zf - zr) > 2e-5 || zr > 9.007199254740992e15) return false;
-        const int64_t idx = (int64_t)zr;
-        max_abs_index = std::max(max_abs_index, (int64_t)std::llabs(idx));
-        const double pred = (double)idx * unit;
-        const uint64_t pred_bits = qr_double_to_bits(pred);
-        const uint64_t actual_bits = qr_double_to_bits(x);
-        const int64_t residual = (int64_t)actual_bits - (int64_t)pred_bits;
-        max_abs_residual = std::max(max_abs_residual, (int64_t)std::llabs(residual));
-        if (have_prev) {
-            const int64_t delta = idx - prev_idx;
-            const uint64_t mag = delta < 0 ? (uint64_t)-delta : (uint64_t)delta;
-            delta_cost += 1.0 + (double)(mag ? 64 - __builtin_clzll(mag) : 0);
-        }
-        prev_idx = idx;
-        have_prev = true;
-    }
-    if (max_abs_index >= (int64_t)1 << 48 || max_abs_residual > 4096) return false;
-    const double raw_cost = (double)vals.size() * 64.0;
-    const double benefit = (raw_cost - delta_cost) / (double)vals.size();
-    if (benefit < 12.0) return false;
-    out.col = col;
-    out.unit = unit;
-    out.benefit = benefit;
-    base_out = (unsigned)base;
-    return true;
-}
-
-static QRecordDetect detect_qrecord(const uint8_t *in, size_t len) {
-    QRecordDetect result;
-    const size_t n = std::min<size_t>(len, 65536);
-    if (n < 8192) return result;
-    unsigned hitrate[129] = {};
-    for (unsigned st = 4; st <= 128; ++st) {
-        if (st * 8 >= n) continue;
-        unsigned hits = 0;
-        for (size_t i = st; i < n; ++i) hits += (in[i] == in[i - st]);
-        hitrate[st] = (unsigned)((uint64_t)hits * 1000000u / (n - st));
-    }
-    struct Cand { unsigned st, hits; };
-    Cand top[4] = {{0,0},{0,0},{0,0},{0,0}};
-    for (unsigned st = 4; st <= 128; ++st) {
-        const unsigned scaled = hitrate[st];
-        if (scaled < 150000) continue;
-        bool harmonic = false;
-        for (unsigned d = 4; d < st; ++d) {
-            if (st % d == 0 && hitrate[d] >= scaled * 9 / 10) {
-                harmonic = true;
-                break;
-            }
-        }
-        if (harmonic) continue;
-        for (unsigned k = 0; k < 4; ++k) {
-            if (scaled > top[k].hits) {
-                for (unsigned j = 3; j > k; --j) top[j] = top[j - 1];
-                top[k] = {st, scaled};
-                break;
-            }
-        }
-    }
-    double best_score = 0.0;
-    for (const Cand &cand : top) {
-        if (!cand.st) continue;
-        std::vector<QRecordField> fields;
-        unsigned common_base = 0;
-        bool have_base = false;
-        for (unsigned col = 0; col + 8 <= cand.st; ++col) {
-            QRecordField f;
-            unsigned base = 0;
-            if (qr_analyze_double_field(in, len, cand.st, 0, col, f, base)) {
-                if (!have_base) {
-                    common_base = base;
-                    have_base = true;
-                }
-                if (base == common_base) fields.push_back(f);
-            }
-        }
-        if (fields.empty()) continue;
-        std::sort(fields.begin(), fields.end(), [](const QRecordField &a, const QRecordField &b) {
-            return a.benefit > b.benefit;
-        });
-        std::vector<QRecordField> selected;
-        bool used[128] = {};
-        double score = 0.0;
-        for (const QRecordField &f : fields) {
-            bool overlap = false;
-            for (unsigned i = 0; i < 8; ++i) overlap = overlap || used[f.col + i];
-            if (overlap) continue;
-            for (unsigned i = 0; i < 8; ++i) used[f.col + i] = true;
-            score += f.benefit;
-            selected.push_back(f);
-            if (selected.size() == 4) break;
-        }
-        if (!selected.empty() && score > best_score) {
-            best_score = score;
-            result.stride = cand.st;
-            result.base = common_base;
-            result.fields = std::move(selected);
-        }
-    }
-    return result;
-}
-
-static bool qrecord_build_xfm(const uint8_t *in, size_t len, const QRecordDetect &det, std::vector<uint8_t> &xfm) {
-    if (!det.stride || det.base >= len || det.fields.empty() || det.fields.size() > 4) return false;
-    const size_t rows = (len - det.base) / det.stride;
-    if (!rows) return false;
-    bool consumed[128] = {};
-    for (const QRecordField &f : det.fields) {
-        if (f.col + 8 > det.stride) return false;
-        for (unsigned i = 0; i < 8; ++i) {
-            if (consumed[f.col + i]) return false;
-            consumed[f.col + i] = true;
-        }
-    }
-    for (const QRecordField &f : det.fields) {
-        int64_t prev = 0;
-        for (size_t r = 0; r < rows; ++r) {
-            const uint8_t *p = in + det.base + r * det.stride + f.col;
-            const uint64_t actual_bits = qr_load_u64le(p);
-            const double x = qr_bits_to_double(actual_bits);
-            if (!std::isfinite(x) || !std::isnormal(x) || x <= 0.0) return false;
-            const double zf = x / f.unit;
-            const double zr = std::floor(zf + 0.5);
-            if (std::fabs(zf - zr) > 2e-5) return false;
-            const int64_t idx = (int64_t)zr;
-            if (!r) qr_write_zz(xfm, idx);
-            else qr_write_zz(xfm, idx - prev);
-            prev = idx;
-        }
-        for (size_t r = 0; r < rows; ++r) {
-            const uint8_t *p = in + det.base + r * det.stride + f.col;
-            const uint64_t actual_bits = qr_load_u64le(p);
-            const double x = qr_bits_to_double(actual_bits);
-            const int64_t idx = (int64_t)std::floor(x / f.unit + 0.5);
-            const double pred = (double)idx * f.unit;
-            const uint64_t pred_bits = qr_double_to_bits(pred);
-            qr_write_zz(xfm, (int64_t)actual_bits - (int64_t)pred_bits);
-        }
-    }
-    for (size_t r = 0; r < rows; ++r) {
-        for (unsigned c = 0; c < det.stride; ++c) {
-            if (!consumed[c]) xfm.push_back(in[det.base + r * det.stride + c]);
-        }
-    }
-    if (det.base) xfm.insert(xfm.end(), in, in + det.base);
-    const size_t tail = det.base + rows * det.stride;
-    if (tail < len) xfm.insert(xfm.end(), in + tail, in + len);
-    return true;
-}
-
-static bool qrecord_inverse(const uint8_t *xfm, size_t xfm_len, size_t raw_len,
-                            unsigned stride, unsigned base, const std::vector<QRecordField> &fields,
-                            uint8_t *out) {
-    if (!stride || base >= raw_len || fields.empty()) return false;
-    const size_t rows = (raw_len - base) / stride;
-    const uint8_t *p = xfm;
-    const uint8_t *end = xfm + xfm_len;
-    bool consumed[128] = {};
-    for (const QRecordField &f : fields) {
-        if (f.col + 8 > stride) return false;
-        for (unsigned i = 0; i < 8; ++i) {
-            if (consumed[f.col + i]) return false;
-            consumed[f.col + i] = true;
-        }
-    }
-    std::vector<std::vector<int64_t>> indexes(fields.size());
-    for (size_t fi = 0; fi < fields.size(); ++fi) {
-        const QRecordField &f = fields[fi];
-        indexes[fi].resize(rows);
-        int64_t cur = 0;
-        for (size_t r = 0; r < rows; ++r) {
-            int64_t z;
-            if (!qr_read_zz(p, end, z)) return false;
-            if (!r) cur = z;
-            else cur += z;
-            indexes[fi][r] = cur;
-        }
-        for (size_t r = 0; r < rows; ++r) {
-            int64_t residual;
-            if (!qr_read_zz(p, end, residual)) return false;
-            const double pred = (double)indexes[fi][r] * f.unit;
-            const uint64_t pred_bits = qr_double_to_bits(pred);
-            const uint64_t actual_bits = pred_bits + (uint64_t)residual;
-            uint8_t *dst = out + base + r * stride + f.col;
-            for (unsigned i = 0; i < 8; ++i) dst[i] = (uint8_t)(actual_bits >> (8 * i));
-        }
-    }
-    for (size_t r = 0; r < rows; ++r) {
-        for (unsigned c = 0; c < stride; ++c) {
-            if (consumed[c]) continue;
-            if (p >= end) return false;
-            out[base + r * stride + c] = *p++;
-        }
-    }
-    if ((size_t)(end - p) != base + (raw_len - base - rows * stride)) return false;
-    if (base) {
-        std::memcpy(out, p, base);
-        p += base;
-    }
-    const size_t tail_len = raw_len - base - rows * stride;
-    if (tail_len) {
-        std::memcpy(out + base + rows * stride, p, tail_len);
-        p += tail_len;
-    }
-    return p == end;
-}
-
-static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len, const QRecordDetect &det) {
-    std::vector<uint8_t> xfm;
-    xfm.reserve(len);
-    if (!qrecord_build_xfm(in, len, det, xfm)) return {};
-    std::vector<uint8_t> lz = compress_lz_block_chain(xfm.data(), (uint32_t)xfm.size(), 16);
-    if (lz.empty()) return {};
-    std::vector<uint8_t> out;
-    out.reserve(lz.size() + 96);
-    write_uleb128_u32(out, det.stride);
-    write_uleb128_u32(out, det.base);
-    write_uleb128_u32(out, (uint32_t)det.fields.size());
-    write_uleb128_u32(out, (uint32_t)xfm.size());
-    for (const QRecordField &f : det.fields) {
-        write_uleb128_u32(out, f.col);
-        qr_store_u64le(out, qr_double_to_bits(f.unit));
-    }
-    out.insert(out.end(), lz.begin(), lz.end());
-    return out;
-}
-
-static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
-    const uint8_t *p = in;
-    const uint8_t *end = in + in_len;
-    uint32_t stride, base, nfields, xfm_len;
-    if (!read_uleb128_u32(p, end, stride) || !read_uleb128_u32(p, end, base) ||
-        !read_uleb128_u32(p, end, nfields) || !read_uleb128_u32(p, end, xfm_len) ||
-        stride < 4 || stride > 128 || !nfields || nfields > 4) return false;
-    std::vector<QRecordField> fields(nfields);
-    for (uint32_t i = 0; i < nfields; ++i) {
-        uint32_t col;
-        if (!read_uleb128_u32(p, end, col) || col + 8 > stride || (size_t)(end - p) < 8) return false;
-        uint64_t bits = 0;
-        for (unsigned k = 0; k < 8; ++k) bits |= (uint64_t)*p++ << (8 * k);
-        fields[i].col = col;
-        fields[i].unit = qr_bits_to_double(bits);
-        if (!(fields[i].unit > 0.0) || !std::isfinite(fields[i].unit)) return false;
-    }
-    std::vector<uint8_t> xfm(xfm_len);
-    if (!decompress_lz_block(p, (size_t)(end - p), xfm.data(), xfm_len)) return false;
-    return qrecord_inverse(xfm.data(), xfm_len, raw_len, stride, base, fields, out);
-}
-
 // ---------------------------------------------------------------------------
 // Fast adaptive range-coder primitives used by the raster-residual lane.
 // This is a byte-oriented LZMA-style range coder; the bitwise adaptive models
@@ -5745,6 +5351,163 @@ static bool decompress_u16raster_block(const uint8_t *in, size_t in_len, uint8_t
         out[hi_i] = (uint8_t)(s[i] >> 8);
     }
     return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Generalized scientific fixed-record lane.  The transform itself lives in
+// pipr_fusion::qrecord so the balanced and fast embedded engines share exactly
+// one implementation.  The fast tier uses a compact byte-context bitwise range
+// coder tuned for zigzag-varint planes rather than paying for a second deep CM
+// model; the method remains self-describing and exactly reversible.
+// ---------------------------------------------------------------------------
+
+static inline unsigned qrecord_byte_class(unsigned b) noexcept {
+    if (b < 2) return b;
+    if (b < 8) return 2 + (b >> 2);
+    if (b < 32) return 4 + (b >> 3);
+    if (b < 128) return 8 + (b >> 4);
+    return 16 + (b >> 5);
+}
+
+static inline int qrecord_bit_node(int bitpos, int prefix) noexcept {
+    return (1 << bitpos) - 1 + prefix;
+}
+
+static inline void qrecord_mix_encode(FastRangeEnc &enc, uint16_t &full, uint16_t &cls,
+                                      unsigned bit) {
+    // Equal-weighted exact-previous-byte and quantized-previous-byte contexts
+    // gave the best measured sao1m tradeoff (2:3 full:class), with both adap-
+    // tations at shift 4.  The mixture is fixed and deterministic, so decode
+    // needs no side information.
+    const uint32_t pm = ((uint32_t)full * 2 + (uint32_t)cls * 3) / 5;
+    enc.encode_bit_p(pm, bit);
+    fast_adapt_bit(full, bit, 4);
+    fast_adapt_bit(cls, bit, 4);
+}
+
+static inline unsigned qrecord_mix_decode(FastRangeDec &dec, uint16_t &full, uint16_t &cls) {
+    const uint32_t pm = ((uint32_t)full * 2 + (uint32_t)cls * 3) / 5;
+    const unsigned bit = dec.decode_bit_p(pm);
+    fast_adapt_bit(full, bit, 4);
+    fast_adapt_bit(cls, bit, 4);
+    return bit;
+}
+
+static std::vector<uint8_t> compress_qrecord_fastcm(const uint8_t *in, uint32_t len) {
+    FastRangeEnc enc;
+    std::vector<uint16_t> full_ctx(256 * 255, 2048);
+    std::vector<uint16_t> class_ctx(64 * 255, 2048);
+    unsigned prev = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint8_t b = in[i];
+        const unsigned pc = qrecord_byte_class(prev);
+        int prefix = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const unsigned bit = (b >> (7 - bp)) & 1u;
+            const int node = qrecord_bit_node(bp, prefix);
+            qrecord_mix_encode(enc, full_ctx[prev * 255 + node], class_ctx[pc * 255 + node], bit);
+            prefix = (prefix << 1) | (int)bit;
+        }
+        prev = b;
+    }
+    enc.finish();
+    return std::move(enc.out);
+}
+
+static bool decompress_qrecord_fastcm(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    FastRangeDec dec(in, in_len);
+    std::vector<uint16_t> full_ctx(256 * 255, 2048);
+    std::vector<uint16_t> class_ctx(64 * 255, 2048);
+    unsigned prev = 0;
+    for (uint32_t i = 0; i < raw_len; ++i) {
+        const unsigned pc = qrecord_byte_class(prev);
+        int prefix = 0;
+        unsigned b = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const int node = qrecord_bit_node(bp, prefix);
+            const unsigned bit = qrecord_mix_decode(dec, full_ctx[prev * 255 + node], class_ctx[pc * 255 + node]);
+            b = (b << 1) | bit;
+            prefix = (prefix << 1) | (int)bit;
+        }
+        out[i] = (uint8_t)b;
+        prev = b;
+    }
+    return true;
+}
+
+static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len,
+                                                   const pipr_fusion::qrecord::Detected &det,
+                                                   double *h1_ratio_out = nullptr) {
+    namespace qr = pipr_fusion::qrecord;
+    std::vector<uint8_t> xfm;
+    xfm.reserve(len);
+    if (!qr::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
+    if (!qr::transform_entropy_gate(in, len, xfm.data(), xfm.size())) return {};
+
+    std::vector<uint8_t> cm = compress_qrecord_fastcm(xfm.data(), (uint32_t)xfm.size());
+    if (cm.empty()) return {};
+
+    // The flat adaptive coder is normally strongest on the sparse varint
+    // planes.  Only when it looks weak do we pay for the fast LZ candidate;
+    // this preserves exact compressed-size competition without slowing the
+    // strong SAO/synthetic path down with a known-inferior second pass.
+    std::vector<uint8_t> best = std::move(cm);
+    uint8_t codec = 1;
+
+    // PPMd order 16 is occasionally much stronger on highly repetitive
+    // low-order qrecord planes (notably quantized big-endian tables), while it
+    // is consistently worse on SAO's noisier residual mixture.  A cheap exact
+    // order-1 entropy statistic separates those regimes; order 8/12/16 were
+    // compared during development and 16 was the best PPMd representative.
+    const double xfm_h1 = qr::order1_entropy_bytes(xfm.data(), xfm.size());
+    if (h1_ratio_out) *h1_ratio_out = xfm_h1 / (double)xfm.size();
+    if (xfm_h1 * 5.0 < (double)xfm.size()) {
+        std::vector<uint8_t> ppm = compress_ppm_block(xfm.data(), (uint32_t)xfm.size(), 16);
+        if (!ppm.empty() && ppm.size() < best.size()) {
+            best = std::move(ppm);
+            codec = 3;
+        }
+    }
+
+    if (best.size() * 4 > xfm.size() * 3) {
+        std::vector<uint8_t> lz = compress_lz_block_chain(xfm.data(), (uint32_t)xfm.size(), 16);
+        if (!lz.empty() && lz.size() < best.size()) {
+            best = std::move(lz);
+            codec = 2;
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(best.size() + 16 + det.fields.size() * 24);
+    out.push_back(codec);
+    qr::serialize_header(out, det, (uint32_t)xfm.size());
+    out.insert(out.end(), best.begin(), best.end());
+    return out;
+}
+
+static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    namespace qr = pipr_fusion::qrecord;
+    if (!in || in_len < 4) return false;
+    const uint8_t codec = in[0];
+    qr::PayloadInfo info;
+    if (!qr::parse_header(in + 1, in_len - 1, info)) return false;
+    const size_t payload_off = 1 + info.header_len;
+    if (payload_off >= in_len || info.base >= raw_len ||
+        info.stride < qr::MIN_STRIDE || info.stride > qr::MAX_STRIDE) return false;
+    const uint64_t max_xfm = (uint64_t)raw_len * 6 + 4096;
+    if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
+    std::vector<uint8_t> xfm(info.xfm_len);
+    const uint8_t *payload = in + payload_off;
+    const size_t payload_len = in_len - payload_off;
+    bool ok = false;
+    if (codec == 1) ok = decompress_qrecord_fastcm(payload, payload_len, xfm.data(), info.xfm_len);
+    else if (codec == 2) ok = decompress_lz_block(payload, payload_len, xfm.data(), info.xfm_len);
+    else if (codec == 3) ok = decompress_ppm_block(payload, payload_len, xfm.data(), info.xfm_len, 16);
+    else return false;
+    if (!ok) return false;
+    return qr::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
+                                 info.fields, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -7804,10 +7567,11 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
     }
     const bool fast_container = has_zip && (uint64_t)(zend - zstart) * 3 >= (uint64_t)len && zentropy > 7.3;
     bool qrecord_lock = false;
+    double qrecord_h1_ratio = 0.0;
     if (len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
-        const QRecordDetect qdet = detect_qrecord(in, len);
+        const pipr_fusion::qrecord::Detected qdet = pipr_fusion::qrecord::detect_phase(in, len);
         if (qdet.stride) {
-            qrecord = compress_qrecord_block(in, len, qdet);
+            qrecord = compress_qrecord_block(in, len, qdet, &qrecord_h1_ratio);
             qrecord_lock = !qrecord.empty() && qrecord.size() * 2 < len;
             if (qrecord_lock) {
                 best_size = qrecord.size();
@@ -7815,13 +7579,21 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
             }
         }
     }
+    // Dense high-order-entropy qrecord planes are the smooth-physics regime
+    // in which byte-plane LZ scanning is both slow and statistically redundant
+    // with the numeric transform.  The low-entropy cases still run the full
+    // columnar candidate because plane-oriented LZ can dominate there.
+    const bool qrecord_dominant_lock = qrecord_lock && qrecord.size() * 32 < (size_t)len;
+    const bool qrecord_smooth_lock = qrecord_dominant_lock ||
+                                     (qrecord_lock && qrecord_h1_ratio > 0.70 &&
+                                      qrecord.size() * 5 < (size_t)len * 3);
     bool columnar_lock = false;
-    if (!qrecord_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
+    if (!qrecord_smooth_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
         const ColumnarDetect coldet = detect_columnar_records(in, len);
         if (coldet.stride) {
             columnar = compress_columnar_block(in, len, coldet);
             columnar_lock = !columnar.empty() && columnar.size() * 2 < len;
-            if (columnar_lock) {
+            if (columnar_lock && columnar.size() < best_size) {
                 best_size = columnar.size();
                 best_method = METHOD_COLUMNAR;
             }

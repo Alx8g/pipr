@@ -12344,6 +12344,11 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
     if (!det.stride) return {};
     std::vector<uint8_t> xfm;
     if (!qrecord::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
+    // A two-dimensional raster can mimic a narrow fixed-period integer lane.
+    // Its reordered stream has almost the same order-1 entropy as the raw
+    // raster, so reject that statistical false positive before spending a full
+    // CM pass. Genuine quantized scientific tables pass with a wide margin.
+    if (!qrecord::transform_entropy_gate(in, len, xfm.data(), xfm.size())) return {};
     std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom);
     std::vector<uint8_t> out;
     out.reserve(cm.size() + 16 + det.fields.size() * 24);
