@@ -171,6 +171,123 @@
 #define FUS_FIXED_W5 1
 #endif
 
+
+// Proper-composite geometric/arithmetic final combiner (PC-MIX Part 1).
+#ifndef FUS_PCMIX
+#define FUS_PCMIX 1
+#endif
+#ifndef FUS_PCMIX_CLASS_BITS
+#define FUS_PCMIX_CLASS_BITS 3
+#endif
+#ifndef FUS_PCMIX_MATCH_BITS
+#define FUS_PCMIX_MATCH_BITS 3
+#endif
+#ifndef FUS_PCMIX_LAMBDA0
+#define FUS_PCMIX_LAMBDA0 2048
+#endif
+#ifndef FUS_PCMIX_LR_A
+#define FUS_PCMIX_LR_A 128
+#endif
+#ifndef FUS_PCMIX_LR_G
+#define FUS_PCMIX_LR_G 16384
+#endif
+#ifndef FUS_PCMIX_LR_L
+#define FUS_PCMIX_LR_L 4096
+#endif
+#ifndef FUS_PCMIX_LR_A_FLOOR
+#define FUS_PCMIX_LR_A_FLOOR 16
+#endif
+#ifndef FUS_PCMIX_LR_G_FLOOR
+#define FUS_PCMIX_LR_G_FLOOR 2048
+#endif
+#ifndef FUS_PCMIX_LR_L_FLOOR
+#define FUS_PCMIX_LR_L_FLOOR 512
+#endif
+#ifndef FUS_PCMIX_CLIP
+#define FUS_PCMIX_CLIP 1792
+#endif
+#ifndef FUS_PCMIX_MSTATE
+#define FUS_PCMIX_MSTATE 1
+#endif
+#ifndef FUS_MIX4_MSTATE
+#define FUS_MIX4_MSTATE 1
+#endif
+#ifndef FUS_MSTATE_PREV_PRIORITY
+#define FUS_MSTATE_PREV_PRIORITY 1
+#endif
+#ifndef FUS_SURP_EMA_SHIFT
+#define FUS_SURP_EMA_SHIFT 3
+#endif
+#ifndef FUS_SURP_EMA_INIT_Q8
+#define FUS_SURP_EMA_INIT_Q8 768
+#endif
+#ifndef FUS_FINALMIX
+#define FUS_FINALMIX 1
+#endif
+#ifndef FUS_FINALMIX_LR
+#define FUS_FINALMIX_LR 1024
+#endif
+#ifndef FUS_FINALMIX_LR_FLOOR
+#define FUS_FINALMIX_LR_FLOOR 64
+#endif
+#ifndef FUS_FINALMIX_CLIP
+#define FUS_FINALMIX_CLIP 1024
+#endif
+#ifndef FUS_FINALMIX_KIND
+#define FUS_FINALMIX_KIND 1
+#endif
+#ifndef FUS_FINALMIX_LRG
+#define FUS_FINALMIX_LRG 32768
+#endif
+#ifndef FUS_FINALMIX_LRG_FLOOR
+#define FUS_FINALMIX_LRG_FLOOR 256
+#endif
+#ifndef FUS_FINALMIX_LRL
+#define FUS_FINALMIX_LRL 1024
+#endif
+#ifndef FUS_FINALMIX_LRL_FLOOR
+#define FUS_FINALMIX_LRL_FLOOR 64
+#endif
+#ifndef FUS_PCMIX_JOINT
+#define FUS_PCMIX_JOINT 0
+#endif
+#ifndef FUS_PCMIX_AW0
+#define FUS_PCMIX_AW0 512
+#endif
+#ifndef FUS_PCMIX_AW1
+#define FUS_PCMIX_AW1 512
+#endif
+#ifndef FUS_PCMIX_AW2
+#define FUS_PCMIX_AW2 512
+#endif
+#ifndef FUS_PCMIX_AW3
+#define FUS_PCMIX_AW3 256
+#endif
+#ifndef FUS_PCMIX_AW4
+#define FUS_PCMIX_AW4 256
+#endif
+#ifndef FUS_PCMIX_AW5
+#define FUS_PCMIX_AW5 256
+#endif
+#ifndef FUS_PCMIX_GW0
+#define FUS_PCMIX_GW0 512
+#endif
+#ifndef FUS_PCMIX_GW1
+#define FUS_PCMIX_GW1 512
+#endif
+#ifndef FUS_PCMIX_GW2
+#define FUS_PCMIX_GW2 256
+#endif
+#ifndef FUS_PCMIX_GW3
+#define FUS_PCMIX_GW3 256
+#endif
+#ifndef FUS_PCMIX_GW4
+#define FUS_PCMIX_GW4 256
+#endif
+#ifndef FUS_PCMIX_GW5
+#define FUS_PCMIX_GW5 256
+#endif
+
 // PPMD escape-cascade lane configuration.  The lane replaces the redundant
 // raw order-3 Top3 byte lane (mixer input 31); inputs 32..39 remain the
 // structural text/code block, and inputs 40..55 remain the sleeping domains.
@@ -181,7 +298,7 @@
 #define FUS_PPMD_REPLACE 31
 #endif
 #ifndef FUS_PPMD_ROWS2
-#define FUS_PPMD_ROWS2 2048
+#define FUS_PPMD_ROWS2 128
 #endif
 #ifndef FUS_PPMD_O3_SLOTS
 #define FUS_PPMD_O3_SLOTS 16
@@ -208,7 +325,7 @@
 #define FUS_PPMD_O12_SLOTS 19
 #endif
 #ifndef FUS_PPMD_ORDER_MASK
-#define FUS_PPMD_ORDER_MASK 0xf8  // orders 3..7 (best speed/memory/ratio point in the ablation)
+#define FUS_PPMD_ORDER_MASK 0x15f8  // orders 3..8,10,12
 #endif
 #ifndef FUS_PPMD_FASTHASH
 #define FUS_PPMD_FASTHASH 1
@@ -221,6 +338,68 @@
 #endif
 #ifndef FUS_PPMD_FULLTREE
 #define FUS_PPMD_FULLTREE 1  // vectorizable once-per-byte 255-node tree build
+#endif
+#ifndef FUS_PPMD_METHOD
+#define FUS_PPMD_METHOD 0
+#endif
+#ifndef FUS_PPMD_METHOD_DENSE
+#define FUS_PPMD_METHOD_DENSE FUS_PPMD_METHOD
+#endif
+#ifndef FUS_PPMD_ESC_NUM
+#define FUS_PPMD_ESC_NUM 3
+#endif
+#ifndef FUS_PPMD_ESC_NUM_HI
+#define FUS_PPMD_ESC_NUM_HI 4
+#endif
+#ifndef FUS_PPMD_ESC_NUM_DENSE
+#define FUS_PPMD_ESC_NUM_DENSE 4
+#endif
+#ifndef FUS_PPMD_ESC_DEN
+#define FUS_PPMD_ESC_DEN 1
+#endif
+#ifndef FUS_PPMD_DET_SCALE
+#define FUS_PPMD_DET_SCALE 2
+#endif
+#ifndef FUS_PPMD_DET_ADD
+#define FUS_PPMD_DET_ADD 0
+#endif
+#ifndef FUS_PPMD_DET_SCALE_HI
+#define FUS_PPMD_DET_SCALE_HI FUS_PPMD_DET_SCALE
+#endif
+#ifndef FUS_PPMD_PRED_EXCL
+#define FUS_PPMD_PRED_EXCL 0
+#endif
+#ifndef FUS_PPMD_SEE
+#define FUS_PPMD_SEE 0
+#endif
+#ifndef FUS_PPMD_INHERIT
+#define FUS_PPMD_INHERIT 0
+#endif
+#ifndef FUS_PPMD_REPLACE_WEAK
+#define FUS_PPMD_REPLACE_WEAK 2
+#endif
+#ifndef FUS_PPMD_PUE_MODE
+#define FUS_PPMD_PUE_MODE 5
+#endif
+#ifndef FUS_PPMD_PUE_DENSE
+#define FUS_PPMD_PUE_DENSE 1
+#endif
+#ifndef FUS_PPMD_SECOND
+#define FUS_PPMD_SECOND 1
+#endif
+#ifndef FUS_PPMD_SECOND_REPLACE
+#define FUS_PPMD_SECOND_REPLACE 30
+#endif
+#ifndef FUS_PPMD_SECOND_MIN_ORDER
+#define FUS_PPMD_SECOND_MIN_ORDER 4
+#endif
+#ifndef FUS_PPMD_PUE_PARENT_MAX
+#define FUS_PPMD_PUE_PARENT_MAX 8
+#endif
+#if (FUS_PPMD_METHOD_DENSE == 2) || FUS_PPMD_PRED_EXCL || (FUS_PPMD_DET_SCALE != 1)
+#define FUS_PPMD_DENSE_GEN 1
+#else
+#define FUS_PPMD_DENSE_GEN 0
 #endif
 // Domain interaction ablation: once the byte-invariant U16/XRAY domain has
 // latched, 1 makes the PPMD lane sleep (zero input and no update work), while
@@ -296,35 +475,55 @@
 #ifndef FUS_SSE_FOURTH_W
 #define FUS_SSE_FOURTH_W 1
 #endif
+#ifndef FUS_SSE_CW1
+#define FUS_SSE_CW1 1
+#endif
+#ifndef FUS_SSE_CW2
+#define FUS_SSE_CW2 2
+#endif
+#ifndef FUS_SSE_CW3
+#define FUS_SSE_CW3 2
+#endif
+#ifndef FUS_SSE_BLEND_SHIFT
+#define FUS_SSE_BLEND_SHIFT 5
+#endif
+#ifndef FUS_SSE_PREFETCH
+#define FUS_SSE_PREFETCH 2
+#endif
 #ifndef FUS_SSE_WORD_KEY_MODE
 #define FUS_SSE_WORD_KEY_MODE 2
 #endif
 #ifndef FUS_SSE_PIN_MODE
-#define FUS_SSE_PIN_MODE 0
+#define FUS_SSE_PIN_MODE 2
 #endif
 #ifndef FUS_SSE_OUT_MODE
-#define FUS_SSE_OUT_MODE 0
+#define FUS_SSE_OUT_MODE 2
 #endif
 #ifndef FUS_SSE_BLEND_W
-#define FUS_SSE_BLEND_W 10
+#define FUS_SSE_BLEND_W 15
 #endif
 #ifndef FUS_SSE_BLEND_W_RAW
-#define FUS_SSE_BLEND_W_RAW 8
+#define FUS_SSE_BLEND_W_RAW 20
 #endif
 #ifndef FUS_SSE_BLEND_W_DOMAIN
-#define FUS_SSE_BLEND_W_DOMAIN 10
+#define FUS_SSE_BLEND_W_DOMAIN 12
 #endif
 // ZIP-awake raw streams are domain bytes rather than general raw streams.  The
 // default remains the canonical raw weight; ablations can select a softer
 // causal blend without affecting plaintext/enwik or U16/XRAY bytes.
 #ifndef FUS_SSE_BLEND_W_ZIP
-#define FUS_SSE_BLEND_W_ZIP 8
+#define FUS_SSE_BLEND_W_ZIP 16
 #endif
 // Causal ZIP evidence strength multiplier in Q8.  256 is the exact domain-branch
 // lane magnitude; larger values compensate for the fixed (rather than learned)
 // second-stage blend without changing the evidence probabilities themselves.
 #ifndef FUS_ZIP_INPUT_SCALE
 #define FUS_ZIP_INPUT_SCALE 512
+#endif
+// Plaintext-hinted fused encode bit loop.  This is a speed-only exactness
+// optimization: the coded probability is always the pre-update probability.
+#ifndef FUS_FUSED_ENCODE
+#define FUS_FUSED_ENCODE 0
 #endif
 #ifndef FUS_USE_RLESTORE
 #define FUS_USE_RLESTORE 1
@@ -342,7 +541,16 @@
 #define FUS_DOMAIN_INIT 0
 #endif
 #ifndef FUS_U16_RESIDUAL_SCALE
-#define FUS_U16_RESIDUAL_SCALE 512
+#define FUS_U16_RESIDUAL_SCALE 352
+#endif
+#ifndef FUS_ASR_SEED
+#define FUS_ASR_SEED 768
+#endif
+#ifndef FUS_ASR_MIX5ACT
+#define FUS_ASR_MIX5ACT 0
+#endif
+#ifndef FUS_ASR_MIX3ACT
+#define FUS_ASR_MIX3ACT 0
 #endif
 
 // Structural text/code lane family switches.  The shipping geometry adds one
@@ -376,11 +584,94 @@
 #define FUS_DMC_THRESHOLD 128
 #endif
 
+// Wave-5 orthogonal model-zoo ablations.  They are compile-time switchable so
+// each mechanism can be measured in isolation and only verified winners need
+// be enabled in the shipping default.
+#ifndef FUS_USE_SPARSE_MATCH
+#define FUS_USE_SPARSE_MATCH 1
+#endif
+#ifndef FUS_SPARSE_TABLE_BITS
+#define FUS_SPARSE_TABLE_BITS 17
+#endif
+#ifndef FUS_SPARSE_SCAN_LEN
+#define FUS_SPARSE_SCAN_LEN 12
+#endif
+// 0 = use the gapped prediction only when the exact MatchModel is inactive;
+// 1 = choose the larger-magnitude exact/gapped evidence; 2 = clamped sum;
+// 3/4 = scan-reducing fallback/threshold variants; 5 = causal logit-evidence sum.
+#ifndef FUS_SPARSE_LANE_MODE
+#define FUS_SPARSE_LANE_MODE 5
+#endif
+#ifndef FUS_SPARSE_SUM_W
+#define FUS_SPARSE_SUM_W 16
+#endif
+#ifndef FUS_SPARSE_REQUIRE_GAP
+#define FUS_SPARSE_REQUIRE_GAP 0
+#endif
+#ifndef FUS_SPARSE_AMP_W
+#define FUS_SPARSE_AMP_W 32
+#endif
+#ifndef FUS_SPARSE_SUM_MAXLEN
+#define FUS_SPARSE_SUM_MAXLEN 8
+#endif
+
+#ifndef FUS_DMC_HICAP
+#define FUS_DMC_HICAP 1
+#endif
+#ifndef FUS_DMC_HICAP_NODE_BITS
+#define FUS_DMC_HICAP_NODE_BITS 20
+#endif
+// Clone thresholds in whole-bit units.  The implementation stores counts in
+// Q10 fixed point, so 2 means 2048 internal units.
+#ifndef FUS_DMC_T0
+#define FUS_DMC_T0 3
+#endif
+#ifndef FUS_DMC_T1
+#define FUS_DMC_T1 3
+#endif
+// Probability smoothing in the same Q10 units (256 = 0.25 bit).
+#ifndef FUS_DMC_ALPHA
+#define FUS_DMC_ALPHA 1
+#endif
+#ifndef FUS_DMC_RESET_FULL
+#define FUS_DMC_RESET_FULL 1
+#endif
+
 // Number of first-stage mixers that see the eight experimental lanes.  The
 // remaining mixers keep the proven 32-lane geometry, reducing weight-row cache
 // pressure while preserving orthogonal context views of the new evidence.
 #ifndef FUS_WIDE_MIXERS
 #define FUS_WIDE_MIXERS 6
+#endif
+
+
+// Crown2 verified indirect evidence lanes (dblind + wordind only; mixer2l is
+// deliberately excluded).  Lanes 40..45 are evidence and 46..47 stay zero.
+#ifndef FUS_CROWN_DBLIND
+#define FUS_CROWN_DBLIND 1
+#endif
+#ifndef FUS_CROWN_DBLIND3
+#define FUS_CROWN_DBLIND3 1
+#endif
+#ifndef FUS_CROWN_WORDIND
+#define FUS_CROWN_WORDIND 1
+#endif
+#ifndef FUS_CROWN_LANE_INIT
+#define FUS_CROWN_LANE_INIT 256
+#endif
+#ifndef FUS_CROWN_BIT_SLOTS_LOG2
+#define FUS_CROWN_BIT_SLOTS_LOG2 16
+#endif
+#ifndef FUS_CROWN_FAST_HOME
+#define FUS_CROWN_FAST_HOME 0
+#endif
+#ifndef FUS_CROWN_COUNT_LIMIT
+#define FUS_CROWN_COUNT_LIMIT 31
+#endif
+// Causal ZIP-awake suppression for Crown2 evidence/training.  Kept
+// compile-time selectable while the composition interaction is measured.
+#ifndef FUS_CROWN_ZIP_GATE
+#define FUS_CROWN_ZIP_GATE 0
 #endif
 
 // Adaptive subword-transform gate as an exact rational shrinkage test on
@@ -430,7 +721,68 @@
 namespace pipr_fusion {
 
 static constexpr uint32_t MAGIC = 0x52504950u; // "PIPR"
-static constexpr uint8_t FORMAT_VERSION = 6;
+static constexpr uint8_t FORMAT_VERSION = 8;
+
+// Runtime-selectable model geometry.  The compact legacy geometry is encoded
+// as all-zero shifts and is bit-for-bit identical to the pre-scale format.
+// Format v7 archives store this packed word in their header; v4-v6 archives
+// implicitly use zero shifts.  Each field is an additional log2 table scale
+// applied only after the input-size gate in the compressor.
+struct ModelGeom {
+    uint8_t nib_shift = 0;
+    uint8_t top_shift = 0;
+    uint8_t match_shift = 0;
+    uint8_t ppmd_shift = 0;
+    uint8_t sse_shift = 0;
+
+    bool operator==(const ModelGeom &o) const noexcept {
+        return nib_shift == o.nib_shift && top_shift == o.top_shift &&
+               match_shift == o.match_shift && ppmd_shift == o.ppmd_shift &&
+               sse_shift == o.sse_shift;
+    }
+    static ModelGeom policy_geom(int hs, bool single_thread) noexcept {
+        ModelGeom g;
+        if (hs <= 0) return g;
+        g.nib_shift = (uint8_t)(single_thread ? std::min(3, hs + 1) : hs);
+        g.top_shift = g.match_shift = g.ppmd_shift = (uint8_t)hs;
+        g.sse_shift = (uint8_t)(single_thread ? hs : 1);
+        return g;
+    }
+    int policy_id() const noexcept {
+        for (int hs = 1; hs <= 3; ++hs) {
+            if (*this == policy_geom(hs, false)) return hs * 2 - 1;
+            if (*this == policy_geom(hs, true)) return hs * 2;
+        }
+        return 0;
+    }
+    static ModelGeom from_policy_id(int id) noexcept {
+        if (id <= 0 || id > 6) return ModelGeom{};
+        return policy_geom((id + 1) / 2, (id & 1) == 0);
+    }
+
+    uint32_t pack() const noexcept {
+        return (uint32_t)nib_shift |
+               ((uint32_t)top_shift << 3) |
+               ((uint32_t)match_shift << 6) |
+               ((uint32_t)ppmd_shift << 9) |
+               ((uint32_t)sse_shift << 12);
+    }
+
+    static ModelGeom unpack(uint32_t v) noexcept {
+        ModelGeom g;
+        g.nib_shift = (uint8_t)(v & 7u);
+        g.top_shift = (uint8_t)((v >> 3) & 7u);
+        g.match_shift = (uint8_t)((v >> 6) & 7u);
+        g.ppmd_shift = (uint8_t)((v >> 9) & 7u);
+        g.sse_shift = (uint8_t)((v >> 12) & 7u);
+        return g;
+    }
+
+    bool any() const noexcept {
+        return nib_shift != 0 || top_shift != 0 || match_shift != 0 ||
+               ppmd_shift != 0 || sse_shift != 0;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Fast 64-bit / 32-bit mixing hash
@@ -469,38 +821,41 @@ class ZeroBuf {
 public:
     ZeroBuf() = default;
     explicit ZeroBuf(size_t n) : n_(n) {
-        if (n > 0) {
-            ptr_ = static_cast<T *>(std::calloc(n, sizeof(T)));
-            if (!ptr_) std::abort();
-        }
+        if (n > 0) ptr_ = allocate_aligned(n_, base_);
     }
-    ~ZeroBuf() { std::free(ptr_); }
+    ~ZeroBuf() { std::free(base_); }
     ZeroBuf(const ZeroBuf &o) : n_(o.n_) {
         if (n_ > 0) {
-            ptr_ = static_cast<T *>(std::calloc(n_, sizeof(T)));
-            if (!ptr_) std::abort();
+            ptr_ = allocate_aligned(n_, base_);
             sparse_copy_from(o);
         }
     }
     ZeroBuf &operator=(const ZeroBuf &o) {
         if (this == &o) return *this;
-        std::free(ptr_);
+        std::free(base_);
+        base_ = nullptr;
+        ptr_ = nullptr;
         n_ = o.n_;
         if (n_ > 0) {
-            ptr_ = static_cast<T *>(std::calloc(n_, sizeof(T)));
-            if (!ptr_) std::abort();
+            ptr_ = allocate_aligned(n_, base_);
             sparse_copy_from(o);
-        } else {
-            ptr_ = nullptr;
         }
         return *this;
     }
-    ZeroBuf(ZeroBuf &&o) noexcept : ptr_(o.ptr_), n_(o.n_) { o.ptr_ = nullptr; o.n_ = 0; }
+    ZeroBuf(ZeroBuf &&o) noexcept : ptr_(o.ptr_), base_(o.base_), n_(o.n_) {
+        o.ptr_ = nullptr;
+        o.base_ = nullptr;
+        o.n_ = 0;
+    }
     ZeroBuf &operator=(ZeroBuf &&o) noexcept {
         if (this == &o) return *this;
-        std::free(ptr_);
-        ptr_ = o.ptr_; n_ = o.n_;
-        o.ptr_ = nullptr; o.n_ = 0;
+        std::free(base_);
+        ptr_ = o.ptr_;
+        base_ = o.base_;
+        n_ = o.n_;
+        o.ptr_ = nullptr;
+        o.base_ = nullptr;
+        o.n_ = 0;
         return *this;
     }
     inline T &operator[](size_t i) noexcept { return ptr_[i]; }
@@ -523,12 +878,21 @@ private:
     }
 
     void sparse_copy_from(const ZeroBuf &o) noexcept {
-        for (size_t i = 0; i < n_; ++i) {
-            if (nonzero_entry(o.ptr_[i])) ptr_[i] = o.ptr_[i];
-        }
+        std::memcpy(ptr_, o.ptr_, bytes());
+    }
+
+    static T *allocate_aligned(size_t n, void *&base) noexcept {
+        constexpr size_t alignment = alignof(T) < alignof(void *) ? alignof(void *) : alignof(T);
+        const size_t bytes = n * sizeof(T) + alignment - 1;
+        base = std::calloc(1, bytes);
+        if (!base) std::abort();
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t aligned = (raw + alignment - 1) & ~(uintptr_t)(alignment - 1);
+        return reinterpret_cast<T *>(aligned);
     }
 
     T *ptr_ = nullptr;
+    void *base_ = nullptr;
     size_t n_ = 0;
 };
 
@@ -562,21 +926,24 @@ struct Tables {
             if (v > 2047) v = 2047;
             stretch12[i] = (int16_t)v;
         }
-        for (int i = 0; i < 65536; ++i) {
-            double p = (i + 0.5) / 65536.0;
-            double s = std::log(p / (1.0 - p)) * 256.0;
-            int v = (int)std::llround(s);
-            if (v < -2048) v = -2048;
-            if (v > 2047) v = 2047;
-            stretch16[i] = (int16_t)v;
-        }
         for (int i = 0; i < 32; ++i) {
             double pf = (i + 0.5) / 65536.0;
             double sv = std::log(pf / (1.0 - pf)) * 256.0;
             stretch_lo16[i] = (int16_t)std::clamp((int)std::llround(sv), -2048, 2047);
         }
+        // Fine 16-bit inverse-logit table used by the proper-composite combiner.
+        // The legacy APM path below deliberately keeps its coarser three-branch
+        // stretch_p16 quantization; these tables are semantically distinct.
+        for (int i = 0; i < 65536; ++i) {
+            double p = (i + 0.5) / 65536.0;
+            double sv = std::log(p / (1.0 - p)) * 256.0;
+            int v = (int)std::llround(sv);
+            if (v < -2048) v = -2048;
+            if (v > 2047) v = 2047;
+            stretch16[i] = (int16_t)v;
+        }
         for (int i = 0; i < 1024; ++i) {
-            dt[i] = (uint16_t)(16384 / (i + i + 3));
+            dt[i] = (uint16_t)(16384 / (i + 2));
             log256[i] = (i == 0) ? 0 : (int16_t)std::llround(std::log((double)i) * 256.0);
         }
         for (int c = 0; c < 256; ++c) {
@@ -606,6 +973,43 @@ struct Tables {
 };
 
 static const Tables G_TAB;
+
+// Integer Q8 bit-cost table for causal byte-surprise tracking.  The table is
+// generated once with exact fixed-point integer operations; index x is the
+// cost of the coded probability x/65536 in units of 1/256 bit.
+namespace bitcost {
+inline uint32_t log2_q8(uint32_t x) {
+    if (x == 0) return 0;
+    uint32_t k = 0;
+    while (k < 16 && (uint32_t(1) << (k + 1)) <= x) ++k;
+    uint32_t z = (x << 8) >> k;  // normalized mantissa in [256,511], Q8
+    uint32_t frac = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        z = (z * z) >> 8;
+        if (z >= 512) {
+            z >>= 1;
+            frac |= 0x80u >> i;
+        }
+    }
+    return (k << 8) + frac;
+}
+
+inline std::array<uint16_t, 65536> make_cost_q8() {
+    std::array<uint16_t, 65536> out{};
+    for (uint32_t x = 1; x < 65536; ++x) {
+        out[x] = (uint16_t)(4096u - log2_q8(x));
+    }
+    return out;
+}
+
+static const std::array<uint16_t, 65536> COST_Q8 = make_cost_q8();
+
+inline uint16_t cost_q8(uint16_t p16, int bit) noexcept {
+    uint32_t q = bit ? (uint32_t)p16 : (65536u - (uint32_t)p16);
+    q = std::clamp(q, 1u, 65535u);
+    return COST_Q8[q];
+}
+} // namespace bitcost
 
 #if FUS_USE_RMSPROP
 // ---------------------------------------------------------------------------
@@ -748,7 +1152,7 @@ inline void train_update(int16_t *weights, uint32_t *power, uint32_t *inv_cache,
 #endif
     for (int i = 0; i < NMODELS; i += 8) {
         int16x8_t t8 = vld1q_s16(inputs + i);
-        bool has_input = vmaxvq_s16(t8) != 0 || vminvq_s16(t8) != 0;
+        bool has_input = vmaxvq_u16(vreinterpretq_u16_s16(t8)) != 0;
         if (!refresh && !has_input) continue;
         int32x4_t tlo = vmovl_s16(vget_low_s16(t8));
         int32x4_t thi = vmovl_s16(vget_high_s16(t8));
@@ -816,182 +1220,124 @@ inline void train_update(int16_t *weights, uint32_t *power, uint32_t *inv_cache,
 #endif // FUS_USE_RMSPROP
 
 // ---------------------------------------------------------------------------
-// Deterministic 256-state (n0, n1) bit-history state machine
+// Algorithmic PAQ-style 256-state bit-history automaton.  States 0..30 are
+// exact histories through length four; longer histories use the classic
+// count-pair lattice bounded by (42,41,13,6,5), with PAQ logarithmic
+// opposite-count discounting.  States 253..255 are inert neutral padding.
 // ---------------------------------------------------------------------------
 struct StateTable {
     uint8_t next[256][2];
     uint16_t init_p12[256];
     uint8_t prio[256];
 
-    StateTable() {
-#if FUS_USE_NEW_STATETABLE
-        // CMTurbo upgraded state machine: last-bit-aware small mixed counts and
-        // aggressive regime-shift minority decay, kept in next[256][2] form.
-        struct St { uint8_t n0, n1; int8_t last; };
-        std::vector<St> st;
-        st.reserve(256);
-        st.push_back({0, 0, -1});
-        for (int k = 1; k <= 42; ++k) {
-            st.push_back({(uint8_t)k, 0, 0});
-            st.push_back({0, (uint8_t)k, 1});
-        }
-        for (int n0 = 1; n0 <= 4; ++n0) {
-            for (int n1 = 1; n1 <= 4; ++n1) {
-                st.push_back({(uint8_t)n0, (uint8_t)n1, 0});
-                st.push_back({(uint8_t)n0, (uint8_t)n1, 1});
-            }
-        }
-        for (int k = 5; k <= 8; ++k) {
-            st.push_back({(uint8_t)k, 1, 0});
-            st.push_back({(uint8_t)k, 1, 1});
-            st.push_back({1, (uint8_t)k, 0});
-            st.push_back({1, (uint8_t)k, 1});
-        }
-        for (int k = 5; k <= 6; ++k) {
-            st.push_back({(uint8_t)k, 2, 0});
-            st.push_back({(uint8_t)k, 2, 1});
-            st.push_back({2, (uint8_t)k, 0});
-            st.push_back({2, (uint8_t)k, 1});
-        }
-        for (int n0 = 1; n0 <= 8; ++n0) {
-            for (int n1 = 1; n1 <= 8; ++n1) {
-                if (n0 <= 4 && n1 <= 4) continue;
-                if ((n0 == 1 && n1 >= 5 && n1 <= 8) || (n1 == 1 && n0 >= 5 && n0 <= 8)) continue;
-                if ((n0 == 2 && (n1 == 5 || n1 == 6)) || (n1 == 2 && (n0 == 5 || n0 == 6))) continue;
-                st.push_back({(uint8_t)n0, (uint8_t)n1, -1});
-            }
-        }
-        for (int k = 9; k <= 26; ++k) {
-            st.push_back({(uint8_t)k, 1, -1});
-            st.push_back({1, (uint8_t)k, -1});
-        }
-        for (int k = 9; k <= 18; ++k) {
-            st.push_back({(uint8_t)k, 2, -1});
-            st.push_back({2, (uint8_t)k, -1});
-        }
-        const int extras[][2] = {
-            {9, 3}, {3, 9}, {11, 3}, {3, 11}, {14, 3}, {3, 14}, {18, 3}, {3, 18},
-            {10, 5}, {5, 10}, {12, 4}, {4, 12}, {12, 8}, {8, 12}, {12, 12},
-            {16, 6}, {6, 16}, {16, 12}, {12, 16},
-        };
-        for (auto &e : extras) if (st.size() < 256) st.push_back({(uint8_t)e[0], (uint8_t)e[1], -1});
-        while (st.size() < 256) st.push_back({20, 20, -1});
+    StateTable() { build_paq(); }
 
-        auto find_closest = [&](int t0, int t1, int last_bit) -> uint8_t {
-            for (size_t i = 0; i < st.size(); ++i) {
-                if (st[i].n0 == t0 && st[i].n1 == t1 && st[i].last == last_bit) return (uint8_t)i;
+    static inline uint16_t make_init_p12(int n0, int n1) noexcept {
+        double p = (n1 + 0.5) / (n0 + n1 + 1.0);
+        return (uint16_t)std::clamp((int)std::llround(p * 4096.0), 1, 4095);
+    }
+
+    void build_paqgen(const std::array<int, 5> &bounds, int discount_div) {
+        constexpr int N = 96;
+        uint8_t t[N][N][2] = {};
+        int ilogt[N] = {};
+        uint32_t lx = 14155776;
+        ilogt[1] = (int)(lx >> 24);
+        for (int i = 2; i < N; ++i) {
+            lx += 774541002u / (uint32_t)(i * 2 - 1);
+            ilogt[i] = (int)(lx >> 24);
+        }
+
+        auto num_states = [&](int x, int y, auto &&self) -> int {
+            if (x < y) return self(y, x, self);
+            if (x < 0 || y < 0 || x >= N || y >= (int)bounds.size() || x >= bounds[y]) return 0;
+            if (x + y <= 4) {
+                int r = 1;
+                for (int i = x + 1; i <= x + y; ++i) r *= i;
+                for (int i = 2; i <= y; ++i) r /= i;
+                return r;
             }
-            for (size_t i = 0; i < st.size(); ++i) {
-                if (st[i].n0 == t0 && st[i].n1 == t1 && st[i].last == -1) return (uint8_t)i;
-            }
-            double p_target = (t1 + 0.5) / (t0 + t1 + 1.0);
-            double tot_target = (double)(t0 + t1);
-            int best = 0;
-            double best_cost = 1e18;
-            for (size_t i = 1; i < st.size(); ++i) {
-                if ((t0 > 0 && st[i].n0 == 0) || (t1 > 0 && st[i].n1 == 0)) continue;
-                double p = (st[i].n1 + 0.5) / (st[i].n0 + st[i].n1 + 1.0);
-                double tot = (double)(st[i].n0 + st[i].n1);
-                double dp = p - p_target;
-                double dtot = (tot - tot_target) / (tot_target + 4.0);
-                double lpen = (st[i].last != -1 && st[i].last != last_bit) ? 0.5 : 0.0;
-                double cost = dp * dp * 200.0 + dtot * dtot + lpen;
-                if (cost < best_cost) { best_cost = cost; best = (int)i; }
-            }
-            return (uint8_t)best;
+            return 1 + ((y > 0 && x + y < 16) ? 1 : 0);
+        };
+        auto discount = [&](int x) -> int {
+            if (x <= 2) return x;
+            int q = ilogt[std::min(x, N - 1)] / std::max(1, discount_div) - 1;
+            return std::max(1, q);
         };
 
-        for (int s = 0; s < 256; ++s) {
-            int n0 = st[s].n0, n1 = st[s].n1;
-            double bias = (st[s].last == 1) ? 0.15 : ((st[s].last == 0) ? -0.15 : 0.0);
-            double p = (n1 + 0.5 + bias) / (n0 + n1 + 1.0);
-            init_p12[s] = (uint16_t)std::clamp((int)std::llround(p * 4096.0), 1, 4095);
-            prio[s] = (uint8_t)std::min(255, n0 + n1);
-            {
-                int a0 = n0 + 1, a1 = n1;
-                if (n0 == 0 && n1 >= 4) a1 = 1 + (int)std::sqrt((double)n1 * 1.8);
-                else if (a1 > 2) a1 = (a1 >> 1) + 1;
-                else if (a1 > 0 && a0 > 26) a0 = (a0 >> 1) + 1;
-                if (a0 > 42) a0 = 42;
-                next[s][0] = find_closest(a0, a1, 0);
-            }
-            {
-                int a0 = n0, a1 = n1 + 1;
-                if (n1 == 0 && n0 >= 4) a0 = 1 + (int)std::sqrt((double)n0 * 1.8);
-                else if (a0 > 2) a0 = (a0 >> 1) + 1;
-                else if (a0 > 0 && a1 > 26) a1 = (a1 >> 1) + 1;
-                if (a1 > 42) a1 = 42;
-                next[s][1] = find_closest(a0, a1, 1);
+        int state = 0;
+        for (int i = 0; i < 256; ++i) {
+            for (int y = 0; y <= i; ++y) {
+                int x = i - y;
+                int n = num_states(x, y, num_states);
+                if (n) {
+                    if (state + n > 256) return build_paqgen({42, 41, 13, 6, 5}, 6);
+                    t[x][y][0] = (uint8_t)state;
+                    t[x][y][1] = (uint8_t)n;
+                    state += n;
+                }
             }
         }
-#else
-        struct Pair { uint8_t n0, n1; };
-        std::vector<Pair> pairs;
-        pairs.reserve(256);
-        pairs.push_back({0, 0});
-        for (int k = 1; k <= 40; ++k) {
-            pairs.push_back({(uint8_t)k, 0});
-            pairs.push_back({0, (uint8_t)k});
-        }
-        for (int n0 = 1; n0 <= 8; ++n0) {
-            for (int n1 = 1; n1 <= 8; ++n1) pairs.push_back({(uint8_t)n0, (uint8_t)n1});
-        }
-        for (int k = 9; k <= 28; ++k) {
-            pairs.push_back({(uint8_t)k, 1});
-            pairs.push_back({1, (uint8_t)k});
-        }
-        for (int k = 9; k <= 22; ++k) {
-            pairs.push_back({(uint8_t)k, 2});
-            pairs.push_back({2, (uint8_t)k});
-        }
-        for (int k = 9; k <= 18; ++k) {
-            pairs.push_back({(uint8_t)k, 3});
-            pairs.push_back({3, (uint8_t)k});
-        }
-        const int extras[][2] = {
-            {10, 5}, {5, 10}, {12, 4}, {4, 12}, {12, 6}, {6, 12},
-            {12, 8}, {8, 12}, {12, 10}, {10, 12}, {12, 12},
-            {16, 4}, {4, 16}, {16, 8}, {8, 16}, {16, 12}, {12, 16}, {16, 16},
-            {24, 6}, {6, 24}, {24, 12}, {12, 24}, {24, 24},
-        };
-        for (auto &e : extras) if (pairs.size() < 256) pairs.push_back({(uint8_t)e[0], (uint8_t)e[1]});
-        while (pairs.size() < 256) pairs.push_back({24, 24});
 
-        auto find_closest = [&](int t0, int t1) -> uint8_t {
-            for (size_t i = 0; i < pairs.size(); ++i) if (pairs[i].n0 == t0 && pairs[i].n1 == t1) return (uint8_t)i;
-            double p_target = (t1 + 0.5) / (t0 + t1 + 1.0);
-            double tot_target = (double)(t0 + t1);
-            int best = 0;
-            double best_cost = 1e18;
-            for (size_t i = 1; i < pairs.size(); ++i) {
-                double p = (pairs[i].n1 + 0.5) / (pairs[i].n0 + pairs[i].n1 + 1.0);
-                double tot = (double)(pairs[i].n0 + pairs[i].n1);
-                if ((t0 > 0 && pairs[i].n0 == 0) || (t1 > 0 && pairs[i].n1 == 0)) continue;
-                double dp = p - p_target;
-                double dtot = (tot - tot_target) / (tot_target + 4.0);
-                double cost = dp * dp * 200.0 + dtot * dtot;
-                if (cost < best_cost) { best_cost = cost; best = (int)i; }
+        auto next_counts = [&](int x, int y, int bit, auto &&self) -> std::pair<int, int> {
+            if (x < y) {
+                auto r = self(y, x, 1 - bit, self);
+                return {r.second, r.first};
             }
-            return (uint8_t)best;
+            if (bit) {
+                ++y;
+                x = discount(x);
+            } else {
+                ++x;
+                y = discount(y);
+            }
+            while (x >= 0 && y >= 0 && x < N && y < N && !t[x][y][1]) {
+                if (y < 2) {
+                    --x;
+                } else {
+                    x = (x * (y - 1) + (y / 2)) / y;
+                    --y;
+                }
+            }
+            if (x < 0 || y < 0 || x >= N || y >= N || !t[x][y][1]) return {0, 0};
+            return {x, y};
         };
 
-        for (int s = 0; s < 256; ++s) {
-            int n0 = pairs[s].n0, n1 = pairs[s].n1;
-            double p = (n1 + 0.5) / (n0 + n1 + 1.0);
-            init_p12[s] = (uint16_t)std::clamp((int)std::llround(p * 4096.0), 1, 4095);
-            prio[s] = (uint8_t)std::min(255, n0 + n1);
-            int a0 = n0 + 1, a1 = n1;
-            if (a1 > 2) a1 = (a1 >> 1) + 1;
-            else if (a1 > 0 && a0 > 28) a0 = (a0 >> 1) + 1;
-            if (a0 > 40) a0 = 40;
-            next[s][0] = find_closest(a0, a1);
-            a0 = n0; a1 = n1 + 1;
-            if (a0 > 2) a0 = (a0 >> 1) + 1;
-            else if (a0 > 0 && a1 > 28) a1 = (a1 >> 1) + 1;
-            if (a1 > 40) a1 = 40;
-            next[s][1] = find_closest(a0, a1);
+        state = 0;
+        for (int i = 0; i < N && state < 256; ++i) {
+            for (int y = 0; y <= i && state < 256; ++y) {
+                int x = i - y;
+                for (int k = 0; k < t[x][y][1] && state < 256; ++k) {
+                    int ns0 = 0, ns1 = 0;
+                    if (state < 15) {
+                        int x0 = x + 1, y0 = y;
+                        int x1 = x, y1 = y + 1;
+                        ns0 = t[x0][y0][0] + state - t[x][y][0];
+                        ns1 = t[x1][y1][0] + state - t[x][y][0];
+                        if (x > 0) ns1 += t[x - 1][y + 1][1];
+                    } else if (t[x][y][1]) {
+                        auto c0 = next_counts(x, y, 0, next_counts);
+                        auto c1 = next_counts(x, y, 1, next_counts);
+                        ns0 = t[c0.first][c0.second][0];
+                        ns1 = t[c1.first][c1.second][0] + (t[c1.first][c1.second][1] > 1 ? 1 : 0);
+                    }
+                    next[state][0] = (uint8_t)ns0;
+                    next[state][1] = (uint8_t)ns1;
+                    init_p12[state] = make_init_p12(x, y);
+                    prio[state] = (uint8_t)std::min(255, x + y);
+                    ++state;
+                }
+            }
         }
-#endif
+        for (; state < 256; ++state) {
+            next[state][0] = next[state][1] = (uint8_t)state;
+            init_p12[state] = 2048;
+            prio[state] = 0;
+        }
+    }
+
+    void build_paq() {
+        build_paqgen({42, 41, 13, 6, 5}, 6);
     }
 };
 
@@ -1002,20 +1348,38 @@ static const StateTable G_ST;
 // ---------------------------------------------------------------------------
 class StateMap {
 public:
-    explicit StateMap(int n = 256, int limit = 256) : limit_(limit), t_(n) {
+    explicit StateMap(int n = 256, int limit = 256, bool nibble_state = false) : limit_(limit), t_(n) {
+        const uint32_t init_count = nibble_state ? 4u : 0u;
         for (int i = 0; i < n; ++i) {
             uint32_t p12 = (n == 256) ? G_ST.init_p12[i] : 2048u;
-            t_[i] = (p12 << 20);
+            t_[i] = (p12 << 20) | init_count;
         }
     }
 
     inline int p(int cx) noexcept {
         cxt_ = cx;
-        return (int)(t_[cx] >> 20);
+        last_v_ = t_[cx];
+        return (int)(last_v_ >> 20);
     }
 
     inline void update(int bit) noexcept {
-        uint32_t &val = t_[cxt_];
+        uint32_t val = update_value(last_v_, bit);
+        t_[cxt_] = val;
+        last_v_ = val;
+    }
+
+    // Exact one-load predict+update used by the plaintext-hinted encoder.
+    inline int p_update(int cx, int bit) noexcept {
+        cxt_ = cx;
+        uint32_t v = t_[cx];
+        int r = (int)(v >> 20);
+        last_v_ = update_value(v, bit);
+        t_[cx] = last_v_;
+        return r;
+    }
+
+private:
+    inline uint32_t update_value(uint32_t val, int bit) const noexcept {
         uint32_t n = val & 1023u;
         uint32_t pr = val >> 10;
         if ((int)n < limit_) ++n;
@@ -1026,12 +1390,12 @@ public:
 #else
         pr = (uint32_t)((int)pr + (((int64_t)err * G_TAB.dt[n]) >> 14));
 #endif
-        val = (pr << 10) | n;
+        return (pr << 10) | n;
     }
 
-private:
     int limit_;
     int cxt_ = 0;
+    uint32_t last_v_ = 0;
     std::vector<uint32_t> t_;
 };
 
@@ -1044,11 +1408,12 @@ public:
 
     inline int p12(int cx) noexcept {
         cxt_ = cx;
-        return (int)(t_[cx] >> 20);
+        last_v32_ = t_[cx];
+        return (int)(last_v32_ >> 20);
     }
 
     inline void update(int bit) noexcept {
-        uint32_t &v = t_[cxt_];
+        uint32_t v = last_v32_;
         uint32_t n = v & 1023u;
         uint32_t pr = v >> 10;
         n += (n < (uint32_t)limit_);
@@ -1056,29 +1421,48 @@ public:
         int err = target - (int)pr;
         pr = (uint32_t)((int)pr + (((err >> 4) * (int)G_TAB.dt[n]) >> 10));
         v = (pr << 10) | n;
+        t_[cxt_] = v;
+        last_v32_ = v;
     }
 
 private:
     int limit_;
     int cxt_ = 0;
+    uint32_t last_v32_ = 0;
     std::vector<uint32_t> t_;
 #else
     explicit DirectMap(int n, int shift = 5) : shift_(shift), t_(n, 1u << 15) {}
 
     inline int p12(int cx) noexcept {
         cxt_ = cx;
-        return std::clamp((int)(t_[cx] >> 4), 1, 4095);
+        last_v_ = t_[cx];
+        return std::clamp((int)(last_v_ >> 4), 1, 4095);
     }
 
     inline void update(int bit) noexcept {
-        uint16_t &pr = t_[cxt_];
+        uint16_t pr = last_v_;
         if (bit) pr += (uint16_t)((65535u - pr) >> shift_);
         else pr -= (uint16_t)(pr >> shift_);
+        t_[cxt_] = pr;
+        last_v_ = pr;
+    }
+
+    inline int p12_update(int cx, int bit) noexcept {
+        cxt_ = cx;
+        uint16_t v = t_[cx];
+        int r = std::clamp((int)(v >> 4), 1, 4095);
+        uint16_t pr = v;
+        if (bit) pr += (uint16_t)((65535u - pr) >> shift_);
+        else pr -= (uint16_t)(pr >> shift_);
+        t_[cx] = pr;
+        last_v_ = pr;
+        return r;
     }
 
 private:
     int shift_;
     int cxt_ = 0;
+    uint16_t last_v_ = 0;
     std::vector<uint16_t> t_;
 #endif
 };
@@ -1094,10 +1478,11 @@ struct alignas(32) NibbleBucket {
 
 class NibbleHashModel {
 public:
-    NibbleHashModel(uint32_t log2_buckets, int sm_limit = 200)
+    NibbleHashModel(uint32_t log2_buckets, int sm_limit = 512, int cond_mode = 0)
         : mask_((1u << log2_buckets) - 1u),
           table_(1u << log2_buckets),
-          sm_(256, sm_limit) {}
+          cond_mode_(cond_mode),
+          sm_(256 * (cond_mode ? 16 : 1), sm_limit, true) {}
 
     inline void prefetch(uint64_t h) const noexcept {
         __builtin_prefetch(&table_[h & mask_], 1, 1);
@@ -1125,14 +1510,32 @@ public:
         cur_ = b.way[0].states;
     }
 
-    inline int predict(int nib_ctx) noexcept {
+    inline int sm_context(int st, int sm_cond) const noexcept {
+        return cond_mode_ ? (st + ((sm_cond & 15) << 8)) : st;
+    }
+
+    inline int predict(int nib_ctx, int sm_cond = 0) noexcept {
         st_ptr_ = &cur_[nib_ctx - 1];
-        return sm_.p(*st_ptr_);
+        last_state_ = *st_ptr_;
+        return sm_.p(sm_context(last_state_, sm_cond));
     }
 
     inline void update(int bit) noexcept {
         sm_.update(bit);
-        *st_ptr_ = G_ST.next[*st_ptr_][bit];
+        const uint8_t ns = G_ST.next[last_state_][bit];
+        *st_ptr_ = ns;
+        last_state_ = ns;
+    }
+
+    // Exact fused plaintext-encoder form: the returned probability is read
+    // before the state-map update, while the nibble state transition itself is
+    // independent of that probability update.
+    inline int predict_update(int nib_ctx, int bit, int sm_cond = 0) noexcept {
+        st_ptr_ = &cur_[nib_ctx - 1];
+        uint8_t st = *st_ptr_;
+        int r = sm_.p_update(sm_context(st, sm_cond), bit);
+        *st_ptr_ = G_ST.next[st][bit];
+        return r;
     }
 
     void reset_transient() noexcept {
@@ -1143,11 +1546,12 @@ public:
 private:
     uint32_t mask_;
     ZeroBuf<NibbleBucket> table_;
+    int cond_mode_ = 0;
     StateMap sm_;
     uint8_t *cur_ = nullptr;
     uint8_t *st_ptr_ = nullptr;
+    uint8_t last_state_ = 0;
 };
-
 
 // ---------------------------------------------------------------------------
 // CMTurbo Top3 byte bank: sixteen orthogonal byte-oriented context models.
@@ -1172,6 +1576,7 @@ static inline int16x8_t neon_logit8(uint16x8_t a1, uint16x8_t a0) noexcept {
     int16x8_t r = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(dlo)), vqmovn_s32(vcvtnq_s32_f32(dhi)));
     return vminq_s16(vmaxq_s16(r, vdupq_n_s16(-2048)), vdupq_n_s16(2047));
 }
+
 #endif
 
 struct alignas(32) Top3Bucket4 {
@@ -1209,6 +1614,10 @@ public:
         }
     }
 
+    inline void prefetch_lane(int m, uint64_t h) const noexcept {
+        __builtin_prefetch(&tab_[m][h & mask_[m]], 0, 3);
+    }
+
     inline void set_byte(const uint64_t *h) noexcept {
         alignas(16) uint8_t b0[16], b1[16], b2[16];
         alignas(16) uint8_t c0[16], c1[16], c2[16];
@@ -1228,8 +1637,12 @@ public:
             int w;
             if (__builtin_expect(hit != 0, 1)) {
                 w = __builtin_ctz(hit) >> 3;
-                b0[m] = bk.b[w][0]; b1[m] = bk.b[w][1]; b2[m] = bk.b[w][2];
-                c0[m] = bk.c[w][0]; c1[m] = bk.c[w][1]; c2[m] = bk.c[w][2];
+                uint32_t bv, cv;
+                std::memcpy(&bv, bk.b[w], 4);
+                std::memcpy(&cv, bk.c[w] - 1, 4);
+                cv >>= 8;
+                b0[m] = (uint8_t)bv; b1[m] = (uint8_t)(bv >> 8); b2[m] = (uint8_t)(bv >> 16);
+                c0[m] = (uint8_t)cv; c1[m] = (uint8_t)(cv >> 8); c2[m] = (uint8_t)(cv >> 16);
                 // Higher order models have lower escape noise; esc scaled cleanly
                 ev[m] = (uint16_t)(1u + (bk.esc[w] >> 1));
                 hmask |= (1u << m);
@@ -1372,8 +1785,8 @@ private:
     uint8_t cur_w_[N] = {};
     uint32_t hit_mask_ = 0;
 #if PIPR_NEON
-    uint8x16_t vtb0_, vtb1_, vtb2_, vac0_, vac1_, vac2_;
-    uint16x8_t ve_lo_, ve_hi_;
+    uint8x16_t vtb0_{}, vtb1_{}, vtb2_{}, vac0_{}, vac1_{}, vac2_{};
+    uint16x8_t ve_lo_{}, ve_hi_{};
 #else
     uint8_t sb0_[16]={}, sb1_[16]={}, sb2_[16]={};
     uint8_t sc0_[16]={}, sc1_[16]={}, sc2_[16]={};
@@ -1442,8 +1855,12 @@ public:
             int w;
             if (__builtin_expect(hit != 0, 1)) {
                 w = __builtin_ctz(hit) >> 3;
-                b0[m] = bk.b[w][0]; b1[m] = bk.b[w][1]; b2[m] = bk.b[w][2];
-                c0[m] = bk.c[w][0]; c1[m] = bk.c[w][1]; c2[m] = bk.c[w][2];
+                uint32_t bv, cv;
+                std::memcpy(&bv, bk.b[w], 4);
+                std::memcpy(&cv, bk.c[w] - 1, 4);
+                cv >>= 8;
+                b0[m] = (uint8_t)bv; b1[m] = (uint8_t)(bv >> 8); b2[m] = (uint8_t)(bv >> 16);
+                c0[m] = (uint8_t)cv; c1[m] = (uint8_t)(cv >> 8); c2[m] = (uint8_t)(cv >> 16);
                 ev[m] = (uint16_t)(1u + (bk.esc[w] >> 1));
                 hmask |= (1u << m);
             } else {
@@ -1599,7 +2016,18 @@ public:
           ht8_(1u << log2_ht8),
           ht4_(1u << log2_ht4),
           ht3_(allow_len3 ? (1u << 18) : 1u),
-          sm_(64 * 2 * 8, 256) {}
+          sm_(64 * 2 * 8 * 8, 256) {}
+
+    inline void prefetch_pos(uint32_t pos) const noexcept {
+        if (pos < 8) return;
+        uint64_t w8;
+        std::memcpy(&w8, buf_ + pos - 8, 8);
+        uint32_t w4 = (uint32_t)(w8 >> 32);
+        uint64_t key_hi = enhanced_2way_ ? (w8 >> 16) : w8;
+        __builtin_prefetch(&ht8_[(uint32_t)hash64(key_hi) & mask8_], 0, 3);
+        __builtin_prefetch(&ht4_[hash32(w4) & mask4_], 0, 3);
+        if (allow_len3_) __builtin_prefetch(&ht3_[hash32(w4 >> 8) & mask3_], 0, 3);
+    }
 
     MatchModel(const MatchModel &o)
         : buf_(o.buf_),
@@ -1609,6 +2037,7 @@ public:
           sm_(o.sm_),
           match_pos_(o.match_pos_),
           match_len_(o.match_len_),
+          match_dist_(o.match_dist_),
           expected_byte_(o.expected_byte_),
           active_in_byte_(o.active_in_byte_),
           used_sm_(o.used_sm_),
@@ -1618,11 +2047,12 @@ public:
             ht4_ = o.ht4_;
             ht3_ = o.ht3_;
         } else {
-            ht8_ = ZeroBuf<PairPos>(o.ht8_.size());
-            ht4_ = ZeroBuf<PairPos>(o.ht4_.size());
-            ht3_ = ZeroBuf<PairPos>(o.ht3_.size());
+            ht8_ = ZeroBuf<QuadPos>(o.ht8_.size());
+            ht4_ = ZeroBuf<QuadPos>(o.ht4_.size());
+            ht3_ = ZeroBuf<QuadPos>(o.ht3_.size());
             match_pos_ = 0;
             match_len_ = 0;
+            match_dist_ = 0;
             expected_byte_ = 0;
             active_in_byte_ = false;
             used_sm_ = false;
@@ -1645,50 +2075,52 @@ public:
         uint32_t h4 = hash32(w4) & mask4_;
         uint32_t w3 = w4 >> 8;
         uint32_t h3 = allow_len3_ ? (hash32(w3) & mask3_) : 0;
-        PairPos &q8 = ht8_[h8];
-        PairPos &q4 = ht4_[h4];
-        PairPos &q3 = ht3_[h3];
 
+        bool continuing = false;
         if (match_len_ > 0) {
             if (buf_[match_pos_] == buf_[pos - 1]) {
                 ++match_pos_;
                 if (match_len_ < 4096) ++match_len_;
+                continuing = true;
             } else {
                 match_len_ = 0;
             }
         }
 
-        if (match_len_ == 0) {
+        if (!continuing && match_len_ == 0) {
             int best_len = 0;
             uint32_t best_pos = 0;
 
             auto try_pos = [&](uint32_t cand, int min_len) {
                 if (cand < 8 || cand >= pos) return;
+                int len = 0;
                 if (min_len == 3) {
                     if (buf_[cand - 1] != buf_[pos - 1] ||
                         buf_[cand - 2] != buf_[pos - 2] ||
                         buf_[cand - 3] != buf_[pos - 3]) return;
-                    int len = 3;
-                    while (len < 64 && cand > (uint32_t)len &&
-                           buf_[cand - 1 - len] == buf_[pos - 1 - len]) {
-                        ++len;
+                    len = 3;
+                } else {
+                    uint32_t cw4;
+                    std::memcpy(&cw4, buf_ + cand - 4, 4);
+                    if (cw4 != w4) return;
+                    len = 4;
+                    if (min_len >= 6) {
+                        if (buf_[cand - 5] != buf_[pos - 5] || buf_[cand - 6] != buf_[pos - 6]) return;
+                        len = 6;
+                        if (min_len >= 8) {
+                            uint64_t cw8;
+                            std::memcpy(&cw8, buf_ + cand - 8, 8);
+                            if (cw8 != w8) return;
+                            len = 8;
+                        }
                     }
-                    if (len > best_len) { best_len = len; best_pos = cand; }
-                    return;
                 }
-                uint32_t cw4;
-                std::memcpy(&cw4, buf_ + cand - 4, 4);
-                if (cw4 != w4) return;
-                int len = 4;
-                if (min_len >= 6) {
-                    if (buf_[cand - 5] != buf_[pos - 5] || buf_[cand - 6] != buf_[pos - 6]) return;
-                    len = 6;
-                    if (min_len >= 8) {
-                        uint64_t cw8;
-                        std::memcpy(&cw8, buf_ + cand - 8, 8);
-                        if (cw8 != w8) return;
-                        len = 8;
-                    }
+                while (len + 8 <= 64 && cand > (uint32_t)(len + 7)) {
+                    uint64_t ca, pa;
+                    std::memcpy(&ca, buf_ + cand - (uint32_t)len - 8, 8);
+                    std::memcpy(&pa, buf_ + pos - (uint32_t)len - 8, 8);
+                    if (ca != pa) break;
+                    len += 8;
                 }
                 while (len < 64 && cand > (uint32_t)len &&
                        buf_[cand - 1 - len] == buf_[pos - 1 - len]) {
@@ -1697,38 +2129,39 @@ public:
                 if (len > best_len) { best_len = len; best_pos = cand; }
             };
 
+            auto try_table = [&](const ZeroBuf<QuadPos> &ht, uint32_t h, int min_len) {
+                const QuadPos &pp = ht[h];
+                try_pos(pp.p0, min_len);
+                try_pos(pp.p1, min_len);
+                try_pos(pp.p2, min_len);
+                try_pos(pp.p3, min_len);
+            };
+
             if (enhanced_2way_) {
-                try_pos(q8.p0, 6);
-                try_pos(q8.p1, 6);
-                if (best_len < 6) {
-                    try_pos(q4.p0, 4);
-                    try_pos(q4.p1, 4);
-                }
-                if (allow_len3_ && best_len < 4) {
-                    try_pos(q3.p0, 3);
-                    try_pos(q3.p1, 3);
-                }
+                if (best_len < 8) try_table(ht8_, h8, 6);
+                if (best_len < 5) try_table(ht4_, h4, 4);
+                if (allow_len3_ && best_len < 4) try_table(ht3_, h3, 3);
             } else {
-                try_pos(q8.p0, 8);
-                if (best_len == 0) try_pos(q8.p1, 8);
-                if (best_len == 0) try_pos(q4.p0, 4);
-                if (allow_len3_ && best_len == 0) try_pos(q3.p0, 3);
+                if (best_len == 0) try_table(ht8_, h8, 8);
+                if (best_len == 0) try_table(ht4_, h4, 4);
+                if (allow_len3_ && best_len == 0) try_table(ht3_, h3, 3);
             }
             match_len_ = best_len;
             match_pos_ = best_pos;
+            match_dist_ = (best_len > 0) ? (int)pos - (int)best_pos : 0;
         }
 
-        q8.p1 = q8.p0;
-        q8.p0 = pos;
-        q4.p1 = q4.p0;
-        q4.p0 = pos;
-        if (allow_len3_) {
-            q3.p1 = q3.p0;
-            q3.p0 = pos;
-        }
+        insert_pos(ht8_, h8, pos);
+        insert_pos(ht4_, h4, pos);
+        if (allow_len3_) insert_pos(ht3_, h3, pos);
 
         expected_byte_ = (match_len_ > 0) ? buf_[match_pos_] : 0;
         active_in_byte_ = (match_len_ > 0);
+    }
+
+    inline int sm_context(int exp_bit, int bit_idx, int len_bin) const noexcept {
+        const int db = distance_bin(match_dist_);
+        return ((db * 64 + len_bin) * 2 + exp_bit) * 8 + bit_idx;
     }
 
     inline int predict(int bit_idx) noexcept {
@@ -1739,8 +2172,7 @@ public:
         used_sm_ = true;
         int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
         int len_bin = (match_len_ < 63) ? match_len_ : 63;
-        int cx = ((len_bin << 1) | exp_bit) * 8 + bit_idx;
-        int sm_p = sm_.p(cx);
+        int sm_p = sm_.p(sm_context(exp_bit, bit_idx, len_bin));
         int eff_len = enhanced_2way_ ? (match_len_ * 2) : match_len_;
         int conf_p = exp_bit ? (4095 - (1024 / (eff_len + 2)))
                              : (1 + (1024 / (eff_len + 2)));
@@ -1758,39 +2190,308 @@ public:
         }
     }
 
+    // Exact encoder-side fusion of predict() and update().  The weighted
+    // probability is formed from the pre-update StateMap value; deactivation
+    // after a mismatch is the same independent state transition as update().
+    inline int predict_update(int bit, int bit_idx) noexcept {
+        if (!active_in_byte_ || match_len_ == 0) {
+            used_sm_ = false;
+            return 2048;
+        }
+        used_sm_ = true;
+        int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
+        int len_bin = (match_len_ < 63) ? match_len_ : 63;
+        int sm_p = sm_.p_update(sm_context(exp_bit, bit_idx, len_bin), bit);
+        int eff_len = enhanced_2way_ ? (match_len_ * 2) : match_len_;
+        int conf_p = exp_bit ? (4095 - (1024 / (eff_len + 2)))
+                             : (1 + (1024 / (eff_len + 2)));
+        if (bit != exp_bit) {
+            active_in_byte_ = false;
+            match_len_ = 0;
+        }
+        return (sm_p * 3 + conf_p) >> 2;
+    }
+
     inline int length() const noexcept { return active_in_byte_ ? match_len_ : 0; }
+
+    inline void prefetch_index_for_pos_w8(uint32_t pos, uint64_t w8) const noexcept {
+        if (pos < 8) return;
+        uint32_t w4 = (uint32_t)(w8 >> 32);
+        uint64_t key_hi = enhanced_2way_ ? (w8 >> 16) : w8;
+        uint32_t h8 = (uint32_t)hash64(key_hi) & mask8_;
+        uint32_t h4 = hash32(w4) & mask4_;
+        __builtin_prefetch(&ht8_[h8], 0, 3);
+        __builtin_prefetch(&ht4_[h4], 0, 3);
+        if (allow_len3_) {
+            uint32_t h3 = hash32(w4 >> 8) & mask3_;
+            __builtin_prefetch(&ht3_[h3], 0, 3);
+        }
+    }
+
+    inline void prefetch_index_for_pos(uint32_t pos) const noexcept {
+        if (pos < 8) return;
+        uint64_t w8;
+        std::memcpy(&w8, buf_ + pos - 8, 8);
+        prefetch_index_for_pos_w8(pos, w8);
+    }
 
     void rebind_buf(const uint8_t *buf) noexcept { buf_ = buf; }
 
     void reset_index() noexcept {
-        ht8_ = ZeroBuf<PairPos>(ht8_.size());
-        ht4_ = ZeroBuf<PairPos>(ht4_.size());
-        ht3_ = ZeroBuf<PairPos>(ht3_.size());
+        ht8_ = ZeroBuf<QuadPos>(ht8_.size());
+        ht4_ = ZeroBuf<QuadPos>(ht4_.size());
+        ht3_ = ZeroBuf<QuadPos>(ht3_.size());
         match_pos_ = 0;
         match_len_ = 0;
+        match_dist_ = 0;
         expected_byte_ = 0;
         active_in_byte_ = false;
         used_sm_ = false;
     }
 
 private:
-    struct PairPos { uint32_t p0, p1; };
+    struct QuadPos { uint32_t p0, p1, p2, p3; };
+
+    inline void insert_pos(ZeroBuf<QuadPos> &ht, uint32_t h, uint32_t pos) noexcept {
+        QuadPos &pp = ht[h];
+        pp.p3 = pp.p2;
+        pp.p2 = pp.p1;
+        pp.p1 = pp.p0;
+        pp.p0 = pos;
+    }
+
+    static inline int distance_bin(int d) noexcept {
+        if (d <= 1) return 0;
+        return std::min(7, 31 - __builtin_clz((uint32_t)d));
+    }
 
     const uint8_t *buf_;
     uint32_t mask8_, mask4_, mask3_;
     bool allow_len3_;
     bool enhanced_2way_;
-    ZeroBuf<PairPos> ht8_;
-    ZeroBuf<PairPos> ht4_;
-    ZeroBuf<PairPos> ht3_;
+    ZeroBuf<QuadPos> ht8_;
+    ZeroBuf<QuadPos> ht4_;
+    ZeroBuf<QuadPos> ht3_;
     StateMap sm_;
     uint32_t match_pos_ = 0;
     int match_len_ = 0;
+    int match_dist_ = 0;
     uint8_t expected_byte_ = 0;
     bool active_in_byte_ = false;
     bool used_sm_ = false;
     bool clone_index_ = true;
 };
+
+#if FUS_USE_SPARSE_MATCH
+// Causal one-byte-wildcard match predictor.  The exact MatchModel is excellent
+// inside long exact copies, but a single varying byte in the most recent four
+// bytes destroys all of its hash evidence.  This model indexes the three
+// possible four-byte skip-one contexts plus a case/digit-normalized six-byte
+// context, validates candidate positions against real history, and predicts
+// the continuation byte bit-by-bit.  It deliberately uses only bytes before
+// the current position, so encode and decode construct identical state.
+class SparseMatchModel {
+public:
+    explicit SparseMatchModel(const uint8_t *buf, uint32_t log2_ht = FUS_SPARSE_TABLE_BITS)
+        : buf_(buf), mask_((1u << log2_ht) - 1u), table_size_(1u << log2_ht),
+          sm_(4 * 8 * 2 * 8, 256) {
+        for (auto &t : ht_) t = ZeroBuf<PairPos>(table_size_);
+    }
+
+    SparseMatchModel(const SparseMatchModel &o)
+        : buf_(o.buf_), mask_(o.mask_), table_size_(o.table_size_), sm_(o.sm_),
+          active_(o.active_), used_sm_(o.used_sm_), clone_index_(o.clone_index_),
+          expected_byte_(o.expected_byte_), gap_kind_(o.gap_kind_), g_len_(o.g_len_) {
+        for (int i = 0; i < 4; ++i) {
+            if (o.clone_index_) ht_[i] = o.ht_[i];
+            else ht_[i] = ZeroBuf<PairPos>(o.ht_[i].size());
+        }
+        if (!o.clone_index_) clear_prediction();
+    }
+
+    void set_clone_index(bool v) noexcept { clone_index_ = v; }
+    void rebind_buf(const uint8_t *buf) noexcept { buf_ = buf; }
+
+    void reset_index() noexcept {
+        for (auto &t : ht_) t = ZeroBuf<PairPos>(t.size());
+        clear_prediction();
+    }
+
+    static inline uint8_t norm_byte(uint8_t c) noexcept {
+        if (c >= 'A' && c <= 'Z') return (uint8_t)(c + 32);
+        if (c >= '0' && c <= '9') return (uint8_t)'0';
+        return c;
+    }
+
+    inline void clear_active() noexcept { active_ = false; used_sm_ = false; }
+
+    // Index the current position and, when requested, select the best causal
+    // candidate.  Index maintenance is separated from validation so callers
+    // can skip expensive candidate scanning while an exact match is active.
+    inline void on_byte(uint32_t pos, bool need_prediction) noexcept {
+        clear_prediction();
+        if (pos < 8) return;
+        const uint8_t c1 = buf_[pos - 1];
+        const uint8_t c2 = buf_[pos - 2];
+        const uint8_t c3 = buf_[pos - 3];
+        const uint8_t c4 = buf_[pos - 4];
+        const uint8_t c5 = buf_[pos - 5];
+        const uint8_t c6 = buf_[pos - 6];
+
+        const uint32_t key1 = hash32((((uint32_t)c2 | ((uint32_t)c3 << 8) |
+                                     ((uint32_t)c4 << 16) | ((uint32_t)c5 << 24)) ^ 0x51a7u)) & mask_;
+        const uint32_t key2 = hash32((((uint32_t)c1 | ((uint32_t)c3 << 8) |
+                                     ((uint32_t)c4 << 16) | ((uint32_t)c5 << 24)) ^ 0x62b8u)) & mask_;
+        const uint32_t key3 = hash32((((uint32_t)c1 | ((uint32_t)c2 << 8) |
+                                     ((uint32_t)c4 << 16) | ((uint32_t)c5 << 24)) ^ 0x73c9u)) & mask_;
+        uint64_t nk = 0xcbf29ce484222325ULL;
+        const uint8_t nb[6] = {norm_byte(c1), norm_byte(c2), norm_byte(c3),
+                               norm_byte(c4), norm_byte(c5), norm_byte(c6)};
+        for (uint8_t b : nb) {
+            nk ^= b;
+            nk *= 0x100000001b3ULL;
+        }
+        const uint32_t keyn = (uint32_t)hash64(nk ^ 0x84da9f31ULL) & mask_;
+        const uint32_t keys[4] = {key1, key2, key3, keyn};
+
+        int best_score = 0;
+        uint32_t best_pos = 0;
+        int best_kind = 0;
+        int best_len = 0;
+        if (need_prediction) {
+            for (int kind = 0; kind < 4; ++kind) {
+                const PairPos &q = ht_[kind][keys[kind]];
+                const uint32_t cands[2] = {q.p0, q.p1};
+                for (uint32_t cand : cands) {
+                    int matched = 0, mismatched = 0;
+                    if (!validate(kind, cand, pos, matched, mismatched)) continue;
+                    // Prefer long corroborated suffixes, then the more specific
+                    // one-byte-gap shapes over the deliberately lossy normalized shape.
+                    const int score = matched * 8 - mismatched * 5 - kind;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_pos = cand;
+                        best_kind = kind;
+                        best_len = matched;
+                    }
+                }
+            }
+        }
+
+        for (int kind = 0; kind < 4; ++kind) {
+            PairPos &q = ht_[kind][keys[kind]];
+            q.p1 = q.p0;
+            q.p0 = pos;
+        }
+
+        if (best_score > 0) {
+            active_ = true;
+            expected_byte_ = buf_[best_pos];
+            gap_kind_ = (uint8_t)best_kind;
+            g_len_ = (uint8_t)std::min(best_len, 63);
+        }
+    }
+
+    inline int predict(int bit_idx, int c0) noexcept {
+        if (!active_) {
+            used_sm_ = false;
+            return 2048;
+        }
+        used_sm_ = true;
+        const int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
+        bool prefix_match = true;
+        if (bit_idx > 0) {
+            const int cprefix = c0 - (1 << bit_idx);
+            const int eprefix = expected_byte_ >> (8 - bit_idx);
+            prefix_match = (cprefix == eprefix);
+        }
+        const int len_bin = (g_len_ < 5) ? 0 : (g_len_ < 7) ? 1 : (g_len_ < 9) ? 2 :
+                            (g_len_ < 12) ? 3 : (g_len_ < 16) ? 4 : (g_len_ < 22) ? 5 :
+                            (g_len_ < 32) ? 6 : 7;
+        const int cx = (((int)gap_kind_ * 8 + len_bin) * 2 + (prefix_match ? 1 : 0)) * 8 + bit_idx;
+        const int sm_p = sm_.p(cx);
+        const int conf_p = 4095 - (1024 / ((int)g_len_ + 2));
+        const int p_match = (sm_p * 3 + conf_p) >> 2;
+        return exp_bit ? p_match : (4096 - p_match);
+    }
+
+    inline void update(int bit, int bit_idx) noexcept {
+        if (!used_sm_) return;
+        const int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
+        sm_.update(bit == exp_bit);
+    }
+
+    inline int predict_update(int bit_idx, int c0, int bit) noexcept {
+        const int q = predict(bit_idx, c0);
+        update(bit, bit_idx);
+        return q;
+    }
+
+private:
+    struct PairPos { uint32_t p0 = 0, p1 = 0; };
+
+    inline void clear_prediction() noexcept {
+        active_ = false;
+        used_sm_ = false;
+        expected_byte_ = 0;
+        gap_kind_ = 0;
+        g_len_ = 0;
+    }
+
+    inline bool validate(int kind, uint32_t cand, uint32_t pos,
+                         int &matched, int &mismatched) const noexcept {
+        constexpr int SCAN = FUS_SPARSE_SCAN_LEN;
+        if (cand <= SCAN || cand >= pos) return false;
+#if FUS_SPARSE_REQUIRE_GAP
+        if (kind < 3) {
+            const int gap_off = kind + 1;
+            if (buf_[pos - (uint32_t)gap_off] == buf_[cand - (uint32_t)gap_off]) return false;
+        } else {
+            bool raw_diff = false;
+            for (int off = 1; off <= 6; ++off) {
+                if (buf_[pos - (uint32_t)off] != buf_[cand - (uint32_t)off]) {
+                    raw_diff = true;
+                    break;
+                }
+            }
+            if (!raw_diff) return false;
+        }
+#endif
+        matched = 0;
+        mismatched = 0;
+        for (int off = 1; off <= SCAN; ++off) {
+            // gap kind 0/1/2 corresponds to ignoring c1/c2/c3 respectively.
+            if (kind < 3 && off == kind + 1) continue;
+            uint8_t a = buf_[pos - (uint32_t)off];
+            uint8_t b = buf_[cand - (uint32_t)off];
+            if (kind == 3) {
+                a = norm_byte(a);
+                b = norm_byte(b);
+            }
+            if (a == b) {
+                ++matched;
+            } else {
+                ++mismatched;
+                if (mismatched > 1) break;
+            }
+        }
+        return mismatched <= 1 && matched >= 4;
+    }
+
+    const uint8_t *buf_;
+    uint32_t mask_;
+    uint32_t table_size_;
+    std::array<ZeroBuf<PairPos>, 4> ht_;
+    StateMap sm_;
+    bool active_ = false;
+    bool used_sm_ = false;
+    bool clone_index_ = true;
+    uint8_t expected_byte_ = 0;
+    uint8_t gap_kind_ = 0;
+    uint8_t g_len_ = 0;
+};
+
+#endif // FUS_USE_SPARSE_MATCH
 
 class IndirectModel {
 public:
@@ -1814,6 +2515,998 @@ private:
     std::vector<uint8_t> hist_;
     StateMap sm_;
     uint32_t idx_ = 0;
+};
+
+#ifndef FUS_W4_ICM
+#define FUS_W4_ICM 1
+#endif
+#ifndef FUS_W4_RECORD
+#define FUS_W4_RECORD 1
+#endif
+#ifndef FUS_W4_SPARSE
+#define FUS_W4_SPARSE 0
+#endif
+#ifndef FUS_W4_ICM_MASK
+#define FUS_W4_ICM_MASK 0xf
+#endif
+#ifndef FUS_W4_SPARSE_MODE
+#define FUS_W4_SPARSE_MODE 0
+#endif
+#define FUS_W4_ANY ((FUS_W4_ICM) != 0 || (FUS_W4_RECORD) != 0 || (FUS_W4_SPARSE) != 0)
+#ifndef FUS_W4_MIX_INIT
+#define FUS_W4_MIX_INIT 128
+#endif
+#ifndef FUS_W4_MIX_INIT_L47
+#define FUS_W4_MIX_INIT_L47 FUS_W4_MIX_INIT
+#endif
+
+// ---------------------------------------------------------------------------
+// Wave-4 true two-stage byte-history indirect lanes, universal auto-stride
+// record evidence, and delimiter-distance sparse skip evidence.
+// ---------------------------------------------------------------------------
+static inline bool w4_prefix_match(uint8_t byte, int c0, int bit_idx) noexcept {
+    if (bit_idx == 0) return true;
+    const int shift = 8 - bit_idx;
+    const uint32_t partial = (uint32_t)(c0 - (1 << bit_idx));
+    return ((uint32_t)byte >> shift) == partial;
+}
+
+// Wave-4C indirect-bank configuration.  The extra contexts are compile-time
+// addressable individually so every lane/context family can be ablated without
+// changing the bitstream format or the deterministic encode/decode procedure.
+#ifndef FUS_W4_BANK_MODE
+#define FUS_W4_BANK_MODE 3  // 0=Wave-4A byte chain, 1/2=ablations, 3=packed 3-byte MRU multi-candidate bank
+#endif
+#ifndef FUS_W4_BANK_SM
+#define FUS_W4_BANK_SM 131072
+#endif
+#ifndef FUS_W4_O2_LOG
+#define FUS_W4_O2_LOG 16
+#endif
+#ifndef FUS_W4_O3_LOG
+#define FUS_W4_O3_LOG 17
+#endif
+#ifndef FUS_W4_WORD_LOG
+#define FUS_W4_WORD_LOG 20
+#endif
+#ifndef FUS_W4X_LOG
+#define FUS_W4X_LOG 17
+#endif
+#ifndef FUS_W4X_WB_LOG
+#define FUS_W4X_WB_LOG 20
+#endif
+#ifndef FUS_W4X_SW_LOG
+#define FUS_W4X_SW_LOG 20
+#endif
+#ifndef FUS_W4X_WS_LOG
+#define FUS_W4X_WS_LOG 20
+#endif
+#ifndef FUS_W4X_O4_LOG
+#define FUS_W4X_O4_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4X_O6_LOG
+#define FUS_W4X_O6_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4X_LC_LOG
+#define FUS_W4X_LC_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4X_TOK_LOG
+#define FUS_W4X_TOK_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4X_STEM_LOG
+#define FUS_W4X_STEM_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4X_STEM2_LOG
+#define FUS_W4X_STEM2_LOG FUS_W4X_LOG
+#endif
+#ifndef FUS_W4_FIXED_SM
+#define FUS_W4_FIXED_SM 131072
+#endif
+#ifndef FUS_W4_WORD_BOUNDARY
+#define FUS_W4_WORD_BOUNDARY 0
+#endif
+#ifndef FUS_W4_BANK_PCOUNTS
+#define FUS_W4_BANK_PCOUNTS 0
+#endif
+#ifndef FUS_W4_BANK_TAGBITS
+#define FUS_W4_BANK_TAGBITS 3  // nonzero mode: use spare payload bits 28..30 as a collision tag
+#endif
+#ifndef FUS_W4_BANK_TAGSOFT
+#define FUS_W4_BANK_TAGSOFT 0  // soft mismatches retain bytes at minimum confidence instead of discarding them
+#endif
+#ifndef FUS_W4X_WARMUP
+#define FUS_W4X_WARMUP 256  // causal byte-count warm-up gate for the experimental linguistic lanes
+#endif
+#ifndef FUS_W4X_TOK_AUX
+#define FUS_W4X_TOK_AUX 0
+#endif
+#ifndef FUS_W4X_MASK
+#define FUS_W4X_MASK 647  // WB|SW|WS|STEM|O1
+#endif
+#define FUS_W4X_WB 1   // previous word x current partial word
+#define FUS_W4X_SW 2   // skip-word: word before previous x current partial word
+#define FUS_W4X_WS 4   // word-start after (previous word, introducing separator)
+#define FUS_W4X_O4 8   // exact/hash order-4 byte context
+#define FUS_W4X_O6 16  // hashed order-6 byte context
+#define FUS_W4X_LC 32  // case-invariant lowercased order-4 byte context
+#define FUS_W4X_TOK 64 // transformed-stream stem/token pair
+#define FUS_W4X_STEM 128 // length-binned bounded prefix/stem of current word
+#ifndef FUS_W4X_STEM_CHARS
+#define FUS_W4X_STEM_CHARS 4
+#endif
+#define FUS_W4X_STEM2 256 // independent longer/shorter bounded-prefix stem bank
+#ifndef FUS_W4X_STEM2_CHARS
+#define FUS_W4X_STEM2_CHARS 8
+#endif
+#define FUS_W4X_O1 512 // exact order-1 indirect fallback
+#ifndef FUS_W4X_L40
+#define FUS_W4X_L40 FUS_W4X_STEM
+#endif
+#ifndef FUS_W4X_L44
+#define FUS_W4X_L44 FUS_W4X_WS
+#endif
+#ifndef FUS_W4X_L45
+#define FUS_W4X_L45 FUS_W4X_SW
+#endif
+#ifndef FUS_W4X_L46
+#define FUS_W4X_L46 FUS_W4X_O1
+#endif
+#ifndef FUS_W4X_L47
+#define FUS_W4X_L47 FUS_W4X_WB
+#endif
+#ifndef FUS_W4X_MUX
+#define FUS_W4X_MUX 1  // reuse sleeping record inputs for indirect-bank evidence
+#endif
+#ifndef FUS_W4X_WS_LEN
+#define FUS_W4X_WS_LEN 3  // word-start lane lives through the first three bytes of a word
+#endif
+
+class W4IndirectByteLane {
+public:
+    W4IndirectByteLane(int log2_entries, int sm_entries, int history_bytes)
+        : mask_((1u << log2_entries) - 1u),
+          table_(size_t(1) << log2_entries),
+          sm_(sm_entries, 256),
+          sm_mask_((uint32_t)sm_entries - 1u),
+          history_bytes_(history_bytes) {}
+
+    inline void prepare(uint64_t key, bool valid) noexcept {
+        valid_ = valid;
+        active_ = false;
+        if (!valid_) return;
+        idx_ = (uint32_t)key & mask_;
+        hist_ = table_[idx_];
+        if constexpr ((FUS_W4_BANK_MODE) != 0 && (FUS_W4_BANK_TAGBITS) > 0) {
+            tag_ = (uint32_t)(((key >> 32) ^ (key >> 17) ^ (key >> 5)) & ((1u << FUS_W4_BANK_TAGBITS) - 1u));
+            if (((hist_ >> HIST_NSHIFT) & 3u) != 0 &&
+                ((hist_ >> HIST_TAGSHIFT) & ((1u << FUS_W4_BANK_TAGBITS) - 1u)) != tag_) {
+                if constexpr ((FUS_W4_BANK_TAGSOFT) != 0) {
+                    hist_ = (hist_ & 0x00ffffffu) | (1u << HIST_NSHIFT);
+                } else {
+                    hist_ = 0;
+                }
+            }
+        }
+    }
+
+    inline int p12(int bit_idx, int c0) noexcept {
+        if constexpr ((FUS_W4_BANK_MODE) != 0) {
+            if (!valid_ || ((hist_ >> HIST_NSHIFT) & 3u) == 0) return 2048;
+        } else {
+            if (!valid_ || (hist_ & HIST_VALID) == 0) return 2048;
+        }
+        active_ = true;
+        if constexpr (FUS_W4_BANK_MODE == 0) {
+            const uint32_t last1 = hist_ & 255u;
+            const uint32_t last2 = (hist_ >> 8) & 255u;
+            const uint32_t last3 = (hist_ >> 16) & 255u;
+            const uint32_t match = w4_prefix_match((uint8_t)last1, c0, bit_idx) ? 1u : 0u;
+            // Keep c0, the crucial prefix-match bit, and the actual successor byte
+            // history in one compact hashed bit-state context.  The exact low bits
+            // are deliberately not dropped before hashing: when the prefix still
+            // matches, they are precisely the not-yet-known suffix of last1.
+            uint32_t key = (uint32_t)c0 |
+                           (match << 8) |
+                           (last1 << 9) |
+                           ((last2 & 0xf0u) << 13) |
+                           ((history_bytes_ >= 3 ? (last3 & 0xc0u) : 0u) << 17);
+            return sm_.p((int)(hash32(key) & sm_mask_));
+        } else {
+            uint32_t nb = 0;
+            uint32_t pc0 = 0, pc1 = 0, pc2 = 0;
+            if constexpr ((FUS_W4_BANK_PCOUNTS) != 0) {
+                pc0 = (hist_ >> 24) & 3u;
+                pc1 = (hist_ >> 26) & 3u;
+                pc2 = (hist_ >> 28) & 3u;
+                nb = (pc0 != 0) + (pc1 != 0) + (pc2 != 0);
+            } else {
+                nb = (hist_ >> HIST_NSHIFT) & 3u;
+            }
+            if (nb == 0) return 2048;
+            const uint32_t b0 = hist_ & 255u;
+            const uint32_t b1 = (hist_ >> 8) & 255u;
+            const uint32_t b2 = (hist_ >> 16) & 255u;
+            const int bitpos = 7 - bit_idx;
+            const uint32_t v0 = (b0 >> bitpos) & 1u;
+            const uint32_t v1 = (b1 >> bitpos) & 1u;
+            const uint32_t v2 = (b2 >> bitpos) & 1u;
+            const uint32_t m0 = w4_prefix_match((uint8_t)b0, c0, bit_idx) ? 1u : 0u;
+            const uint32_t m1 = (nb >= 2 && w4_prefix_match((uint8_t)b1, c0, bit_idx)) ? 1u : 0u;
+            const uint32_t m2 = (nb >= 3 && w4_prefix_match((uint8_t)b2, c0, bit_idx)) ? 1u : 0u;
+            const uint32_t matchmask = m0 | (m1 << 1) | (m2 << 2);
+            const uint32_t votes = v0 | (v1 << 1) | (v2 << 2);
+            const uint32_t nmatch = m0 + m1 + m2;
+            const uint32_t chosen = (m0 != 0) ? 0u : ((m1 != 0) ? 1u : ((m2 != 0) ? 2u : 0u));
+            const uint32_t chosenbyte = (chosen == 0) ? b0 : ((chosen == 1) ? b1 : b2);
+            const uint32_t masked_votes = votes & matchmask;
+            const uint32_t conflict = (matchmask != 0 && masked_votes != 0 && masked_votes != matchmask) ? 1u : 0u;
+            uint32_t rep = 0;
+            if constexpr ((FUS_W4_BANK_PCOUNTS) != 0) {
+                rep = (pc0 == 0) ? 0u : (pc0 - 1u);
+            } else {
+                rep = (hist_ >> HIST_REPSHIFT) & 3u;
+            }
+            if constexpr (FUS_W4_BANK_MODE == 2) {
+                // Compact transport representation: only the matching candidates,
+                // their next-bit votes, repeat confidence, and the live prefix enter
+                // the bit state.  Byte identity is intentionally discarded here.
+                const uint32_t key = (uint32_t)c0 |
+                                     (matchmask << 8) |
+                                     (votes << 11) |
+                                     (nmatch << 14) |
+                                     (rep << 16) |
+                                     (conflict << 18);
+                return sm_.p((int)(hash32(key) & sm_mask_));
+            } else if constexpr (FUS_W4_BANK_MODE == 3) {
+                // Collision-free compact representation.  nmatch is deliberately
+                // omitted because it is exactly popcount(matchmask); the resulting
+                // 17-bit key can directly address a 128K-entry StateMap without a
+                // compression-destroying hash collision layer.
+                const uint32_t key = (uint32_t)c0 |
+                                     (matchmask << 8) |
+                                     (votes << 11) |
+                                     (rep << 14) |
+                                     (conflict << 16);
+                return sm_.p((int)(key & sm_mask_));
+            } else if constexpr (FUS_W4_BANK_MODE == 4) {
+                // Canonical 16-bit multi-candidate key.  Votes belonging to candidates
+                // whose prefix has already broken are zeroed out; candidate count and
+                // vote conflict are both exact functions of matchmask/masked_votes,
+                // so they cost no bits.  This directly addresses a 64K StateMap.
+                const uint32_t key = (uint32_t)c0 |
+                                     (matchmask << 8) |
+                                     (masked_votes << 11) |
+                                     (rep << 14);
+                return sm_.p((int)(key & sm_mask_));
+            } else {
+                // Hybrid representation: keep the selected candidate byte (normally
+                // the newest still-prefix-matching successor) together with the
+                // multi-candidate match/vote summary.  When the newest candidate
+                // breaks prefix, an older alternate immediately becomes selected.
+                const uint32_t key = (uint32_t)c0 |
+                                     (chosenbyte << 8) |
+                                     (chosen << 16) |
+                                     (nmatch << 18) |
+                                     (rep << 20) |
+                                     (conflict << 22) |
+                                     (matchmask << 23) |
+                                     ((votes & 3u) << 26);
+                return sm_.p((int)(hash32(key) & sm_mask_));
+            }
+        }
+    }
+
+    inline void update_bit(int bit) noexcept {
+        if (active_) sm_.update(bit);
+    }
+
+    inline void finish_byte(uint8_t b) noexcept {
+        if (valid_) {
+            if constexpr (FUS_W4_BANK_MODE == 0) {
+                table_[idx_] = ((hist_ << 8) | (uint32_t)b | HIST_VALID);
+            } else {
+                uint32_t h = hist_;
+                if constexpr ((FUS_W4_BANK_PCOUNTS) != 0) {
+                    if ((h & HIST_VALID) == 0) {
+                        h = (uint32_t)b | (1u << 24) | HIST_VALID;
+                    } else {
+                        const uint32_t ob0 = h & 255u;
+                        const uint32_t ob1 = (h >> 8) & 255u;
+                        const uint32_t ob2 = (h >> 16) & 255u;
+                        uint32_t c0 = (h >> 24) & 3u;
+                        uint32_t c1 = (h >> 26) & 3u;
+                        uint32_t c2 = (h >> 28) & 3u;
+                        uint32_t b0 = ob0, b1 = ob1, b2 = ob2;
+                        uint32_t n0 = c0, n1 = c1, n2 = c2;
+                        if (c0 != 0 && (uint32_t)b == ob0) {
+                            n0 = std::min<uint32_t>(3, c0 + 1);
+                        } else if (c1 != 0 && (uint32_t)b == ob1) {
+                            b0 = ob1; b1 = ob0; b2 = ob2;
+                            n0 = std::min<uint32_t>(3, c1 + 1); n1 = c0; n2 = c2;
+                        } else if (c2 != 0 && (uint32_t)b == ob2) {
+                            b0 = ob2; b1 = ob0; b2 = ob1;
+                            n0 = std::min<uint32_t>(3, c2 + 1); n1 = c0; n2 = c1;
+                        } else {
+                            b0 = (uint32_t)b; b1 = ob0; b2 = ob1;
+                            n0 = 1; n1 = c0; n2 = c1;
+                        }
+                        h = b0 | (b1 << 8) | (b2 << 16) |
+                            (n0 << 24) | (n1 << 26) | (n2 << 28) | HIST_VALID;
+                    }
+                } else {
+                    if ((h & HIST_VALID) == 0) {
+                        h = (uint32_t)b | (1u << HIST_NSHIFT) | HIST_VALID;
+                    } else {
+                        const uint32_t ob0 = h & 255u;
+                        const uint32_t ob1 = (h >> 8) & 255u;
+                        const uint32_t ob2 = (h >> 16) & 255u;
+                        uint32_t nb = (h >> HIST_NSHIFT) & 3u;
+                        uint32_t rep = (h >> HIST_REPSHIFT) & 3u;
+                        uint32_t b0 = ob0, b1 = ob1, b2 = ob2;
+                        if ((uint32_t)b == ob0) {
+                            rep = std::min<uint32_t>(3, rep + 1);
+                        } else if (nb >= 2 && (uint32_t)b == ob1) {
+                            b0 = (uint32_t)b;
+                            b1 = ob0;
+                            b2 = ob2;
+                            rep = 1;
+                        } else if (nb >= 3 && (uint32_t)b == ob2) {
+                            b0 = (uint32_t)b;
+                            b1 = ob0;
+                            b2 = ob1;
+                            rep = 1;
+                        } else {
+                            b0 = (uint32_t)b;
+                            b1 = ob0;
+                            b2 = (nb >= 2) ? ob1 : 0u;
+                            nb = std::min<uint32_t>(3, nb + 1);
+                            rep = 0;
+                        }
+                        h = b0 | (b1 << 8) | (b2 << 16) |
+                            (rep << HIST_REPSHIFT) | (nb << HIST_NSHIFT) | HIST_VALID;
+                    }
+                }
+                if constexpr ((FUS_W4_BANK_TAGBITS) > 0) {
+                    constexpr uint32_t tmask = (1u << FUS_W4_BANK_TAGBITS) - 1u;
+                    h &= ~(tmask << HIST_TAGSHIFT);
+                    h |= (tag_ & tmask) << HIST_TAGSHIFT;
+                }
+                table_[idx_] = h;
+            }
+        }
+        valid_ = false;
+        active_ = false;
+    }
+
+private:
+    static constexpr uint32_t HIST_VALID = 0x80000000u;
+    static constexpr int HIST_REPSHIFT = 24;
+    static constexpr int HIST_NSHIFT = 26;
+    static constexpr int HIST_TAGSHIFT = 28;
+    uint32_t mask_;
+    ZeroBuf<uint32_t> table_;  // demand-zero pages: large sparse banks do not become resident merely by allocation
+    StateMap sm_;
+    uint32_t sm_mask_;
+    int history_bytes_;
+    uint32_t idx_ = 0;
+    uint32_t hist_ = 0;
+    uint32_t tag_ = 0;
+    bool valid_ = false;
+    bool active_ = false;
+};
+
+#ifndef FUS_W4_DELTA_MODE
+#define FUS_W4_DELTA_MODE 1  // 0=horizontal-across-row linear delta, 1=vertical order-2 linear delta
+#endif
+#ifndef FUS_W4_REC2D_LOG
+#define FUS_W4_REC2D_LOG 15
+#endif
+#ifndef FUS_W4_REC4
+#define FUS_W4_REC4 1  // lane 40 is vertical order-2 record evidence (measured stronger than order-1 indirect)
+#endif
+#ifndef FUS_W4_REC4_SHARE
+#define FUS_W4_REC4_SHARE 0  // experiment: use order-1 indirect in lane 40 while records sleep
+#endif
+#ifndef FUS_W4_L47_ORDER1
+#define FUS_W4_L47_ORDER1 0  // experiment: lane 47 carries order-1 indirect instead of sparse/distance
+#endif
+#ifndef FUS_W4_REC_MINVOTE
+#define FUS_W4_REC_MINVOTE 48
+#endif
+#ifndef FUS_W4_REC_MINMATCH
+#define FUS_W4_REC_MINMATCH 28
+#endif
+#ifndef FUS_W4_REC_DOMINANCE
+#define FUS_W4_REC_DOMINANCE 4
+#endif
+#ifndef FUS_W4_DIAG
+#define FUS_W4_DIAG 0
+#endif
+
+class W4RecordModel {
+public:
+    explicit W4RecordModel(const uint8_t *buf)
+        : buf_(buf),
+          pair_(FUS_W4_RECORD ? 65536 : 1),
+          rec2d_(FUS_W4_RECORD ? FUS_W4_REC2D_LOG : 2, 200),
+          recv2_(FUS_W4_RECORD ? FUS_W4_REC2D_LOG : 2, 200),
+          sm_above_(FUS_W4_RECORD ? 8192 : 256, 256),
+          sm_delta_(FUS_W4_RECORD ? 8192 : 256, 256) {}
+
+    void rebind_buf(const uint8_t *buf) noexcept { buf_ = buf; }
+    void reset_transient() noexcept { rec2d_.reset_transient(); recv2_.reset_transient(); }
+
+    inline void prepare(uint32_t pos, uint8_t c1) noexcept {
+        rec_active_ = false;
+        if (!FUS_W4_RECORD || !awake_ || rlen1_ < 2 || pos < (uint32_t)rlen1_) return;
+        const uint32_t r = (uint32_t)rlen1_;
+        above_ = buf_[pos - r];
+        above_left_ = (pos > r) ? buf_[pos - r - 1] : 0;
+        above2_ = (pos >= 2u * r) ? buf_[pos - 2u * r] : 0;
+#if FUS_W4_DELTA_MODE == 1
+        delta_ = (uint8_t)(2 * (int)above_ - (int)above2_);
+#else
+        delta_ = (uint8_t)((int)above_ - (int)above_left_ + (int)c1);
+#endif
+        phase_ = pos % r;
+        confbin_ = (conf_ >= 192) ? 3 : (conf_ >= 96 ? 2 : (conf_ >= 32 ? 1 : 0));
+        key2d_ = (uint32_t)above_ | ((uint32_t)c1 << 8) | ((uint32_t)confbin_ << 16) |
+                 ((uint32_t)(phase_ & 63) << 18);
+        rec_active_ = true;
+    }
+
+    inline bool stride_awake() const noexcept { return awake_; }
+    inline bool active() const noexcept { return rec_active_; }
+    inline int rlen() const noexcept { return rlen1_; }
+    inline int confidence() const noexcept { return conf_; }
+
+    inline int above_p12(int bit_idx, int c0) noexcept {
+        if (!rec_active_) return 2048;
+        return bit_predict(sm_above_, above_, bit_idx, c0);
+    }
+
+    inline int delta_p12(int bit_idx, int c0) noexcept {
+        if (!rec_active_) return 2048;
+        return bit_predict(sm_delta_, delta_, bit_idx, c0);
+    }
+
+    inline int rec2d_p12(int bit_idx, int nib_ctx, int c0) noexcept {
+        if (!rec_active_) return 2048;
+        if (bit_idx == 0) {
+            rec2d_.set_nibble_context(key2d_);
+        } else if (bit_idx == 4) {
+            const uint64_t hn = (uint64_t)c0 * 0x9e3779b97f4a7c15ULL;
+            rec2d_.set_nibble_context(key2d_ ^ hn);
+        }
+        return rec2d_.predict(nib_ctx);
+    }
+
+    inline int vertical_p12(int bit_idx, int nib_ctx, int c0) noexcept {
+        if (!rec_active_) return 2048;
+        const uint32_t key = (uint32_t)above_ | ((uint32_t)above2_ << 8) |
+                             ((uint32_t)confbin_ << 16) | ((uint32_t)(phase_ & 63) << 18);
+        if (bit_idx == 0) {
+            recv2_.set_nibble_context(key);
+        } else if (bit_idx == 4) {
+            const uint64_t hn = (uint64_t)c0 * 0x9e3779b97f4a7c15ULL;
+            recv2_.set_nibble_context(key ^ hn);
+        }
+        return recv2_.predict(nib_ctx);
+    }
+
+    inline void update_bit(int bit) noexcept {
+        if (!rec_active_) return;
+        sm_above_.update(bit);
+        sm_delta_.update(bit);
+        rec2d_.update(bit);
+        if (FUS_W4_REC4) recv2_.update(bit);
+    }
+
+    inline void update_byte(uint32_t pos, uint8_t b) noexcept {
+        if (!FUS_W4_RECORD) return;
+        const uint32_t end = pos + 1;
+
+        // Online causal vertical-agreement validation for the current leading
+        // candidate.  This separate evidence prevents recurring text bigrams
+        // from waking the record lanes merely because their spacing is stable.
+        if (rlen1_ >= 2 && pos >= (uint32_t)rlen1_) {
+            const int target = (buf_[pos] == buf_[pos - (uint32_t)rlen1_]) ? 256 : 0;
+            match_est_ += (target - match_est_) / 64;
+        }
+
+        if (pos >= 1) {
+            const uint32_t key = ((uint32_t)buf_[pos - 1] << 8) | b;
+            PairRec &pr = pair_[key];
+            if (pr.end != 0) {
+                const uint32_t lag = end - pr.end;
+                if (lag >= 2 && lag <= 2048) {
+                    if (lag == pr.lag) pr.run = (uint8_t)std::min<int>(15, pr.run + 1);
+                    else pr.run = 1;
+                    pr.lag = (uint16_t)lag;
+                    if (pr.run >= 2) {
+                        const uint32_t w = 1u + (uint32_t)std::min<int>(3, pr.run - 2);
+                        votes_[lag] = (uint16_t)std::min<uint32_t>(65535, votes_[lag] + w);
+                    }
+                } else {
+                    pr.lag = 0;
+                    pr.run = 0;
+                }
+            }
+            pr.end = end;
+        }
+
+        if ((end & 255u) != 0) return;
+        if ((end & 2047u) == 0) {
+            for (uint16_t &v : votes_) v = (uint16_t)(v >> 1);
+        }
+
+        int best = 2;
+        uint32_t vb = 0;
+        for (int r = 2; r <= 2048; ++r) {
+            const uint32_t v = votes_[r];
+            if (v > vb) {
+                best = r; vb = v;
+            }
+        }
+
+        // Harmonic multiples/submultiples are corroborating evidence for one
+        // physical record period, not independent competing periods.  Likewise,
+        // a small hysteresis band prevents the vertical-validation target from
+        // flickering between equivalent phases of the same periodic family.
+        int candidate = best;
+        if (rlen1_ >= 2 && (uint32_t)votes_[rlen1_] * 5u >= vb * 4u) candidate = rlen1_;
+        int second = 0;
+        uint32_t vs = 0;
+        for (int r = 2; r <= 2048; ++r) {
+            if (r == candidate || (r % candidate) == 0 || (candidate % r) == 0) continue;
+            const uint32_t v = votes_[r];
+            if (v > vs) { second = r; vs = v; }
+        }
+        if (candidate != rlen1_) {
+            rlen1_ = candidate;
+            stable_scans_ = 1;
+            match_est_ = 24;
+        } else {
+            stable_scans_ = std::min(255, stable_scans_ + 1);
+        }
+        rlen2_ = second;
+        const uint32_t vcandidate = votes_[candidate];
+        const bool strong = vcandidate >= FUS_W4_REC_MINVOTE &&
+                            vcandidate >= (uint32_t)FUS_W4_REC_DOMINANCE * std::max<uint32_t>(1, vs);
+        const bool now_awake = strong && stable_scans_ >= 2 && match_est_ >= FUS_W4_REC_MINMATCH;
+        if (FUS_W4_DIAG && now_awake != awake_) {
+            std::fprintf(stderr, "W4REC %s pos=%u rlen=%d votes=%u second=%d:%u match=%d stable=%d\n",
+                         now_awake ? "wake" : "sleep", end, candidate, vcandidate, second, vs,
+                         match_est_, stable_scans_);
+        }
+        awake_ = now_awake;
+        conf_ = now_awake ? std::min<uint32_t>(255, (vcandidate * (uint32_t)match_est_) >> 4) : 0;
+    }
+
+private:
+    struct PairRec {
+        uint32_t end = 0;
+        uint16_t lag = 0;
+        uint8_t run = 0;
+        uint8_t reserved = 0;
+    };
+
+    inline int bit_predict(StateMap &sm, uint8_t expected, int bit_idx, int c0) noexcept {
+        const int expbit = (expected >> (7 - bit_idx)) & 1;
+        const int match = w4_prefix_match(expected, c0, bit_idx) ? 1 : 0;
+        const int cx = bit_idx |
+                       (expbit << 3) |
+                       (match << 4) |
+                       (confbin_ << 5) |
+                       (((int)phase_ & 63) << 7);
+        return sm.p(cx);
+    }
+
+    const uint8_t *buf_;
+    std::vector<PairRec> pair_;
+    std::array<uint16_t, 2049> votes_{};
+    int rlen1_ = 0;
+    int rlen2_ = 0;
+    int stable_scans_ = 0;
+    int match_est_ = 24;
+    int conf_ = 0;
+    bool awake_ = false;
+    bool rec_active_ = false;
+    uint8_t above_ = 0, above_left_ = 0, above2_ = 0, delta_ = 0;
+    uint32_t phase_ = 0;
+    int confbin_ = 0;
+    uint32_t key2d_ = 0;
+    NibbleHashModel rec2d_;
+    NibbleHashModel recv2_;
+    StateMap sm_above_;
+    StateMap sm_delta_;
+};
+
+class W4Model {
+public:
+    explicit W4Model(const uint8_t *buf)
+        : icm1_(FUS_W4_ICM ? 8 : 2, FUS_W4_FIXED_SM, 3),
+          icm2_(FUS_W4_ICM ? FUS_W4_O2_LOG : 2, FUS_W4_FIXED_SM, 2),
+          icm3_(FUS_W4_ICM ? FUS_W4_O3_LOG : 2, FUS_W4_FIXED_SM, 2),
+          icmw_(FUS_W4_ICM ? FUS_W4_WORD_LOG : 2, FUS_W4_FIXED_SM, 2),
+          spx_(FUS_W4_SPARSE ? 16 : 2, 16384, 2),
+          xwb_((FUS_W4X_MASK & FUS_W4X_WB) ? FUS_W4X_WB_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_WB) ? FUS_W4_BANK_SM : 256, 3),
+          xsw_((FUS_W4X_MASK & FUS_W4X_SW) ? FUS_W4X_SW_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_SW) ? FUS_W4_BANK_SM : 256, 3),
+          xws_((FUS_W4X_MASK & FUS_W4X_WS) ? FUS_W4X_WS_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_WS) ? FUS_W4_BANK_SM : 256, 3),
+          xo4_((FUS_W4X_MASK & FUS_W4X_O4) ? FUS_W4X_O4_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_O4) ? FUS_W4_BANK_SM : 256, 3),
+          xo6_((FUS_W4X_MASK & FUS_W4X_O6) ? FUS_W4X_O6_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_O6) ? FUS_W4_BANK_SM : 256, 3),
+          xlc_((FUS_W4X_MASK & FUS_W4X_LC) ? FUS_W4X_LC_LOG : 2,
+               (FUS_W4X_MASK & FUS_W4X_LC) ? FUS_W4_BANK_SM : 256, 3),
+          xtok_((FUS_W4X_MASK & FUS_W4X_TOK) ? FUS_W4X_TOK_LOG : 2,
+                (FUS_W4X_MASK & FUS_W4X_TOK) ? FUS_W4_BANK_SM : 256, 3),
+          xstem_((FUS_W4X_MASK & FUS_W4X_STEM) ? FUS_W4X_STEM_LOG : 2,
+                 (FUS_W4X_MASK & FUS_W4X_STEM) ? FUS_W4_BANK_SM : 256, 3),
+          xstem2_((FUS_W4X_MASK & FUS_W4X_STEM2) ? FUS_W4X_STEM2_LOG : 2,
+                  (FUS_W4X_MASK & FUS_W4X_STEM2) ? FUS_W4_BANK_SM : 256, 3),
+          rec_(buf) {}
+
+    void rebind_buf(const uint8_t *buf) noexcept { rec_.rebind_buf(buf); }
+    void reset_transient() noexcept { rec_.reset_transient(); }
+
+    inline void prepare(uint32_t pos, uint8_t c1, uint8_t c2, uint8_t c3, uint8_t c4,
+                        uint8_t c5 = 0, uint8_t c6 = 0,
+                        uint32_t s1 = 0, uint32_t s2 = 0,
+                        uint32_t t1 = 0, uint32_t t2 = 0,
+                        uint32_t token_aux = 0,
+                        bool tokens_active = false, bool domain_sleep = false) noexcept {
+        domain_sleep_ = domain_sleep;
+        tokens_active_ = tokens_active;
+        const bool use_o1 = (FUS_W4_ICM != 0) && ((FUS_W4_ICM_MASK & 1) != 0) &&
+                            (!(FUS_W4_REC4 && !FUS_W4_REC4_SHARE && !FUS_W4_L47_ORDER1) ||
+                             ((FUS_W4X_MASK & FUS_W4X_O1) != 0));
+        if (use_o1) icm1_.prepare(c1, pos >= 1);
+        else icm1_.prepare(0, false);
+        if ((FUS_W4_ICM != 0) && ((FUS_W4_ICM_MASK & 2) != 0)) icm2_.prepare((uint32_t)c1 | ((uint32_t)c2 << 8), pos >= 2);
+        else icm2_.prepare(0, false);
+        if ((FUS_W4_ICM != 0) && ((FUS_W4_ICM_MASK & 4) != 0)) {
+            const uint32_t raw = (uint32_t)c1 | ((uint32_t)c2 << 8) | ((uint32_t)c3 << 16);
+            icm3_.prepare(hash32(raw ^ 0x71c9f3a5u), pos >= 3);
+        } else icm3_.prepare(0, false);
+        if ((FUS_W4_ICM != 0) && ((FUS_W4_ICM_MASK & 8) != 0)) {
+            bool valid = word_len_ >= 1;
+            uint64_t boundary_key = 0;
+            if constexpr ((FUS_W4_WORD_BOUNDARY) != 0) {
+                if (!valid && !word_byte(c1)) {
+                    valid = true;
+                    boundary_key = (uint64_t)c1 * 0x9e3779b97f4a7c15ULL;
+                }
+            }
+            const uint64_t key = hash64(word_hash_ ^ ((uint64_t)std::min<int>(word_len_, 15) << 56) ^
+                                        boundary_key ^ 0x4d57aa31c9e31b85ULL);
+            icmw_.prepare(key, valid);
+        } else icmw_.prepare(0, false);
+
+        if (FUS_W4_SPARSE) {
+            const uint32_t dsw = std::min<uint32_t>(d_space_, d_nl_);
+            const uint32_t db = dist_bucket(dsw);
+            uint32_t raw = 0;
+            bool valid = false;
+#if FUS_W4_SPARSE_MODE == 0
+            raw = (uint32_t)c1 | ((uint32_t)c3 << 8) | (db << 16);
+            valid = pos >= 3;
+#elif FUS_W4_SPARSE_MODE == 1
+            raw = (uint32_t)c2 | ((uint32_t)c4 << 8) | (db << 16);
+            valid = pos >= 4;
+#elif FUS_W4_SPARSE_MODE == 2
+            raw = (uint32_t)c1 | ((uint32_t)c4 << 8) | (db << 16);
+            valid = pos >= 4;
+#else
+            raw = (uint32_t)c1 | ((uint32_t)c2 << 8) | ((uint32_t)c4 << 16) | (db << 24);
+            valid = pos >= 4;
+#endif
+            spx_.prepare(hash32(raw ^ 0x9e3779b9u), valid);
+        } else spx_.prepare(0, false);
+
+        if constexpr ((FUS_W4X_MASK) != 0) {
+            const bool xlive = !domain_sleep_ && pos >= (uint32_t)FUS_W4X_WARMUP;
+            const bool after_sep = (xcur_len_ == 0 && !word_byte(c1));
+            const bool wordish = (xcur_len_ != 0) || after_sep;
+            const uint32_t cur_len_bin = std::min<uint32_t>(15, xcur_len_);
+            const uint64_t cur_key = xcur_hash_ ^ ((uint64_t)cur_len_bin << 56);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_WB) != 0) {
+                const bool valid = xlive && xhave_prev_ && wordish;
+                const uint64_t key = hash64(xprev_hash_ ^ (cur_key * 0x9e3779b97f4a7c15ULL) ^
+                                            ((uint64_t)xprev_len_ << 48) ^ 0x51f15eeda5a5a5a5ULL);
+                xwb_.prepare(key, valid);
+            } else xwb_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_SW) != 0) {
+                const bool valid = xlive && xhave_prev2_ && wordish;
+                const uint64_t key = hash64(xprev2_hash_ ^ (cur_key * 0xbf58476d1ce4e5b9ULL) ^
+                                            ((uint64_t)xprev2_len_ << 48) ^ 0x2f27b1a5e5a5a5a5ULL);
+                xsw_.prepare(key, valid);
+            } else xsw_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_WS) != 0) {
+                const bool valid = xlive && xhave_prev_ &&
+                                   (after_sep || (xcur_len_ > 0 && xcur_len_ < (uint32_t)FUS_W4X_WS_LEN));
+                const uint64_t known = (xcur_len_ == 0) ? 0ull : (uint64_t)c1;
+                const uint64_t key = hash64(xprev_hash_ ^ ((uint64_t)xsep_ << 48) ^
+                                            ((uint64_t)std::min<uint32_t>(3, xcur_len_) << 56) ^
+                                            (known * 0x9e3779b97f4a7c15ULL) ^ 0x77aa11dd335599bbULL);
+                xws_.prepare(key, valid);
+            } else xws_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_O4) != 0) {
+                const uint32_t raw = (uint32_t)c1 | ((uint32_t)c2 << 8) |
+                                     ((uint32_t)c3 << 16) | ((uint32_t)c4 << 24);
+                xo4_.prepare(hash32(raw ^ 0x85ebca6bu), xlive && pos >= 4);
+            } else xo4_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_O6) != 0) {
+                const uint64_t raw = (uint64_t)c1 | ((uint64_t)c2 << 8) |
+                                     ((uint64_t)c3 << 16) | ((uint64_t)c4 << 24) |
+                                     ((uint64_t)c5 << 32) | ((uint64_t)c6 << 40);
+                xo6_.prepare(hash64(raw ^ 0x27d4eb2f165667c5ULL), xlive && pos >= 6);
+            } else xo6_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_LC) != 0) {
+                const uint32_t raw = (uint32_t)lower_byte(c1) | ((uint32_t)lower_byte(c2) << 8) |
+                                     ((uint32_t)lower_byte(c3) << 16) | ((uint32_t)lower_byte(c4) << 24);
+                xlc_.prepare(hash32(raw ^ 0xc2b2ae35u), xlive && pos >= 4);
+            } else xlc_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_TOK) != 0) {
+                const uint64_t a = (s1 != 0) ? (uint64_t)s1 : (uint64_t)t1;
+                const uint64_t bb = (s2 != 0) ? (uint64_t)s2 : (uint64_t)t2;
+                const bool valid = xlive && tokens_active && (a != 0 || bb != 0);
+                xtok_context_valid_ = valid;
+                const uint64_t aux = (FUS_W4X_TOK_AUX != 0) ? (uint64_t)token_aux : 0ull;
+                const uint64_t key = hash64(a ^ (bb * 0x9e3779b97f4a7c15ULL) ^
+                                            (aux * 0xbf58476d1ce4e5b9ULL) ^ 0x7017a55aa55aa55aULL);
+                xtok_.prepare(key, valid);
+            } else xtok_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_STEM) != 0) {
+                const bool valid = xlive && wordish;
+                const uint64_t key = hash64(xstem_hash_ ^ ((uint64_t)cur_len_bin << 56) ^
+                                            0x1f3b5c79d1e5aa55ULL);
+                xstem_.prepare(key, valid);
+            } else xstem_.prepare(0, false);
+
+            if constexpr ((FUS_W4X_MASK & FUS_W4X_STEM2) != 0) {
+                const bool valid = xlive && wordish;
+                const uint64_t key = hash64(xstem2_hash_ ^ ((uint64_t)cur_len_bin << 56) ^
+                                            0x5a1d3b7f91c5aa55ULL);
+                xstem2_.prepare(key, valid);
+            } else xstem2_.prepare(0, false);
+        }
+
+        rec_.prepare(pos, c1);
+    }
+
+    static constexpr bool primary_enabled() noexcept {
+        return FUS_W4_ICM != 0 || FUS_W4_SPARSE != 0;
+    }
+    inline bool record_active() const noexcept { return rec_.active(); }
+    inline bool record_awake() const noexcept { return rec_.stride_awake(); }
+    inline int record_rlen() const noexcept { return rec_.rlen(); }
+    inline int record_confidence() const noexcept { return rec_.confidence(); }
+
+    template <int ID>
+    inline int xpred(int bit_idx, int c0) noexcept {
+        if constexpr (ID == FUS_W4X_WB) return xwb_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_SW) return xsw_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_WS) return xws_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_O4) return xo4_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_O6) return xo6_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_LC) return xlc_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_TOK) return xtok_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_STEM) return xstem_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_STEM2) return xstem2_.p12(bit_idx, c0);
+        else if constexpr (ID == FUS_W4X_O1) return icm1_.p12(bit_idx, c0);
+        else return 2048;
+    }
+
+    inline bool text_active() const noexcept {
+        return text_n_ >= 64 && text_count_ * 4 >= text_n_ * 3;
+    }
+
+    inline void fill_inputs(int bit_idx, int nib_ctx, int c0, int16_t *out,
+                            const std::array<int16_t, 4096> &stretch) noexcept {
+        constexpr bool x40 = (FUS_W4X_MUX != 0) && ((FUS_W4X_MASK & FUS_W4X_L40) != 0);
+        constexpr bool x44 = (FUS_W4X_MUX != 0) && ((FUS_W4X_MASK & FUS_W4X_L44) != 0);
+        constexpr bool x45 = (FUS_W4X_MUX != 0) && ((FUS_W4X_MASK & FUS_W4X_L45) != 0);
+        constexpr bool x46 = (FUS_W4X_MUX != 0) && ((FUS_W4X_MASK & FUS_W4X_L46) != 0);
+        constexpr bool x47 = ((FUS_W4X_MASK & FUS_W4X_L47) != 0);
+        int q = 2048;
+        if constexpr (x40) {
+            q = rec_.active() ? rec_.vertical_p12(bit_idx, nib_ctx, c0) : xpred<FUS_W4X_L40>(bit_idx, c0);
+        } else {
+            if (FUS_W4_REC4 && (!FUS_W4_REC4_SHARE || rec_.active())) q = rec_.vertical_p12(bit_idx, nib_ctx, c0);
+            else q = icm1_.p12(bit_idx, c0);
+        }
+        out[0] = (q == 2048) ? 0 : stretch[q];
+        q = icm2_.p12(bit_idx, c0);
+        out[1] = (q == 2048) ? 0 : stretch[q];
+        q = icm3_.p12(bit_idx, c0);
+        out[2] = (q == 2048) ? 0 : stretch[q];
+        q = icmw_.p12(bit_idx, c0);
+        out[3] = (q == 2048) ? 0 : stretch[q];
+        if constexpr (x44) q = rec_.active() ? rec_.above_p12(bit_idx, c0) : xpred<FUS_W4X_L44>(bit_idx, c0);
+        else q = rec_.above_p12(bit_idx, c0);
+        out[4] = (q == 2048) ? 0 : stretch[q];
+        if constexpr (x45) q = rec_.active() ? rec_.rec2d_p12(bit_idx, nib_ctx, c0) : xpred<FUS_W4X_L45>(bit_idx, c0);
+        else q = rec_.rec2d_p12(bit_idx, nib_ctx, c0);
+        out[5] = (q == 2048) ? 0 : stretch[q];
+        if constexpr ((FUS_W4X_MUX != 0) && ((FUS_W4X_MASK & FUS_W4X_TOK) != 0) &&
+                      (((FUS_W4X_MASK & FUS_W4X_STEM2) != 0) || ((FUS_W4X_MASK & FUS_W4X_O1) != 0)) &&
+                      FUS_W4X_L46 == FUS_W4X_TOK) {
+            if (rec_.active()) q = rec_.delta_p12(bit_idx, c0);
+            else if (xtok_context_valid_) q = xpred<FUS_W4X_TOK>(bit_idx, c0);
+            else if constexpr ((FUS_W4X_MASK & FUS_W4X_O1) != 0) q = xpred<FUS_W4X_O1>(bit_idx, c0);
+            else q = xpred<FUS_W4X_STEM2>(bit_idx, c0);
+        } else if constexpr (x46) q = rec_.active() ? rec_.delta_p12(bit_idx, c0) : xpred<FUS_W4X_L46>(bit_idx, c0);
+        else q = rec_.delta_p12(bit_idx, c0);
+        out[6] = (q == 2048) ? 0 : stretch[q];
+        if constexpr (x47) q = xpred<FUS_W4X_L47>(bit_idx, c0);
+        else if (FUS_W4_L47_ORDER1) q = icm1_.p12(bit_idx, c0);
+        else q = spx_.p12(bit_idx, c0);
+        out[7] = (q == 2048) ? 0 : stretch[q];
+        if (!(text_active() || tokens_active_) || domain_sleep_) {
+            for (int i = 0; i < 8; ++i) out[i] = 0;
+        }
+    }
+
+    inline void update_bit(int bit) noexcept {
+        icm1_.update_bit(bit);
+        icm2_.update_bit(bit);
+        icm3_.update_bit(bit);
+        icmw_.update_bit(bit);
+        rec_.update_bit(bit);
+        spx_.update_bit(bit);
+        if constexpr ((FUS_W4X_MASK) != 0) {
+            if (!domain_sleep_) {
+                xwb_.update_bit(bit);
+                xsw_.update_bit(bit);
+                xws_.update_bit(bit);
+                xo4_.update_bit(bit);
+                xo6_.update_bit(bit);
+                xlc_.update_bit(bit);
+                xtok_.update_bit(bit);
+                xstem_.update_bit(bit);
+                xstem2_.update_bit(bit);
+            }
+        }
+    }
+
+    inline void finish_byte(uint32_t pos, uint8_t b) noexcept {
+        icm1_.finish_byte(b);
+        icm2_.finish_byte(b);
+        icm3_.finish_byte(b);
+        icmw_.finish_byte(b);
+        spx_.finish_byte(b);
+        rec_.update_byte(pos, b);
+
+        // Preserve the exact Wave-4A rolling-current-word state used by lane 43.
+        if (word_byte(b)) {
+            if (word_len_ == 0) word_hash_ = 0xcbf29ce484222325ULL;
+            uint8_t lc = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32) : b;
+            word_hash_ = word_hash_ * 257u + lc;
+            word_len_ = std::min<uint32_t>(255, word_len_ + 1);
+        } else {
+            word_len_ = 0;
+        }
+
+        if constexpr ((FUS_W4X_MASK) != 0) {
+            if (!domain_sleep_) {
+                xwb_.finish_byte(b);
+                xsw_.finish_byte(b);
+                xws_.finish_byte(b);
+                xo4_.finish_byte(b);
+                xo6_.finish_byte(b);
+                xlc_.finish_byte(b);
+                xtok_.finish_byte(b);
+                xstem_.finish_byte(b);
+                xstem2_.finish_byte(b);
+
+                if (word_byte(b)) {
+                    if (xcur_len_ == 0) {
+                        xcur_hash_ = 0xcbf29ce484222325ULL;
+                        xstem_hash_ = 0xcbf29ce484222325ULL;
+                        xstem2_hash_ = 0xcbf29ce484222325ULL;
+                    }
+                    const uint8_t lc = lower_byte(b);
+                    xcur_hash_ = xcur_hash_ * 257u + lc;
+                    if (xcur_len_ < (uint32_t)FUS_W4X_STEM_CHARS) xstem_hash_ = xstem_hash_ * 257u + lc;
+                    if (xcur_len_ < (uint32_t)FUS_W4X_STEM2_CHARS) xstem2_hash_ = xstem2_hash_ * 257u + lc;
+                    xcur_len_ = std::min<uint32_t>(255, xcur_len_ + 1);
+                } else {
+                    if (xcur_len_ != 0) {
+                        xprev2_hash_ = xprev_hash_;
+                        xprev2_len_ = xprev_len_;
+                        xhave_prev2_ = xhave_prev_;
+                        xprev_hash_ = xcur_hash_;
+                        xprev_len_ = (uint8_t)std::min<uint32_t>(15, xcur_len_);
+                        xhave_prev_ = true;
+                        xcur_hash_ = 0xcbf29ce484222325ULL;
+                        xstem_hash_ = 0xcbf29ce484222325ULL;
+                        xstem2_hash_ = 0xcbf29ce484222325ULL;
+                        xcur_len_ = 0;
+                        xsep_ = b;
+                    } else if (!xhave_prev_) {
+                        xsep_ = b;
+                    }
+                }
+            }
+        }
+
+        const bool was_text = printable_text_byte(text_ring_[text_ring_pos_]);
+        const bool now_text = printable_text_byte(b);
+        if (text_n_ < 128) ++text_n_;
+        else if (was_text) --text_count_;
+        text_ring_[text_ring_pos_] = b;
+        text_ring_pos_ = (uint8_t)((text_ring_pos_ + 1) & 127);
+        if (now_text) ++text_count_;
+
+        advance_distance(d_nl_, b == '\n');
+        advance_distance(d_space_, b == ' ');
+        advance_distance(d_nul_, b == 0);
+        advance_distance(d_lt_, b == '<');
+        advance_distance(d_slash_, b == '/');
+        advance_distance(d_colon_, b == ':');
+        advance_distance(d_comma_, b == ',');
+        advance_distance(d_dot_, b == '.');
+    }
+
+private:
+    static inline bool word_byte(uint8_t c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+    }
+    static inline bool printable_text_byte(uint8_t c) noexcept {
+        return (c >= 32 && c < 127) || c == 9 || c == 10 || c == 13;
+    }
+    static inline uint8_t lower_byte(uint8_t c) noexcept {
+        return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+    }
+    static inline uint32_t dist_bucket(uint32_t d) noexcept {
+        if (d <= 3) return d;
+        if (d <= 7) return 4;
+        if (d <= 15) return 5;
+        if (d <= 31) return 6;
+        if (d <= 63) return 7;
+        if (d <= 127) return 8;
+        if (d <= 255) return 9;
+        return 10;
+    }
+    static inline void advance_distance(uint16_t &d, bool hit) noexcept {
+        d = hit ? 0 : (uint16_t)std::min<int>(1023, d + 1);
+    }
+
+    W4IndirectByteLane icm1_, icm2_, icm3_, icmw_, spx_;
+    W4IndirectByteLane xwb_, xsw_, xws_, xo4_, xo6_, xlc_, xtok_, xstem_, xstem2_;
+    W4RecordModel rec_;
+    uint64_t word_hash_ = 0xcbf29ce484222325ULL;
+    uint32_t word_len_ = 0;
+    uint64_t xcur_hash_ = 0xcbf29ce484222325ULL;
+    uint64_t xstem_hash_ = 0xcbf29ce484222325ULL;
+    uint64_t xstem2_hash_ = 0xcbf29ce484222325ULL;
+    uint64_t xprev_hash_ = 0, xprev2_hash_ = 0;
+    uint32_t xcur_len_ = 0;
+    uint8_t xprev_len_ = 0, xprev2_len_ = 0;
+    uint8_t xsep_ = 0;
+    bool xhave_prev_ = false, xhave_prev2_ = false;
+    bool xtok_context_valid_ = false;
+    bool domain_sleep_ = false;
+    bool tokens_active_ = false;
+    std::array<uint8_t, 128> text_ring_{};
+    uint8_t text_ring_pos_ = 0;
+    uint16_t text_n_ = 0;
+    uint16_t text_count_ = 0;
+    uint16_t d_nl_ = 1023, d_space_ = 1023, d_nul_ = 1023, d_lt_ = 1023;
+    uint16_t d_slash_ = 1023, d_colon_ = 1023, d_comma_ = 1023, d_dot_ = 1023;
 };
 
 // ---------------------------------------------------------------------------
@@ -1846,14 +3539,259 @@ static constexpr uint8_t XRAY2D_OFF = 0;
 static constexpr int RASTER_WMAX = 4096;
 static constexpr int RASTER_SAMPLE_RING = 8192;
 static constexpr int RASTER_COARSE_WIDTHS = 241; // 256 + 16*k, k=0..=240
-static constexpr int RASTER_COARSE_SAMPLES = 20480;
-static constexpr int RASTER_REFINE_SAMPLES = 4096;
+#ifndef FUS_RASTER_COARSE_SAMPLES
+#define FUS_RASTER_COARSE_SAMPLES 5120
+#endif
+#ifndef FUS_RASTER_REFINE_SAMPLES
+#define FUS_RASTER_REFINE_SAMPLES 1024
+#endif
+static constexpr int RASTER_COARSE_SAMPLES = FUS_RASTER_COARSE_SAMPLES;
+static constexpr int RASTER_REFINE_SAMPLES = FUS_RASTER_REFINE_SAMPLES;
 static constexpr int RASTER_MAX_CANDIDATES = 66;
-static constexpr int RASTER_PHASE_ROWS = 64;
+#ifndef FUS_RASTER_PHASE_ROWS
+#define FUS_RASTER_PHASE_ROWS 5
+#endif
+static constexpr int RASTER_PHASE_ROWS = FUS_RASTER_PHASE_ROWS;
 static constexpr int RASTER_PHASE_RING = RASTER_PHASE_ROWS * RASTER_WMAX;
 static constexpr int RASTER_ACTIVITY = 13;
 static constexpr int RASTER_FOLD_CONTEXTS = 365;
-static constexpr int RASTER_LOW_ACT_CONTEXTS = RASTER_ACTIVITY * U16_LOW_HCLASS;
+#ifndef FUS_ASR_ACTHIST
+#define FUS_ASR_ACTHIST 0
+#endif
+static constexpr int RASTER_LOCAL_ACTIVITY = 8;
+static constexpr int RASTER_ACTHIST_MULT = (FUS_ASR_ACTHIST != 0) ? RASTER_LOCAL_ACTIVITY : 1;
+static constexpr int RASTER_LOW_ACT_CONTEXTS = RASTER_ACTIVITY * U16_LOW_HCLASS * RASTER_ACTHIST_MULT;
+static constexpr int RASTER_HIGH_ACT_CONTEXTS = RASTER_ACTIVITY * RASTER_ACTHIST_MULT;
+
+#ifndef FUS_ASR_BIAS
+#define FUS_ASR_BIAS 0
+#endif
+#ifndef FUS_ASR_BIAS_MODE
+#define FUS_ASR_BIAS_MODE 1
+#endif
+#ifndef FUS_ASR_BIAS_GLOBAL_SHRINK
+#define FUS_ASR_BIAS_GLOBAL_SHRINK 8
+#endif
+#ifndef FUS_ASR_BIAS_COL_SHRINK
+#define FUS_ASR_BIAS_COL_SHRINK 16
+#endif
+#ifndef FUS_ASR_BIAS_HALFLIFE
+#define FUS_ASR_BIAS_HALFLIFE 64
+#endif
+
+static constexpr int RASTER_BIAS_ACT_CONTEXTS = 4;
+
+static inline int u16_activity_class(int qa) noexcept {
+    return (qa < 5) ? 0 : (qa < 8) ? 1 : (qa < 11) ? 2 : 3;
+}
+
+// Small deterministic integer running mean used for JPEG-LS-style causal bias
+// cancellation.  Counts are halved at a fixed horizon, giving local adaptation
+// without floating point or any encode/decode divergence.
+struct RasterBiasMean {
+    int32_t sum = 0;
+    uint16_t count = 0;
+
+    inline int value(int shrink) const noexcept {
+        if (count == 0) return 0;
+        int den = (int)count + shrink;
+        int adjust = (sum >= 0) ? (den >> 1) : -(den >> 1);
+        return (sum + adjust) / den;
+    }
+
+    inline void update(int err) noexcept {
+        sum += err;
+        ++count;
+        if (count >= FUS_ASR_BIAS_HALFLIFE) {
+            sum /= 2;
+            count = (uint16_t)((count + 1) >> 1);
+        }
+    }
+};
+
+struct RasterJlsBias {
+    int32_t b = 0;
+    int32_t n = 1;
+    int16_t c = 0;
+
+    inline void update(int err) noexcept {
+        b += err;
+        if (b <= -n) {
+            b += n;
+            if (c > -128) --c;
+        } else if (b > 0) {
+            b -= n;
+            if (c < 127) ++c;
+        }
+        ++n;
+        if (n >= FUS_ASR_BIAS_HALFLIFE) {
+            b >>= 1;
+            n >>= 1;
+            if (n == 0) n = 1;
+        }
+    }
+};
+
+#ifndef FUS_ASR_SCALE
+#define FUS_ASR_SCALE 0
+#endif
+#ifndef FUS_ASR_EG_PERMILLE
+#define FUS_ASR_EG_PERMILLE 500
+#endif
+
+static constexpr int ASR_SCALES = 8;
+static constexpr int ASR_QBITS = 12;
+static constexpr int ASR_Q = 1 << ASR_QBITS;
+static constexpr int ASR_HIGH_QBITS = 20;
+static constexpr uint32_t ASR_HIGH_Q = 1u << ASR_HIGH_QBITS;
+static constexpr int ASR_MAX_ABS = 4096;
+static constexpr int ASR_CONTEXTS = 256;
+static constexpr int ASR_BP_CONTEXTS = 1920;
+#ifndef FUS_ASR_BP_HORIZON
+#define FUS_ASR_BP_HORIZON 128
+#endif
+#ifndef FUS_ASR_BP_RES
+#define FUS_ASR_BP_RES 0
+#endif
+#ifndef FUS_ASR_BP_ACTUAL
+#define FUS_ASR_BP_ACTUAL 0
+#endif
+static constexpr int ASR_BP_HORIZON = FUS_ASR_BP_HORIZON;
+static constexpr int ASR_TAIL_INIT = 128;
+
+struct AsrScaleTables {
+    std::array<std::array<uint32_t, 256>, ASR_SCALES> low{};
+    std::array<std::array<uint32_t, ASR_MAX_ABS>, ASR_SCALES> high{};
+    std::array<std::array<uint16_t, ASR_MAX_ABS>, ASR_SCALES> factor{};
+
+    AsrScaleTables() {
+        for (int m = 0; m < ASR_SCALES; ++m) {
+            double mean = (double)(1u << m);
+            double q = mean / (mean + 1.0);
+            double norm = (1.0 - q) / (1.0 + q);
+            double raw[256];
+            double sum = 0.0;
+            double q256 = std::pow(q, 256.0);
+            for (int d = 0; d < 256; ++d) {
+                raw[d] = norm * (std::pow(q, d) + std::pow(q, 256 - d)) / (1.0 - q256);
+                sum += raw[d];
+            }
+            for (int d = 0; d < 256; ++d) {
+                uint32_t v = (uint32_t)std::lrint((raw[d] / sum) * ASR_HIGH_Q);
+                low[m][d] = std::max<uint32_t>(v, 1);
+            }
+            double eta = (double)FUS_ASR_EG_PERMILLE / 1000.0;
+            for (int a = 0; a < ASR_MAX_ABS; ++a) {
+                double pm = norm * std::pow(q, a);
+                uint32_t hv = (uint32_t)std::lrint(pm * ASR_HIGH_Q);
+                high[m][a] = std::max<uint32_t>(hv, 1);
+                uint32_t fv = (uint32_t)std::lrint(std::pow(pm, eta) * ASR_Q);
+                factor[m][a] = (uint16_t)std::min<uint32_t>(std::max<uint32_t>(fv, 1), ASR_Q);
+            }
+        }
+    }
+};
+
+static inline const AsrScaleTables &asr_scale_tables() {
+    static const AsrScaleTables tables;
+    return tables;
+}
+
+struct AsrScaleContext {
+    std::array<uint16_t, ASR_SCALES> w{};
+    uint16_t tail = ASR_TAIL_INIT;
+
+    AsrScaleContext() {
+        static constexpr uint16_t prior[ASR_SCALES] = {64, 128, 384, 1024, 1536, 768, 192, 64};
+        uint32_t sum = 0;
+        for (int i = 0; i < ASR_SCALES; ++i) sum += prior[i];
+        uint32_t target = ASR_Q - tail;
+        uint32_t acc = 0;
+        for (int i = 0; i < ASR_SCALES; ++i) {
+            w[i] = (uint16_t)((prior[i] * target + sum / 2) / sum);
+            acc += w[i];
+        }
+        while (acc < target) { ++w[4]; ++acc; }
+        while (acc > target) { --w[4]; --acc; }
+    }
+};
+
+#ifndef FUS_ASR_DIRECT_TAIL
+#define FUS_ASR_DIRECT_TAIL 0
+#endif
+#ifndef FUS_ASR_DIRECT_REPLACE
+#define FUS_ASR_DIRECT_REPLACE 0
+#endif
+#ifndef FUS_ASR_GAUSS
+#define FUS_ASR_GAUSS 1
+#endif
+#ifndef FUS_ASR_SHAPE
+#define FUS_ASR_SHAPE 1
+#endif
+#ifndef FUS_ASR_CONST_BIAS
+#define FUS_ASR_CONST_BIAS -1
+#endif
+#ifndef FUS_ASR_DITHER_BIAS
+#define FUS_ASR_DITHER_BIAS 0
+#endif
+#ifndef FUS_ASR_GAUSS_SIGMA_PERMILLE
+#define FUS_ASR_GAUSS_SIGMA_PERMILLE 1400
+#endif
+static constexpr int ASR_DIRECT_SCALES = 33;
+
+struct AsrDirectTables {
+    std::array<std::array<uint32_t, 256>, ASR_DIRECT_SCALES> low{};
+    std::array<std::array<uint32_t, ASR_MAX_ABS>, ASR_DIRECT_SCALES> high{};
+    std::array<uint16_t, 1024> log2_q8{};
+
+    AsrDirectTables() {
+        for (int i = 0; i < 1024; ++i) {
+            log2_q8[i] = (uint16_t)std::lrint(256.0 * std::log2((double)std::max(i, 1)));
+        }
+        for (int m = 0; m < ASR_DIRECT_SCALES; ++m) {
+            double mean = std::exp2((double)m / 4.0);
+            double q = mean / (mean + 1.0);
+            double norm = (1.0 - q) / (1.0 + q);
+            double sigma = mean * ((double)FUS_ASR_GAUSS_SIGMA_PERMILLE / 1000.0);
+            double raw[256];
+            double sum = 0.0;
+            double q256 = std::pow(q, 256.0);
+            (void)norm;
+            (void)q256;
+            for (int d = 0; d < 256; ++d) {
+#if FUS_ASR_GAUSS
+                double v = 0.0;
+                for (int k = -16; k <= 16; ++k) {
+                    double r = 256.0 * k + d;
+                    v += std::exp(-(r * r) / (2.0 * sigma * sigma));
+                }
+                raw[d] = v;
+#else
+                raw[d] = norm * (std::pow(q, d) + std::pow(q, 256 - d)) / (1.0 - q256);
+#endif
+                sum += raw[d];
+            }
+            for (int d = 0; d < 256; ++d) {
+                uint32_t v = (uint32_t)std::lrint((raw[d] / sum) * ASR_HIGH_Q);
+                low[m][d] = std::max<uint32_t>(v, 1);
+            }
+            for (int a = 0; a < ASR_MAX_ABS; ++a) {
+#if FUS_ASR_GAUSS
+                double pm = std::exp(-((double)a * a) / (2.0 * sigma * sigma));
+#else
+                double pm = norm * std::pow(q, a);
+#endif
+                uint32_t hv = (uint32_t)std::lrint(pm * ASR_HIGH_Q);
+                high[m][a] = std::max<uint32_t>(hv, 1);
+            }
+        }
+    }
+};
+
+static inline const AsrDirectTables &asr_direct_tables() {
+    static const AsrDirectTables tables;
+    return tables;
+}
 
 static inline int u16_quantized_delta(int delta) noexcept {
     uint32_t ad = (uint32_t)std::abs(delta);
@@ -1989,6 +3927,13 @@ struct RasterPrepState {
     bool active = false;
     U16ByteRole role = U16ByteRole::Low;
     int prediction = 0;
+    int base_prediction = 0;
+    int bias = 0;
+    int col = 0;
+    int row = 0;
+    int activity_class = 0;
+    int local_activity_bin = 0;
+    int scale_context = 0;
     int low_act_context = 0;
     int high_act_context = 0;
     int low_fold_context = 0;
@@ -1998,6 +3943,13 @@ struct RasterPrepState {
     std::array<uint32_t, 257> high_act_cum{};
     std::array<uint32_t, 257> low_fold_cum{};
     std::array<uint32_t, 257> high_fold_cum{};
+    std::array<uint32_t, 257> asr_low_cum{};
+    std::array<uint32_t, 257> asr_high_cum{};
+    std::array<uint32_t, 257> direct_low_cum{};
+    std::array<uint32_t, 257> direct_high_cum{};
+    std::array<uint32_t, 257> shape_low_cum{};
+    std::array<uint32_t, 257> shape_high_cum{};
+    int direct_scale = 0;
 };
 
 static inline std::pair<int16_t, int16_t> raster_pair_from_cum(
@@ -2006,6 +3958,15 @@ static inline std::pair<int16_t, int16_t> raster_pair_from_cum(
     if (!active) return {0, 0};
     auto masses = u16_bit_window_masses(cum, bitpos, partial);
     return u16_evidence_pair(masses.first, masses.second, stretch);
+}
+
+static inline double asr_bit_cost_from_cum(const std::array<uint32_t, 257> &cum,
+                                                  int bitpos, uint8_t partial, int bit) noexcept {
+    auto masses = u16_bit_window_masses(cum, bitpos, partial);
+    double n0 = (double)masses.first + 0.25;
+    double n1 = (double)masses.second + 0.25;
+    double p = bit ? (n1 / (n0 + n1)) : (n0 / (n0 + n1));
+    return -std::log2(std::max(p, 1e-12));
 }
 
 struct RasterTables {
@@ -2024,8 +3985,8 @@ struct RasterTables {
             low_act_totals.assign(RASTER_LOW_ACT_CONTEXTS, 0);
         }
         if (mask & XRAY2D_GAP_HIGH_ACT) {
-            high_act_counts.assign(RASTER_ACTIVITY * U16_RES_BINS, 0);
-            high_act_totals.assign(RASTER_ACTIVITY, 0);
+            high_act_counts.assign(RASTER_HIGH_ACT_CONTEXTS * U16_RES_BINS, 0);
+            high_act_totals.assign(RASTER_HIGH_ACT_CONTEXTS, 0);
         }
         if (mask & XRAY2D_GAP_LOW_FOLD365) {
             low_fold_counts.assign(RASTER_FOLD_CONTEXTS * U16_LOW_BINS, 0);
@@ -2098,13 +4059,20 @@ public:
         : mask_(mask),
           sample_ring_(RASTER_SAMPLE_RING, 0),
           hdiff_ring_(RASTER_PHASE_RING, 0),
+          residual_ring_(RASTER_SAMPLE_RING, 16),
+          residual_low_ring_(RASTER_SAMPLE_RING, 0),
           tables_(mask) {}
 
     static constexpr int coarse_end() noexcept { return RASTER_WMAX + RASTER_COARSE_SAMPLES; }
     static constexpr int refine_end() noexcept { return coarse_end() + RASTER_REFINE_SAMPLES; }
 
     void complete_sample(uint16_t actual) {
-        if (prep_.active) tables_.update(prep_, actual);
+        if (prep_.active) {
+            tables_.update(prep_, actual);
+            update_bias(prep_, actual);
+            update_scale(prep_, actual);
+            update_shape(prep_, actual);
+        }
 
         int n = samples_;
         if (!coarse_done_ && !rejected_ && n >= RASTER_WMAX && n < coarse_end() &&
@@ -2124,6 +4092,13 @@ public:
                 ++refine_cnt_[i];
             }
         }
+
+        int ares = 16;
+        if (prep_.active) ares = std::min(std::abs((int)actual - prep_.prediction), 1023);
+        else if (n != 0) ares = std::min(std::abs((int)actual - sample_back(n, 1)), 1023);
+        residual_ring_[n & (RASTER_SAMPLE_RING - 1)] = (uint16_t)ares;
+        int signed_res = prep_.active ? ((int)actual - prep_.prediction) : ((int)actual - sample_back(n, 1));
+        residual_low_ring_[n & (RASTER_SAMPLE_RING - 1)] = (uint8_t)signed_res;
 
         uint16_t hdiff = 0;
         if (n != 0) {
@@ -2152,7 +4127,7 @@ public:
             return;
         }
         int col = (n + width - phase_) % width;
-        if (col < 2 || col >= width - 1) {
+        if (col < 2 || col >= width - 2) {
             ++stat_boundary_suppressed_;
             return;
         }
@@ -2184,11 +4159,38 @@ public:
         int qa = std::min(std::abs(q1) + std::abs(q2) + std::abs(q3), 12);
         auto folded = u16_folded_gradient_context(q1, q2, q3);
 
+        int act_class = u16_activity_class(qa);
+        int bias = 0;
+#if FUS_ASR_BIAS
+#if FUS_ASR_BIAS_MODE == 2
+        bias = jls_bias_[folded.first].c;
+        if (folded.second) bias = -bias;
+#else
+        bias = bias_act_[act_class].value(FUS_ASR_BIAS_GLOBAL_SHRINK) +
+               bias_col_[col].value(FUS_ASR_BIAS_COL_SHRINK);
+        bias = std::clamp(bias, -128, 128);
+#endif
+#endif
+        int biased_prediction = prediction + bias + FUS_ASR_CONST_BIAS -
+                              ((FUS_ASR_DITHER_BIAS != 0) ? ((col + (n / width)) & 1) : 0);
+
         prep_.active = true;
         prep_.role = role;
-        prep_.prediction = prediction;
-        prep_.low_act_context = qa * U16_LOW_HCLASS + u16_high_class(a >> 8);
-        prep_.high_act_context = qa;
+        prep_.prediction = biased_prediction;
+        prep_.base_prediction = prediction;
+        prep_.bias = bias;
+        prep_.col = col;
+        prep_.row = n / width;
+        prep_.activity_class = act_class;
+        prep_.local_activity_bin = asr_activity_bin(local_activity(n, width));
+        prep_.direct_scale = direct_scale_index(local_activity(n, width));
+        prep_.scale_context = make_scale_context(n, width, col, folded.second);
+        prep_.low_act_context = (qa * U16_LOW_HCLASS + u16_high_class(a >> 8)) * RASTER_ACTHIST_MULT;
+        prep_.high_act_context = qa * RASTER_ACTHIST_MULT;
+        if (RASTER_ACTHIST_MULT != 1) {
+            prep_.low_act_context += prep_.local_activity_bin;
+            prep_.high_act_context += prep_.local_activity_bin;
+        }
         prep_.low_fold_context = folded.first;
         prep_.high_fold_context = folded.first;
         prep_.fold_signflip = folded.second;
@@ -2196,21 +4198,31 @@ public:
         if (role == U16ByteRole::Low) {
             if (mask_ & XRAY2D_GAP_LOW_ACT) {
                 const uint16_t *counts = low_row(tables_.low_act_counts, prep_.low_act_context, U16_LOW_BINS);
-                fill_low_cum(counts, prediction, prep_.low_act_cum);
+                fill_low_cum(counts, biased_prediction, prep_.low_act_cum);
             }
             if (mask_ & XRAY2D_GAP_LOW_FOLD365) {
                 const uint16_t *counts = low_row(tables_.low_fold_counts, prep_.low_fold_context, U16_LOW_BINS);
-                fill_low_cum(counts, prediction, prep_.low_fold_cum);
+                fill_low_cum(counts, biased_prediction, prep_.low_fold_cum);
             }
+#if FUS_ASR_SCALE
+            fill_asr_low_cum(scale_contexts_[prep_.scale_context], biased_prediction, prep_.asr_low_cum);
+#endif
+            fill_direct_low_cum(prep_.direct_scale, biased_prediction, prep_.direct_low_cum);
+            fill_low_cum(shape_low_row(prep_.local_activity_bin), biased_prediction, prep_.shape_low_cum);
         } else {
             if (mask_ & XRAY2D_GAP_HIGH_ACT) {
                 const uint16_t *counts = low_row(tables_.high_act_counts, prep_.high_act_context, U16_RES_BINS);
-                fill_high_cum(counts, prediction, current_low, false, prep_.high_act_cum);
+                fill_high_cum(counts, biased_prediction, current_low, false, prep_.high_act_cum);
             }
             if (mask_ & XRAY2D_GAP_HIGH_FOLD365) {
                 const uint16_t *counts = low_row(tables_.high_fold_counts, prep_.high_fold_context, U16_RES_BINS);
-                fill_high_cum(counts, prediction, current_low, folded.second, prep_.high_fold_cum);
+                fill_high_cum(counts, biased_prediction, current_low, folded.second, prep_.high_fold_cum);
             }
+#if FUS_ASR_SCALE
+            fill_asr_high_cum(scale_contexts_[prep_.scale_context], biased_prediction, current_low, prep_.asr_high_cum);
+#endif
+            fill_direct_high_cum(prep_.direct_scale, biased_prediction, current_low, prep_.direct_high_cum);
+            fill_high_cum(shape_high_row(prep_.local_activity_bin), biased_prediction, current_low, false, prep_.shape_high_cum);
         }
         ++stat_prepared_samples_;
     }
@@ -2223,13 +4235,50 @@ public:
         bool low = prep_.role == U16ByteRole::Low;
         bool high = prep_.role == U16ByteRole::High;
         return {{
-            raster_pair_from_cum(low && (mask_ & XRAY2D_GAP_LOW_ACT), prep_.low_act_cum, bitpos, partial, stretch),
-            raster_pair_from_cum(high && (mask_ & XRAY2D_GAP_HIGH_ACT), prep_.high_act_cum, bitpos, partial, stretch),
-            raster_pair_from_cum(low && (mask_ & XRAY2D_GAP_LOW_FOLD365), prep_.low_fold_cum, bitpos, partial, stretch),
-            raster_pair_from_cum(high && (mask_ & XRAY2D_GAP_HIGH_FOLD365), prep_.high_fold_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(low && (mask_ & XRAY2D_GAP_LOW_ACT), (FUS_ASR_DIRECT_REPLACE != 0) ? prep_.direct_low_cum : prep_.low_act_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(high && (mask_ & XRAY2D_GAP_HIGH_ACT), (FUS_ASR_DIRECT_REPLACE != 0) ? prep_.direct_high_cum : prep_.high_act_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(low && (mask_ & XRAY2D_GAP_LOW_FOLD365), (FUS_ASR_DIRECT_REPLACE != 0) ? prep_.direct_low_cum : prep_.low_fold_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(high && (mask_ & XRAY2D_GAP_HIGH_FOLD365), (FUS_ASR_DIRECT_REPLACE != 0) ? prep_.direct_high_cum : prep_.high_fold_cum, bitpos, partial, stretch),
         }};
     }
 
+    std::array<std::pair<int16_t, int16_t>, 8> asr_input_pairs(
+        int bitpos, uint8_t partial, const std::array<int16_t, 4096> &stretch) const {
+        if (!prep_.active) {
+            return {{{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}}};
+        }
+        bool low = prep_.role == U16ByteRole::Low;
+        bool high = prep_.role == U16ByteRole::High;
+        return {{
+            raster_pair_from_cum(low, prep_.asr_low_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(high, prep_.asr_high_cum, bitpos, partial, stretch),
+            (FUS_ASR_BP_RES != 0) ? bitplane_pair(low, bitpos, partial, false, stretch) : std::pair<int16_t, int16_t>{0, 0},
+            (FUS_ASR_BP_ACTUAL != 0) ? bitplane_pair(low, bitpos, partial, true, stretch) : std::pair<int16_t, int16_t>{0, 0},
+            raster_pair_from_cum(low, prep_.direct_low_cum, bitpos, partial, stretch),
+            raster_pair_from_cum(high, prep_.direct_high_cum, bitpos, partial, stretch),
+            (FUS_ASR_SHAPE != 0) ? raster_pair_from_cum(low, prep_.shape_low_cum, bitpos, partial, stretch) : std::pair<int16_t, int16_t>{0, 0},
+            (FUS_ASR_SHAPE != 0) ? raster_pair_from_cum(high, prep_.shape_high_cum, bitpos, partial, stretch) : std::pair<int16_t, int16_t>{0, 0},
+        }};
+    }
+
+    inline void debug_bit_cost(int bit, int bitpos, uint8_t partial,
+                               std::array<double, 8> &cost, std::array<uint64_t, 8> &count) const {
+        if (!prep_.active) return;
+        bool low = prep_.role == U16ByteRole::Low;
+        bool high = prep_.role == U16ByteRole::High;
+        if (low) {
+            cost[0] += asr_bit_cost_from_cum(prep_.low_act_cum, bitpos, partial, bit);
+            cost[4] += asr_bit_cost_from_cum(prep_.direct_low_cum, bitpos, partial, bit);
+            ++count[0]; ++count[4];
+        }
+        if (high) {
+            cost[1] += asr_bit_cost_from_cum(prep_.high_act_cum, bitpos, partial, bit);
+            cost[5] += asr_bit_cost_from_cum(prep_.direct_high_cum, bitpos, partial, bit);
+            ++count[1]; ++count[5];
+        }
+    }
+
+    int activity_bin() const noexcept { return prep_.active ? prep_.local_activity_bin : 0; }
     bool latched() const noexcept { return latched_; }
     int width() const noexcept { return width_; }
     int phase() const noexcept { return phase_; }
@@ -2239,6 +4288,283 @@ public:
 private:
     inline int sample_back(int n, int back) const noexcept {
         return (int)sample_ring_[(n - back) & (RASTER_SAMPLE_RING - 1)];
+    }
+
+    inline int residual_back(int n, int back) const noexcept {
+        return (int)residual_ring_[(n - back) & (RASTER_SAMPLE_RING - 1)];
+    }
+
+    inline int residual_low_back(int n, int back) const noexcept {
+        return (int)residual_low_ring_[(n - back) & (RASTER_SAMPLE_RING - 1)];
+    }
+
+    inline int bitplane_context(int bitpos, uint8_t partial, bool actual_plane) const noexcept {
+        int bp = 7 - bitpos;
+        int dense_prefix = ((1 << bitpos) - 1) + partial;
+        int pred_bit = ((prep_.prediction & 255) >> bp) & 1;
+        int left_plane;
+        int up_plane;
+        if (actual_plane) {
+            left_plane = sample_back(samples_, 1) & 255;
+            up_plane = sample_back(samples_, width_) & 255;
+        } else {
+            left_plane = residual_low_back(samples_, 1);
+            up_plane = residual_low_back(samples_, width_);
+        }
+        int nb = (((left_plane >> bp) & 1) << 1) | ((up_plane >> bp) & 1);
+        int rowphase = (samples_ / width_) & 1;
+        return ((((dense_prefix * 2 + pred_bit) * 4 + nb) * 8 + prep_.local_activity_bin) * 2 + rowphase);
+    }
+
+    inline std::pair<int16_t, int16_t> bitplane_pair(
+        bool active, int bitpos, uint8_t partial, bool actual_plane,
+        const std::array<int16_t, 4096> &stretch) const noexcept {
+        if (!active || bitpos >= 4) return {0, 0};
+        int ctx = bitplane_context(bitpos, partial, actual_plane);
+        const auto &counts = actual_plane ? bp_actual_counts_[ctx] : bp_res_counts_[ctx];
+        return u16_evidence_pair(counts[0], counts[1], stretch);
+    }
+
+    static inline void bitplane_update_one(
+        std::array<std::array<uint16_t, 2>, ASR_BP_CONTEXTS> &table, int ctx, int bit) noexcept {
+        auto &counts = table[ctx];
+        ++counts[bit];
+        uint32_t total = (uint32_t)counts[0] + counts[1];
+        if (total >= ASR_BP_HORIZON) {
+            counts[0] >>= 1;
+            counts[1] >>= 1;
+        }
+    }
+
+public:
+    inline void complete_low_byte(uint8_t byte) {
+        if (!prep_.active || prep_.role != U16ByteRole::Low) return;
+        uint8_t prefix = 0;
+        for (int bitpos = 0; bitpos < 4; ++bitpos) {
+            int bit = (byte >> (7 - bitpos)) & 1;
+            if (FUS_ASR_BP_RES != 0) bitplane_update_one(bp_res_counts_, bitplane_context(bitpos, prefix, false), bit);
+            if (FUS_ASR_BP_ACTUAL != 0) bitplane_update_one(bp_actual_counts_, bitplane_context(bitpos, prefix, true), bit);
+            prefix = (uint8_t)((prefix << 1) | bit);
+        }
+    }
+
+private:
+    static inline int asr_activity_bin(int activity) noexcept {
+        if (activity < 6) return 0;
+        if (activity < 10) return 1;
+        if (activity < 14) return 2;
+        if (activity < 19) return 3;
+        if (activity < 24) return 4;
+        if (activity < 32) return 5;
+        if (activity < 48) return 6;
+        return 7;
+    }
+
+    inline int local_activity(int n, int width) const noexcept {
+        int sum = residual_back(n, 1) + residual_back(n, 2);
+        int count = 2;
+        int radius = 2;
+        int rows = (n >= 4 * width + 4) ? 4 :
+                   (n >= 3 * width + 2) ? 3 :
+                   (n >= 2 * width + 2) ? 2 :
+                   (n >= width + 2) ? 1 : 0;
+        for (int row = 1; row <= rows; ++row) {
+            int base = row * width;
+            int r = radius;
+            for (int dx = -r; dx <= r; ++dx) {
+                sum += residual_back(n, base + dx);
+            }
+            count += 2 * r + 1;
+        }
+        return (sum + count / 2) / count;
+    }
+
+    inline int make_scale_context(int n, int width, int col, bool signflip) const noexcept {
+        int act = asr_activity_bin(local_activity(n, width));
+        int colclass = std::min((col * 8) / width, 7);
+        int rowphase = (n / width) & 1;
+        return (((act * 8 + colclass) * 2 + rowphase) * 2 + (signflip ? 1 : 0));
+    }
+
+    static inline int direct_scale_index(int activity) noexcept {
+        const AsrDirectTables &tab = asr_direct_tables();
+        int a = std::clamp(activity, 1, 1023);
+        int lq = tab.log2_q8[a];
+        return std::clamp((lq + 32) >> 6, 0, ASR_DIRECT_SCALES - 1);
+    }
+
+    static inline void fill_direct_low_cum(int scale, int prediction,
+                                           std::array<uint32_t, 257> &out) noexcept {
+        const AsrDirectTables &tab = asr_direct_tables();
+        uint32_t acc = 0;
+        int pred_low = prediction & 255;
+        constexpr uint32_t tail = FUS_ASR_DIRECT_TAIL;
+        constexpr uint32_t uniform = tail * (ASR_HIGH_Q / 256);
+        constexpr uint32_t scale_weight = ASR_Q - tail;
+        for (int v = 0; v < 256; ++v) {
+            out[v] = acc;
+            uint64_t shaped = (uint64_t)scale_weight * tab.low[scale][(uint8_t)(v - pred_low)];
+            uint32_t mass = (uint32_t)((uniform + shaped + (ASR_Q / 2)) >> ASR_QBITS);
+            acc += std::max<uint32_t>(mass, 1);
+        }
+        out[256] = acc;
+    }
+
+    static inline void fill_direct_high_cum(int scale, int prediction, uint8_t low,
+                                            std::array<uint32_t, 257> &out) noexcept {
+        const AsrDirectTables &tab = asr_direct_tables();
+        constexpr uint32_t tail = FUS_ASR_DIRECT_TAIL;
+        constexpr uint32_t uniform = tail * (ASR_Q / 256);
+        constexpr uint32_t scale_weight = ASR_Q - tail;
+        int lo = (int)low;
+        uint32_t weight[256];
+        uint32_t sum = 0;
+        for (int v = 0; v < 256; ++v) {
+            int r = (v << 8) + lo - prediction;
+            int ar = std::min(std::abs(r), ASR_MAX_ABS - 1);
+            weight[v] = tab.high[scale][ar];
+            sum += weight[v];
+        }
+        sum = std::max<uint32_t>(sum, 1);
+        uint32_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            out[v] = acc;
+            uint32_t conditional = (uint32_t)(((uint64_t)weight[v] * ASR_Q + sum / 2) / sum);
+            uint32_t shaped = scale_weight * conditional;
+            uint32_t mass = (uniform + shaped + (ASR_Q / 2)) >> ASR_QBITS;
+            acc += std::max<uint32_t>(mass, 1);
+        }
+        out[256] = acc;
+    }
+
+    static inline void fill_asr_low_cum(const AsrScaleContext &state, int prediction,
+                                        std::array<uint32_t, 257> &out) noexcept {
+        const AsrScaleTables &tab = asr_scale_tables();
+        uint64_t mixed[256] = {};
+        int pred_low = prediction & 255;
+        for (int m = 0; m < ASR_SCALES; ++m) {
+            uint32_t weight = state.w[m];
+            if (!weight) continue;
+            for (int v = 0; v < 256; ++v) {
+                mixed[v] += weight * tab.low[m][(uint8_t)(v - pred_low)];
+            }
+        }
+        uint32_t acc = 0;
+        uint32_t uniform = (uint32_t)state.tail * (ASR_Q / 256);
+        for (int v = 0; v < 256; ++v) {
+            out[v] = acc;
+            uint32_t mass = (uniform + mixed[v] + (ASR_Q / 2)) >> ASR_QBITS;
+            acc += std::max<uint32_t>(mass, 1);
+        }
+        out[256] = acc;
+    }
+
+    static inline void fill_asr_high_cum(const AsrScaleContext &state, int prediction, uint8_t low,
+                                         std::array<uint32_t, 257> &out) noexcept {
+        const AsrScaleTables &tab = asr_scale_tables();
+        uint32_t uniform = (uint32_t)state.tail * (ASR_Q / 256);
+        int lo = (int)low;
+        uint64_t mixedv[256];
+        uint64_t sum = 0;
+        for (int v = 0; v < 256; ++v) {
+            int r = (v << 8) + lo - prediction;
+            int ar = std::min(std::abs(r), ASR_MAX_ABS - 1);
+            uint64_t mixed = 0;
+            for (int m = 0; m < ASR_SCALES; ++m) {
+                mixed += (uint64_t)state.w[m] * tab.high[m][ar];
+            }
+            mixedv[v] = mixed;
+            sum += mixed;
+        }
+        sum = std::max<uint64_t>(sum, 1);
+        uint32_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            out[v] = acc;
+            uint32_t conditional = (uint32_t)((mixedv[v] * ASR_Q + sum / 2) / sum);
+            uint32_t shaped = (uint32_t)(ASR_Q - state.tail) * conditional;
+            uint32_t mass = (uniform + shaped + (ASR_Q / 2)) >> ASR_QBITS;
+            acc += std::max<uint32_t>(mass, 1);
+        }
+        out[256] = acc;
+    }
+
+    inline void update_scale(const RasterPrepState &prep, uint16_t actual) noexcept {
+#if FUS_ASR_SCALE
+        const AsrScaleTables &tab = asr_scale_tables();
+        AsrScaleContext &state = scale_contexts_[prep.scale_context];
+        int r = (int)actual - prep.prediction;
+        int ar = std::min(std::abs(r), ASR_MAX_ABS - 1);
+        uint32_t next[ASR_SCALES];
+        uint32_t sum = 0;
+        for (int m = 0; m < ASR_SCALES; ++m) {
+            next[m] = ((uint32_t)state.w[m] * tab.factor[m][ar]) >> ASR_QBITS;
+            sum += next[m];
+        }
+        if (sum == 0) {
+            state = AsrScaleContext();
+            return;
+        }
+        uint32_t target = ASR_Q - state.tail;
+        uint32_t acc = 0;
+        int biggest = 0;
+        for (int m = 0; m < ASR_SCALES; ++m) {
+            state.w[m] = (uint16_t)((next[m] * target + sum / 2) / sum);
+            acc += state.w[m];
+            if (state.w[m] > state.w[biggest]) biggest = m;
+        }
+        while (acc < target) { ++state.w[biggest]; ++acc; }
+        while (acc > target && state.w[biggest] > 0) { --state.w[biggest]; --acc; }
+#else
+        (void)prep;
+        (void)actual;
+#endif
+    }
+
+    inline const uint16_t *shape_low_row(int context) const noexcept {
+        return shape_low_counts_.data() + (size_t)context * 256;
+    }
+
+    inline const uint16_t *shape_high_row(int context) const noexcept {
+        return shape_high_counts_.data() + (size_t)context * U16_RES_BINS;
+    }
+
+    inline void update_shape(const RasterPrepState &prep, uint16_t actual) noexcept {
+        int context = prep.local_activity_bin;
+        int low_res = ((int)actual - prep.prediction) & 255;
+        size_t lb = (size_t)context * 256;
+        ++shape_low_counts_[lb + low_res];
+        ++shape_low_totals_[context];
+        if (shape_low_totals_[context] >= U16_SCALE_TOTAL) {
+            for (size_t i = lb; i < lb + 256; ++i) shape_low_counts_[i] >>= 1;
+            shape_low_totals_[context] >>= 1;
+        }
+        int r = (int)actual - prep.prediction;
+        int bin = u16_residual_bin(r);
+        size_t hb = (size_t)context * U16_RES_BINS;
+        ++shape_high_totals_[context];
+        if (bin >= 0) ++shape_high_counts_[hb + bin];
+        if (shape_high_totals_[context] >= U16_SCALE_TOTAL) {
+            for (size_t i = hb; i < hb + U16_RES_BINS; ++i) shape_high_counts_[i] >>= 1;
+            shape_high_totals_[context] >>= 1;
+        }
+    }
+
+    inline void update_bias(const RasterPrepState &prep, uint16_t actual) noexcept {
+#if FUS_ASR_BIAS
+        int err = (int)actual - prep.base_prediction;
+#if FUS_ASR_BIAS_MODE == 2
+        if (prep.fold_signflip) err = -err;
+        jls_bias_[prep.high_fold_context].update(err);
+#else
+        RasterBiasMean &act = bias_act_[prep.activity_class];
+        int act_bias = act.value(FUS_ASR_BIAS_GLOBAL_SHRINK);
+        act.update(err);
+        bias_col_[prep.col].update(err - act_bias);
+#endif
+#else
+        (void)prep;
+        (void)actual;
+#endif
     }
 
     static inline const uint16_t *low_row(const std::vector<uint16_t> &counts, int context, int bins) noexcept {
@@ -2385,6 +4711,8 @@ private:
     int samples_ = 0;
     std::vector<uint16_t> sample_ring_;
     std::vector<uint16_t> hdiff_ring_;
+    std::vector<uint16_t> residual_ring_;
+    std::vector<uint8_t> residual_low_ring_;
     std::array<uint64_t, RASTER_COARSE_WIDTHS> coarse_acc_{};
     std::array<uint32_t, RASTER_COARSE_WIDTHS> coarse_cnt_{};
     bool coarse_done_ = false;
@@ -2404,6 +4732,16 @@ private:
     int phase_ = 0;
     RasterTables tables_;
     RasterPrepState prep_;
+    std::array<RasterBiasMean, RASTER_BIAS_ACT_CONTEXTS> bias_act_{};
+    std::array<RasterBiasMean, RASTER_WMAX> bias_col_{};
+    std::array<RasterJlsBias, RASTER_FOLD_CONTEXTS> jls_bias_{};
+    std::array<AsrScaleContext, ASR_CONTEXTS> scale_contexts_{};
+    std::array<uint16_t, 8 * 256> shape_low_counts_{};
+    std::array<uint32_t, 8> shape_low_totals_{};
+    std::array<uint16_t, 8 * U16_RES_BINS> shape_high_counts_{};
+    std::array<uint32_t, 8> shape_high_totals_{};
+    std::array<std::array<uint16_t, 2>, ASR_BP_CONTEXTS> bp_res_counts_{};
+    std::array<std::array<uint16_t, 2>, ASR_BP_CONTEXTS> bp_actual_counts_{};
     uint64_t stat_prepared_samples_ = 0;
     uint64_t stat_boundary_suppressed_ = 0;
 };
@@ -2511,6 +4849,23 @@ public:
         return raster_->input_pairs(bitpos, partial, stretch);
     }
 
+    inline std::array<std::pair<int16_t, int16_t>, 8> asr_input_pairs(
+        int bitpos, uint8_t partial, const std::array<int16_t, 4096> &stretch) const {
+        if (!raster_) return {{{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}}};
+        return raster_->asr_input_pairs(bitpos, partial, stretch);
+    }
+
+    inline void debug_bit_cost(int bit, int bitpos, uint8_t partial) {
+        if (raster_) raster_->debug_bit_cost(bit, bitpos, partial, debug_cost_, debug_count_);
+    }
+    inline void debug_print() const {
+        for (int i : {0, 1, 4, 5}) {
+            uint64_t n = debug_count_[i];
+            if (n) std::fprintf(stderr, "ASRCOST lane%d n=%llu bits=%.1f avg=%.5f\n",
+                                i, (unsigned long long)n, debug_cost_[i], debug_cost_[i] / (double)n);
+        }
+    }
+
     // Reveal one complete byte at absolute position pos.  Ordering is fixed and
     // identical on encode and decode.
     inline void update_byte(uint8_t byte, size_t pos) {
@@ -2571,6 +4926,7 @@ public:
         }
 
         if (awake_ && (int)(pos & 1) == (high_phase_ ^ 1)) {
+            if (raster_) raster_->complete_low_byte(byte);
             pending_low_ = byte;
             raster_have_low_ = true;
         }
@@ -2586,6 +4942,8 @@ public:
     }
 
     bool awake() const noexcept { return awake_; }
+    int role_state() const noexcept { return role_active_ ? (role_ == U16ByteRole::High ? 2 : 1) : 0; }
+    int activity_bin() const noexcept { return raster_ ? raster_->activity_bin() : 0; }
     int high_phase() const noexcept { return high_phase_; }
     uint64_t trained() const noexcept { return stat_samples_trained_; }
     bool raster_latched() const noexcept { return raster_ && raster_->latched(); }
@@ -2593,6 +4951,8 @@ public:
     int raster_samples() const noexcept { return raster_ ? raster_->samples() : 0; }
 
 private:
+    std::array<double, 8> debug_cost_{};
+    std::array<uint64_t, 8> debug_count_{};
     std::array<uint8_t, U16_RING> ring_{};
     std::array<uint32_t, 2> eq2_hits_{};
     std::array<uint32_t, 2> eq1_hits_{};
@@ -3162,14 +5522,330 @@ private:
     ZipBinaryContextTable extra_table_;
 };
 
+// Crown2 bounded indirect bit-history experts
+// ---------------------------------------------------------------------------
+// Exact splitmix-style finalizer used by the Rust crown2 implementation.
+// Fusion's older hash64 is a different Murmur-style finalizer; keeping this
+// separate avoids perturbing the pre-existing fusion contexts while making
+// the ported Crown2 keyspace faithful to the reference.
+static inline uint64_t crown_mix64(uint64_t x) noexcept {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+struct CrownCompactQ12 {
+    uint16_t q[64][64];
+    constexpr CrownCompactQ12() : q{} {
+        for (int z = 0; z < 64; ++z) {
+            for (int o = 0; o < 64; ++o) {
+                q[z][o] = (uint16_t)(((uint32_t)(o + 1) * 4095u) / ((uint32_t)(z + o) + 2u));
+            }
+        }
+    }
+};
+inline constexpr CrownCompactQ12 CROWN_COMPACT_Q12{};
+
+// Two-way associative exact-key bit-count table.  A key is inserted only when
+// its first bit is revealed; until both counts are nonzero the expert sleeps
+// and contributes an exactly zero mixer input.  Entries are packed at a
+// 10-byte stride (8-byte key + two compact count bytes).
+class CrownBinaryTable {
+public:
+    explicit CrownBinaryTable(size_t slots = (1u << 16), size_t ways = 2)
+        : ways_(ways), mask_(slots - 1), cells_(slots * ways * STRIDE, 0) {}
+
+    inline void mark_inactive() noexcept {
+        active_context_ = false;
+        participating_ = false;
+        q12_ = 0;
+        update_index_ = 0;
+    }
+
+    inline bool is_active() const noexcept { return active_context_; }
+
+    inline void prepare(uint64_t context, bool active, uint8_t bitctx) noexcept {
+        active_context_ = active;
+        participating_ = false;
+        q12_ = 0;
+        update_index_ = 0;
+        if (!active) return;
+        const uint64_t key = crown_mix64(context ^ ((uint64_t)bitctx * 0xD1342543DE82EF95ULL)) | 1u;
+#if FUS_CROWN_FAST_HOME
+        // The key itself is already a full-width avalanche output; using its
+        // low bits as the home bucket preserves uniform placement without a
+        // second two-multiply avalanche in every per-bit probe.
+        const size_t home = (size_t)key & mask_;
+#else
+        const size_t home = (size_t)crown_mix64(key) & mask_;
+#endif
+        size_t first_empty = SIZE_MAX;
+        size_t found = SIZE_MAX;
+        for (size_t w = 0; w < ways_; ++w) {
+            const size_t idx = home * ways_ + w;
+            const uint64_t resident = key_at(idx);
+            if (resident == key) {
+                found = idx;
+                break;
+            }
+            if (resident == 0 && first_empty == SIZE_MAX) first_empty = idx;
+        }
+        if (found != SIZE_MAX) {
+            const uint32_t z = count0_at(found);
+            const uint32_t o = count1_at(found);
+            if (z + o != 0) {
+                q12_ = CROWN_COMPACT_Q12.q[z][o];
+                participating_ = true;
+            }
+            update_index_ = found;
+        } else if (first_empty != SIZE_MAX) {
+            update_index_ = first_empty;
+        } else {
+            const size_t victim_way = (size_t)(key >> 63) & 1u;
+            update_index_ = home * ways_ + victim_way;
+        }
+        pending_key_ = key;
+    }
+
+    inline void update(int bit) noexcept {
+        if (!active_context_) return;
+        const size_t idx = update_index_;
+        if (key_at(idx) != pending_key_) {
+            set_key_at(idx, pending_key_);
+            set_count0_at(idx, 0);
+            set_count1_at(idx, 0);
+        }
+        uint32_t n0 = count0_at(idx);
+        uint32_t n1 = count1_at(idx);
+        if (n0 + n1 >= FUS_CROWN_COUNT_LIMIT) {
+            n0 >>= 1;
+            n1 >>= 1;
+        }
+        if (bit == 0) n0 = std::min<uint32_t>(n0 + 1, 255);
+        else n1 = std::min<uint32_t>(n1 + 1, 255);
+        set_count0_at(idx, (uint8_t)n0);
+        set_count1_at(idx, (uint8_t)n1);
+    }
+
+    inline uint16_t prediction_q12() const noexcept {
+        return participating_ ? q12_ : (uint16_t)0;
+    }
+
+private:
+    static constexpr size_t STRIDE = 10;
+
+    inline const uint8_t *entry_ptr(size_t index) const noexcept {
+        return cells_.data() + index * STRIDE;
+    }
+    inline uint8_t *entry_ptr(size_t index) noexcept {
+        return cells_.data() + index * STRIDE;
+    }
+    inline uint64_t key_at(size_t index) const noexcept {
+        uint64_t v;
+        std::memcpy(&v, entry_ptr(index), 8);
+        return v;
+    }
+    inline void set_key_at(size_t index, uint64_t v) noexcept {
+        std::memcpy(entry_ptr(index), &v, 8);
+    }
+    inline uint32_t count0_at(size_t index) const noexcept { return entry_ptr(index)[8]; }
+    inline uint32_t count1_at(size_t index) const noexcept { return entry_ptr(index)[9]; }
+    inline void set_count0_at(size_t index, uint8_t v) noexcept { entry_ptr(index)[8] = v; }
+    inline void set_count1_at(size_t index, uint8_t v) noexcept { entry_ptr(index)[9] = v; }
+
+    size_t ways_;
+    size_t mask_;
+    std::vector<uint8_t> cells_;
+    bool active_context_ = false;
+    bool participating_ = false;
+    size_t update_index_ = 0;
+    uint16_t q12_ = 0;
+    uint64_t pending_key_ = 0;
+};
+
+// Generalized double-indirect bit-history lane: a trailing order-1 byte
+// context indexes a stored order-2 continuation fingerprint; that fingerprint
+// keys the per-bit binary table.  The configurations used here are the Rust
+// crown2 defaults {1,8,1,8}, {1,8,3,8}, and {2,8,1,8}.
+class DoubleIndirectExpert {
+public:
+    DoubleIndirectExpert(uint32_t order1, uint32_t hs1, uint32_t order2, uint32_t hs2, size_t bit_slots)
+        : hs1_(hs1),
+          mask1_((1u << (hs1 * order1)) - 1u),
+          hs2_(hs2),
+          mask2_((uint32_t)((1ULL << (hs2 * order2)) - 1ULL)),
+          warmup_(order1 + order2 + 2),
+          map_(size_t(1) << (hs1 * order1), 0),
+          bits_(bit_slots, 2) {}
+
+    inline uint16_t input(uint8_t bitctx, uint64_t name_space) noexcept {
+        const bool active = (byte_pos_ >= warmup_) && (fingerprint_ != 0);
+        if (!active) {
+            bits_.mark_inactive();
+            return 0;
+        }
+        bits_.prepare((uint64_t)fingerprint_ ^ name_space, true, bitctx);
+        return bits_.prediction_q12();
+    }
+
+    inline void update_bit(int bit) noexcept {
+        if (bits_.is_active()) bits_.update(bit);
+    }
+
+    inline void update_byte(uint8_t byte) noexcept {
+        const size_t old = (size_t)ctx1_;
+        const uint32_t continued = ((fingerprint_ << hs2_) | (uint32_t)byte) & mask2_;
+        map_[old] = continued;
+        ctx1_ = ((ctx1_ << hs1_) | (uint32_t)byte) & mask1_;
+        fingerprint_ = map_[(size_t)ctx1_];
+        ++byte_pos_;
+    }
+
+private:
+    uint32_t hs1_;
+    uint32_t mask1_;
+    uint32_t hs2_;
+    uint32_t mask2_;
+    uint64_t warmup_;
+    std::vector<uint32_t> map_;
+    uint32_t ctx1_ = 0;
+    uint32_t fingerprint_ = 0;
+    uint64_t byte_pos_ = 0;
+    CrownBinaryTable bits_;
+};
+
+// Shared causal lexical state for the sparse-word indirect lanes.  This is a
+// deterministic byte-stream lexical model: alphanumeric and high bytes extend
+// a lowercased rolling word hash, all other bytes complete the word.
+struct CrownLexical {
+    uint64_t cur_hash = 0;
+    uint64_t prev[8] = {};
+    uint32_t cur_len = 0;
+
+    static inline bool is_word_byte(uint8_t c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c >= 0x80;
+    }
+
+    inline void update_byte(uint8_t c) noexcept {
+        if (is_word_byte(c)) {
+            uint8_t lc = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+            cur_hash = cur_hash * (263u * 32u) + lc;
+            if (cur_len < 255) ++cur_len;
+        } else if (cur_len != 0) {
+            for (int i = 7; i >= 1; --i) prev[i] = prev[i - 1];
+            prev[0] = cur_hash;
+            cur_hash = 0;
+            cur_len = 0;
+        }
+    }
+};
+
+static inline uint64_t crown_rotl(uint64_t x, int r) noexcept {
+    return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64_t crown_combine2(uint64_t a, uint64_t b, uint64_t name_space) noexcept {
+    return crown_mix64(crown_mix64(a ^ name_space) + b + crown_rotl(name_space, 17));
+}
+
+static inline uint64_t crown_combine3(uint64_t a, uint64_t b, uint64_t c, uint64_t name_space) noexcept {
+    return crown_mix64(crown_mix64(a ^ name_space) +
+                       b * 0x9E3779B97F4A7C15ULL +
+                       c * 0xC2B2AE3D27D4EB4FULL +
+                       crown_rotl(name_space, 23));
+}
+
+enum class WordIndirectKey { Cur, Prev, PrevBigram, CurPrev, CurPrevBigram, Skip13 };
+
+class WordIndirectExpert {
+public:
+    WordIndirectExpert(WordIndirectKey mode, size_t bit_slots)
+        : mode_(mode), bits_(bit_slots, 2) {}
+
+    inline void prepare_context(const CrownLexical &lex) noexcept {
+        uint64_t key = 0;
+        prepared_context_ = context(mode_, lex, key);
+        prepared_key_ = key;
+        if (!prepared_context_) bits_.mark_inactive();
+    }
+
+    inline uint16_t input(uint8_t bitctx) noexcept {
+        if (!prepared_context_) return 0;
+        bits_.prepare(prepared_key_, true, bitctx);
+        return bits_.prediction_q12();
+    }
+
+    inline void update_bit(int bit) noexcept {
+        if (prepared_context_) bits_.update(bit);
+    }
+
+private:
+    static inline bool context(WordIndirectKey mode, const CrownLexical &lex, uint64_t &key) noexcept {
+        switch (mode) {
+        case WordIndirectKey::Cur:
+            if (lex.cur_len >= 2) {
+                key = crown_combine2(lex.cur_hash, std::min<uint32_t>(lex.cur_len, 63), 0xD1AA11D1AA11D1AAULL);
+                return true;
+            }
+            return false;
+        case WordIndirectKey::Prev:
+            if (lex.prev[0] != 0) {
+                key = crown_combine2(lex.prev[0], std::min<uint32_t>(lex.cur_len, 7), 0xD2BB22D2BB22D2BBULL);
+                return true;
+            }
+            return false;
+        case WordIndirectKey::PrevBigram:
+            if (lex.prev[0] != 0 && lex.prev[1] != 0) {
+                key = crown_combine3(lex.prev[0], lex.prev[1], std::min<uint32_t>(lex.cur_len, 7), 0xD3CC33D3CC33D3CCULL);
+                return true;
+            }
+            return false;
+        case WordIndirectKey::CurPrev:
+            if (lex.cur_len >= 2 && lex.prev[0] != 0) {
+                key = crown_combine3(lex.cur_hash, lex.prev[0], std::min<uint32_t>(lex.cur_len, 63), 0xD4DD44D4DD44D4DDULL);
+                return true;
+            }
+            return false;
+        case WordIndirectKey::CurPrevBigram:
+            if (lex.cur_len >= 2 && lex.prev[0] != 0 && lex.prev[1] != 0) {
+                key = crown_combine3(lex.cur_hash ^ crown_rotl(lex.prev[1], 29), lex.prev[0], std::min<uint32_t>(lex.cur_len, 63), 0xD5EE55D5EE55D5EEULL);
+                return true;
+            }
+            return false;
+        case WordIndirectKey::Skip13:
+            if (lex.cur_len >= 2 && lex.prev[1] != 0) {
+                key = crown_combine3(lex.cur_hash, lex.prev[1], std::min<uint32_t>(lex.cur_len, 63), 0xD6FF66D6FF66D6FFULL);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    WordIndirectKey mode_;
+    CrownBinaryTable bits_;
+    bool prepared_context_ = false;
+    uint64_t prepared_key_ = 0;
+};
+
+static constexpr int LANE_DBLIND_A = 40;
+static constexpr int LANE_DBLIND_B = 41;
+static constexpr int LANE_DBLIND_C = 42;
+static constexpr int LANE_WORDIND_CUR = 43;
+static constexpr int LANE_WORDIND_PREV = 44;
+static constexpr int LANE_WORDIND_BIGRAM = 45;
+
 static constexpr int BASE_MODELS = 40;
-// The fused domain geometry deliberately uses only the stronger first member
-// of each U16/XRAY evidence pair.  Measurements on the verified domain branch
-// showed the redundant second members cost just 26 B on xray; packing the
-// experts this way keeps the complete domain block exactly in inputs 40..55.
-static constexpr int DOMAIN_MODELS = 16;
-static constexpr int NUM_MODELS = BASE_MODELS + DOMAIN_MODELS;
-static constexpr int U16_DOMAIN_END = BASE_MODELS + 8;
+// Crown2 occupies 40..47, Wave-4 indirect evidence occupies 48..55,
+// U16/XRAY occupies 56..63, ZIP structural evidence occupies 64..71,
+// and the domain plugins occupy 72..95.
+static constexpr int CROWN_DOMAIN_END = 48;
+static constexpr int W4_END = CROWN_DOMAIN_END + 8;
+static constexpr int U16_DOMAIN_BASE = W4_END;
+static constexpr int U16_DOMAIN_END = U16_DOMAIN_BASE + 8;
+static constexpr int ZIP_DOMAIN_END = U16_DOMAIN_END + 8;
+static constexpr int NUM_MODELS = 96;
 
 class Mixer {
 public:
@@ -3190,6 +5866,48 @@ public:
         }
     }
 
+    // Exact fused encoder-side predict+update.  The dot product always uses
+    // pre-update weights.  Non-RMSProp rows keep the input/weight vectors live
+    // in NEON registers and write the row once; RMSProp rows use the existing
+    // exact split implementation because their power/inverse recurrence is
+    // materially wider than the plain logistic trainer.
+    template <int ACTIVE_MODELS>
+    inline int predict_update(int cx, const int16_t *inputs, int bit) noexcept {
+        static_assert(ACTIVE_MODELS > 0 && ACTIVE_MODELS <= NUM_MODELS && (ACTIVE_MODELS % 8) == 0);
+#if PIPR_NEON && FUS_USE_ADAPTIVE_LR
+        if (!use_rmsprop_) {
+            constexpr int CH = ACTIVE_MODELS / 8;
+            cxt_ = cx;
+            int16_t *wp = &weights_[(size_t)cx * NUM_MODELS];
+            int16x8_t xv[CH], wv[CH];
+            int32x4_t acc = vdupq_n_s32(0);
+            for (int k = 0; k < CH; ++k) {
+                xv[k] = vld1q_s16(inputs + k * 8);
+                wv[k] = vld1q_s16(wp + k * 8);
+                acc = vmlal_s16(acc, vget_low_s16(xv[k]), vget_low_s16(wv[k]));
+                acc = vmlal_s16(acc, vget_high_s16(xv[k]), vget_high_s16(wv[k]));
+            }
+            int d = std::clamp(vaddvq_s32(acc) >> 11, -2048, 2047);
+            uint16_t p16 = G_TAB.squash(d);
+            last_p16_ = p16;
+            uint8_t &c = cnt_[cx];
+            int32_t lr = (G_TAB.mixer_lr[c] * lr_percent_) / 100;
+            if (c < 255) ++c;
+            int32_t err32 = (((bit ? 65536 : 0) - (int32_t)p16) * lr) >> 16;
+            if (err32 != 0) {
+                int16x8_t verr = vdupq_n_s16((int16_t)std::clamp(err32, -32767, 32767));
+                for (int k = 0; k < CH; ++k) {
+                    vst1q_s16(wp + k * 8, vqaddq_s16(wv[k], vqrdmulhq_s16(xv[k], verr)));
+                }
+            }
+            return d;
+        }
+#endif
+        int d = predict<ACTIVE_MODELS>(cx, inputs);
+        update<ACTIVE_MODELS>(bit, inputs);
+        return d;
+    }
+
     inline void zero_input_weights_from(int first) noexcept {
         if (first >= NUM_MODELS) return;
         const int rows = (int)weights_.size() / NUM_MODELS;
@@ -3199,26 +5917,53 @@ public:
         }
     }
 
+    inline void seed_input_weight(int lane, int16_t value) noexcept {
+        if (lane < 0 || lane >= NUM_MODELS) return;
+        const int rows = (int)weights_.size() / NUM_MODELS;
+        for (int c = 0; c < rows; ++c) weights_[(size_t)c * NUM_MODELS + lane] = value;
+    }
+
+    inline void set_initial_input_weight(int input, int16_t weight) noexcept {
+        if (input < 0 || input >= NUM_MODELS) return;
+        const int rows = (int)weights_.size() / NUM_MODELS;
+        for (int c = 0; c < rows; ++c) weights_[(size_t)c * NUM_MODELS + input] = weight;
+    }
+
 #if PIPR_NEON
     template <int CHUNKS>
     static inline int32_t dot_neon_fixed(const int16_t *inputs, const int16_t *w) noexcept {
-        int32x4_t acc = vdupq_n_s32(0);
-        for (int k = 0; k < CHUNKS; ++k) {
-            int16x8_t xv = vld1q_s16(inputs + k * 8);
-            int16x8_t wv = vld1q_s16(w + k * 8);
-            acc = vmlal_s16(acc, vget_low_s16(xv), vget_low_s16(wv));
-            acc = vmlal_s16(acc, vget_high_s16(xv), vget_high_s16(wv));
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        int k = 0;
+        for (; k + 1 < CHUNKS; k += 2) {
+            int16x8_t x0 = vld1q_s16(inputs + k * 8);
+            int16x8_t w0 = vld1q_s16(w + k * 8);
+            int16x8_t x1 = vld1q_s16(inputs + (k + 1) * 8);
+            int16x8_t w1 = vld1q_s16(w + (k + 1) * 8);
+            acc0 = vmlal_s16(acc0, vget_low_s16(x0), vget_low_s16(w0));
+            acc1 = vmlal_s16(acc1, vget_low_s16(x1), vget_low_s16(w1));
+            acc0 = vmlal_s16(acc0, vget_high_s16(x0), vget_high_s16(w0));
+            acc1 = vmlal_s16(acc1, vget_high_s16(x1), vget_high_s16(w1));
         }
-        return vaddvq_s32(acc);
+        if constexpr ((CHUNKS & 1) != 0) {
+            int16x8_t xv = vld1q_s16(inputs + (CHUNKS - 1) * 8);
+            int16x8_t wv = vld1q_s16(w + (CHUNKS - 1) * 8);
+            acc0 = vmlal_s16(acc0, vget_low_s16(xv), vget_low_s16(wv));
+            acc0 = vmlal_s16(acc0, vget_high_s16(xv), vget_high_s16(wv));
+        }
+        return vaddvq_s32(vaddq_s32(acc0, acc1));
     }
 
     template <int CHUNKS>
-    static inline void train_neon_fixed(int16_t *w, const int16_t *inputs, int16_t err16) noexcept {
+    static inline void train_neon_fixed(int16_t *w, const int16_t *inputs, int16_t err16, uint32_t nonzero_mask) noexcept {
         int16x8_t verr = vdupq_n_s16(err16);
         for (int k = 0; k < CHUNKS; ++k) {
+            (void)nonzero_mask;
             int16x8_t xv = vld1q_s16(inputs + k * 8);
+            int16x8_t dv = vqrdmulhq_s16(xv, verr);
+            if (vmaxvq_u16(vreinterpretq_u16_s16(dv)) == 0) continue;
             int16x8_t wv = vld1q_s16(w + k * 8);
-            wv = vqaddq_s16(wv, vqrdmulhq_s16(xv, verr));
+            wv = vqaddq_s16(wv, dv);
             vst1q_s16(w + k * 8, wv);
         }
     }
@@ -3243,7 +5988,7 @@ public:
     }
 
     template <int ACTIVE_MODELS>
-    inline void update(int bit, const int16_t *inputs) noexcept {
+    inline void update(int bit, const int16_t *inputs, uint32_t nonzero_mask = 0xffffffffu) noexcept {
         static_assert(ACTIVE_MODELS > 0 && ACTIVE_MODELS <= NUM_MODELS && (ACTIVE_MODELS % 8) == 0);
 #if FUS_USE_ADAPTIVE_LR
         uint8_t &c = cnt_[cxt_];
@@ -3267,7 +6012,7 @@ public:
         }
 #endif
 #if PIPR_NEON
-        train_neon_fixed<ACTIVE_MODELS / 8>(w, inputs, err16);
+        train_neon_fixed<ACTIVE_MODELS / 8>(w, inputs, err16, nonzero_mask);
 #else
         for (int i = 0; i < ACTIVE_MODELS; ++i) {
             int32_t delta = ((int32_t)inputs[i] * err16 + 16384) >> 15;
@@ -3311,6 +6056,47 @@ public:
             w[i] = (int16_t)nw;
         }
 #endif
+#endif
+    }
+
+    // Update four independent non-RMSProp mixers while sharing each input-vector
+    // load across all four rows.  The rows and weights are disjoint, and every
+    // lane uses the identical saturating NEON recurrence as update(); only the
+    // memory/instruction scheduling changes.
+    template <int ACTIVE_MODELS>
+    static inline void update_batch4_simple(int bit, const int16_t *inputs, uint32_t nonzero_mask,
+                                            Mixer *m0, Mixer *m1, Mixer *m2, Mixer *m3) noexcept {
+#if FUS_USE_ADAPTIVE_LR && PIPR_NEON
+        Mixer *ms[4] = {m0, m1, m2, m3};
+        int16x8_t verr[4];
+        int16_t *ws[4];
+        bool live[4];
+        for (int j = 0; j < 4; ++j) {
+            Mixer *m = ms[j];
+            uint8_t &c = m->cnt_[m->cxt_];
+            int32_t lr = (G_TAB.mixer_lr[c] * m->lr_percent_) / 100;
+            if (c < 255) ++c;
+            int32_t err32 = (((bit ? 65536 : 0) - (int32_t)m->last_p16_) * lr) >> 16;
+            live[j] = (err32 != 0);
+            verr[j] = vdupq_n_s16((int16_t)std::clamp(err32, -32767, 32767));
+            ws[j] = &m->weights_[(size_t)m->cxt_ * NUM_MODELS];
+        }
+        for (int k = 0; k < ACTIVE_MODELS / 8; ++k) {
+            (void)nonzero_mask;
+            int16x8_t xv = vld1q_s16(inputs + k * 8);
+            for (int j = 0; j < 4; ++j) {
+                if (!live[j]) continue;
+                int16x8_t dv = vqrdmulhq_s16(xv, verr[j]);
+                if (vmaxvq_u16(vreinterpretq_u16_s16(dv)) == 0) continue;
+                int16_t *w = ws[j] + k * 8;
+                vst1q_s16(w, vqaddq_s16(vld1q_s16(w), dv));
+            }
+        }
+#else
+        m0->update<ACTIVE_MODELS>(bit, inputs, nonzero_mask);
+        m1->update<ACTIVE_MODELS>(bit, inputs, nonzero_mask);
+        m2->update<ACTIVE_MODELS>(bit, inputs, nonzero_mask);
+        m3->update<ACTIVE_MODELS>(bit, inputs, nonzero_mask);
 #endif
     }
 
@@ -3394,7 +6180,7 @@ private:
     int cxt_ = 0;
     uint16_t last_p16_ = 32768;
 #if PIPR_NEON
-    int16x8_t last_x_;
+    int16x8_t last_x_{};
 #else
     int16_t last_x_[8] = {};
 #endif
@@ -3424,9 +6210,11 @@ public:
         int bin = x >> 7;
         int wt = x & 127;
         idx_ = cx * 33 + bin;
-        uint32_t p0 = t_[idx_] >> 16;
-        uint32_t p1 = t_[idx_ + 1] >> 16;
-        uint32_t pr = (p0 * (128 - wt) + p1 * wt) >> 7;
+        last_a_ = t_[idx_];
+        last_b_ = t_[idx_ + 1];
+        uint32_t p0 = last_a_ >> 16;
+        uint32_t p1 = last_b_ >> 16;
+        uint32_t pr = (uint32_t)((int32_t)p0 + ((((int32_t)p1 - (int32_t)p0) * wt) >> 7));
         return (uint16_t)std::clamp<uint32_t>(pr, 1, 65535);
     }
 
@@ -3441,20 +6229,67 @@ public:
             pr = (uint32_t)((int)pr + ((target - (int)pr) >> sh));
             v = (pr << 8) | n;
         };
-        upd(t_[idx_]);
-        upd(t_[idx_ + 1]);
+        uint32_t a = last_a_;
+        uint32_t b = last_b_;
+        upd(a);
+        upd(b);
+        t_[idx_] = a;
+        t_[idx_ + 1] = b;
+        last_a_ = a;
+        last_b_ = b;
 #else
         uint32_t target = bit ? 0xFFFFFFFFu : 0u;
-        uint32_t &a = t_[idx_];
-        uint32_t &b = t_[idx_ + 1];
+        uint32_t a = last_a_;
+        uint32_t b = last_b_;
         a += (uint32_t)(((int64_t)target - (int64_t)a) >> rate_);
         b += (uint32_t)(((int64_t)target - (int64_t)b) >> rate_);
+        t_[idx_] = a;
+        t_[idx_ + 1] = b;
+        last_a_ = a;
+        last_b_ = b;
 #endif
+    }
+
+    // Exact encoder-side interpolate+update: read the endpoint pair once,
+    // form the pre-update interpolation, then write the pair once.
+    inline uint16_t p_update(int d, int cx, int bit) noexcept {
+        int x = std::clamp(d + 2048, 0, 4095);
+        int bin = x >> 7;
+        int wt = x & 127;
+        int idx = cx * 33 + bin;
+        uint32_t va = t_[idx];
+        uint32_t vb = t_[idx + 1];
+        uint32_t p0 = va >> 16;
+        uint32_t p1 = vb >> 16;
+        uint32_t pr = (uint32_t)((int32_t)p0 + ((((int32_t)p1 - (int32_t)p0) * wt) >> 7));
+#if FUS_USE_ADAPTIVE_APM
+        int target = bit ? ((1 << 24) - 1) : 0;
+        auto updv = [&](uint32_t v) -> uint32_t {
+            uint32_t n = v & 255u;
+            uint32_t q = v >> 8;
+            if (n < 255u) ++n;
+            int sh = (n < 16u) ? 4 : ((n < 48u) ? 5 : ((n < 128u) ? 6 : 7));
+            q = (uint32_t)((int)q + ((target - (int)q) >> sh));
+            return (q << 8) | n;
+        };
+        t_[idx] = updv(va);
+        t_[idx + 1] = updv(vb);
+#else
+        uint32_t target = bit ? 0xFFFFFFFFu : 0u;
+        t_[idx] = va + (uint32_t)(((int64_t)target - (int64_t)va) >> rate_);
+        t_[idx + 1] = vb + (uint32_t)(((int64_t)target - (int64_t)vb) >> rate_);
+#endif
+        idx_ = idx;
+        last_a_ = t_[idx];
+        last_b_ = t_[idx + 1];
+        return (uint16_t)std::clamp<uint32_t>(pr, 1, 65535);
     }
 
 private:
     [[maybe_unused]] int rate_;
     int idx_ = 0;
+    uint32_t last_a_ = 0;
+    uint32_t last_b_ = 0;
     std::vector<uint32_t> t_;
 };
 
@@ -3550,6 +6385,7 @@ public:
         uint64_t b = table_[base + 1] >> 13;
         int out = (int)((a * (uint64_t)(4096u - wt) + b * (uint64_t)wt) >> 19);
         last_ = base + (size_t)(wt >> 11);
+        last_v_ = table_[last_];
         active_ = true;
         return out;
     }
@@ -3557,7 +6393,7 @@ public:
     inline void update(int bit) noexcept {
         if (!active_) return;
         size_t idx = last_;
-        uint32_t p0 = table_[idx];
+        uint32_t p0 = last_v_;
         uint32_t n = p0 & 1023u;
         uint32_t pr = p0 >> 10;
         if (n < limit_) {
@@ -3572,6 +6408,7 @@ public:
         uint32_t delta = (uint32_t)diff * dt;
         p0 += delta & 0xfffffc00u;
         table_[idx] = p0;
+        last_v_ = p0;
         active_ = false;
     }
 
@@ -3588,13 +6425,22 @@ private:
     bool paq_q4_;
     uint32_t limit_;
     size_t last_ = 0;
+    uint32_t last_v_ = 0;
     bool active_ = false;
     std::vector<uint32_t> table_;
 };
 
 class BitSseCascade {
 public:
-    BitSseCascade() {
+    explicit BitSseCascade(int scale_shift = 0)
+        : w1_(FUS_SSE_W1 + scale_shift),
+          w2_(FUS_SSE_W2 + scale_shift),
+          w3_(FUS_SSE_W3 + scale_shift),
+          w4_(15 + scale_shift),
+          mask1_((1u << w1_) - 1u),
+          mask2_((1u << w2_) - 1u),
+          mask3_((1u << w3_) - 1u),
+          mask4_((1u << w4_) - 1u) {
 #if FUS_SSE_STAGE0
         apms_.emplace_back(256, 18, false, 1023);
         apms_.emplace_back(256, 20, false, 1023);
@@ -3603,11 +6449,11 @@ public:
         static_assert(FUS_SSE_W1 >= 6 && FUS_SSE_W1 <= 16);
         static_assert(FUS_SSE_W2 >= 6 && FUS_SSE_W2 <= 16);
         static_assert(FUS_SSE_W3 >= 6 && FUS_SSE_W3 <= 16);
-        cascade_apms_.emplace_back(1 << FUS_SSE_W1, 17, true, 1023);
-        cascade_apms_.emplace_back(1 << FUS_SSE_W2, 17, true, 1023);
-        cascade_apms_.emplace_back(1 << FUS_SSE_W3, 17, true, 1023);
+        cascade_apms_.emplace_back(1 << w1_, 17, true, 1023);
+        cascade_apms_.emplace_back(1 << w2_, 17, true, 1023);
+        cascade_apms_.emplace_back(1 << w3_, 17, true, 1023);
 #if FUS_SSE_FOURTH
-        cascade_apms_.emplace_back(1 << 15, 17, true, 1023);
+        cascade_apms_.emplace_back(1 << w4_, 17, true, 1023);
 #endif
     }
 
@@ -3626,9 +6472,9 @@ public:
 
         int xcur = SSE_STRETCH12[std::clamp(pcur, 1, 4094)];
         uint32_t nnode = (uint32_t)node;
-        constexpr uint32_t mask1 = (1u << FUS_SSE_W1) - 1u;
-        constexpr uint32_t mask2 = (1u << FUS_SSE_W2) - 1u;
-        constexpr uint32_t mask3 = (1u << FUS_SSE_W3) - 1u;
+        const uint32_t mask1 = mask1_;
+        const uint32_t mask2 = mask2_;
+        const uint32_t mask3 = mask3_;
         uint32_t bank1 = bankbit;
         uint32_t bank2 = bankbit;
         uint32_t bank3 = bankbit;
@@ -3649,7 +6495,7 @@ public:
         uint32_t c3 = ((nnode ^ hash3) ^ bank3) & mask3;
         int p3 = cascade_apms_[2].predict(xcur, (int)c3);
 #if FUS_SSE_FOURTH
-        constexpr uint32_t mask4 = (1u << 15) - 1u;
+        const uint32_t mask4 = mask4_;
 #if FUS_SSE_FOURTH == 1
         uint32_t key = hash2 ^ ((uint32_t)(match_bucket + 1) * 0x9e3779u);
 #elif FUS_SSE_FOURTH == 2
@@ -3662,8 +6508,9 @@ public:
         int p4 = cascade_apms_[3].predict(xcur, (int)c4);
         static_assert(FUS_SSE_FOURTH_W >= 1 && FUS_SSE_FOURTH_W <= 4);
         constexpr int fw = FUS_SSE_FOURTH_W;
-        constexpr int fsum = 4 + fw;
-        pcur = (p1 + 2 * p2 + p3 + fw * p4 + fsum / 2) / fsum;
+        constexpr int cw1 = FUS_SSE_CW1, cw2 = FUS_SSE_CW2, cw3 = FUS_SSE_CW3;
+        constexpr int fsum = cw1 + cw2 + cw3 + fw;
+        pcur = (cw1 * p1 + cw2 * p2 + cw3 * p3 + fw * p4 + fsum / 2) / fsum;
 #else
         (void)key4;
         (void)match_bucket;
@@ -3675,9 +6522,9 @@ public:
     inline void prefetch_rows(int node, uint32_t prev1_hi, uint32_t hash2, uint32_t hash3,
                               uint32_t key4, uint32_t bankbit, int match_bucket) const noexcept {
         uint32_t nnode = (uint32_t)node;
-        constexpr uint32_t mask1 = (1u << FUS_SSE_W1) - 1u;
-        constexpr uint32_t mask2 = (1u << FUS_SSE_W2) - 1u;
-        constexpr uint32_t mask3 = (1u << FUS_SSE_W3) - 1u;
+        const uint32_t mask1 = mask1_;
+        const uint32_t mask2 = mask2_;
+        const uint32_t mask3 = mask3_;
         uint32_t bank1 = bankbit;
         uint32_t bank2 = bankbit;
         uint32_t bank3 = bankbit;
@@ -3695,7 +6542,7 @@ public:
         cascade_apms_[1].prefetch_row((int)(((nnode ^ hash2) ^ bank2) & mask2));
         cascade_apms_[2].prefetch_row((int)(((nnode ^ hash3) ^ bank3) & mask3));
 #if FUS_SSE_FOURTH
-        constexpr uint32_t mask4 = (1u << 15) - 1u;
+        const uint32_t mask4 = mask4_;
 #if FUS_SSE_FOURTH == 1
         uint32_t key = hash2 ^ ((uint32_t)(match_bucket + 1) * 0x9e3779u);
 #elif FUS_SSE_FOURTH == 2
@@ -3724,6 +6571,14 @@ public:
     }
 
 private:
+    int w1_ = FUS_SSE_W1;
+    int w2_ = FUS_SSE_W2;
+    int w3_ = FUS_SSE_W3;
+    int w4_ = 15;
+    uint32_t mask1_ = (1u << FUS_SSE_W1) - 1u;
+    uint32_t mask2_ = (1u << FUS_SSE_W2) - 1u;
+    uint32_t mask3_ = (1u << FUS_SSE_W3) - 1u;
+    uint32_t mask4_ = (1u << 15) - 1u;
     std::vector<BitApmPaq> apms_;
     std::vector<BitApmPaq> cascade_apms_;
 };
@@ -3953,12 +6808,30 @@ struct PpmdBitTree {
     // vectorizable loop; across the seven levels this is the classic 255-add
     // binary byte tree rather than eight repeated 256-bin scans.
     inline void build() noexcept {
+#if PIPR_NEON
+        for (int width = 128; width >= 4; width >>= 1) {
+            for (int i = 0; i < width; i += 4) {
+                const unsigned node = (unsigned)(width + i);
+                float64x2x2_t x0 = vld2q_f64(t + node * 2);
+                float64x2x2_t x1 = vld2q_f64(t + node * 2 + 4);
+                vst1q_f64(t + node, vaddq_f64(x0.val[0], x0.val[1]));
+                vst1q_f64(t + node + 2, vaddq_f64(x1.val[0], x1.val[1]));
+            }
+        }
+        for (int width = 2; width >= 1; width >>= 1) {
+            for (int i = 0; i < width; ++i) {
+                const unsigned node = (unsigned)(width + i);
+                t[node] = t[node * 2] + t[node * 2 + 1];
+            }
+        }
+#else
         for (int width = 128; width >= 1; width >>= 1) {
             for (int i = 0; i < width; ++i) {
                 const unsigned node = (unsigned)(width + i);
                 t[node] = t[node * 2] + t[node * 2 + 1];
             }
         }
+#endif
     }
 
     inline void add(uint8_t sym, double v) noexcept {
@@ -4030,6 +6903,126 @@ struct PpmdWeightAcc {
     }
 };
 
+static inline bool ppmd_excl_test(const uint64_t excl[4], uint8_t sym) noexcept {
+#if FUS_PPMD_PRED_EXCL
+    return (excl[sym >> 6] >> (sym & 63)) & 1u;
+#else
+    (void)excl; (void)sym;
+    return false;
+#endif
+}
+
+static inline void ppmd_excl_set(uint64_t excl[4], uint8_t sym) noexcept {
+#if FUS_PPMD_PRED_EXCL
+    excl[sym >> 6] |= uint64_t(1) << (sym & 63);
+#else
+    (void)excl; (void)sym;
+#endif
+}
+
+[[maybe_unused]] static inline int ppmd_excl_popcount(const uint64_t excl[4]) noexcept {
+#if FUS_PPMD_PRED_EXCL
+    return __builtin_popcountll(excl[0]) + __builtin_popcountll(excl[1]) +
+           __builtin_popcountll(excl[2]) + __builtin_popcountll(excl[3]);
+#else
+    (void)excl;
+    return 0;
+#endif
+}
+
+[[maybe_unused]] static inline int ppmd_mask_popcount_range(const uint64_t mask[4], int start, int len) noexcept {
+#if FUS_PPMD_PRED_EXCL
+    int end = start + len;
+    int word = start >> 6;
+    int count = 0;
+    while (start < end) {
+        const int off = start & 63;
+        const int take = std::min(64 - off, end - start);
+        uint64_t bits = mask[word];
+        if (off != 0) bits >>= off;
+        if (take < 64) bits &= ((uint64_t(1) << take) - 1u);
+        count += __builtin_popcountll(bits);
+        start += take;
+        ++word;
+    }
+    return count;
+#else
+    (void)mask; (void)start; (void)len;
+    return 0;
+#endif
+}
+
+// Generalized PPMD symbol mass.  Method D uses (2c-1) per symbol; methods C
+// and the legacy lane use c.  The optional deterministic scaling multiplies
+// the symbol mass of a unary effective alphabet while leaving escape mass
+// unchanged, thereby boosting the singleton continuation in a normalized way.
+static inline uint32_t ppmd_sym_weight(uint32_t c, uint32_t qex, uint32_t det_scale = FUS_PPMD_DET_SCALE) noexcept {
+    (void)qex;
+#if FUS_PPMD_METHOD == 2
+    uint32_t w = 2u * c - 1u;
+#else
+    uint32_t w = c * (uint32_t)FUS_PPMD_ESC_DEN;
+#endif
+    if (qex == 1) {
+        w *= det_scale;
+        w += (uint32_t)FUS_PPMD_DET_ADD;
+    }
+    return w;
+}
+
+static inline void ppmd_mass_params(uint32_t ctotal, uint32_t qex,
+                                    uint32_t &sym_total, uint32_t &esc,
+                                    uint32_t &den, uint32_t det_scale = FUS_PPMD_DET_SCALE,
+                                    uint32_t esc_num = FUS_PPMD_ESC_NUM) noexcept {
+#if FUS_PPMD_METHOD == 2
+    sym_total = 2u * ctotal - qex;
+    esc = qex;
+#elif FUS_PPMD_METHOD == 1
+    sym_total = ctotal;
+    esc = qex;
+#else
+    sym_total = ctotal * (uint32_t)FUS_PPMD_ESC_DEN;
+    esc = esc_num * qex;
+#endif
+    if (qex == 1) {
+        sym_total *= det_scale;
+        sym_total += (uint32_t)FUS_PPMD_DET_ADD;
+    }
+    den = sym_total + esc;
+}
+
+[[maybe_unused]] static inline uint32_t ppmd_dense_sym_weight(uint32_t c, uint32_t qex) noexcept {
+    (void)qex;
+#if FUS_PPMD_METHOD_DENSE == 2
+    uint32_t w = 2u * c - 1u;
+#else
+    uint32_t w = c * (uint32_t)FUS_PPMD_ESC_DEN;
+#endif
+#if FUS_PPMD_DET_SCALE != 1
+    if (qex == 1) w *= (uint32_t)FUS_PPMD_DET_SCALE;
+#endif
+    return w;
+}
+
+static inline void ppmd_dense_mass_params(uint32_t ctotal, uint32_t qex,
+                                          uint32_t &sym_total, uint32_t &esc,
+                                          uint32_t &den) noexcept {
+#if FUS_PPMD_METHOD_DENSE == 2
+    sym_total = 2u * ctotal - qex;
+    esc = qex;
+#elif FUS_PPMD_METHOD_DENSE == 1
+    sym_total = ctotal;
+    esc = qex;
+#else
+    sym_total = ctotal * (uint32_t)FUS_PPMD_ESC_DEN;
+    esc = (uint32_t)FUS_PPMD_ESC_NUM_DENSE * qex;
+#endif
+#if FUS_PPMD_DET_SCALE != 1
+    if (qex == 1) sym_total *= (uint32_t)FUS_PPMD_DET_SCALE;
+#endif
+    den = sym_total + esc;
+}
+
 class PpmdSparseTable {
 public:
     // Flat 32-byte row: twelve inline continuations, no linked
@@ -4051,26 +7044,19 @@ public:
           rowptr_(align_rows(rows_.data())),
           bucket_mask_((size_t(1) << log2_slots) / (size_t)FUS_PPMD_WAYS - 1u) {}
 
-    // Predictor seed cloning copies large sparse arenas through ZeroBuf.  The
-    // row pointer must be rebound to the copy rather than inherited from the
-    // source arena; probes into rows are byte-transient and reset separately.
+
+    // Seeded predictor copies must rebind rows to the copied arena.
     PpmdSparseTable(const PpmdSparseTable &o)
         : rows_(o.rows_), rowptr_(align_rows(rows_.data())), bucket_mask_(o.bucket_mask_) {}
     PpmdSparseTable &operator=(const PpmdSparseTable &o) {
         if (this == &o) return *this;
-        rows_ = o.rows_;
-        rowptr_ = align_rows(rows_.data());
-        bucket_mask_ = o.bucket_mask_;
-        return *this;
+        rows_ = o.rows_; rowptr_ = align_rows(rows_.data()); bucket_mask_ = o.bucket_mask_; return *this;
     }
     PpmdSparseTable(PpmdSparseTable &&o) noexcept
         : rows_(std::move(o.rows_)), rowptr_(align_rows(rows_.data())), bucket_mask_(o.bucket_mask_) {}
     PpmdSparseTable &operator=(PpmdSparseTable &&o) noexcept {
         if (this == &o) return *this;
-        rows_ = std::move(o.rows_);
-        rowptr_ = align_rows(rows_.data());
-        bucket_mask_ = o.bucket_mask_;
-        return *this;
+        rows_ = std::move(o.rows_); rowptr_ = align_rows(rows_.data()); bucket_mask_ = o.bucket_mask_; return *this;
     }
 
     static inline uint64_t mix_key(uint64_t x) noexcept {
@@ -4090,10 +7076,19 @@ public:
 
     struct Probe {
         Row *row = nullptr;
+        uint64_t hash = 0;
         uint32_t tag = 0;
         bool found = false;
         bool valid = false;
     };
+
+    inline void prefetch_probe(uint64_t key) const noexcept {
+        const uint64_t h = mix_key(key);
+        const size_t base = (size_t(h) & bucket_mask_) * (size_t)FUS_PPMD_WAYS;
+        const char *r = reinterpret_cast<const char *>(rowptr_ + base);
+        __builtin_prefetch(r, 0, 3);
+        __builtin_prefetch(r + 64, 0, 3);
+    }
 
     inline Probe probe(uint64_t key) noexcept {
         const uint64_t h = mix_key(key);
@@ -4101,6 +7096,7 @@ public:
         const uint32_t tag = tag_of(h);
         Row *r = rowptr_ + base;
         Probe out;
+        out.hash = h;
         out.tag = tag;
         out.valid = true;
 #pragma unroll
@@ -4148,12 +7144,12 @@ public:
         return materialize(probe(key));
     }
 
-    inline void increment(Row *row, uint8_t byte) noexcept {
+    inline void increment(Row *row, uint8_t byte, uint8_t seed = 1) noexcept {
         for (int i = 0; i < row->n; ++i) {
             if (row->eb[i] == byte) {
                 if (row->ec[i] == COUNT_MAX) {
                     rescale(row);
-                    increment(row, byte);
+                    increment(row, byte, seed);
                     return;
                 }
                 ++row->ec[i];
@@ -4161,24 +7157,75 @@ public:
                 return;
             }
         }
+        if (seed == 0) seed = 1;
         if (row->n < 12) {
             const int i = row->n++;
             row->eb[i] = byte;
-            row->ec[i] = 1;
-            ++row->total;
+            row->ec[i] = seed;
+            row->total = (uint16_t)(row->total + seed);
             ++row->distinct;
+            return;
         }
+#if FUS_PPMD_ROW_REPLACE
+        int victim = 0;
+        uint32_t weakest = UINT32_MAX;
+        for (int i = 0; i < row->n; ++i) {
+            if ((uint32_t)row->ec[i] < weakest) {
+                weakest = row->ec[i];
+                victim = i;
+            }
+        }
+#if FUS_PPMD_ROW_REPLACE == 2
+        if (weakest > 2) return;
+#endif
+        row->total = (uint16_t)(row->total - row->ec[victim]);
+        row->eb[victim] = byte;
+        row->ec[victim] = seed;
+        row->total = (uint16_t)(row->total + seed);
+#endif
     }
 
-    inline void apply(const Row *row, double &mass, PpmdWeightAcc &acc) const noexcept {
-        if (!row || row->total == 0) return;
-        const double dd = (double)row->distinct;
-        const double den = (double)row->total + 4.0 * dd;
-        const double scale = mass / den;
+    static inline bool row_contains(const Row *row, uint8_t byte) noexcept {
+        if (!row) return false;
         for (int i = 0; i < row->n; ++i) {
-            acc.add(row->eb[i], scale * (double)row->ec[i]);
+            if (row->eb[i] == byte) return true;
         }
-        mass *= 4.0 * dd / den;
+        return false;
+    }
+
+    inline void apply(const Row *row, double &mass, PpmdWeightAcc &acc,
+                      uint64_t excl[4], double see_escape = -1.0,
+                      uint32_t det_scale = FUS_PPMD_DET_SCALE,
+                      uint32_t esc_num = FUS_PPMD_ESC_NUM) const noexcept {
+        if (!row || row->total == 0) return;
+        if (see_escape >= 0.0 && row->distinct == 1 && row->n == 1 &&
+            !ppmd_excl_test(excl, row->eb[0])) {
+            const double pe = std::clamp(see_escape, 1.0 / 4096.0, 4095.0 / 4096.0);
+            acc.add(row->eb[0], mass * (1.0 - pe));
+            ppmd_excl_set(excl, row->eb[0]);
+            mass *= pe;
+            return;
+        }
+        uint32_t ctotal = 0;
+        uint32_t qex = 0;
+        for (int i = 0; i < row->n; ++i) {
+            if (!ppmd_excl_test(excl, row->eb[i])) {
+                ctotal += row->ec[i];
+                ++qex;
+            }
+        }
+        if (ctotal == 0 || qex == 0) return;
+        uint32_t sym_total = 0, esc = 0, den = 0;
+        ppmd_mass_params(ctotal, qex, sym_total, esc, den, det_scale, esc_num);
+        const double scale = mass / (double)den;
+        for (int i = 0; i < row->n; ++i) {
+            const uint8_t sym = row->eb[i];
+            if (!ppmd_excl_test(excl, sym)) {
+                acc.add(sym, scale * (double)ppmd_sym_weight(row->ec[i], qex, det_scale));
+            }
+            ppmd_excl_set(excl, sym);
+        }
+        mass *= (double)esc / (double)den;
     }
 
 private:
@@ -4206,35 +7253,63 @@ private:
         row->distinct = distinct;
     }
 
-    ZeroBuf<Row> rows_;
+    std::vector<Row> rows_;
     Row *rowptr_ = nullptr;
     size_t bucket_mask_;
 };
 
 class PpmdFastLane {
+    using DenseRawCount = uint16_t;
+#if FUS_PPMD_DENSE_GEN
+    using DenseQueryCount = uint32_t;
+#else
+    using DenseQueryCount = uint16_t;
+#endif
 public:
-    PpmdFastLane()
-        : t3_(FUS_PPMD_O3_SLOTS), t4_(FUS_PPMD_O4_SLOTS),
-          t5_(FUS_PPMD_O5_SLOTS), t6_(FUS_PPMD_O6_SLOTS),
-          t7_(FUS_PPMD_O7_SLOTS), t8_(FUS_PPMD_O8_SLOTS),
-          t10_(FUS_PPMD_O10_SLOTS), t12_(FUS_PPMD_O12_SLOTS),
-          d2_index_(65536),
-          d2_ct_(size_t(FUS_PPMD_ROWS2) * 512u),
-          d2_total_(FUS_PPMD_ROWS2),
-          d2_distinct_(FUS_PPMD_ROWS2),
-          d2_owner_(FUS_PPMD_ROWS2) {
+    explicit PpmdFastLane(int scale_shift = 0)
+        : t3_(scaled_slots(FUS_PPMD_O3_SLOTS, scale_shift)),
+          t4_(scaled_slots(FUS_PPMD_O4_SLOTS, scale_shift)),
+          t5_(scaled_slots(FUS_PPMD_O5_SLOTS, scale_shift)),
+          t6_(scaled_slots(FUS_PPMD_O6_SLOTS, scale_shift)),
+          t7_(scaled_slots(FUS_PPMD_O7_SLOTS, scale_shift)),
+          t8_(scaled_slots(FUS_PPMD_O8_SLOTS, scale_shift)),
+          t10_(scaled_slots(FUS_PPMD_O10_SLOTS, scale_shift)),
+          t12_(scaled_slots(FUS_PPMD_O12_SLOTS, scale_shift)),
+          d2_index_(65536, 0),
+          d2_ct_(scaled_rows2(scale_shift) * 512u, 0),
+          d2_total_(scaled_rows2(scale_shift), 0),
+          d2_distinct_(scaled_rows2(scale_shift), 0),
+          d2_owner_(scaled_rows2(scale_shift), 0),
+          rows2_((uint32_t)scaled_rows2(scale_shift))
+#if FUS_PPMD_SEE
+          , see_(size_t(1) << 18, 0)
+#endif
+    {
     }
 
     inline void prepare(uint32_t pos) noexcept {
         tree_.clear();
+#if FUS_PPMD_SECOND
+        tree_hi_.clear();
+#endif
         pr3_ = pr4_ = pr5_ = pr6_ = pr7_ = pr8_ = pr10_ = pr12_ = PpmdSparseTable::Probe{};
         coef2_ = coef1_ = coef0_ = 0.0;
         q2_ = q1_ = nullptr;
+        uint64_t excl[4] = {};
         double mass = 1.0;
 
         // Probe all independent sparse orders before applying the cascade.
         // This exposes their random table accesses to memory-level parallelism;
         // the cascade itself is then a short dependent scalar recurrence.
+        if ((FUS_PPMD_ORDER_MASK & (1u << 12)) && pos >= 12) t12_.prefetch_probe(h12_);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 10)) && pos >= 10) t10_.prefetch_probe(h10_);
+        if ((FUS_PPMD_ORDER_MASK & (1u << 8)) && pos >= 8) t8_.prefetch_probe(key<8>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 7)) && pos >= 7) t7_.prefetch_probe(key<7>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 6)) && pos >= 6) t6_.prefetch_probe(key<6>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 5)) && pos >= 5) t5_.prefetch_probe(key<5>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 4)) && pos >= 4) t4_.prefetch_probe(key<4>());
+        if ((FUS_PPMD_ORDER_MASK & (1u << 3)) && pos >= 3) t3_.prefetch_probe(key<3>());
+
         if ((FUS_PPMD_ORDER_MASK & (1u << 12)) && pos >= 12) pr12_ = t12_.probe(h12_);
         if ((FUS_PPMD_ORDER_MASK & (1u << 10)) && pos >= 10) pr10_ = t10_.probe(h10_);
         if ((FUS_PPMD_ORDER_MASK & (1u << 8)) && pos >= 8) pr8_ = t8_.probe(key<8>());
@@ -4244,20 +7319,79 @@ public:
         if ((FUS_PPMD_ORDER_MASK & (1u << 4)) && pos >= 4) pr4_ = t4_.probe(key<4>());
         if ((FUS_PPMD_ORDER_MASK & (1u << 3)) && pos >= 3) pr3_ = t3_.probe(key<3>());
 
-        if (pr12_.valid) apply_probe(t12_, pr12_, mass);
-        if (pr10_.valid) apply_probe(t10_, pr10_, mass);
-        if (pr8_.valid) apply_probe(t8_, pr8_, mass);
-        if (pr7_.valid) apply_probe(t7_, pr7_, mass);
-        if (pr6_.valid) apply_probe(t6_, pr6_, mass);
-        if (pr5_.valid) apply_probe(t5_, pr5_, mass);
-        if (pr4_.valid) apply_probe(t4_, pr4_, mass);
-        high_order_mass_ = 1.0 - mass;
-        if (pr3_.valid) apply_probe(t3_, pr3_, mass);
-        acc_.flush(tree_);
+#if FUS_PPMD_SECOND
+        double mass_hi = 1.0;
+        uint64_t excl_hi[4] = {};
+#if FUS_PPMD_SECOND_MIN_ORDER <= 12
+        if (pr12_.valid) apply_probe_hi(t12_, pr12_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 10
+        if (pr10_.valid) apply_probe_hi(t10_, pr10_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 8
+        if (pr8_.valid) apply_probe_hi(t8_, pr8_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 7
+        if (pr7_.valid) apply_probe_hi(t7_, pr7_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 6
+        if (pr6_.valid) apply_probe_hi(t6_, pr6_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 5
+        if (pr5_.valid) apply_probe_hi(t5_, pr5_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 4
+        if (pr4_.valid) apply_probe_hi(t4_, pr4_, mass_hi, excl_hi);
+#endif
+#if FUS_PPMD_SECOND_MIN_ORDER <= 3
+        if (pr3_.valid) apply_probe_hi(t3_, pr3_, mass_hi, excl_hi);
+#endif
+        acc_hi_.flush(tree_hi_);
+#if FUS_PPMD_PRED_EXCL
+        std::memcpy(unif_excl_hi_, excl_hi, sizeof(unif_excl_hi_));
+        const int nopen_hi = 256 - ppmd_excl_popcount(unif_excl_hi_);
+        if (nopen_hi == 0) {
+            std::memset(unif_excl_hi_, 0, sizeof(unif_excl_hi_));
+            tree_hi_.uniform = mass_hi * (1.0 / 256.0);
+        } else {
+            tree_hi_.uniform = mass_hi / (double)nopen_hi;
+        }
+#else
+        tree_hi_.uniform = mass_hi * (1.0 / 256.0);
+#endif
+#endif
 
-        // Dense levels are not expanded symbol-by-symbol.  Their exact binary
-        // count trees are maintained incrementally, so a bit query adds the
-        // count mass of the two aligned child intervals in O(1) per level.
+        if (pr12_.valid) apply_probe(t12_, pr12_, mass, excl, see_prepare(0, pr12_), FUS_PPMD_DET_SCALE_HI, FUS_PPMD_ESC_NUM_HI);
+        if (pr10_.valid) apply_probe(t10_, pr10_, mass, excl, see_prepare(1, pr10_), FUS_PPMD_DET_SCALE_HI, FUS_PPMD_ESC_NUM_HI);
+        if (pr8_.valid) apply_probe(t8_, pr8_, mass, excl, see_prepare(2, pr8_), FUS_PPMD_DET_SCALE_HI, FUS_PPMD_ESC_NUM_HI);
+        if (pr7_.valid) apply_probe(t7_, pr7_, mass, excl, see_prepare(3, pr7_), FUS_PPMD_DET_SCALE_HI, FUS_PPMD_ESC_NUM_HI);
+        if (pr6_.valid) apply_probe(t6_, pr6_, mass, excl, see_prepare(4, pr6_));
+        if (pr5_.valid) apply_probe(t5_, pr5_, mass, excl, see_prepare(5, pr5_));
+        if (pr4_.valid) apply_probe(t4_, pr4_, mass, excl, see_prepare(6, pr4_));
+        high_order_mass_ = 1.0 - mass;
+        if (pr3_.valid) apply_probe(t3_, pr3_, mass, excl, see_prepare(7, pr3_));
+
+        // Dense levels are not expanded symbol-by-symbol in the baseline.
+        // With prediction exclusion or non-count-proportional PPMD masses,
+        // build their generalized per-byte binary weight trees once here; bit
+        // queries then remain two aligned child loads per level.
+#if FUS_PPMD_DENSE_GEN
+        if (pos >= 2) {
+            const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
+            const uint16_t ridp = d2_index_[ctx];
+            if (ridp != 0) {
+                const uint32_t rid = ridp - 1u;
+                prepare_dense_gen(d2_ct_.data() + (size_t(rid) << 9), g2buf_, true,
+                                  mass, coef2_, q2_, excl);
+            }
+        }
+        if (pos >= 1) {
+            const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+            prepare_dense_gen(ct1_ + (size_t(c1) << 9), g1buf_, true,
+                              mass, coef1_, q1_, excl);
+        }
+        prepare_dense_gen(ct0_, g0buf_, true, mass, coef0_, q0_, excl);
+#else
         if (pos >= 2) {
             const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
             const uint16_t ridp = d2_index_[ctx];
@@ -4269,29 +7403,172 @@ public:
         }
         if (pos >= 1) {
             const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
-            q1_ = ct1_.data() + (size_t(c1) << 9);
+            q1_ = ct1_ + (size_t(c1) << 9);
             coef1_ = dense_coef(total1_[c1], distinct1_[c1], mass);
         }
+        q0_ = ct0_;
         coef0_ = dense_coef(total0_, distinct0_, mass);
+#endif
+
+        acc_.flush(tree_);
+#if FUS_PPMD_PRED_EXCL
+        std::memcpy(unif_excl_, excl, sizeof(unif_excl_));
+        const int nopen = 256 - ppmd_excl_popcount(unif_excl_);
+        if (nopen == 0) {
+            // Bounded/victimized tables can theoretically mask the whole alphabet.
+            // Keep a deterministic order--1 fallback rather than a zero distribution;
+            // this is equivalent to disabling exclusion only for that final uniform tail.
+            std::memset(unif_excl_, 0, sizeof(unif_excl_));
+            tree_.uniform = mass * (1.0 / 256.0);
+        } else {
+            tree_.uniform = mass / (double)nopen;
+        }
+#else
         tree_.uniform = mass * (1.0 / 256.0);
+#endif
     }
 
     inline void update(uint32_t pos, uint8_t byte) noexcept {
+#if FUS_PPMD_SEE
+        for (int i = 0; i < 8; ++i) {
+            if (see_valid_[i]) see_update(i, byte != see_sym_[i]);
+        }
+#endif
+#if FUS_PPMD_PUE_MODE == 0
         if ((FUS_PPMD_ORDER_MASK & (1u << 3)) && pos >= 3) add_sparse(t3_, pr3_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 4)) && pos >= 4) add_sparse(t4_, pr4_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 5)) && pos >= 5) add_sparse(t5_, pr5_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 6)) && pos >= 6) add_sparse(t6_, pr6_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 7)) && pos >= 7) add_sparse(t7_, pr7_, byte);
-        if ((FUS_PPMD_ORDER_MASK & (1u << 8)) && pos >= 8) add_sparse(t8_, pr8_, byte);
+        if (order8_ && pos >= 8) add_sparse(t8_, pr8_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 10)) && pos >= 10) add_sparse(t10_, pr10_, byte);
         if ((FUS_PPMD_ORDER_MASK & (1u << 12)) && pos >= 12) add_sparse(t12_, pr12_, byte);
 
         if (pos >= 2) update_dense2((uint32_t)(ctx8_ & 0xffffu), byte);
         if (pos >= 1) {
             const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
-            update_dense_row(ct1_.data() + (size_t(c1) << 9), total1_[c1], distinct1_[c1], byte);
+            update_dense_row(ct1_ + (size_t(c1) << 9), total1_[c1], distinct1_[c1], byte);
         }
         update_dense_row(ct0_, total0_, distinct0_, byte);
+#else
+        static constexpr int orders[8] = {12, 10, 8, 7, 6, 5, 4, 3};
+        PpmdSparseTable *tabs[8] = {&t12_, &t10_, &t8_, &t7_, &t6_, &t5_, &t4_, &t3_};
+        PpmdSparseTable::Probe *prs[8] = {&pr12_, &pr10_, &pr8_, &pr7_, &pr6_, &pr5_, &pr4_, &pr3_};
+        int longest = -1;
+        bool longest_nondet = false;
+        for (int i = 0; i < 8; ++i) {
+            const int ord = orders[i];
+            if ((FUS_PPMD_ORDER_MASK & (1u << ord)) && pos >= (uint32_t)ord &&
+                prs[i]->found && PpmdSparseTable::row_contains(prs[i]->row, byte)) {
+                longest = i;
+                longest_nondet = prs[i]->row->distinct > 1;
+                break;
+            }
+        }
+        uint8_t inherit_seed[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+#if FUS_PPMD_INHERIT
+        for (int i = 0; i < 8; ++i) {
+            if (!prs[i]->valid || (prs[i]->found && PpmdSparseTable::row_contains(prs[i]->row, byte))) continue;
+            uint32_t parent_count = 0;
+            for (int j = i + 1; j < 8; ++j) {
+                if (prs[j]->found && PpmdSparseTable::row_contains(prs[j]->row, byte)) {
+                    const PpmdSparseTable::Row *rr = prs[j]->row;
+                    for (int k = 0; k < rr->n; ++k) {
+                        if (rr->eb[k] == byte) { parent_count = rr->ec[k]; break; }
+                    }
+                    break;
+                }
+            }
+            if (parent_count == 0 && pos >= 2) {
+                const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
+                const uint16_t ridp = d2_index_[ctx];
+                if (ridp != 0) {
+                    parent_count = d2_ct_[(size_t(ridp - 1u) << 9) + 256u + byte];
+                }
+            }
+            if (parent_count == 0 && pos >= 1) {
+                parent_count = ct1_[(size_t(ctx8_ & 0xffu) << 9) + 256u + byte];
+            }
+            if (parent_count == 0) parent_count = ct0_[256u + byte];
+#if FUS_PPMD_INHERIT == 1
+            if (parent_count != 0) inherit_seed[i] = 2;
+#else
+            if (parent_count >= 8) inherit_seed[i] = 3;
+            else if (parent_count >= 2) inherit_seed[i] = 2;
+#endif
+        }
+#endif
+        uint32_t longest_count = 0;
+        if (longest >= 0) {
+            const PpmdSparseTable::Row *rr = prs[longest]->row;
+            for (int k = 0; k < rr->n; ++k) {
+                if (rr->eb[k] == byte) { longest_count = rr->ec[k]; break; }
+            }
+        }
+        // Traditional update exclusion would suppress every shorter context.
+        // The bounded variant keeps deterministic lower contexts alive and, in
+        // mode 1, suppresses only when the longest match was non-deterministic.
+        const bool suppress_lower = (longest >= 0) &&
+            ((FUS_PPMD_PUE_MODE != 1) || longest_nondet);
+        for (int i = 0; i < 8; ++i) {
+            const int ord = orders[i];
+            if ((FUS_PPMD_ORDER_MASK & (1u << ord)) == 0 || pos < (uint32_t)ord) continue;
+            bool upd = true;
+            if (suppress_lower && i > longest) {
+                upd = false;
+                if (FUS_PPMD_PUE_MODE != 2 && prs[i]->found && prs[i]->row->distinct <= 1) upd = true;
+                if (FUS_PPMD_PUE_MODE == 4 && i == longest + 1 &&
+                    longest_count <= (uint32_t)FUS_PPMD_PUE_PARENT_MAX &&
+                    (longest_count & 1u) != 0) upd = true;
+                if (FUS_PPMD_PUE_MODE == 5 && i == longest + 1) upd = true;
+                if (FUS_PPMD_PUE_MODE == 6 && i == longest + 1 &&
+                    longest_count <= (uint32_t)FUS_PPMD_PUE_PARENT_MAX &&
+                    (longest_count & 1u) == 0) upd = true;
+            }
+            if (upd) add_sparse(*tabs[i], *prs[i], byte, inherit_seed[i]);
+        }
+
+        bool dense_upd = true;
+#if FUS_PPMD_PUE_DENSE
+        dense_upd = !suppress_lower;
+#if FUS_PPMD_PUE_DENSE == 2
+        if (suppress_lower) {
+            pue_dense_phase_ ^= 1u;
+            dense_upd = (pue_dense_phase_ == 0);
+        }
+#elif FUS_PPMD_PUE_DENSE == 3
+        if (suppress_lower) {
+            dense_upd = (longest_count <= (uint32_t)FUS_PPMD_PUE_PARENT_MAX &&
+                         (longest_count & 1u) != 0);
+        }
+#endif
+#endif
+        if (dense_upd) {
+            if (pos >= 2) update_dense2((uint32_t)(ctx8_ & 0xffffu), byte);
+            if (pos >= 1) {
+                const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+                update_dense_row(ct1_ + (size_t(c1) << 9), total1_[c1], distinct1_[c1], byte);
+            }
+            update_dense_row(ct0_, total0_, distinct0_, byte);
+        } else if (FUS_PPMD_PUE_MODE != 2) {
+            // Keep unary dense fallbacks alive even when redundant broad updates
+            // are suppressed; order-0 is deliberately not special-cased.
+            if (pos >= 2) {
+                const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
+                const uint16_t ridp = d2_index_[ctx];
+                if (ridp != 0 && d2_distinct_[ridp - 1u] <= 1) {
+                    update_dense2(ctx, byte);
+                }
+            }
+            if (pos >= 1) {
+                const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+                if (distinct1_[c1] <= 1) {
+                    update_dense_row(ct1_ + (size_t(c1) << 9), total1_[c1], distinct1_[c1], byte);
+                }
+            }
+            if (distinct0_ <= 1) update_dense_row(ct0_, total0_, distinct0_, byte);
+        }
+#endif
 
         roll_only(pos, byte);
     }
@@ -4311,7 +7588,6 @@ public:
         const unsigned n0 = (unsigned)c0 * 2u;
         const unsigned n1 = n0 + 1u;
         const int child_len = 1 << (7 - bit_idx);
-        const double u = tree_.uniform * (double)child_len;
 
         double z = tree_.t[n0];
         double o = tree_.t[n1];
@@ -4324,31 +7600,79 @@ public:
             o += coef1_ * (double)q1_[n1];
         }
         if (coef0_ != 0.0) {
-            z += coef0_ * (double)ct0_[n0];
-            o += coef0_ * (double)ct0_[n1];
+            z += coef0_ * (double)q0_[n0];
+            o += coef0_ * (double)q0_[n1];
         }
+#if FUS_PPMD_PRED_EXCL
+        const int level = bit_idx + 1;
+        const unsigned level_base = 1u << level;
+        const int start0 = (int)(n0 - level_base) * child_len;
+        const int start1 = (int)(n1 - level_base) * child_len;
+        const int open0 = child_len - ppmd_mask_popcount_range(unif_excl_, start0, child_len);
+        const int open1 = child_len - ppmd_mask_popcount_range(unif_excl_, start1, child_len);
+        z += tree_.uniform * (double)open0;
+        o += tree_.uniform * (double)open1;
+#else
+        const double u = tree_.uniform * (double)child_len;
         z += u;
         o += u;
+#endif
         const double tot = z + o;
         if (tot <= 1e-15) return 2048;
         const int r = (int)(o / tot * 4096.0 + 0.5);
         return std::clamp(r, 1, 4095);
     }
 
+#if FUS_PPMD_SECOND
+    inline int bit_p12_hi(int bit_idx, int c0) const noexcept {
+        const unsigned n0 = (unsigned)c0 * 2u;
+        const unsigned n1 = n0 + 1u;
+        const int child_len = 1 << (7 - bit_idx);
+        double z = tree_hi_.t[n0];
+        double o = tree_hi_.t[n1];
+#if FUS_PPMD_PRED_EXCL
+        const int level = bit_idx + 1;
+        const unsigned level_base = 1u << level;
+        const int start0 = (int)(n0 - level_base) * child_len;
+        const int start1 = (int)(n1 - level_base) * child_len;
+        const int open0 = child_len - ppmd_mask_popcount_range(unif_excl_hi_, start0, child_len);
+        const int open1 = child_len - ppmd_mask_popcount_range(unif_excl_hi_, start1, child_len);
+        z += tree_hi_.uniform * (double)open0;
+        o += tree_hi_.uniform * (double)open1;
+#else
+        const double u = tree_hi_.uniform * (double)child_len;
+        z += u;
+        o += u;
+#endif
+        const double tot = z + o;
+        if (tot <= 1e-15) return 2048;
+        const int r = (int)(o / tot * 4096.0 + 0.5);
+        return std::clamp(r, 1, 4095);
+    }
+#endif
+
     inline double high_order_mass() const noexcept { return high_order_mass_; }
 
-    // Sparse-table probes and dense row pointers are valid only within the
-    // byte that prepared them.  Seeded workers clone at a byte boundary and
-    // then rebind to private concatenated storage, so clear those transients
-    // explicitly rather than carrying pointers into the seed predictor.
     inline void reset_transients() noexcept {
         pr3_ = pr4_ = pr5_ = pr6_ = pr7_ = pr8_ = pr10_ = pr12_ = PpmdSparseTable::Probe{};
-        q2_ = q1_ = nullptr;
+        q2_ = q1_ = q0_ = nullptr;
         coef2_ = coef1_ = coef0_ = 0.0;
     }
 
 private:
     static constexpr uint64_t ROLL_BASE = 1099511628211ULL;
+
+    static constexpr int clamped_shift(int shift) noexcept {
+        return shift < 0 ? 0 : (shift > 3 ? 3 : shift);
+    }
+
+    static constexpr int scaled_slots(int base_slots, int shift) noexcept {
+        return base_slots > 2 ? base_slots + clamped_shift(shift) : base_slots;
+    }
+
+    static constexpr size_t scaled_rows2(int shift) noexcept {
+        return size_t(FUS_PPMD_ROWS2) << clamped_shift(shift);
+    }
 
     static constexpr uint64_t powbase(int order) noexcept {
         uint64_t p = 1;
@@ -4363,28 +7687,133 @@ private:
     }
 
     inline void apply_probe(const PpmdSparseTable &tab, const PpmdSparseTable::Probe &pr,
-                            double &mass) noexcept {
-        tab.apply(pr.found ? pr.row : nullptr, mass, acc_);
+                            double &mass, uint64_t excl[4], double see_escape = -1.0,
+                            uint32_t det_scale = FUS_PPMD_DET_SCALE,
+                            uint32_t esc_num = FUS_PPMD_ESC_NUM) noexcept {
+        tab.apply(pr.found ? pr.row : nullptr, mass, acc_, excl, see_escape, det_scale, esc_num);
     }
 
-    inline void add_sparse(PpmdSparseTable &tab, PpmdSparseTable::Probe &pr, uint8_t byte) noexcept {
-        if (!pr.valid) return;
-        tab.increment(tab.materialize(pr), byte);
+#if FUS_PPMD_SECOND
+    inline void apply_probe_hi(const PpmdSparseTable &tab, const PpmdSparseTable::Probe &pr,
+                               double &mass, uint64_t excl[4]) noexcept {
+        tab.apply(pr.found ? pr.row : nullptr, mass, acc_hi_, excl);
     }
+#endif
+
+#if FUS_PPMD_SEE
+    static inline uint32_t see_count_bin(uint32_t c) noexcept {
+        if (c <= 1) return 0;
+        if (c <= 2) return 1;
+        if (c <= 4) return 2;
+        if (c <= 8) return 3;
+        if (c <= 16) return 4;
+        if (c <= 32) return 5;
+        return 6;
+    }
+
+    inline double see_prepare(int omap, const PpmdSparseTable::Probe &pr) noexcept {
+        see_valid_[omap] = false;
+        if (!pr.found || !pr.row || pr.row->distinct != 1 || pr.row->n != 1) return -1.0;
+        const uint32_t c = pr.row->ec[0];
+        const uint32_t idx = ((uint32_t)omap << 15) |
+                             (see_count_bin(c) << 11) |
+                             ((uint32_t)pr.hash & 2047u);
+        uint16_t e = see_[idx];
+        uint32_t ncont = e & 127u;
+        uint32_t nesc = (e >> 7) & 127u;
+        if (e == 0) {
+            ncont = FUS_PPMD_SEE_CONT0;
+            nesc = FUS_PPMD_SEE_ESC0;
+        }
+        see_idx_[omap] = idx;
+        see_sym_[omap] = pr.row->eb[0];
+        see_valid_[omap] = true;
+        const double pe = (double)nesc / (double)(ncont + nesc);
+        return std::clamp(pe, 1.0 / 4096.0, 4095.0 / 4096.0);
+    }
+
+    inline void see_update(int omap, bool escaped) noexcept {
+        if (!see_valid_[omap]) return;
+        const uint32_t idx = see_idx_[omap];
+        uint16_t e = see_[idx];
+        uint32_t ncont = e & 127u;
+        uint32_t nesc = (e >> 7) & 127u;
+        if (e == 0) {
+            ncont = FUS_PPMD_SEE_CONT0;
+            nesc = FUS_PPMD_SEE_ESC0;
+        }
+        if (escaped) ++nesc; else ++ncont;
+        if (ncont + nesc > (uint32_t)FUS_PPMD_SEE_MAXTOTAL) {
+            ncont = (ncont + 1u) >> 1;
+            nesc = (nesc + 1u) >> 1;
+            if (ncont == 0) ncont = 1;
+            if (nesc == 0) nesc = 1;
+        }
+        if (ncont > 127 || nesc > 127) return;
+        see_[idx] = (uint16_t)(ncont | (nesc << 7));
+    }
+#else
+    inline double see_prepare(int, const PpmdSparseTable::Probe &) noexcept { return -1.0; }
+    inline void see_update(int, bool) noexcept {}
+#endif
+
+    inline void add_sparse(PpmdSparseTable &tab, PpmdSparseTable::Probe &pr, uint8_t byte,
+                           uint8_t seed = 1) noexcept {
+        if (!pr.valid) return;
+        tab.increment(tab.materialize(pr), byte, seed);
+    }
+
+#if FUS_PPMD_DENSE_GEN
+    inline void prepare_dense_gen(const DenseRawCount *src, DenseQueryCount *dst, bool valid,
+                                  double &mass, double &coef, const DenseQueryCount *&out,
+                                  uint64_t excl[4]) noexcept {
+        coef = 0.0;
+        out = nullptr;
+        if (!valid) return;
+        uint32_t ctotal = 0;
+        uint32_t qex = 0;
+        for (int sym = 0; sym < 256; ++sym) {
+            const uint32_t c = (uint32_t)src[256 + sym];
+            dst[256 + sym] = (DenseQueryCount)c;
+            if (c != 0 && !ppmd_excl_test(excl, (uint8_t)sym)) {
+                ctotal += c;
+                ++qex;
+            }
+        }
+        if (ctotal == 0 || qex == 0) return;
+        uint32_t sym_total = 0, esc = 0, den = 0;
+        ppmd_dense_mass_params(ctotal, qex, sym_total, esc, den);
+        for (int sym = 0; sym < 256; ++sym) {
+            const uint32_t c = (uint32_t)dst[256 + sym];
+            uint32_t w = 0;
+            if (c != 0) {
+                if (!ppmd_excl_test(excl, (uint8_t)sym)) w = ppmd_dense_sym_weight(c, qex);
+                ppmd_excl_set(excl, (uint8_t)sym);
+            }
+            dst[256 + sym] = (DenseQueryCount)w;
+        }
+        for (int node = 255; node >= 1; --node) {
+            dst[node] = (DenseQueryCount)(dst[node * 2] + dst[node * 2 + 1]);
+        }
+        coef = mass / (double)den;
+        mass *= (double)esc / (double)den;
+        out = dst;
+    }
+#endif
 
     static inline double dense_coef(uint32_t total, uint32_t distinct, double &mass) noexcept {
         if (total == 0 || distinct == 0) return 0.0;
-        const double dd = (double)distinct;
-        const double den = (double)total + 4.0 * dd;
-        const double coef = mass / den;
-        mass *= 4.0 * dd / den;
+        uint32_t sym_total = 0, esc = 0, den = 0;
+        ppmd_dense_mass_params(total, distinct, sym_total, esc, den);
+        const double coef = mass / (double)den;
+        mass *= (double)esc / (double)den;
         return coef;
     }
 
     // Increment one leaf and all ancestors in a 256-leaf binary count tree.
     // Internal node layout is identical to the bit-tree node indexing used by
     // the arithmetic bit queries, making every aligned interval query O(1).
-    static inline void ct_increment(uint16_t *ct, uint8_t byte) noexcept {
+    static inline void ct_increment(DenseRawCount *ct, uint8_t byte) noexcept {
         unsigned node = 256u + byte;
         while (true) {
             ++ct[node];
@@ -4393,23 +7822,23 @@ private:
         }
     }
 
-    static inline void ct_rescale(uint16_t *ct, uint16_t &total, uint16_t &distinct) noexcept {
+    static inline void ct_rescale(DenseRawCount *ct, uint16_t &total, uint16_t &distinct) noexcept {
         uint16_t sum = 0;
         uint16_t d = 0;
         for (int s = 0; s < 256; ++s) {
-            const uint16_t c = (uint16_t)(ct[256 + s] >> 1);
+            const DenseRawCount c = (DenseRawCount)(ct[256 + s] >> 1);
             ct[256 + s] = c;
             sum = (uint16_t)(sum + c);
             if (c != 0) ++d;
         }
         for (int node = 255; node >= 1; --node) {
-            ct[node] = (uint16_t)(ct[node * 2] + ct[node * 2 + 1]);
+            ct[node] = (DenseRawCount)(ct[node * 2] + ct[node * 2 + 1]);
         }
         total = sum;
         distinct = d;
     }
 
-    static inline void update_dense_row(uint16_t *ct, uint16_t &total,
+    static inline void update_dense_row(DenseRawCount *ct, uint16_t &total,
                                         uint16_t &distinct, uint8_t byte) noexcept {
         if (ct[256 + byte] == 255) ct_rescale(ct, total, distinct);
         if (ct[256 + byte] == 0) ++distinct;
@@ -4421,14 +7850,14 @@ private:
         uint16_t ridp = d2_index_[ctx];
         uint32_t rid;
         if (ridp == 0) {
-            if (d2_rows_used_ < (uint32_t)FUS_PPMD_ROWS2) {
+            if (d2_rows_used_ < rows2_) {
                 rid = d2_rows_used_++;
             } else {
                 rid = d2_next_victim_;
-                d2_next_victim_ = (d2_next_victim_ + 1u) % (uint32_t)FUS_PPMD_ROWS2;
+                d2_next_victim_ = (d2_next_victim_ + 1u) % rows2_;
                 const uint32_t old_ctx = d2_owner_[rid];
                 d2_index_[old_ctx] = 0;
-                std::memset(d2_ct_.data() + (size_t(rid) << 9), 0, 512u * sizeof(uint16_t));
+                std::memset(d2_ct_.data() + (size_t(rid) << 9), 0, 512u * sizeof(DenseRawCount));
                 d2_total_[rid] = 0;
                 d2_distinct_[rid] = 0;
             }
@@ -4446,26 +7875,46 @@ private:
     // Bounded lazy order-2 rows, each a complete binary count tree.  The tree
     // costs more memory than a flat 256-byte row but turns every dense-level
     // bit contribution into two direct loads instead of hundreds of leaf adds.
-    ZeroBuf<uint16_t> d2_index_;
-    ZeroBuf<uint16_t> d2_ct_;
-    ZeroBuf<uint16_t> d2_total_;
-    ZeroBuf<uint16_t> d2_distinct_;
-    ZeroBuf<uint16_t> d2_owner_;
+    std::vector<uint16_t> d2_index_;
+    std::vector<DenseRawCount> d2_ct_;
+    std::vector<uint16_t> d2_total_;
+    std::vector<uint16_t> d2_distinct_;
+    std::vector<uint16_t> d2_owner_;
+    uint32_t rows2_ = FUS_PPMD_ROWS2;
     uint32_t d2_rows_used_ = 0;
     uint32_t d2_next_victim_ = 0;
+    [[maybe_unused]] uint32_t pue_dense_phase_ = 0;
 
-    ZeroBuf<uint16_t> ct1_{256 * 512};
+    alignas(64) DenseRawCount ct1_[256 * 512] = {};
     uint16_t total1_[256] = {};
     uint16_t distinct1_[256] = {};
-    alignas(64) uint16_t ct0_[512] = {};
+    alignas(64) DenseRawCount ct0_[512] = {};
     uint16_t total0_ = 0;
     uint16_t distinct0_ = 0;
 
     PpmdSparseTable::Probe pr3_, pr4_, pr5_, pr6_, pr7_, pr8_, pr10_, pr12_;
     PpmdWeightAcc acc_;
     PpmdBitTree tree_;
-    const uint16_t *q2_ = nullptr;
-    const uint16_t *q1_ = nullptr;
+    const DenseQueryCount *q2_ = nullptr;
+    const DenseQueryCount *q1_ = nullptr;
+    const DenseQueryCount *q0_ = nullptr;
+#if FUS_PPMD_DENSE_GEN
+    alignas(64) DenseQueryCount g2buf_[512] = {};
+    alignas(64) DenseQueryCount g1buf_[512] = {};
+    alignas(64) DenseQueryCount g0buf_[512] = {};
+#endif
+#if FUS_PPMD_SECOND
+    PpmdWeightAcc acc_hi_;
+    PpmdBitTree tree_hi_;
+    [[maybe_unused]] uint64_t unif_excl_hi_[4] = {};
+#endif
+#if FUS_PPMD_SEE
+    std::vector<uint16_t> see_;
+    uint32_t see_idx_[8] = {};
+    uint8_t see_sym_[8] = {};
+    bool see_valid_[8] = {};
+#endif
+    [[maybe_unused]] uint64_t unif_excl_[4] = {};
     double coef2_ = 0.0;
     double coef1_ = 0.0;
     double coef0_ = 0.0;
@@ -4583,6 +8032,13 @@ struct StructuralState {
     static constexpr size_t TRAIL_CAP = 16;
     std::array<uint8_t, TRAIL_CAP> trail{};
     size_t trail_len = 0;
+    // Incrementally maintained newest three landmark bytes in the same
+    // oldest-to-newest order as a scan of trail[].  Distances age by one per
+    // revealed byte; entries older than the 16-byte window are dropped.
+    uint8_t syn_lm_byte[3]{};
+    uint8_t syn_lm_dist[3]{};
+    bool syn_lm_delim[3]{};
+    size_t syn_nlm = 0;
 
     // Exact bounded delimiter stack and mechanical quote/bar state.
     static constexpr size_t MAX_DEPTH = 24;
@@ -4809,23 +8265,12 @@ struct StructuralState {
         // Landmark-only syntax frame: exact whitespace/punctuation landmarks
         // plus quantized backward distances and delimiter-ness.  FUS_SYN_NEED
         // selects the compact canonical lane's landmark order (default 3).
-        uint64_t lm_byte[TRAIL_CAP], lm_dist[TRAIL_CAP];
-        bool lm_delim[TRAIL_CAP];
-        size_t nlm = 0;
-        for (size_t i = 0; i < trail_len; ++i) {
-            uint8_t b = trail[i];
-            if (landmark(b)) {
-                lm_byte[nlm] = b;
-                lm_dist[nlm] = trail_len - i;
-                lm_delim[nlm] = delimiter_landmark(b);
-                ++nlm;
-            }
-        }
+        size_t nlm = syn_nlm;
         auto syn_key_for = [&](size_t need, uint64_t salt, uint64_t &key) -> bool {
             if (nlm < need) { key = 0; return false; }
             uint64_t h = 0x5159000300000000ULL + need + salt;
             for (size_t j = nlm - need; j < nlm; ++j) {
-                uint64_t item = lm_byte[j] | (distclass(lm_dist[j]) << 8) | ((uint64_t)lm_delim[j] << 11);
+                uint64_t item = syn_lm_byte[j] | (distclass(syn_lm_dist[j]) << 8) | ((uint64_t)syn_lm_delim[j] << 11);
                 h = h * 0x100000001b3ULL + item + 0xc2b2ae3d27d4eb4fULL;
             }
             key = hash64(h ^ ((0x5159000300000000ULL + need + salt) << 27));
@@ -4939,6 +8384,28 @@ struct StructuralState {
             trail[TRAIL_CAP - 1] = c;
         }
 
+        for (size_t i = 0; i < syn_nlm; ++i) ++syn_lm_dist[i];
+        if (syn_nlm && syn_lm_dist[0] > TRAIL_CAP) {
+            for (size_t i = 1; i < syn_nlm; ++i) {
+                syn_lm_byte[i - 1] = syn_lm_byte[i];
+                syn_lm_dist[i - 1] = syn_lm_dist[i];
+                syn_lm_delim[i - 1] = syn_lm_delim[i];
+            }
+            --syn_nlm;
+        }
+        if (landmark(c)) {
+            if (syn_nlm == 3) {
+                syn_lm_byte[0] = syn_lm_byte[1]; syn_lm_byte[1] = syn_lm_byte[2];
+                syn_lm_dist[0] = syn_lm_dist[1]; syn_lm_dist[1] = syn_lm_dist[2];
+                syn_lm_delim[0] = syn_lm_delim[1]; syn_lm_delim[1] = syn_lm_delim[2];
+                syn_nlm = 2;
+            }
+            syn_lm_byte[syn_nlm] = c;
+            syn_lm_dist[syn_nlm] = 1;
+            syn_lm_delim[syn_nlm] = delimiter_landmark(c);
+            ++syn_nlm;
+        }
+
         // Exact generic delimiter stack.  Mismatched closes repair top-down or
         // are ignored when absent, so malformed/binary input cannot trap state.
         switch (c) {
@@ -4976,7 +8443,8 @@ static_assert(sizeof(DmcNodeLite) == 12);
 
 class DmcModelLite {
 public:
-    explicit DmcModelLite(uint32_t threshold = FUS_DMC_THRESHOLD, int node_bits = FUS_DMC_NODE_BITS)
+    explicit DmcModelLite(uint32_t threshold = FUS_DMC_THRESHOLD,
+                          int node_bits = (FUS_DMC_HICAP ? FUS_DMC_HICAP_NODE_BITS : FUS_DMC_NODE_BITS))
         : nodes_((size_t)1 << node_bits), threshold_(threshold), initial_threshold_(threshold) {
         initial_count_ = threshold < 1024 ? 2048 : 512;
         reset_graph();
@@ -4989,8 +8457,14 @@ public:
     inline uint16_t input_q12() const noexcept {
         const DmcNodeLite &n = nodes_[curr_];
         if (n.c0 == n.c1) return 2048;
+#if FUS_DMC_HICAP
+        constexpr uint32_t alpha = FUS_DMC_ALPHA;
+        uint32_t n0 = n.c0 + alpha;
+        uint32_t n1 = n.c1 + alpha;
+#else
         uint32_t n0 = n.c0 + 1u;
         uint32_t n1 = n.c1 + 1u;
+#endif
         return (uint16_t)((n1 << 12) / (n0 + n1));
     }
 
@@ -5002,12 +8476,19 @@ public:
         cur.c0 = (uint16_t)((((old0 << 6) - old0) >> 6) + ((1 - bit) << 10));
         cur.c1 = (uint16_t)((((old1 << 6) - old1) >> 6) + ((uint32_t)bit << 10));
 
-        if (n > threshold_) {
+#if FUS_DMC_HICAP
+        constexpr uint32_t clone_t0 = FUS_DMC_T0 * 1024u;
+        constexpr uint32_t clone_t1 = FUS_DMC_T1 * 1024u;
+#else
+        const uint32_t clone_t0 = threshold_;
+        const uint32_t clone_t1 = threshold_;
+#endif
+        if (n > clone_t0) {
             uint32_t next = bit ? cur.nx1 : cur.nx0;
             uint32_t target0 = nodes_[next].c0;
             uint32_t target1 = nodes_[next].c1;
             uint32_t nn = target0 + target1;
-            if (nn > n + threshold_) {
+            if (nn > n + clone_t1) {
                 if (top_ < nodes_.size()) {
                     uint32_t clone0 = (uint32_t)((uint64_t)target0 * n / nn);
                     uint32_t clone1 = (uint32_t)((uint64_t)target1 * n / nn);
@@ -5025,11 +8506,18 @@ public:
                         threshold_ = threshold_fine_ >> 11;
                     }
                 } else {
+#if FUS_DMC_HICAP && FUS_DMC_RESET_FULL
+                    reset_graph();
+                    update_bit(bit);
+                    return;
+#else
                     extra_ += nn >> 10;
+#endif
                 }
             }
         }
         curr_ = bit ? nodes_[curr].nx1 : nodes_[curr].nx0;
+        __builtin_prefetch(&nodes_[curr_], 0, 1);
     }
 
 private:
@@ -5069,6 +8557,1479 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Wave-2C detector-gated structured-domain sleeping plugins
+// ---------------------------------------------------------------------------
+// Lane blocks are deliberately eight-wide and eight-aligned in the mixer input
+// array.  While a plugin is asleep its whole block remains bit-exact zero, so
+// Mixer::predict/update can skip the NEON chunk.  The plugins below are causal
+// byte-invariant parsers: prepare() runs once per byte, bit probes only consult
+// already prepared state, and update_byte() runs after encoder/decoder have both
+// revealed the same byte.
+
+static constexpr int DOM_NUMCOL_BASE = 72;
+static constexpr int DOM_FIXEDREC_BASE = 80;
+static constexpr int DOM_OSDB_BASE = 88;
+
+static inline uint8_t dom_bit_of(uint8_t byte, int bitpos) noexcept {
+    return (uint8_t)((byte >> (7 - bitpos)) & 1u);
+}
+
+static inline bool dom_prefix_matches(uint8_t prediction, int bitpos, uint8_t partial) noexcept {
+    return bitpos == 0 || partial == (uint8_t)(prediction >> (8 - bitpos));
+}
+
+static inline int16_t dom_q12_input(uint32_t q12) noexcept {
+    return (q12 == 0 || q12 == 2048) ? 0 : G_TAB.stretch12[q12 & 4095u];
+}
+
+static inline uint64_t dom_packed2(uint64_t a, uint64_t b, uint64_t ns) noexcept {
+    return hash64(ns ^ a * 0x9E3779B97F4A7C15ULL ^ b * 0xC2B2AE3D27D4EB4FULL);
+}
+
+static inline uint64_t dom_packed4(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t ns) noexcept {
+    return hash64(ns ^ a * 0x9E3779B97F4A7C15ULL ^ b * 0xC2B2AE3D27D4EB4FULL ^
+                  c * 0x165667B19E3779F9ULL ^ d * 0xD6E8FEB866593D39ULL);
+}
+
+static inline uint64_t dom_lane_key(uint64_t namespace_, uint32_t stride, uint32_t col,
+                                    uint64_t x, uint64_t y, uint64_t z) noexcept {
+    return (namespace_ << 60) | ((uint64_t)(stride & 255u) << 48) |
+           ((uint64_t)(col & 255u) << 40) | ((x & 0xffffu) << 20) |
+           ((y & 0xfffu) << 8) | (z & 0xffu);
+}
+
+// Compact exact-key binary-count table with first-use neutrality.  This is a
+// reduced C++ counterpart of the Rust BinaryContextTable: exact resident keys,
+// two-way direct-mapped associativity, deterministic collision replacement,
+// compact counts with the same 31-count halving rule, and zero output until a
+// context has causal evidence.
+class BinaryContextTableLite {
+public:
+    BinaryContextTableLite(uint32_t slots = 1u << 14, uint32_t ways = 2)
+        : slots_(slots), mask_(slots - 1), ways_(ways) {
+        // slots are fixed powers of two in all plugin instantiations.  The
+        // backing store is demand-zeroed on the first active context probe so
+        // sleeping domain plugins cost neither allocation nor cache traffic.
+    }
+
+    inline void mark_inactive() noexcept {
+        active_ = false;
+        participating_ = false;
+        q12_ = 0;
+        update_index_ = 0;
+    }
+
+    inline void prepare(uint64_t context, bool active, uint8_t bitctx) noexcept {
+        active_ = active;
+        participating_ = false;
+        q12_ = 0;
+        update_index_ = 0;
+        pending_key_ = 0;
+        if (!active) return;
+        ensure();
+        uint64_t key = hash64(context ^ (uint64_t)bitctx * 0xD1342543DE82EF95ULL) | 1u;
+        pending_key_ = key;
+        uint32_t home = (uint32_t)(hash64(key) & mask_);
+        size_t base = (size_t)home * ways_;
+        size_t first_empty = SIZE_MAX;
+        size_t found = SIZE_MAX;
+        for (uint32_t w = 0; w < ways_; ++w) {
+            size_t idx = base + w;
+            if (entries_[idx].key == key) {
+                found = idx;
+                break;
+            }
+            if (entries_[idx].key == 0 && first_empty == SIZE_MAX) first_empty = idx;
+        }
+        if (found != SIZE_MAX) {
+            update_index_ = found;
+            uint32_t z = entries_[found].n0, o = entries_[found].n1;
+            if (z + o != 0) {
+                q12_ = (uint16_t)(((o + 1) * 4095u) / (z + o + 2));
+                participating_ = true;
+            }
+        } else if (first_empty != SIZE_MAX) {
+            update_index_ = first_empty;
+        } else {
+            update_index_ = base + ((key >> 63) & 1u);
+        }
+    }
+
+    inline uint16_t prediction_q12() const noexcept {
+        return participating_ ? q12_ : 0;
+    }
+
+    inline void update(int bit) noexcept {
+        if (!active_) return;
+        Entry &e = entries_[update_index_];
+        if (e.key != pending_key_) {
+            e.key = pending_key_;
+            e.n0 = 0;
+            e.n1 = 0;
+        }
+        uint32_t n0 = e.n0, n1 = e.n1;
+        if (n0 + n1 >= 31) {
+            n0 >>= 1;
+            n1 >>= 1;
+        }
+        if (bit) ++n1; else ++n0;
+        e.n0 = (uint8_t)std::min<uint32_t>(n0, 255);
+        e.n1 = (uint8_t)std::min<uint32_t>(n1, 255);
+    }
+
+    inline size_t memory_bytes() const noexcept { return entries_.size() * sizeof(Entry); }
+
+private:
+    struct Entry {
+        uint64_t key = 0;
+        uint8_t n0 = 0, n1 = 0;
+    };
+    inline void ensure() noexcept {
+        if (entries_.empty()) entries_.resize(slots_ * ways_);
+    }
+    uint32_t slots_ = 0;
+    uint32_t mask_ = 0;
+    uint32_t ways_ = 2;
+    std::vector<Entry> entries_;
+    bool active_ = false;
+    bool participating_ = false;
+    size_t update_index_ = 0;
+    uint16_t q12_ = 0;
+    uint64_t pending_key_ = 0;
+};
+
+// Online fixed-record detector following the reduced paq8px RecordModel
+// lineage used by Rust v15.  One instance is shared by NUMCOL and the
+// fixed-record byte-mass plugin, including its causal 8KiB byte ring.
+class SharedRecordDetector {
+public:
+    static constexpr uint32_t RING = 8192;
+    static constexpr uint32_t MINR = 4;
+    static constexpr uint32_t MAXR = 1024;
+
+    SharedRecordDetector() { reset(); }
+
+    inline void reset() noexcept {
+        std::memset(cpos_, 0, sizeof(cpos_));
+        rlength_[0] = rlength_[1] = rlength_[2] = 0;
+        rcount_[0] = rcount_[1] = 0;
+        ring_.fill(0);
+        stat_promotions = 0;
+    }
+
+    inline uint8_t byte_at(size_t pos, size_t back) const noexcept {
+        if (back == 0 || back > pos || back >= RING) return 0;
+        return ring_[(pos - back) & (RING - 1)];
+    }
+
+    inline uint32_t active_length() const noexcept { return rlength_[0]; }
+
+    inline void update_byte(uint8_t v, size_t p) noexcept {
+        uint32_t c = v;
+        uint32_t base = c * 4;
+        uint32_t p1 = cpos_[base];
+        uint32_t p2 = cpos_[base + 1];
+        uint32_t p3 = cpos_[base + 2];
+        uint32_t p4 = cpos_[base + 3];
+        uint32_t pu = (uint32_t)p;
+        uint32_t r = pu - p1;
+        if (r >= MINR && r <= MAXR && r == p1 - p2 && r == p2 - p3 &&
+            (r > 32 || r == p3 - p4) &&
+            (r > 10 || (byte_at(p, 5 * (size_t)r) == v && byte_at(p, 6 * (size_t)r) == v))) {
+            if (r == rlength_[1]) {
+                ++rcount_[0];
+            } else if (r == rlength_[2]) {
+                ++rcount_[1];
+            } else if (rcount_[0] > rcount_[1]) {
+                rlength_[2] = r;
+                rcount_[1] = 1;
+            } else {
+                rlength_[1] = r;
+                rcount_[0] = 1;
+            }
+        }
+
+        for (int i = 0; i < 2; ++i) {
+            uint32_t cand = rlength_[i + 1];
+            if (!cand) continue;
+            int thresh = std::max(0, 12 - (31 - __builtin_clz(cand)));
+            if ((int)rcount_[i] > thresh) {
+                if (rlength_[0] != cand) {
+                    if (cand > rlength_[0] && rlength_[0] != 0 && cand % rlength_[0] == 0 &&
+                        rlength_[0] > 32 && cand == rlength_[0] * 2) {
+                        rcount_[0] >>= 1;
+                        rcount_[1] >>= 1;
+                        continue;
+                    }
+                    rlength_[0] = cand;
+                    rcount_[i] = 0;
+                    ++stat_promotions;
+                } else {
+                    rcount_[i] >>= 2;
+                }
+                if ((uint64_t)cand << 4 > rlength_[1 + (i ^ 1)]) rcount_[i ^ 1] = 0;
+            }
+        }
+
+        cpos_[base + 3] = p3;
+        cpos_[base + 2] = p2;
+        cpos_[base + 1] = p1;
+        cpos_[base] = pu;
+        ring_[p & (RING - 1)] = v;
+    }
+
+    uint32_t stat_promotions = 0;
+
+private:
+    uint32_t cpos_[256 * 4]{};
+    uint32_t rlength_[3]{};
+    uint32_t rcount_[2]{};
+    std::array<uint8_t, RING> ring_{};
+};
+
+// NUMCOL-lite: strict fixed-column exact replication, small vertical integer
+// progression, and validated modular carry propagation.  This is a direct
+// mechanism port of Rust numcol_experts.rs, sharing rather than duplicating
+// the record detector/ring.
+class NumColExpertsLite {
+public:
+    static constexpr int MAX_COL = 128;
+    static constexpr int MAX_LAG = 24;
+    static constexpr uint32_t REP_MIN_TOTAL = 12;
+    static constexpr uint32_t REP_MIN_CHANGES = 2;
+    static constexpr uint32_t PROG_MIN_TOTAL = 12;
+    static constexpr uint32_t PROG_MIN_BEST = 10;
+
+    NumColExpertsLite()
+        : rep_table_(1u << 14, 2), vprog_table_(1u << 14, 2), carry_table_(1u << 14, 2) {
+        reset_column_stats();
+    }
+
+    inline void reset_column_stats() noexcept {
+        std::memset(rep_total_, 0, sizeof(rep_total_));
+        std::memset(rep_hits_, 0, sizeof(rep_hits_));
+        std::memset(rep_changes_, 0, sizeof(rep_changes_));
+        std::memset(rep_prev_source_, 0, sizeof(rep_prev_source_));
+        exact_rep_pairs_ = 0;
+        rows_observed_ = 0;
+        prewake_expired_ = false;
+        std::memset(vert_total_, 0, sizeof(vert_total_));
+        std::memset(vert_delta_counts_, 0, sizeof(vert_delta_counts_));
+    }
+
+    static inline bool pair_mature(uint32_t total, uint32_t hits, uint32_t changes) noexcept {
+        return total >= REP_MIN_TOTAL && hits == total && changes >= REP_MIN_CHANGES;
+    }
+
+    inline bool pair_is_mature(int col, int lag) const noexcept {
+        return pair_mature(rep_total_[col][lag], rep_hits_[col][lag], rep_changes_[col][lag]);
+    }
+
+    inline bool progression_best(int col, uint8_t &delta, uint32_t &votes) const noexcept {
+        uint32_t total = vert_total_[col];
+        if (total < PROG_MIN_TOTAL) return false;
+        int best_delta = 0;
+        uint32_t best_count = 0;
+        for (int d = 1; d < 16; ++d) {
+            uint32_t n = vert_delta_counts_[col][d];
+            if (n > best_count) {
+                best_count = n;
+                best_delta = d;
+            }
+        }
+        if (best_count >= PROG_MIN_BEST && best_count * 10 >= total * 9) {
+            delta = (uint8_t)best_delta;
+            votes = best_count;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool has_progression() const noexcept {
+        uint8_t d;
+        uint32_t v;
+        for (int c = 0; c < MAX_COL; ++c) if (progression_best(c, d, v)) return true;
+        return false;
+    }
+
+    inline bool carry_compatible(int col) const noexcept {
+        uint32_t total = vert_total_[col];
+        if (total < PROG_MIN_TOTAL) return false;
+        uint32_t small = vert_delta_counts_[col][0] + vert_delta_counts_[col][1];
+        return small * 10 >= total * 9;
+    }
+
+    inline void prepare(size_t pos, const SharedRecordDetector &det) noexcept {
+        rep_active_ = false;
+        vprog_active_ = false;
+        carry_active_ = false;
+        rep_lag_ = 0;
+        col_ = 0;
+        rep_table_.mark_inactive();
+        vprog_table_.mark_inactive();
+        carry_table_.mark_inactive();
+        uint32_t r32 = det.active_length();
+        if (!awake_ || r32 == 0 || r32 > MAX_COL) return;
+        int r = (int)r32;
+        int col = (int)(pos % (uint32_t)r);
+        col_ = col;
+        ++stat_awake_bytes_;
+
+        int maxlag = std::min(col, MAX_LAG);
+        int best_lag = 0;
+        uint32_t best_hits = 0;
+        for (int lag = 1; lag <= maxlag; ++lag) {
+            if (pair_is_mature(col, lag) && rep_hits_[col][lag] > best_hits) {
+                best_hits = rep_hits_[col][lag];
+                best_lag = lag;
+            }
+        }
+        if (best_lag) {
+            rep_active_ = true;
+            rep_lag_ = best_lag;
+            rep_source_ = det.byte_at(pos, (size_t)best_lag);
+            rep_pair_hits_ = best_hits;
+            ++stat_rep_active_;
+        }
+
+        if (pos >= (size_t)r) {
+            uint8_t delta;
+            uint32_t votes;
+            if (progression_best(col, delta, votes)) {
+                int n = det.byte_at(pos, (size_t)r);
+                vprog_prediction_ = (uint8_t)((n + delta) & 255);
+                vprog_delta_ = delta;
+                vprog_votes_ = votes;
+                vprog_active_ = true;
+                ++stat_vprog_active_;
+            }
+        }
+
+        if (pos >= (size_t)r && carry_compatible(col)) {
+            int max_width = std::min(col, 3);
+            int width = 0;
+            uint8_t inc = 0;
+            for (int w = 1; w <= max_width; ++w) {
+                uint8_t cand_inc;
+                uint32_t cand_votes;
+                if (progression_best(col - w, cand_inc, cand_votes)) {
+                    width = w;
+                    inc = cand_inc;
+                }
+            }
+            if (width) {
+                bool lower_ok = true;
+                uint32_t old0 = det.byte_at(pos, (size_t)r + width);
+                uint32_t cur0 = det.byte_at(pos, (size_t)width);
+                uint32_t sum0 = old0 + inc;
+                bool carry = sum0 >= 256;
+                lower_ok &= cur0 == (sum0 & 255u);
+                for (int i = 1; i < width; ++i) {
+                    int back_cur = width - i;
+                    uint32_t old = det.byte_at(pos, (size_t)r + back_cur);
+                    uint32_t cur = det.byte_at(pos, (size_t)back_cur);
+                    uint32_t sum = old + (carry ? 1u : 0u);
+                    carry = sum >= 256;
+                    lower_ok &= cur == (sum & 255u);
+                }
+                if (lower_ok) {
+                    int old_target = det.byte_at(pos, (size_t)r);
+                    carry_prediction_ = (uint8_t)((old_target + (carry ? 1 : 0)) & 255);
+                    carry_inc_ = inc;
+                    carry_width_ = (uint8_t)width;
+                    carry_active_ = true;
+                    ++stat_carry_active_;
+                }
+            }
+        }
+    }
+
+    inline void fill_inputs(int bitpos, uint8_t partial, uint8_t bitctx, int16_t *out) const noexcept {
+        // The non-const table probes are performed by fill_inputs_mut(); this
+        // helper is never called.  Kept private-by-convention through constness.
+        (void)bitpos; (void)partial; (void)bitctx; (void)out;
+    }
+
+    inline void fill_inputs_mut(int bitpos, uint8_t partial, uint8_t bitctx, int16_t *out) noexcept {
+        for (int i = 0; i < 8; ++i) out[i] = 0;
+        if (!awake_) return;
+        if (rep_active_) {
+            uint64_t sb = dom_bit_of(rep_source_, bitpos);
+            uint64_t pm = dom_prefix_matches(rep_source_, bitpos, partial) ? 1 : 0;
+            uint64_t x = ((uint64_t)rep_lag_ << 1) | sb;
+            uint64_t key = dom_lane_key(1, stride_, (uint32_t)col_, x, 0, pm);
+            rep_table_.prepare(key, true, bitctx);
+            out[0] = dom_q12_input(rep_table_.prediction_q12());
+            if (pm) {
+                uint64_t h = std::min<uint32_t>(rep_pair_hits_, 4096);
+                uint64_t lift = (2047ull * h) / (h + 8);
+                uint32_t q = (uint32_t)std::min<uint64_t>(2048 + lift, 4095);
+                int mag = G_TAB.stretch12[q];
+                out[1] = (int16_t)(dom_bit_of(rep_source_, bitpos) ? mag : -mag);
+            }
+        } else {
+            rep_table_.mark_inactive();
+        }
+        if (vprog_active_) {
+            uint64_t pb = dom_bit_of(vprog_prediction_, bitpos);
+            uint64_t pm = dom_prefix_matches(vprog_prediction_, bitpos, partial) ? 1 : 0;
+            uint64_t x = ((uint64_t)vprog_delta_ << 1) | pb;
+            uint64_t key = dom_lane_key(2, stride_, (uint32_t)col_, x, 0, pm);
+            vprog_table_.prepare(key, true, bitctx);
+            out[2] = dom_q12_input(vprog_table_.prediction_q12());
+            if (pm) {
+                uint64_t h = std::min<uint32_t>(vprog_votes_, 4096);
+                uint64_t lift = (2047ull * h) / (h + 8);
+                uint32_t q = (uint32_t)std::min<uint64_t>(2048 + lift, 4095);
+                int mag = G_TAB.stretch12[q];
+                out[3] = (int16_t)(dom_bit_of(vprog_prediction_, bitpos) ? mag : -mag);
+            }
+        } else {
+            vprog_table_.mark_inactive();
+        }
+        if (carry_active_) {
+            uint64_t pb = dom_bit_of(carry_prediction_, bitpos);
+            uint64_t pm = dom_prefix_matches(carry_prediction_, bitpos, partial) ? 1 : 0;
+            uint64_t x = ((uint64_t)carry_inc_ << 4) | ((uint64_t)carry_width_ << 1) | pb;
+            uint64_t key = dom_lane_key(3, stride_, (uint32_t)col_, x, 0, pm);
+            carry_table_.prepare(key, true, bitctx);
+            out[4] = dom_q12_input(carry_table_.prediction_q12());
+            if (pm) {
+                uint64_t h = std::min<uint32_t>(vert_total_[col_], 4096);
+                uint64_t lift = (2047ull * h) / (h + 8);
+                uint32_t q = (uint32_t)std::min<uint64_t>(2048 + lift, 4095);
+                int mag = G_TAB.stretch12[q];
+                out[5] = (int16_t)(dom_bit_of(carry_prediction_, bitpos) ? mag : -mag);
+            }
+        } else {
+            carry_table_.mark_inactive();
+        }
+    }
+
+    inline void update_bit(int bit) noexcept {
+        rep_table_.update(bit);
+        vprog_table_.update(bit);
+        carry_table_.update(bit);
+    }
+
+    inline void update_byte(uint8_t byte, size_t pos, const SharedRecordDetector &det) noexcept {
+        if (rep_active_ && byte == rep_source_) ++stat_rep_exact_;
+        if (vprog_active_ && byte == vprog_prediction_) ++stat_vprog_exact_;
+        if (carry_active_ && byte == carry_prediction_) ++stat_carry_exact_;
+        uint32_t r32 = det.active_length();
+        if ((uint32_t)stride_ != r32) {
+            stride_ = (int)r32;
+            reset_column_stats();
+        }
+        if (r32 != 0 && r32 <= MAX_COL && pos >= r32) {
+            [[maybe_unused]] int r = (int)r32;
+            int col = (int)(pos % r32);
+            if (col == 0) {
+                ++rows_observed_;
+                // Evidence should mature after about a dozen rows.  Bound the
+                // expensive prewake scan to 128 rows per confirmed stride so
+                // non-target inputs return to cheap exact-zero sleep.
+                if (!awake_ && rows_observed_ > 128) prewake_expired_ = true;
+            }
+            if (awake_ || !prewake_expired_) {
+            for (int lag = 1; lag <= std::min(col, MAX_LAG); ++lag) {
+                bool was = pair_is_mature(col, lag);
+                uint8_t source = det.byte_at(pos, (size_t)lag);
+                uint32_t total = rep_total_[col][lag] + 1;
+                rep_total_[col][lag] = total;
+                if (byte == source) ++rep_hits_[col][lag];
+                if (total > 1 && source != rep_prev_source_[col][lag]) ++rep_changes_[col][lag];
+                rep_prev_source_[col][lag] = source;
+                bool now = pair_is_mature(col, lag);
+                if (!was && now) ++exact_rep_pairs_;
+                else if (was && !now && exact_rep_pairs_) --exact_rep_pairs_;
+            }
+            uint8_t prev = det.byte_at(pos, (size_t)r);
+            uint32_t delta = (uint32_t)((int)byte - (int)prev) & 255u;
+            ++vert_total_[col];
+            if (delta < 16) ++vert_delta_counts_[col][delta];
+            if (!awake_ && exact_rep_pairs_ >= 3 && has_progression()) {
+                awake_ = true;
+                wake_pos_ = pos;
+            }
+            }
+        }
+        ++stat_bytes_;
+    }
+
+    inline bool awake() const noexcept { return awake_; }
+
+    inline std::string report() const noexcept {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "numcol{awake=%d wakepos=%zu rlen=%d bytes=%llu active=%llu rep=%llu vprog=%llu carry=%llu exact=%llu/%llu/%llu pairs=%u}",
+            (int)awake_, wake_pos_, stride_, (unsigned long long)stat_bytes_,
+            (unsigned long long)stat_awake_bytes_, (unsigned long long)stat_rep_active_,
+            (unsigned long long)stat_vprog_active_, (unsigned long long)stat_carry_active_,
+            (unsigned long long)stat_rep_exact_, (unsigned long long)stat_vprog_exact_,
+            (unsigned long long)stat_carry_exact_, exact_rep_pairs_);
+        return std::string(buf);
+    }
+
+private:
+    uint32_t rep_total_[MAX_COL][MAX_LAG + 1]{};
+    uint32_t rep_hits_[MAX_COL][MAX_LAG + 1]{};
+    uint32_t rep_changes_[MAX_COL][MAX_LAG + 1]{};
+    uint8_t rep_prev_source_[MAX_COL][MAX_LAG + 1]{};
+    uint32_t exact_rep_pairs_ = 0;
+    uint32_t vert_total_[MAX_COL]{};
+    uint32_t vert_delta_counts_[MAX_COL][16]{};
+    bool awake_ = false;
+    size_t wake_pos_ = 0;
+    int stride_ = 0;
+    uint32_t rows_observed_ = 0;
+    bool prewake_expired_ = false;
+    BinaryContextTableLite rep_table_, vprog_table_, carry_table_;
+    int col_ = 0;
+    int rep_lag_ = 0;
+    uint8_t rep_source_ = 0;
+    uint32_t rep_pair_hits_ = 0;
+    bool rep_active_ = false;
+    uint8_t vprog_prediction_ = 0;
+    uint8_t vprog_delta_ = 0;
+    uint32_t vprog_votes_ = 0;
+    bool vprog_active_ = false;
+    uint8_t carry_prediction_ = 0;
+    uint8_t carry_inc_ = 0;
+    uint8_t carry_width_ = 0;
+    bool carry_active_ = false;
+    uint64_t stat_bytes_ = 0;
+    uint64_t stat_awake_bytes_ = 0;
+    uint64_t stat_rep_active_ = 0;
+    uint64_t stat_vprog_active_ = 0;
+    uint64_t stat_carry_active_ = 0;
+    uint64_t stat_rep_exact_ = 0;
+    uint64_t stat_vprog_exact_ = 0;
+    uint64_t stat_carry_exact_ = 0;
+};
+
+// Exact-key coherent byte histogram used by byte-mass domain lanes.  Counts
+// are compact u8 units; first-use contexts emit nothing, and residual-family
+// histograms store actual-minus-prediction modulo 256 exactly as in the Rust
+// SAOSPEC histograms.
+class ByteMassHistTableLite {
+public:
+    explicit ByteMassHistTableLite(uint32_t slots = 2048, uint32_t ways = 2,
+                                   uint8_t unit = 8, uint32_t total_limit = 1024)
+        : slots_(slots), mask_(slots - 1), ways_(ways), unit_(unit), total_limit_(total_limit) {}
+
+    inline void mark_inactive() noexcept {
+        active_ = false;
+        participating_ = false;
+    }
+
+    inline void prepare(uint64_t context, bool active, int prediction) noexcept {
+        active_ = active;
+        participating_ = false;
+        prediction_ = prediction;
+        pending_key_ = 0;
+        update_index_ = 0;
+        if (!active) return;
+        ensure();
+        uint64_t key = context | 1u;
+        pending_key_ = key;
+        uint32_t home = (uint32_t)(hash64(key) & mask_);
+        size_t base = (size_t)home * ways_;
+        size_t first_empty = SIZE_MAX;
+        size_t found = SIZE_MAX;
+        for (uint32_t w = 0; w < ways_; ++w) {
+            size_t idx = base + w;
+            if (entries_[idx].key == key && entries_[idx].total != 0) {
+                found = idx;
+                break;
+            }
+            if (entries_[idx].total == 0 && first_empty == SIZE_MAX) first_empty = idx;
+        }
+        if (found != SIZE_MAX) {
+            update_index_ = found;
+            build_cum(entries_[found]);
+            participating_ = true;
+        } else if (first_empty != SIZE_MAX) {
+            update_index_ = first_empty;
+        } else {
+            update_index_ = base + ((key >> 63) & 1u);
+        }
+    }
+
+    inline void bit_window_masses(int bitpos, uint8_t partial, uint64_t &n0, uint64_t &n1) const noexcept {
+        int range = 1 << (7 - bitpos);
+        int base = (bitpos == 0) ? 0 : (((int)partial << (8 - bitpos)) & 0xff);
+        n0 = (uint64_t)(cum_[base + range] - cum_[base]);
+        n1 = (uint64_t)(cum_[base + 2 * range] - cum_[base + range]);
+    }
+
+    inline uint16_t input_q12(int bitpos, uint8_t partial) const noexcept {
+        if (!participating_) return 0;
+        uint64_t n0, n1;
+        bit_window_masses(bitpos, partial, n0, n1);
+        if (n0 + n1 == 0) return 0;
+        uint64_t q = ((n1 + 1) * 4095ull) / (n0 + n1 + 2);
+        return (uint16_t)std::min<uint64_t>(q, 4095);
+    }
+
+    static inline std::pair<int16_t, int16_t> evidence_pair(uint64_t n0, uint64_t n1) noexcept {
+        uint64_t raw_sum = n0 + n1;
+        if (raw_sum == 0) return {0, 0};
+        uint32_t bits = 64u - (uint32_t)__builtin_clzll(raw_sum);
+        uint32_t shift = bits > 10 ? bits - 10 : 0;
+        uint64_t sum_small = raw_sum >> shift;
+        uint64_t n1s = (n1 >> shift) + 1;
+        uint64_t dt = (1ull << 30) / (sum_small + 2);
+        uint64_t p1 = ((n1s << 12) * dt) >> 30;
+        uint32_t p1c = (uint32_t)std::min<uint64_t>(p1, 4095);
+        int stretched = G_TAB.stretch12[p1c];
+        int a = (stretched * 128) >> 8;
+        int b = (((int)p1c - 2048) * 128) >> 9;
+        return {(int16_t)a, (int16_t)b};
+    }
+
+    inline std::pair<int16_t, int16_t> input_pair(int bitpos, uint8_t partial) const noexcept {
+        if (!participating_) return {0, 0};
+        uint64_t n0, n1;
+        bit_window_masses(bitpos, partial, n0, n1);
+        return evidence_pair(n0, n1);
+    }
+
+    inline void update(uint8_t actual) noexcept {
+        if (!active_) return;
+        Entry &e = entries_[update_index_];
+        if (e.key != pending_key_) {
+            e.key = pending_key_;
+            e.total = 0;
+            e.counts.fill(0);
+        }
+        if (e.total >= total_limit_) {
+            uint32_t total = 0;
+            for (uint8_t &x : e.counts) {
+                x >>= 1;
+                total += x;
+            }
+            e.total = (uint16_t)total;
+        }
+        int pred = ((prediction_ % 256) + 256) & 255;
+        int bin = (((int)actual - pred) & 255);
+        uint8_t &c = e.counts[bin];
+        uint32_t add = std::min<uint32_t>(unit_, 255u - c);
+        c = (uint8_t)(c + add);
+        e.total = (uint16_t)std::min<uint32_t>(65535u, (uint32_t)e.total + add);
+    }
+
+    inline size_t memory_bytes() const noexcept { return entries_.size() * sizeof(Entry); }
+
+private:
+    struct Entry {
+        uint64_t key = 0;
+        uint16_t total = 0;
+        std::array<uint8_t, 256> counts{};
+    };
+
+    inline void ensure() noexcept {
+        if (entries_.empty()) entries_.resize(slots_ * ways_);
+    }
+
+    inline void build_cum(const Entry &e) noexcept {
+        int pred = ((prediction_ % 256) + 256) & 255;
+        uint32_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            cum_[v] = acc;
+            int bin = ((v - pred) & 255);
+            acc += e.counts[bin];
+        }
+        cum_[256] = acc;
+    }
+
+    uint32_t slots_ = 0;
+    uint32_t mask_ = 0;
+    uint32_t ways_ = 2;
+    uint8_t unit_ = 8;
+    uint32_t total_limit_ = 1024;
+    std::vector<Entry> entries_;
+    bool active_ = false;
+    bool participating_ = false;
+    size_t update_index_ = 0;
+    uint64_t pending_key_ = 0;
+    int prediction_ = 0;
+    std::array<uint32_t, 257> cum_{};
+};
+
+// Generalized SAOSPEC-style fixed-record specialist.  It combines a strict
+class FixedRecordExpertsLite {
+private:
+    struct ColStats {
+        uint32_t total = 0;
+        uint32_t zero = 0;
+        uint32_t distinct = 0;
+        std::array<uint32_t, 16> delta{};
+        std::array<uint64_t, 4> seen{};
+    };
+    struct FamilyState {
+        bool active = false;
+        uint64_t key = 0;
+        int prediction = 0;
+    };
+
+public:
+    static constexpr int MAX_COL = 128;
+    static constexpr int FAMILIES = 4;
+
+    FixedRecordExpertsLite()
+        : hists_{ByteMassHistTableLite(2048, 2, 16, 4096),
+                 ByteMassHistTableLite(2048, 2, 16, 4096),
+                 ByteMassHistTableLite(2048, 2, 16, 4096),
+                 ByteMassHistTableLite(2048, 2, 16, 4096)} {
+        reset_column_stats();
+    }
+
+    inline void reset_column_stats() noexcept {
+        for (auto &c : col_) {
+            c.total = 0;
+            c.zero = 0;
+            c.distinct = 0;
+            c.delta.fill(0);
+            c.seen.fill(0);
+        }
+        global_seen_.fill(0);
+        global_distinct_ = 0;
+        rows_observed_ = 0;
+        prewake_expired_ = false;
+    }
+
+    static inline int delta_class(int delta) noexcept {
+        if (delta == 0) return 0;
+        if (delta == 1) return 1;
+        if (delta == -1) return 2;
+        if (delta >= 2 && delta <= 4) return 3;
+        if (delta >= -4 && delta <= -2) return 4;
+        if (delta >= 5 && delta <= 16) return 5;
+        if (delta >= -16 && delta <= -5) return 6;
+        if (delta >= 17 && delta <= 64) return 7;
+        if (delta >= -64 && delta <= -17) return 8;
+        if (delta >= 65 && delta <= 127) return 9;
+        return 10;
+    }
+
+    inline bool progression_best(int col, uint8_t &delta, uint32_t &votes) const noexcept {
+        uint32_t total = col_[col].total;
+        if (total < 12) return false;
+        int best_delta = 0;
+        uint32_t best_count = 0;
+        for (int d = 1; d < 16; ++d) {
+            uint32_t n = col_[col].delta[d];
+            if (n > best_count) {
+                best_count = n;
+                best_delta = d;
+            }
+        }
+        if (best_count >= 10 && best_count * 10 >= total * 9) {
+            delta = (uint8_t)best_delta;
+            votes = best_count;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool high_persistent(int col) const noexcept {
+        const ColStats &c = col_[col];
+        if (c.total < 8) return false;
+        return c.delta[0] * 10 >= c.total * 8 || c.distinct <= 4;
+    }
+
+    inline bool integer_like_group(int g) const noexcept {
+        int base = g * 4;
+        if (base + 3 >= MAX_COL) return false;
+        uint8_t d;
+        uint32_t v;
+        if (progression_best(base, d, v)) return true;
+        const ColStats &c = col_[base];
+        if (c.total < 8) return false;
+        uint32_t small01 = c.delta[0] + c.delta[1];
+        return small01 * 10 >= c.total * 8;
+    }
+
+    inline bool float_like_group(int g) const noexcept {
+        int base = g * 4;
+        if (base + 3 >= MAX_COL) return false;
+        const ColStats &hi = col_[base + 3];
+        if (hi.total < 8 || hi.distinct > 32) return false;
+        bool hi_calm = hi.delta[0] * 10 >= hi.total * 6 || hi.distinct <= 8;
+        bool low_varied = col_[base].distinct >= 8 || col_[base + 1].distinct >= 8 || col_[base + 2].distinct >= 8;
+        return hi_calm && low_varied;
+    }
+
+    inline bool generic_signature(int r) const noexcept {
+        if (r < 8 || r > MAX_COL || (r & 3) != 0 || rows_observed_ < 32 || global_distinct_ < 8) return false;
+        int structured = 0, variable = 0, progress = 0, highgroups = 0, floatgroups = 0;
+        for (int c = 0; c < r; ++c) {
+            const ColStats &s = col_[c];
+            if (s.total < 8) continue;
+            uint32_t small = s.delta[0] + s.delta[1] + s.delta[2] + s.delta[15];
+            if (small * 10 >= s.total * 8 || s.distinct <= 4) ++structured;
+            if (s.distinct >= 2) ++variable;
+            uint8_t dd;
+            uint32_t vv;
+            if (progression_best(c, dd, vv)) ++progress;
+        }
+        for (int g = 0; g < r / 4; ++g) {
+            int base = g * 4;
+            if (high_persistent(base + 2) && high_persistent(base + 3)) ++highgroups;
+            if (float_like_group(g)) ++floatgroups;
+        }
+        int need_structured = std::max(5, std::min(12, r / 4));
+        // Require a genuine small-increment counter/carry spine plus at least
+        // one persistent or float-like four-byte field group.  Executable and
+        // image-like binary matrices often have accidental low-cardinality
+        // columns (mozilla/xray negative controls), but they do not have a
+        // sustained exact vertical incrementer in the confirmed record frame.
+        return structured >= need_structured && variable >= 4 && progress >= 2 &&
+               (highgroups != 0 || floatgroups != 0);
+    }
+
+    static inline int lower_cmp(const SharedRecordDetector &det, size_t pos, int r, int col,
+                                int target, int start) noexcept {
+        int j = target;
+        while (j > start) {
+            --j;
+            int back_cur = col - j;
+            uint8_t cur = det.byte_at(pos, (size_t)back_cur);
+            uint8_t prev = det.byte_at(pos, (size_t)back_cur + r);
+            if (cur < prev) return -1;
+            if (cur > prev) return 1;
+        }
+        return 0;
+    }
+
+    static inline uint8_t row_field_byte(const SharedRecordDetector &det, size_t pos, int rows_back,
+                                         int r, int col, int j) noexcept {
+        return det.byte_at(pos, (size_t)rows_back * r + (col - j));
+    }
+
+    static inline long long mod256ll(long long x) noexcept {
+        long long r = x % 256;
+        return r < 0 ? r + 256 : r;
+    }
+
+    static inline int mod256i128(__int128 x) noexcept {
+        __int128 r = x % 256;
+        if (r < 0) r += 256;
+        return (int)r;
+    }
+
+    // Generalized little-endian vertical-linear plus causal-low-prefix modular
+    // carry correction.  start/end are schema column bounds; col is the byte
+    // currently being prepared.  Returns the predicted byte and low-prefix error.
+    static inline std::pair<int, long long> carry_prediction(const SharedRecordDetector &det,
+                                                             size_t pos, int r, int col,
+                                                             int start, int end) noexcept {
+        uint64_t x1 = 0, x2 = 0;
+        for (int j = start; j < end; ++j) {
+            int sh = 8 * (j - start);
+            x1 |= (uint64_t)row_field_byte(det, pos, 1, r, col, j) << sh;
+            x2 |= (uint64_t)row_field_byte(det, pos, 2, r, col, j) << sh;
+        }
+        __int128 pred = 2 * (__int128)x1 - (__int128)x2;
+        int lowbits = 8 * (col - start);
+        uint64_t modulus64 = 1ull << lowbits;
+        __int128 modulus = (__int128)modulus64;
+        uint64_t actual_low = 0;
+        for (int j = start; j < col; ++j) {
+            actual_low |= (uint64_t)det.byte_at(pos, (size_t)(col - j)) << (8 * (j - start));
+        }
+        __int128 pred_low = pred % modulus;
+        if (pred_low < 0) pred_low += modulus;
+        __int128 err128 = (__int128)actual_low - pred_low;
+        __int128 half = modulus / 2;
+        if (err128 >= half) err128 -= modulus;
+        else if (err128 < -half) err128 += modulus;
+        __int128 adjusted = pred + err128;
+        int shift = 8 * (col - start);
+        __int128 bytev = adjusted >> shift;
+        return {mod256i128(bytev), (long long)err128};
+    }
+
+    inline void activate(int fam, uint64_t key, int prediction) noexcept {
+        states_[fam].active = true;
+        states_[fam].key = key;
+        states_[fam].prediction = prediction;
+        hists_[fam].prepare(key, true, prediction);
+        ++stat_prepare_active_[fam];
+    }
+
+    inline void prepare(size_t pos, const SharedRecordDetector &det) noexcept {
+        for (int f = 0; f < FAMILIES; ++f) {
+            states_[f].active = false;
+            hists_[f].mark_inactive();
+        }
+        uint32_t r32 = det.active_length();
+        if (!awake_ || poisoned_ || r32 == 0 || r32 != (uint32_t)stride_ || r32 > MAX_COL || pos < 2 * r32) return;
+        int r = (int)r32;
+        int col = (int)(pos % r32);
+
+        // Generic fixed-stride path.  Four-byte little-endian groups are the
+        // dominant binary sensor/catalog layout; positions outside aligned
+        // groups still receive only exact-zero lanes.
+        int off = col & 3;
+        int g = col >> 2;
+        int base = g * 4;
+        bool intlike = integer_like_group(g);
+        bool floatlike = !intlike && float_like_group(g);
+
+        if (off >= 2 && high_persistent(col)) {
+            uint8_t n = det.byte_at(pos, (size_t)r);
+            uint8_t nn = det.byte_at(pos, (size_t)2 * r);
+            int d = (int)n - (int)nn;
+            if (d > 127) d -= 256;
+            if (d < -128) d += 256;
+            int q = delta_class(d);
+            int cmp = lower_cmp(det, pos, r, col, col, base);
+            uint64_t key = dom_packed4((uint64_t)r, (uint64_t)col, (uint64_t)q, (uint64_t)(cmp + 1), 0xF1E1D005DB000011ULL);
+            activate(0, key, n);
+        }
+        if (intlike && off > 0) {
+            auto cp = carry_prediction(det, pos, r, col, base, base + 4);
+            long long err = cp.second;
+            long long ae = err < 0 ? -err : err;
+            int mag = err == 0 ? 0 : (ae < 16 ? 1 : (ae < 256 ? 2 : (ae < 4096 ? 3 : 4)));
+            int sign = err == 0 ? 0 : (err > 0 ? 1 : 2);
+            uint64_t key = dom_packed4((uint64_t)r, (uint64_t)col, (uint64_t)sign, (uint64_t)mag, 0xF1E1D005DB000012ULL);
+            activate(1, key, cp.first);
+        }
+        if (floatlike && off <= 2) {
+            uint64_t prev = off == 0 ? 0 : det.byte_at(pos, 1);
+            uint64_t key = dom_packed4((uint64_t)r, (uint64_t)col, (uint64_t)off, prev, 0xF1E1D005DB000013ULL);
+            activate(2, key, 0);
+        }
+        if (floatlike && off == 3) {
+            uint64_t prev = det.byte_at(pos, 1);
+            uint64_t key = dom_packed4((uint64_t)r, (uint64_t)col, prev, 0, 0xF1E1D005DB000014ULL);
+            activate(3, key, 0);
+        }
+    }
+
+    inline void fill_inputs_mut(int bitpos, uint8_t partial, int16_t *out) noexcept {
+        for (int i = 0; i < 8; ++i) out[i] = 0;
+        if (!awake_ || poisoned_) return;
+        for (int f = 0; f < FAMILIES; ++f) {
+            if (!states_[f].active) continue;
+            std::pair<int16_t, int16_t> pr = hists_[f].input_pair(bitpos, partial);
+            out[f * 2] = pr.first;
+            out[f * 2 + 1] = pr.second;
+        }
+    }
+
+    inline void update_bit(int bit) noexcept {
+        (void)bit; // coherent byte-mass families train once per complete byte
+    }
+
+    inline void note_seen(ColStats &s, uint8_t byte) noexcept {
+        uint64_t bit = 1ull << (byte & 63);
+        uint64_t &word = s.seen[byte >> 6];
+        if ((word & bit) == 0) {
+            word |= bit;
+            ++s.distinct;
+        }
+        bit = 1ull << (byte & 63);
+        uint64_t &gw = global_seen_[byte >> 6];
+        if ((gw & bit) == 0) {
+            gw |= bit;
+            ++global_distinct_;
+        }
+    }
+
+    inline void update_byte(uint8_t byte, size_t pos, const SharedRecordDetector &det) noexcept {
+        for (int f = 0; f < FAMILIES; ++f) {
+            if (states_[f].active) {
+                hists_[f].update(byte);
+                ++stat_trained_[f];
+            }
+        }
+
+        uint32_t r32 = det.active_length();
+        if ((uint32_t)stride_ != r32) {
+            if (awake_) {
+                poisoned_ = true;
+            } else {
+                stride_ = (int)r32;
+                reset_column_stats();
+            }
+        }
+        if (!poisoned_ && r32 != 0 && r32 <= MAX_COL) {
+            int col = (int)(pos % r32);
+            if (col == 0) {
+                ++rows_observed_;
+                if (!awake_ && rows_observed_ > 128) prewake_expired_ = true;
+            }
+            if ((awake_ || !prewake_expired_) && pos >= r32) {
+                ColStats &s = col_[col];
+                uint8_t prev = det.byte_at(pos, r32);
+                uint32_t delta = (uint32_t)((int)byte - (int)prev) & 255u;
+                ++s.total;
+                s.zero += byte == 0;
+                if (delta < 16) ++s.delta[delta];
+                note_seen(s, byte);
+            }
+        }
+
+        if (!awake_) {
+            if (r32 != 0 && r32 <= MAX_COL && generic_signature((int)r32)) {
+                awake_ = true;
+                wake_pos_ = pos;
+            }
+        }
+        ++stat_bytes_;
+    }
+
+    inline bool awake() const noexcept { return awake_ && !poisoned_; }
+    inline bool ever_awake() const noexcept { return awake_; }
+    inline bool poisoned() const noexcept { return poisoned_; }
+
+    inline std::string report() const noexcept {
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+            "fixedrec{awake=%d poisoned=%d wakepos=%zu rlen=%d rows=%u active=%llu/%llu/%llu/%llu trained=%llu/%llu/%llu/%llu}",
+            (int)awake_, (int)poisoned_, wake_pos_, stride_, rows_observed_,
+            (unsigned long long)stat_prepare_active_[0], (unsigned long long)stat_prepare_active_[1],
+            (unsigned long long)stat_prepare_active_[2], (unsigned long long)stat_prepare_active_[3],
+            (unsigned long long)stat_trained_[0], (unsigned long long)stat_trained_[1],
+            (unsigned long long)stat_trained_[2], (unsigned long long)stat_trained_[3]);
+        return std::string(buf);
+    }
+
+private:
+    bool awake_ = false;
+    bool poisoned_ = false;
+    size_t wake_pos_ = 0;
+    int stride_ = 0;
+    uint32_t rows_observed_ = 0;
+    bool prewake_expired_ = false;
+    std::array<ColStats, MAX_COL> col_{};
+    std::array<uint64_t, 4> global_seen_{};
+    uint32_t global_distinct_ = 0;
+
+    std::array<ByteMassHistTableLite, FAMILIES> hists_;
+    std::array<FamilyState, FAMILIES> states_{};
+    uint64_t stat_bytes_ = 0;
+    uint64_t stat_prepare_active_[FAMILIES]{};
+    uint64_t stat_trained_[FAMILIES]{};
+};
+
+// Concrete plugin hub.  The fixed-record detector/ring is shared by NUMCOL and
+// FixedRecord; OSDBROW is an independent dynamic-row parser.  All three plugins
+// preserve the same byte-boundary contract, so encoder and decoder replay bit-
+// identical state without any plaintext lookahead.
+class DomainPluginHub {
+public:
+    inline void prepare(size_t pos) noexcept {
+        // Sleeping plugins need no per-byte probe at all: their tables were born
+        // inactive and cannot become active mid-byte because wake/poison only
+        // latch in update_byte().  This is the byte-level half of exact-zero
+        // sleeping overhead discipline.
+        if (numcol_.awake()) numcol_.prepare(pos, record_det_);
+        if (fixedrec_.awake()) {
+            fixedrec_.prepare(pos, record_det_);
+            uint32_t r32 = record_det_.active_length();
+            rec_col_active_ = rec_vert_active_ = r32 != 0 && r32 <= 1024;
+            if (rec_col_active_) {
+                int r = (int)r32;
+                int col = (int)(pos % r32);
+                int colq = r > 128 ? std::min(0x7f, col / std::max(1, r / 128)) : col;
+                uint8_t n = record_det_.byte_at(pos, (size_t)r);
+                uint8_t nn = record_det_.byte_at(pos, (size_t)2 * r);
+                rec_col_key_ = dom_packed2((uint64_t)colq, (uint64_t)(n >> 3), 0x5EC05EC05EC05EC0ULL);
+                rec_vert_key_ = hash64(0x5EC15EC15EC15EC1ULL ^ (uint64_t)r32 ^ ((uint64_t)n << 10) ^ ((uint64_t)nn << 18));
+            }
+        } else {
+            rec_col_active_ = rec_vert_active_ = false;
+        }
+    }
+
+    inline bool needs_inputs() const noexcept {
+        return numcol_.awake() || fixedrec_.awake();
+    }
+
+    inline uint32_t lane_mask() const noexcept {
+        return (numcol_.awake() ? 1u : 0u) |
+               (fixedrec_.awake() ? 2u : 0u);
+    }
+
+    inline void zero_all(int16_t *lanes) noexcept {
+#if PIPR_NEON
+        int16x8_t z = vdupq_n_s16(0);
+        vst1q_s16(lanes + DOM_NUMCOL_BASE, z);
+        vst1q_s16(lanes + DOM_FIXEDREC_BASE, z);
+        vst1q_s16(lanes + DOM_OSDB_BASE, z);
+#else
+        for (int i = DOM_NUMCOL_BASE; i < NUM_MODELS; ++i) lanes[i] = 0;
+#endif
+    }
+
+    inline void fill_inputs(int bitpos, uint8_t partial, uint8_t bitctx, int16_t *lanes) noexcept {
+        numcol_.fill_inputs_mut(bitpos, partial, bitctx, lanes + DOM_NUMCOL_BASE);
+        fixedrec_.fill_inputs_mut(bitpos, partial, lanes + DOM_FIXEDREC_BASE);
+        for (int i = 0; i < 8; ++i) lanes[DOM_OSDB_BASE + i] = 0;
+        lanes[46] = lanes[47] = 0;
+        record_col_table_.prepare(rec_col_key_, rec_col_active_, bitctx);
+        if (uint16_t q = record_col_table_.prediction_q12()) lanes[46] = dom_q12_input(q);
+        record_vert_table_.prepare(rec_vert_key_, rec_vert_active_, bitctx);
+        if (uint16_t q = record_vert_table_.prediction_q12()) lanes[47] = dom_q12_input(q);
+    }
+
+    inline void update_bit(int bit) noexcept {
+        // Inactive tables cannot become active mid-byte while every plugin is
+        // asleep, so these per-bit calls are exact no-ops in the sleeping state.
+        if (!needs_inputs()) return;
+        numcol_.update_bit(bit);
+        fixedrec_.update_bit(bit);
+        record_col_table_.update(bit);
+        record_vert_table_.update(bit);
+    }
+
+    inline void update_byte(uint8_t byte, size_t pos) noexcept {
+        // Both fixed-record consumers observe the byte against the pre-insertion
+        // causal detector state, then the shared detector/ring is advanced.
+        numcol_.update_byte(byte, pos, record_det_);
+        fixedrec_.update_byte(byte, pos, record_det_);
+        record_det_.update_byte(byte, pos);
+    }
+
+    inline std::string report() const noexcept {
+        char head[96];
+        std::snprintf(head, sizeof(head), "recorddet{rlen=%u promotions=%u} ",
+                      record_det_.active_length(), record_det_.stat_promotions);
+        return std::string(head) + numcol_.report() + " " + fixedrec_.report();
+    }
+
+private:
+    SharedRecordDetector record_det_;
+    NumColExpertsLite numcol_;
+    FixedRecordExpertsLite fixedrec_;
+    BinaryContextTableLite record_col_table_{1u << 16, 2};
+    BinaryContextTableLite record_vert_table_{1u << 16, 2};
+    uint64_t rec_col_key_ = 0, rec_vert_key_ = 0;
+    bool rec_col_active_ = false, rec_vert_active_ = false;
+};
+
+#if FUS_FINALMIX
+// Tiny five-arm final calibrator over (p_mix,p_a0,p_a1,p_a2,p_sse).  Rows are
+// keyed only by the causal Wave-4 regime triple (bit index, surprise bin,
+// match-break state), keeping the table L1-hot.  Kind 0 is a probability-space
+// adaptive mixture; kind 1 adds the same normalized geometric arm and adaptive
+// posterior interpolation used by the first-stage proper composite.
+class FinalMix5 {
+public:
+    static constexpr int NEXP = 5;
+    static constexpr int Q15 = 32768;
+    static constexpr int NCXT = 8 * 4 * 5;
+
+    struct Row {
+#if FUS_FINALMIX_KIND == 1
+        uint16_t aw[NEXP];
+        uint16_t gw[NEXP];
+        uint16_t lambda;
+        uint8_t cnt;
+        uint8_t pad;
+#else
+        uint16_t w[NEXP];
+        uint8_t cnt;
+        uint8_t pad;
+#endif
+    };
+    static_assert(sizeof(Row) == (FUS_FINALMIX_KIND == 1 ? 24 : 12));
+
+    FinalMix5() : rows_(NCXT) {
+        // Raw-stream beta is effectively half legacy and half SSE.  The
+        // legacy weights (2,3,6,5)/16 therefore become (1,1.5,3,2.5,8)/16;
+        // scaled by 256 they sum to 4096.
+        constexpr uint16_t init[NEXP] = {256, 384, 768, 640, 2048};
+        for (auto &r : rows_) {
+            for (int i = 0; i < NEXP; ++i) {
+#if FUS_FINALMIX_KIND == 1
+                r.aw[i] = init[i];
+                r.gw[i] = init[i];
+#else
+                r.w[i] = init[i];
+#endif
+            }
+#if FUS_FINALMIX_KIND == 1
+            r.lambda = 2048;
+#endif
+            r.cnt = 0;
+            r.pad = 0;
+        }
+    }
+
+    static inline int floor_div_i32(int32_t n, uint32_t d) noexcept {
+        if (n >= 0) return n / (int32_t)d;
+        return -((-n + (int32_t)d - 1) / (int32_t)d);
+    }
+
+    static inline int32_t round_div_i64(int64_t n, int64_t d) noexcept {
+        return (int32_t)((n + (n >= 0 ? d / 2 : -d / 2)) / d);
+    }
+
+    static inline int32_t mul_q15(int32_t v, int32_t x) noexcept {
+        return round_div_i64((int64_t)v * (int64_t)x, Q15);
+    }
+
+    static inline int lr_for(uint8_t cnt, int base, int floor) noexcept {
+        const int v = (base * 16) / ((int)cnt + 16);
+        return v < floor ? floor : v;
+    }
+
+    inline uint16_t predict(int bit_idx, int surp_bin, int mstate, const uint16_t *p) noexcept {
+        cx_ = ((bit_idx << 2) | surp_bin) * 5 + mstate;
+        Row &r = rows_[cx_];
+#if FUS_FINALMIX_KIND == 1
+        uint32_t asum = 0, gsum = 0;
+        uint64_t anum = 0;
+        int32_t gnum = 0;
+        for (int i = 0; i < NEXP; ++i) {
+            p_[i] = p[i];
+            d_[i] = G_TAB.stretch16[p[i]];
+            asum += r.aw[i];
+            gsum += r.gw[i];
+            anum += (uint64_t)r.aw[i] * (uint64_t)p[i];
+            gnum += (int32_t)r.gw[i] * (int32_t)d_[i];
+        }
+        pa_ = (uint32_t)(anum / asum);
+        zg_ = std::clamp(floor_div_i32(gnum, gsum), -2048, 2047);
+        pg_ = G_TAB.squash(zg_);
+        lambda_ = r.lambda;
+        pq_ = ((uint64_t)lambda_ * pa_ + (uint64_t)(Q15 - lambda_) * pg_ + (Q15 / 2)) / Q15;
+        pq_ = std::clamp<uint32_t>(pq_, 1, 65535);
+        return (uint16_t)pq_;
+#else
+        uint32_t sum = 0;
+        uint64_t num = 0;
+        for (int i = 0; i < NEXP; ++i) {
+            p_[i] = p[i];
+            sum += r.w[i];
+            num += (uint64_t)r.w[i] * (uint64_t)p[i];
+        }
+        pa_ = (uint32_t)(num / sum);
+        pq_ = pa_;
+        return (uint16_t)std::clamp(pa_, 1u, 65535u);
+#endif
+    }
+
+    inline void update(int bit) noexcept {
+        Row &r = rows_[cx_];
+        const int eta_a = lr_for(r.cnt, FUS_FINALMIX_LR, FUS_FINALMIX_LR_FLOOR);
+        const uint32_t ca = bit ? pa_ : (65536u - pa_);
+        const uint32_t invca = (uint32_t)((1u << 30) / std::max<uint32_t>(ca, 1));
+#if FUS_FINALMIX_KIND == 1
+        for (int i = 0; i < NEXP; ++i) {
+            const uint32_t cp = bit ? p_[i] : (65536u - p_[i]);
+            uint32_t ratio = (uint32_t)(((uint64_t)cp * invca) >> 15);
+            ratio = std::min<uint32_t>(ratio, 4u * Q15);
+            int inc = mul_q15(eta_a, (int)ratio - Q15);
+            inc = std::clamp(inc, -FUS_FINALMIX_CLIP, FUS_FINALMIX_CLIP);
+            const int nw = (int)r.aw[i] + mul_q15((int)r.aw[i], inc);
+            r.aw[i] = (uint16_t)std::clamp(nw, 1, 65535);
+        }
+
+        const int eta_g = lr_for(r.cnt, FUS_FINALMIX_LRG, FUS_FINALMIX_LRG_FLOOR);
+        const int err_g = (bit ? 65536 : 0) - (int)pg_;
+        for (int i = 0; i < NEXP; ++i) {
+            const int zdiff = (int)d_[i] - zg_;
+            const int64_t prod = (int64_t)eta_g * (int64_t)err_g * (int64_t)zdiff;
+            int inc = (int)((prod + (prod >= 0 ? (1ll << 23) : -(1ll << 23))) / (1ll << 24));
+            inc = std::clamp(inc, -FUS_FINALMIX_CLIP, FUS_FINALMIX_CLIP);
+            const int nw = (int)r.gw[i] + mul_q15((int)r.gw[i], inc);
+            r.gw[i] = (uint16_t)std::clamp(nw, 1, 65535);
+        }
+
+        const int eta_l = lr_for(r.cnt, FUS_FINALMIX_LRL, FUS_FINALMIX_LRL_FLOOR);
+        const uint32_t cg = bit ? pg_ : (65536u - pg_);
+        const uint32_t cq = bit ? pq_ : (65536u - pq_);
+        const int64_t lnum = (int64_t)eta_l * ((int64_t)ca - (int64_t)cg);
+        int linc = (int)(lnum / (int64_t)std::max<uint32_t>(cq, 1));
+        linc = std::clamp(linc, -FUS_FINALMIX_CLIP, FUS_FINALMIX_CLIP);
+        r.lambda = (uint16_t)std::clamp((int)r.lambda + linc, 0, Q15);
+#else
+        for (int i = 0; i < NEXP; ++i) {
+            const uint32_t cp = bit ? p_[i] : (65536u - p_[i]);
+            uint32_t ratio = (uint32_t)(((uint64_t)cp * invca) >> 15);
+            ratio = std::min<uint32_t>(ratio, 4u * Q15);
+            int inc = mul_q15(eta_a, (int)ratio - Q15);
+            inc = std::clamp(inc, -FUS_FINALMIX_CLIP, FUS_FINALMIX_CLIP);
+            const int nw = (int)r.w[i] + mul_q15((int)r.w[i], inc);
+            r.w[i] = (uint16_t)std::clamp(nw, 1, 65535);
+        }
+#endif
+        if (r.cnt < 255) ++r.cnt;
+    }
+
+private:
+    std::vector<Row> rows_;
+    int cx_ = 0;
+    uint16_t p_[NEXP] = {};
+    int16_t d_[NEXP] = {};
+    uint32_t pa_ = 32768, pg_ = 32768, pq_ = 32768;
+    int zg_ = 0;
+    int lambda_ = 0;
+};
+#endif
+
+
+#if FUS_PCMIX
+// Proper-composite six-expert combiner.  The geometric arm is a normalized
+// positive-weight product of experts in logit space; the arithmetic arm is a
+// positive-weight probability-space mixture.  Updates are deterministic
+// integer fixed-point projected/exponentiated-gradient-style log-loss steps.
+class PCMix6 {
+public:
+    static constexpr int NEXP = 6;
+    static constexpr int Q15 = 32768;
+    static constexpr int CLASS_BITS = FUS_PCMIX_CLASS_BITS;
+    static constexpr int MATCH_BITS = FUS_PCMIX_MATCH_BITS;
+    static constexpr int CX_BITS = 3 + 2 + MATCH_BITS + CLASS_BITS;
+    static constexpr int NCXT = 1 << CX_BITS;
+    static_assert(CLASS_BITS >= 1 && CLASS_BITS <= 4);
+    static_assert(MATCH_BITS >= 1 && MATCH_BITS <= 3);
+
+    struct Row {
+        uint16_t aw[NEXP];
+        uint16_t gw[NEXP];
+        uint16_t lambda;
+        uint8_t cnt;
+        uint8_t pad;
+    };
+    static_assert(sizeof(Row) == 28);
+
+    PCMix6() : rows_(NCXT) {
+        for (auto &r : rows_) {
+            r.aw[0] = FUS_PCMIX_AW0; r.aw[1] = FUS_PCMIX_AW1;
+            r.aw[2] = FUS_PCMIX_AW2; r.aw[3] = FUS_PCMIX_AW3;
+            r.aw[4] = FUS_PCMIX_AW4; r.aw[5] = FUS_PCMIX_AW5;
+            r.gw[0] = FUS_PCMIX_GW0; r.gw[1] = FUS_PCMIX_GW1;
+            r.gw[2] = FUS_PCMIX_GW2; r.gw[3] = FUS_PCMIX_GW3;
+            r.gw[4] = FUS_PCMIX_GW4; r.gw[5] = FUS_PCMIX_GW5;
+            r.lambda = FUS_PCMIX_LAMBDA0;
+            r.cnt = 0;
+            r.pad = 0;
+        }
+    }
+
+    static inline int floor_div_i32(int32_t n, uint32_t d) noexcept {
+        if (n >= 0) return n / (int32_t)d;
+        return -((-n + (int32_t)d - 1) / (int32_t)d);
+    }
+
+    static inline int32_t round_div_i64(int64_t n, int64_t d) noexcept {
+        return (int32_t)((n + (n >= 0 ? d / 2 : -d / 2)) / d);
+    }
+
+    static inline int32_t mul_q15(int32_t v, int32_t x) noexcept {
+        return round_div_i64((int64_t)v * (int64_t)x, Q15);
+    }
+
+    static inline int lr_for(uint8_t cnt, int base, int floor) noexcept {
+        int v = (base * 16) / ((int)cnt + 16);
+        return v < floor ? floor : v;
+    }
+
+    static inline int dispersion_bin(int spread) noexcept {
+        return (spread < 256) ? 0 : (spread < 512 ? 1 : (spread < 1024 ? 2 : 3));
+    }
+
+    inline int predict(int bit_idx, const int16_t d[6], int mb, int c1_class,
+                       int mstate) noexcept {
+        int mx = -2048, mn = 2047;
+        for (int i = 0; i < NEXP; ++i) {
+            mx = std::max(mx, (int)d[i]);
+            mn = std::min(mn, (int)d[i]);
+        }
+        dbin_ = dispersion_bin(mx - mn);
+        int mc;
+        if (mstate == 3) mc = 6;
+        else if (mstate == 4) mc = 7;
+        else if (mb <= 2) mc = mb;
+        else if (mb <= 4) mc = 3;
+        else if (mb <= 6) mc = 4;
+        else mc = 5;
+        const int cc = c1_class >> (4 - CLASS_BITS);
+        cx_ = (((((bit_idx << 2) | dbin_) << MATCH_BITS) | mc) << CLASS_BITS) | cc;
+        Row &r = rows_[cx_];
+
+        uint32_t asum = 0;
+        uint32_t gsum = 0;
+        uint64_t anum = 0;
+        int32_t gnum = 0;
+        for (int i = 0; i < NEXP; ++i) {
+            d_[i] = d[i];
+            const uint16_t pi = G_TAB.squash(d[i]);
+            p_[i] = pi;
+            asum += r.aw[i];
+            gsum += r.gw[i];
+            anum += (uint64_t)r.aw[i] * (uint64_t)pi;
+            gnum += (int32_t)r.gw[i] * (int32_t)d[i];
+        }
+        pa_ = (uint32_t)(anum / asum);
+        zg_ = std::clamp(floor_div_i32(gnum, gsum), -2048, 2047);
+        pg_ = G_TAB.squash(zg_);
+        lambda_ = r.lambda;
+        pq_uncorr_ = ((uint64_t)lambda_ * pa_ + (uint64_t)(Q15 - lambda_) * pg_ + (Q15 / 2)) / Q15;
+        pq_uncorr_ = std::clamp<uint32_t>(pq_uncorr_, 1, 65535);
+        pq_ = pq_uncorr_;
+        return (lambda_ == 0) ? zg_ : G_TAB.stretch16[(uint16_t)pq_uncorr_];
+    }
+
+    inline void update(int bit) noexcept {
+        Row &r = rows_[cx_];
+        const uint8_t cnt = r.cnt;
+        const int eta_a = lr_for(cnt, FUS_PCMIX_LR_A, FUS_PCMIX_LR_A_FLOOR);
+        const int eta_g = lr_for(cnt, FUS_PCMIX_LR_G, FUS_PCMIX_LR_G_FLOOR);
+        const int eta_l = lr_for(cnt, FUS_PCMIX_LR_L, FUS_PCMIX_LR_L_FLOOR);
+        const uint32_t ca = bit ? pa_ : (65536u - pa_);
+        const uint32_t cg = bit ? pg_ : (65536u - pg_);
+        const uint32_t cq = bit ? pq_uncorr_ : (65536u - pq_uncorr_);
+
+        const uint32_t invca = (uint32_t)((1u << 30) / std::max<uint32_t>(ca, 1));
+        for (int i = 0; i < NEXP; ++i) {
+            uint32_t cp = bit ? p_[i] : (65536u - p_[i]);
+            uint32_t ratio = (uint32_t)(((uint64_t)cp * invca) >> 15);
+            ratio = std::min<uint32_t>(ratio, 4u * Q15);
+            int inc = mul_q15(eta_a, (int)ratio - Q15);
+            inc = std::clamp(inc, -FUS_PCMIX_CLIP, FUS_PCMIX_CLIP);
+            int nw = (int)r.aw[i] + mul_q15((int)r.aw[i], inc);
+            r.aw[i] = (uint16_t)std::clamp(nw, 1, 65535);
+        }
+
+        const int err_g = (bit ? 65536 : 0) - (int)pg_;
+        for (int i = 0; i < NEXP; ++i) {
+            int zdiff = (int)d_[i] - zg_;
+            int64_t prod = (int64_t)eta_g * (int64_t)err_g * (int64_t)zdiff;
+            int inc = (int)((prod + (prod >= 0 ? (1ll << 23) : -(1ll << 23))) / (1ll << 24));
+            inc = std::clamp(inc, -FUS_PCMIX_CLIP, FUS_PCMIX_CLIP);
+            int nw = (int)r.gw[i] + mul_q15((int)r.gw[i], inc);
+            r.gw[i] = (uint16_t)std::clamp(nw, 1, 65535);
+        }
+
+        const int64_t lnum = (int64_t)eta_l * ((int64_t)ca - (int64_t)cg);
+        int linc = (int)(lnum / (int64_t)std::max<uint32_t>(cq, 1));
+        linc = std::clamp(linc, -FUS_PCMIX_CLIP, FUS_PCMIX_CLIP);
+        r.lambda = (uint16_t)std::clamp((int)r.lambda + linc, 0, Q15);
+        if (r.cnt < 255) ++r.cnt;
+    }
+
+private:
+    std::vector<Row> rows_;
+    int cx_ = 0;
+    int16_t d_[NEXP] = {};
+    uint16_t p_[NEXP] = {};
+    uint32_t pa_ = 32768, pg_ = 32768, pq_ = 32768, pq_uncorr_ = 32768;
+    int zg_ = 0;
+    int lambda_ = 0;
+    int dbin_ = 0;
+};
+#endif
+
+// ---------------------------------------------------------------------------
 // Complete Byte-Level Context-Mixing Predictor (with bitmaskable CM-aware features)
 // cm_bits:
 //   0        : exact baseline CM (unaware)
@@ -5089,10 +10050,17 @@ private:
 class Predictor {
 public:
     explicit Predictor(const uint8_t *buf, int level = 1, const DynDict *dict = nullptr,
-                       uint16_t cm_bits = 0, int lr_shift = 7, int apm_rate = 7)
+                       uint16_t cm_bits = 0, int lr_shift = 7, int apm_rate = 7,
+                       const ModelGeom &geom = ModelGeom{})
         : buf_(buf),
           dict_((cm_bits & 1) && dict && dict->active ? dict : nullptr),
           bits_(dict_ ? cm_bits : 0),
+          dblind_a_(1, 8, 1, 8, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
+          dblind_b_(1, 8, 3, 8, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
+          dblind_c_(2, 8, 1, 8, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
+          wordind_cur_(WordIndirectKey::Cur, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
+          wordind_prev_(WordIndirectKey::Prev, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
+          wordind_bigram_(WordIndirectKey::PrevBigram, 1u << FUS_CROWN_BIT_SLOTS_LOG2),
           o0_((bits_ & 2) ? 512 : 256, FUS_O0_SHIFT),
           o1_(((bits_ & 4) ? 512 : 256) * 256, FUS_O1_SHIFT),
 #if FUS_USE_O2D
@@ -5109,37 +10077,47 @@ public:
           dd2_(level < 0 ? (1 << 14) : (1 << 21), FUS_DSEL_SHIFT),
           dd3_(level < 0 ? (1 << 14) : (1 << 21), FUS_DSEL_SHIFT),
 #endif
-          o2_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
-          o3_(level < 0 ? 12 : (16 + level), FUS_NIB_LIMIT),
-          o4_(level < 0 ? 12 : (17 + level), FUS_NIB_LIMIT),
-          o6_(level < 0 ? 12 : (17 + level), FUS_NIB_LIMIT),
-          o8_(level < 0 ? 12 : (17 + level), FUS_NIB_LIMIT),
-          o12_(level < 0 ? 12 : (16 + level), FUS_NIB_LIMIT),
-          word0_(level < 0 ? 12 : (16 + level), FUS_NIB_LIMIT),
-          word1_(level < 0 ? 12 : (16 + level), FUS_NIB_LIMIT),
-          word2_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
-          sp13_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
-          sp24_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
-          rec0_(level < 0 ? 12 : (15 + level), FUS_NIB_LIMIT),
-          synskel_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
-          synskel2_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
-          balance_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
-          balance2_(level < 0 ? 12 : (14 + level), FUS_NIB_LIMIT),
-          match_(buf, level < 0 ? 13 : (20 + level), level < 0 ? 12 : (18 + level), (bits_ & 1) != 0, (bits_ & 128) != 0),
+          o2_(level < 0 ? 12 : (15 + level + geom.nib_shift), 1023, 0),
+          o3_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 0),
+          o4_(level < 0 ? 12 : (17 + level + geom.nib_shift), 512, 0),
+          o6_(level < 0 ? 12 : (17 + level + geom.nib_shift), 350, 1),
+          o8_(level < 0 ? 12 : (17 + level + geom.nib_shift), 350, 1),
+          o12_(level < 0 ? 12 : (16 + level + geom.nib_shift), 350, 1),
+          word0_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 1),
+          word1_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 1),
+          word2_(level < 0 ? 12 : (15 + level + geom.nib_shift), 512, 1),
+          sp13_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
+          sp24_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
+          rec0_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
+          synskel_(level < 0 ? 12 : (14 + level), 1023, 1),
+          synskel2_(level < 0 ? 12 : (14 + level), 1023, 1),
+          balance_(level < 0 ? 12 : (14 + level), 1023, 1),
+          balance2_(level < 0 ? 12 : (14 + level), 1023, 1),
+#if FUS_PPMD_ENABLE
+          ppmd_(geom.ppmd_shift),
+#endif
+          match_(buf, level < 0 ? 13 : (20 + level + geom.match_shift), level < 0 ? 12 : (18 + level + geom.match_shift), (bits_ & 1) != 0, (bits_ & 128) != 0),
+#if FUS_USE_SPARSE_MATCH
+          sparse_(buf),
+#endif
           icm_(level < 0 ? 14 : 19),
+          w4_(buf),
           mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift, FUS_RMS_MIXER_LR(0), FUS_RMS_MIXER_ENABLED(0)),
           mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift, FUS_RMS_MIXER_LR(1), FUS_RMS_MIXER_ENABLED(1)),
           mix2_(64 * 16, lr_shift, FUS_RMS_MIXER_LR(2), FUS_RMS_MIXER_ENABLED(2)),
           mix3_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(3), FUS_RMS_MIXER_ENABLED(3)),
-          mix4_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(4), FUS_RMS_MIXER_ENABLED(4)),
+          mix4_(32 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(4), FUS_RMS_MIXER_ENABLED(4)),
           mix5_(8 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(5), FUS_RMS_MIXER_ENABLED(5)),
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate),
           meta_(8 * 2 * 4 * 8, FUS_USE_EXTRA_MIXERS != 0),
           apm2_(16 * 16 * 8, apm_rate)
+#if FUS_USE_SSE_CASCADE
+          , sse_(geom.sse_shift)
+#endif
     {
 #if FUS_USE_TOP3
-        const int tlv = (level < 0) ? -5 : level;
+        const int tlv = (level < 0) ? -5 : (level + geom.top_shift);
         const uint32_t tl2[16] = {
             (uint32_t)(15 + tlv), // raw order-4
             (uint32_t)(15 + tlv), // raw order-5
@@ -5161,7 +10139,7 @@ public:
         top_.init(tl2);
 #endif
         {
-            const int xlv = (level < 0) ? -4 : level;
+            const int xlv = (level < 0) ? -4 : (level + geom.top_shift);
             const uint32_t xl2[8] = {
                 (uint32_t)(14 + xlv), // current partial word
                 (uint32_t)(14 + xlv), // current x previous word
@@ -5177,6 +10155,14 @@ public:
         mix3_.zero_input_weights_from(32);
         mix4_.zero_input_weights_from(32);
         mix5_.zero_input_weights_from(32);
+        for (Mixer *m : {&mix0_, &mix1_, &mix2_, &mix3_, &mix4_, &mix5_}) {
+            for (int lane = LANE_DBLIND_A; lane <= LANE_WORDIND_BIGRAM; ++lane) {
+                m->set_initial_input_weight(lane, FUS_CROWN_LANE_INIT);
+            }
+            for (int lane = CROWN_DOMAIN_END; lane < W4_END; ++lane) {
+                m->set_initial_input_weight(lane, lane == W4_END - 1 ? (int16_t)FUS_W4_MIX_INIT_L47 : (int16_t)FUS_W4_MIX_INIT);
+            }
+        }
 #if FUS_USE_O2D
         o2d_mask_ = (level < 0 ? (1 << 14) : (1 << 21)) - 1;
 #endif
@@ -5190,11 +10176,19 @@ public:
 
     void set_seed_match_clone(bool warm_match_index) noexcept {
         match_.set_clone_index(warm_match_index);
+#if FUS_USE_SPARSE_MATCH
+        sparse_.set_clone_index(warm_match_index);
+#endif
     }
+
+    void enable_plaintext_lookahead(uint32_t len) noexcept { plaintext_len_ = len; }
 
     void rebind_seeded_buffer(const uint8_t *buf, bool warm_match_index) noexcept {
         buf_ = buf;
+        plaintext_len_ = 0;
         match_.rebind_buf(buf);
+        w4_.rebind_buf(buf);
+        w4_.reset_transient();
         o2_.reset_transient();
         o3_.reset_transient();
         o4_.reset_transient();
@@ -5213,6 +10207,10 @@ public:
         balance2_.reset_transient();
         top_.reset_transient();
         topx_.reset_transient();
+#if FUS_USE_SPARSE_MATCH
+        sparse_.rebind_buf(buf);
+        if (!warm_match_index) sparse_.reset_index();
+#endif
 #if FUS_PPMD_ENABLE
         ppmd_.reset_transients();
 #endif
@@ -5221,15 +10219,54 @@ public:
 
     inline void start_byte(uint32_t pos) noexcept {
         pos_ = pos;
-        active_models_ = BASE_MODELS;
+        if (plaintext_len_ != 0 && pos + 1 < plaintext_len_) {
+            const uint32_t npos = pos + 1;
+            match_.prefetch_index_for_pos(npos);
+            uint64_t h2 = (npos >= 1) ? (uint64_t)buf_[npos - 1] : 0;
+            if (npos >= 2) h2 |= (uint64_t)buf_[npos - 2] << 8;
+            uint64_t h3 = h2;
+            if (npos >= 3) h3 |= (uint64_t)buf_[npos - 3] << 16;
+            uint64_t h4 = h3;
+            if (npos >= 4) h4 |= (uint64_t)buf_[npos - 4] << 24;
+            uint64_t h6 = h4;
+            if (npos >= 6) {
+                h6 |= (uint64_t)buf_[npos - 5] << 32;
+                h6 |= (uint64_t)buf_[npos - 6] << 40;
+            }
+            uint64_t h8 = h6;
+            if (npos >= 8) std::memcpy(&h8, buf_ + npos - 8, 8);
+            uint64_t h12 = h8;
+            if (npos >= 12) {
+                uint32_t hi4;
+                std::memcpy(&hi4, buf_ + npos - 12, 4);
+                h12 = hash64(h8) ^ ((uint64_t)hi4 * 0x9e3779b97f4a7c15ULL);
+            }
+            const uint8_t nb = buf_[npos];
+            const uint64_t hn = (uint64_t)(16 + (nb >> 4)) * 0x9e3779b97f4a7c15ULL;
+            const uint64_t k0 = hash64(h2 ^ 0x1111ULL);
+            const uint64_t k1 = hash64(h3 ^ 0x2222ULL);
+            const uint64_t k2 = hash64(h4 ^ 0x3333ULL);
+            const uint64_t k3 = hash64(h6 ^ 0x4444ULL);
+            const uint64_t k4 = hash64(h8 ^ 0x5555ULL);
+            const uint64_t k5 = hash64(h12 ^ 0x6666ULL);
+            o2_.prefetch(k0); o2_.prefetch(k0 ^ hn);
+            o3_.prefetch(k1); o3_.prefetch(k1 ^ hn);
+            o4_.prefetch(k2); o4_.prefetch(k2 ^ hn);
+            o6_.prefetch(k3); o6_.prefetch(k3 ^ hn);
+            o8_.prefetch(k4); o8_.prefetch(k4 ^ hn);
+            o12_.prefetch(k5); o12_.prefetch(k5 ^ hn);
+        }
+        active_models_ = CROWN_DOMAIN_END;
         if (FUS_USE_U16RES) {
             u16_.prepare(pos);
-            if (u16_.awake()) active_models_ = U16_DOMAIN_END;
+            if (u16_.awake()) active_models_ = ZIP_DOMAIN_END;
         }
         if (FUS_USE_ZIPSTRUCT) {
             zip_.prepare(pos);
-            if (zip_.awake()) active_models_ = NUM_MODELS;
+            if (zip_.awake()) active_models_ = ZIP_DOMAIN_END;
         }
+        domain_.prepare(pos);
+        if (domain_.lane_mask() != 0) active_models_ = NUM_MODELS;
 #if FUS_PPMD_ENABLE
 #if FUS_PPMD_MATCH_GATE
         ppmd_skip_ = (match_.length() >= FUS_PPMD_MATCH_GATE);
@@ -5240,6 +10277,9 @@ public:
         if (FUS_PPMD_ZIP_SLEEP && zip_.awake()) ppmd_skip_ = true;
         if (!ppmd_skip_) ppmd_.prepare(pos);
 #endif
+        wordind_cur_.prepare_context(crown_lex_);
+        wordind_prev_.prepare_context(crown_lex_);
+        wordind_bigram_.prepare_context(crown_lex_);
         c1_ = (pos >= 1) ? buf_[pos - 1] : 0;
         c2_ = (pos >= 2) ? buf_[pos - 2] : 0;
         c3_ = (pos >= 3) ? buf_[pos - 3] : 0;
@@ -5457,6 +10497,18 @@ public:
                              ((bits_ & 16384) ? p_salt : st_salt) ^ 0xccccULL);
         }
 
+#if FUS_USE_SPARSE_MATCH
+        if (u16_.awake()) {
+            sparse_.clear_active();
+        } else {
+            constexpr bool sparse_always = (FUS_SPARSE_LANE_MODE == 1 || FUS_SPARSE_LANE_MODE == 2 ||
+                                            FUS_SPARSE_LANE_MODE == 5);
+            const bool sparse_needed = sparse_always || match_.length() == 0 ||
+                                       (FUS_SPARSE_LANE_MODE == 4 && match_.length() < FUS_SPARSE_SUM_MAXLEN);
+            sparse_.on_byte(pos, sparse_needed);
+        }
+#endif
+
         // Snapshot the causal plaintext-structure state after the previous
         // transformed byte has been fully interpreted.  The byte-continuation
         // lanes occupy mixer inputs 32..35; direct bit lanes occupy 36..39.
@@ -5539,6 +10591,7 @@ public:
         th_[13] = hash64(role_key ^ 0xd13dULL);
         th_[14] = hash64(rh2 ^ 0x1111ULL);
         th_[15] = hash64(rh3 ^ 0x2222ULL);
+        top_.prefetch(th_);
         top_.set_byte(th_);
 #endif
 
@@ -5596,7 +10649,50 @@ public:
 #endif
 #endif
 
+        const uint32_t w4_tok_aux = (uint32_t)(tok_state_ & 7) |
+                                    ((uint32_t)is_b2_ << 3) |
+                                    ((uint32_t)after_tok2_ << 4) |
+                                    ((uint32_t)r1_ << 5) |
+                                    ((uint32_t)std::min<int>(15, l1_) << 9);
+        w4_.prepare(pos, c1_, c2_, c3_, c4_, c5_, c6_, s1_, s2_, t1_, t2_,
+                    w4_tok_aux, dict_ != nullptr, u16_.awake() || zip_.awake());
+        active_models_ = W4_END;
+        if (u16_.awake() || zip_.awake()) active_models_ = ZIP_DOMAIN_END;
+        if (domain_.lane_mask() != 0) active_models_ = NUM_MODELS;
+
+        const int start_ml = match_.length();
+        match_start_live_ = (start_ml > 0);
+        match_broke_this_byte_ = false;
+        if (match_broke_prev_byte_) mstate_ = 4;
+        else if (match_start_live_) mstate_ = (start_ml < 6) ? 1 : 2;
+        else mstate_ = 0;
+        byte_cost_q8_ = 0;
         c0_ = 1;
+#if FUS_USE_SSE_CASCADE
+        sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, 0);
+#endif
+    }
+
+    template <int ACTIVE_MODELS>
+    static inline uint32_t input_nonzero_mask(const int16_t *inputs) noexcept {
+        uint32_t mask = 0;
+#if PIPR_NEON
+        for (int k = 0; k < ACTIVE_MODELS / 8; ++k) {
+            uint16x8_t x = vreinterpretq_u16_s16(vld1q_s16(inputs + k * 8));
+            mask |= (vmaxvq_u16(x) != 0 ? (1u << k) : 0u);
+        }
+#else
+        for (int k = 0; k < ACTIVE_MODELS / 8; ++k) {
+            bool any = false;
+            for (int j = 0; j < 8; ++j) any |= inputs[k * 8 + j] != 0;
+            mask |= any ? (1u << k) : 0u;
+        }
+#endif
+        return mask;
+    }
+
+    inline bool crown_evidence_active() const noexcept {
+        return !u16_.awake() && (!FUS_CROWN_ZIP_GATE || !zip_.awake());
     }
 
     template <int ACTIVE_MODELS>
@@ -5657,44 +10753,65 @@ public:
         }
 
         [[maybe_unused]] uint32_t icm_h = hash32((uint32_t)c0_ | ((uint32_t)c1_ << 8) | ((uint32_t)c2_ << 16));
+        const int sm_cond = c1_class_;
         int o0_cx = (bits_ & 2) ? ((is_b2_ << 8) | c0_) : c0_;
         int c1_bank = (bits_ & 4) ? ((after_tok2_ << 8) | c1_ctx_) : (int)c1_ctx_;
 
         in_[0]  = G_TAB.stretch12[o0_.p12(o0_cx)];
         in_[1]  = G_TAB.stretch12[o1_.p12((c1_bank << 8) | c0_)];
-        in_[2]  = G_TAB.stretch12[o2_.predict(nib_ctx)];
+        in_[2]  = G_TAB.stretch12[o2_.predict(nib_ctx, sm_cond)];
 #if FUS_REP3
         in_[3]  = G_TAB.stretch12[dd0_.p12((uint32_t)(hash64(dh_[0] ^ (uint64_t)c0_) & dmask_))];
 #elif FUS_USE_MSLOW
         in_[3]  = G_TAB.stretch12[o0s_.p12(o0_cx)];
 #else
-        in_[3]  = G_TAB.stretch12[o3_.predict(nib_ctx)];
+        in_[3]  = G_TAB.stretch12[o3_.predict(nib_ctx, sm_cond)];
 #endif
-        in_[4]  = G_TAB.stretch12[o4_.predict(nib_ctx)];
+        in_[4]  = G_TAB.stretch12[o4_.predict(nib_ctx, sm_cond)];
 #if FUS_REP5
         in_[5]  = G_TAB.stretch12[dd1_.p12((uint32_t)(hash64(dh_[1] ^ (uint64_t)c0_) & dmask_))];
 #else
-        in_[5]  = G_TAB.stretch12[o6_.predict(nib_ctx)];
+        in_[5]  = G_TAB.stretch12[o6_.predict(nib_ctx, sm_cond)];
 #endif
 #if FUS_REP6
         in_[6]  = G_TAB.stretch12[dd2_.p12((uint32_t)(hash64(dh_[2] ^ (uint64_t)c0_) & dmask_))];
 #else
-        in_[6]  = G_TAB.stretch12[o8_.predict(nib_ctx)];
+        in_[6]  = G_TAB.stretch12[o8_.predict(nib_ctx, sm_cond)];
 #endif
-        in_[7]  = G_TAB.stretch12[o12_.predict(nib_ctx)];
-        in_[8]  = G_TAB.stretch12[word0_.predict(nib_ctx)];
-        in_[9]  = G_TAB.stretch12[word1_.predict(nib_ctx)];
+        in_[7]  = G_TAB.stretch12[o12_.predict(nib_ctx, sm_cond)];
+        in_[8]  = G_TAB.stretch12[word0_.predict(nib_ctx, sm_cond)];
+        in_[9]  = G_TAB.stretch12[word1_.predict(nib_ctx, sm_cond)];
 #if FUS_REP10
         in_[10] = G_TAB.stretch12[dd3_.p12((uint32_t)(hash64(dh_[3] ^ (uint64_t)c0_) & dmask_))];
 #elif FUS_USE_MSLOW
         in_[10] = G_TAB.stretch12[o1s_.p12((c1_bank << 8) | c0_)];
 #else
-        in_[10] = G_TAB.stretch12[word2_.predict(nib_ctx)];
+        in_[10] = G_TAB.stretch12[word2_.predict(nib_ctx, sm_cond)];
 #endif
-        in_[11] = G_TAB.stretch12[sp13_.predict(nib_ctx)];
-        in_[12] = G_TAB.stretch12[sp24_.predict(nib_ctx)];
-        in_[13] = G_TAB.stretch12[rec0_.predict(nib_ctx)];
-        in_[14] = G_TAB.stretch12[match_.predict(bit_idx)];
+        in_[11] = G_TAB.stretch12[sp13_.predict(nib_ctx, sm_cond)];
+        in_[12] = G_TAB.stretch12[sp24_.predict(nib_ctx, sm_cond)];
+        in_[13] = G_TAB.stretch12[rec0_.predict(nib_ctx, sm_cond)];
+        {
+            const int exact_q = match_.predict(bit_idx);
+            int sparse_q = 2048;
+#if FUS_USE_SPARSE_MATCH
+            sparse_q = sparse_.predict(bit_idx, c0_);
+#endif
+            int combined_q = exact_q;
+            int direct_d = 0;
+            bool use_direct_d = false;
+#if FUS_USE_SPARSE_MATCH
+            if (sparse_q != 2048) {
+                if (match_.length() == 0) {
+                    combined_q = sparse_q;
+                } else {
+                    direct_d = std::clamp((int)G_TAB.stretch12[exact_q] + (int)G_TAB.stretch12[sparse_q], -2048, 2047);
+                    use_direct_d = true;
+                }
+            }
+#endif
+            in_[14] = use_direct_d ? (int16_t)direct_d : G_TAB.stretch12[combined_q];
+        }
 #if FUS_USE_O2D
         uint32_t o2k = (uint32_t)c0_ | ((uint32_t)c1_ctx_ << 8) | ((uint32_t)c2_ << 16) |
                        ((uint32_t)is_b2_ << 24) | ((uint32_t)after_tok2_ << 25);
@@ -5723,6 +10840,10 @@ public:
         static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
         const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
         in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
+#if FUS_PPMD_SECOND
+        const int ppmd_hi_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi_p];
+#endif
 #endif
 
 #if FUS_TL_TEXT || FUS_TL_GAP
@@ -5732,7 +10853,7 @@ public:
 #endif
 #if FUS_TL_SYNSKEL
         if (syn2_act_) {
-            int q = synskel2_.predict(nib_ctx);
+            int q = synskel2_.predict(nib_ctx, sm_cond);
             in_[35] = (q == 2048) ? 0 : G_TAB.stretch12[q];
         } else {
             in_[35] = 0;
@@ -5746,19 +10867,19 @@ public:
         in_[39] = 0;
 #if FUS_TL_SYNSKEL
         if (syn_act_) {
-            int q = synskel_.predict(nib_ctx);
+            int q = synskel_.predict(nib_ctx, sm_cond);
             in_[36] = (q == 2048) ? 0 : G_TAB.stretch12[q];
         }
 #endif
 #if FUS_TL_BALANCE
         if (balance_act_) {
-            int q = balance_.predict(nib_ctx);
+            int q = balance_.predict(nib_ctx, sm_cond);
             in_[37] = (q == 2048) ? 0 : G_TAB.stretch12[q];
         }
 #endif
 #if FUS_TL_BALANCE
         if (balance2_act_) {
-            int q = balance2_.predict(nib_ctx);
+            int q = balance2_.predict(nib_ctx, sm_cond);
             in_[38] = (q == 2048) ? 0 : G_TAB.stretch12[q];
         }
 #endif
@@ -5769,6 +10890,34 @@ public:
         }
 #endif
 
+        in_[LANE_DBLIND_A] = 0;
+        in_[LANE_DBLIND_B] = 0;
+        in_[LANE_DBLIND_C] = 0;
+        in_[LANE_WORDIND_CUR] = 0;
+        in_[LANE_WORDIND_PREV] = 0;
+        in_[LANE_WORDIND_BIGRAM] = 0;
+        in_[46] = 0;
+        in_[47] = 0;
+        const uint8_t crown_bitctx8 = (uint8_t)c0_;
+        if (uint16_t q = dblind_a_.input(crown_bitctx8, 0x1D1BEC71000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_A] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = dblind_b_.input(crown_bitctx8, 0x1D1BEC72000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_B] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = dblind_c_.input(crown_bitctx8, 0x1D1BEC73000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_C] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_cur_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_CUR] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_prev_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_PREV] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_bigram_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_BIGRAM] = G_TAB.stretch12[q];
+        }
+
         // Text-structure lanes are valuable on plaintext but are pure noise once
         // the validated binary residual domain is active.  Gate them for exactly
         // those bytes; the decision is byte-invariant and identical in decode.
@@ -5776,24 +10925,40 @@ public:
             for (int i = 32; i < 40; ++i) in_[i] = 0;
         }
 
+        if constexpr (ACTIVE_MODELS >= W4_END) {
+            if (u16_.awake() || zip_.awake()) {
+                for (int i = CROWN_DOMAIN_END; i < W4_END; ++i) in_[i] = 0;
+            } else {
+                w4_.fill_inputs(bit_idx, nib_ctx, c0_, in_ + CROWN_DOMAIN_END, G_TAB.stretch12);
+            }
+        }
+
         if constexpr (ACTIVE_MODELS >= U16_DOMAIN_END) {
             if (u16_.awake()) {
                 uint8_t partial = (uint8_t)(c0_ - (1 << bit_idx));
                 auto up = u16_.input_pairs(bit_idx, partial, G_TAB.stretch12);
-                in_[40] = up[0].first;
-                in_[41] = up[1].first;
-                in_[42] = up[2].first;
-                in_[43] = up[3].first;
+                in_[U16_DOMAIN_BASE + 0] = up[0].first;
+                in_[U16_DOMAIN_BASE + 1] = up[1].first;
+                in_[U16_DOMAIN_BASE + 2] = up[2].first;
+                in_[U16_DOMAIN_BASE + 3] = up[3].first;
                 auto rp = u16_.raster_input_pairs(bit_idx, partial, G_TAB.stretch12);
-                in_[44] = rp[0].first;
-                in_[45] = rp[1].first;
-                in_[46] = rp[2].first;
-                in_[47] = rp[3].first;
+                in_[U16_DOMAIN_BASE + 4] = rp[0].first;
+                in_[U16_DOMAIN_BASE + 5] = rp[1].first;
+                in_[U16_DOMAIN_BASE + 6] = rp[2].first;
+                in_[U16_DOMAIN_BASE + 7] = rp[3].first;
+                if (!zip_.awake()) {
+                    auto ap = u16_.asr_input_pairs(bit_idx, partial, G_TAB.stretch12);
+                    for (int i = 0; i < 8; ++i) in_[U16_DOMAIN_END + i] = ap[i].first;
+                }
             } else {
-                for (int i = BASE_MODELS; i < U16_DOMAIN_END; ++i) in_[i] = 0;
+                for (int i = U16_DOMAIN_BASE; i < U16_DOMAIN_END; ++i) in_[i] = 0;
             }
         }
-        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+        if constexpr (ACTIVE_MODELS >= ZIP_DOMAIN_END) {
+            if (!zip_.awake() && !u16_.awake()) {
+                for (int i = U16_DOMAIN_END; i < ZIP_DOMAIN_END; ++i) in_[i] = 0;
+            }
+            if (zip_.awake()) {
             uint8_t partial = (uint8_t)(c0_ - (1 << bit_idx));
             uint8_t bitctx = (uint8_t)c0_;
             auto zscale = [](int16_t v) noexcept {
@@ -5802,20 +10967,28 @@ public:
             };
             uint16_t q = 0;
             bool live = zip_.sig_input(bitctx, q);
-            in_[48] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 0] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.meta_input(bitctx, q);
-            in_[49] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 1] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.size_input(bitctx, q);
-            in_[50] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 2] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.len_input(bitctx, q);
-            in_[51] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 3] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.name_input(bitctx, q);
-            in_[52] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 4] = live ? zscale(G_TAB.stretch12[q]) : 0;
             live = zip_.vert_input(bit_idx, partial, bitctx, q);
-            in_[53] = live ? zscale(G_TAB.stretch12[q]) : 0;
-            in_[54] = zscale(zip_.vert_direct_input(bit_idx, partial, G_TAB.stretch12));
+            in_[U16_DOMAIN_END + 5] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 6] = zscale(zip_.vert_direct_input(bit_idx, partial, G_TAB.stretch12));
             live = zip_.extra_payload_input(bitctx, q);
-            in_[55] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 7] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            }
+        }
+
+        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+            if (domain_.needs_inputs()) {
+                uint8_t dom_partial = (uint8_t)(c0_ - (1 << bit_idx));
+                domain_.fill_inputs(bit_idx, dom_partial, (uint8_t)c0_, in_);
+            }
         }
 
         int ml = match_.length();
@@ -5827,17 +11000,26 @@ public:
         sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_,
                            sse_key4_, sse_bankbit_, mb);
 #endif
-        int d0 = mix0_.predict<ACTIVE_MODELS>((c1_bank << 3) | bit_idx, in_);
+        in_nonzero_mask_ = 0xffffffffu;
+        int mix0_bank = c1_bank;
+        if (u16_.awake()) {
+            int role = u16_.role_state();
+            mix0_bank = ((u16_.activity_bin() & 7) << 4) | ((role == 2 ? 1 : 0) << 3) | (c1_ & 7);
+        }
+        int d0 = mix0_.predict<ACTIVE_MODELS>((mix0_bank << 3) | bit_idx, in_);
         int m1_hi = (bits_ & 8) ? ((is_b2_ << 3) | mb) : mb;
+        if (u16_.awake()) m1_hi = u16_.activity_bin() & 7;
         int d1 = mix1_.predict<ACTIVE_MODELS>((m1_hi << 8) | c0_, in_);
         int col_b = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
-        int d2 = mix2_.predict<ACTIVE_MODELS>((col_b << 4) | c1_class_, in_);
+        int mix2_cx = (col_b << 4) | c1_class_;
+        int d2 = mix2_.predict<ACTIVE_MODELS>(mix2_cx, in_);
         int d3 = 0, d4 = 0, d5 = 0;
 #if FUS_USE_EXTRA_MIXERS
         d3 = mix3_.predict<ACTIVE_MODELS>((c1_class_ << 7) | (c2_class_ << 3) | bit_idx, in_);
         // Token/match regime signature: unlike CMTurbo's raw-byte hit mask, this
         // uses the transform-specific byte role state that actually exists here.
-        int h4 = ((ml > 0) ? 8 : 0) | (is_b2_ ? 4 : 0) | (after_tok2_ ? 2 : 0) |
+        const int mreg4 = (mstate_ == 0) ? 0 : ((mstate_ == 1 || mstate_ == 2) ? 1 : (mstate_ == 3 ? 2 : 3));
+        int h4 = (mreg4 << 3) | (is_b2_ ? 4 : 0) | (after_tok2_ ? 2 : 0) |
                  ((tok_state_ != 0) ? 1 : 0);
         d4 = mix4_.predict<ACTIVE_MODELS>((h4 << 7) | (c1_class_ << 3) | bit_idx, in_);
         int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
@@ -5846,7 +11028,14 @@ public:
         d5 = mix5_.predict<ACTIVE_MODELS>((wbin << 7) | (c1_class_ << 3) | bit_idx, in_);
 #endif
 
-#if FUS_USE_METAMIX
+#if FUS_PCMIX
+        const int16_t pd[6] = {
+            (int16_t)d0, (int16_t)d1, (int16_t)d2,
+            (int16_t)d3, (int16_t)d4, (int16_t)d5
+        };
+        int d_mix = pc_.predict(bit_idx, pd, mb, c1_class_, mstate_);
+        uint16_t p_mix = G_TAB.squash(d_mix);
+#elif FUS_USE_METAMIX
         alignas(16) int16_t mv[8] = {
             (int16_t)d0, (int16_t)d1, (int16_t)d2, (int16_t)d3,
             (int16_t)d4, (int16_t)d5, in_[14], 256
@@ -5864,6 +11053,7 @@ public:
         uint16_t p_mix = G_TAB.squash(d_mix);
 #endif
 
+        const int surp_bin = surprise_bin(surp_ema_q8_);
         uint16_t p_a0 = apm0_.p(d_mix, (c1_bank << 4) | (nib_ctx & 15));
         int d_a0 = G_TAB.stretch_p16(p_a0);
         int a1_cx = (bits_ & 8) ? ((c0_ << 4) | (is_b2_ << 3) | mb) : ((c0_ << 3) | mb);
@@ -5886,24 +11076,32 @@ public:
         int sse_q12 = sse_.predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
                                    sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
         uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
+#if FUS_FINALMIX
+        const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
+        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, fp);
+#else
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
-        static_assert(FUS_SSE_BLEND_W >= 1 && FUS_SSE_BLEND_W <= 15);
-        static_assert(FUS_SSE_BLEND_W_RAW >= 1 && FUS_SSE_BLEND_W_RAW <= 15);
-        static_assert(FUS_SSE_BLEND_W_DOMAIN >= 1 && FUS_SSE_BLEND_W_DOMAIN <= 15);
-        static_assert(FUS_SSE_BLEND_W_ZIP >= 0 && FUS_SSE_BLEND_W_ZIP <= 15);
+        constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
+        constexpr uint32_t blend_half = blend_den >> 1;
+        static_assert(FUS_SSE_BLEND_SHIFT >= 4 && FUS_SSE_BLEND_SHIFT <= 6);
+        static_assert(FUS_SSE_BLEND_W >= 1 && FUS_SSE_BLEND_W < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_RAW >= 1 && FUS_SSE_BLEND_W_RAW < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_DOMAIN >= 1 && FUS_SSE_BLEND_W_DOMAIN < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_ZIP >= 0 && FUS_SSE_BLEND_W_ZIP < (1 << FUS_SSE_BLEND_SHIFT));
         uint32_t blend_w = (uint32_t)(u16_.awake() ? FUS_SSE_BLEND_W_DOMAIN
                                                    : (zip_.awake() ? FUS_SSE_BLEND_W_ZIP
                                                                    : (dict_ ? FUS_SSE_BLEND_W : FUS_SSE_BLEND_W_RAW)));
         if (FUS_SSE_MODE == 5 || dict_) {
             int d_legacy = G_TAB.stretch_p16((uint16_t)p_legacy);
             int d_sse = G_TAB.stretch_p16((uint16_t)p_sse16);
-            int d_blend = (d_legacy * (16 - (int)blend_w) + d_sse * (int)blend_w + 8) >> 4;
+            int d_blend = (d_legacy * ((int)blend_den - (int)blend_w) + d_sse * (int)blend_w + (int)blend_half) >> FUS_SSE_BLEND_SHIFT;
             p_final = G_TAB.squash(d_blend);
         } else {
-            p_final = (p_legacy * (16u - blend_w) + p_sse16 * blend_w + 8u) >> 4;
+            p_final = (p_legacy * (blend_den - blend_w) + p_sse16 * blend_w + blend_half) >> FUS_SSE_BLEND_SHIFT;
         }
 #else
         p_final = p_sse16;
+#endif
 #endif
 #endif
 #else
@@ -5916,14 +11114,563 @@ public:
             int rem_bits = 7 - bit_idx;
             int prefix_val = (c0_ - (1 << bit_idx)) << (rem_bits + 1);
             int min_if_1 = prefix_val | (1 << rem_bits);
-            if (min_if_1 > b2_max_) return 1; // bit MUST be 0!
+            if (min_if_1 > b2_max_) { last_p_final_ = 1; return 1; }
         }
 
-        return (uint16_t)std::clamp<uint32_t>(p_final, 1, 65535);
+        last_p_final_ = (uint16_t)std::clamp<uint32_t>(p_final, 1, 65535);
+        return last_p_final_;
+    }
+
+    // Plaintext-hinted exact encoder path.  Probabilities are formed from the
+    // same immutable per-bit snapshot as predict_bit_impl(); independent expert
+    // updates are fused only after their pre-update contribution is read.
+    template <int ACTIVE_MODELS>
+    inline uint16_t predict_update_bit_encode(int bit_idx, int bit) noexcept {
+#if FUS_USE_SSE_CASCADE && (FUS_SSE_PREFETCH & 2)
+        if (bit_idx < 7) {
+            sse_.prefetch_rows((c0_ << 1) | bit, sse_prev1_hi_, sse_hash2_, sse_hash3_,
+                               sse_key4_, sse_bankbit_, 0);
+        }
+#endif
+        int nib_ctx;
+        if (bit_idx == 0) {
+            o2_.set_nibble_context(bh_[0]);
+            o3_.set_nibble_context(bh_[1]);
+            o4_.set_nibble_context(bh_[2]);
+            o6_.set_nibble_context(bh_[3]);
+            o8_.set_nibble_context(bh_[4]);
+            o12_.set_nibble_context(bh_[5]);
+            word0_.set_nibble_context(bh_[6]);
+            word1_.set_nibble_context(bh_[7]);
+            word2_.set_nibble_context(bh_[8]);
+            sp13_.set_nibble_context(bh_[9]);
+            sp24_.set_nibble_context(bh_[10]);
+            rec0_.set_nibble_context(bh_[11]);
+            if (syn_act_) synskel_.set_nibble_context(xk_syn_);
+            if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_);
+            if (balance_act_) balance_.set_nibble_context(xk_balance_);
+            if (balance2_act_) balance2_.set_nibble_context(xk_balance2_);
+            nib_ctx = 1;
+        } else if (bit_idx == 4) {
+            uint64_t hn = (uint64_t)c0_ * 0x9e3779b97f4a7c15ULL;
+            o2_.prefetch(bh_[0] ^ hn);
+            o3_.prefetch(bh_[1] ^ hn);
+            o4_.prefetch(bh_[2] ^ hn);
+            o6_.prefetch(bh_[3] ^ hn);
+            o8_.prefetch(bh_[4] ^ hn);
+            o12_.prefetch(bh_[5] ^ hn);
+            word0_.prefetch(bh_[6] ^ hn);
+            word1_.prefetch(bh_[7] ^ hn);
+            word2_.prefetch(bh_[8] ^ hn);
+            sp13_.prefetch(bh_[9] ^ hn);
+            sp24_.prefetch(bh_[10] ^ hn);
+            rec0_.prefetch(bh_[11] ^ hn);
+
+            o2_.set_nibble_context(bh_[0] ^ hn);
+            o3_.set_nibble_context(bh_[1] ^ hn);
+            o4_.set_nibble_context(bh_[2] ^ hn);
+            o6_.set_nibble_context(bh_[3] ^ hn);
+            o8_.set_nibble_context(bh_[4] ^ hn);
+            o12_.set_nibble_context(bh_[5] ^ hn);
+            word0_.set_nibble_context(bh_[6] ^ hn);
+            word1_.set_nibble_context(bh_[7] ^ hn);
+            word2_.set_nibble_context(bh_[8] ^ hn);
+            sp13_.set_nibble_context(bh_[9] ^ hn);
+            sp24_.set_nibble_context(bh_[10] ^ hn);
+            rec0_.set_nibble_context(bh_[11] ^ hn);
+            if (syn_act_) synskel_.set_nibble_context(xk_syn_ ^ hn);
+            if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_ ^ hn);
+            if (balance_act_) balance_.set_nibble_context(xk_balance_ ^ hn);
+            if (balance2_act_) balance2_.set_nibble_context(xk_balance2_ ^ hn);
+            nib_ctx = 1;
+        } else {
+            nib_ctx = (bit_idx < 4) ? c0_ : (c0_ - ((c0_ >> (bit_idx - 4)) << (bit_idx - 4)) + (1 << (bit_idx - 4)));
+        }
+
+        [[maybe_unused]] uint32_t icm_h = hash32((uint32_t)c0_ | ((uint32_t)c1_ << 8) | ((uint32_t)c2_ << 16));
+        const int sm_cond = c1_class_;
+        int o0_cx = (bits_ & 2) ? ((is_b2_ << 8) | c0_) : c0_;
+        int c1_bank = (bits_ & 4) ? ((after_tok2_ << 8) | c1_ctx_) : (int)c1_ctx_;
+
+        in_[0]  = G_TAB.stretch12[o0_.p12_update(o0_cx, bit)];
+        in_[1]  = G_TAB.stretch12[o1_.p12_update((c1_bank << 8) | c0_, bit)];
+        in_[2]  = G_TAB.stretch12[o2_.predict_update(nib_ctx, bit, sm_cond)];
+#if FUS_REP3
+        in_[3]  = G_TAB.stretch12[dd0_.p12((uint32_t)(hash64(dh_[0] ^ (uint64_t)c0_) & dmask_))];
+#elif FUS_USE_MSLOW
+        in_[3]  = G_TAB.stretch12[o0s_.p12_update(o0_cx, bit)];
+#else
+        in_[3]  = G_TAB.stretch12[o3_.predict_update(nib_ctx, bit, sm_cond)];
+#endif
+        in_[4]  = G_TAB.stretch12[o4_.predict_update(nib_ctx, bit, sm_cond)];
+#if FUS_REP5
+        in_[5]  = G_TAB.stretch12[dd1_.p12((uint32_t)(hash64(dh_[1] ^ (uint64_t)c0_) & dmask_))];
+#else
+        in_[5]  = G_TAB.stretch12[o6_.predict_update(nib_ctx, bit, sm_cond)];
+#endif
+#if FUS_REP6
+        in_[6]  = G_TAB.stretch12[dd2_.p12((uint32_t)(hash64(dh_[2] ^ (uint64_t)c0_) & dmask_))];
+#else
+        in_[6]  = G_TAB.stretch12[o8_.predict_update(nib_ctx, bit, sm_cond)];
+#endif
+        in_[7]  = G_TAB.stretch12[o12_.predict_update(nib_ctx, bit, sm_cond)];
+        in_[8]  = G_TAB.stretch12[word0_.predict_update(nib_ctx, bit, sm_cond)];
+        in_[9]  = G_TAB.stretch12[word1_.predict_update(nib_ctx, bit, sm_cond)];
+#if FUS_REP10
+        in_[10] = G_TAB.stretch12[dd3_.p12((uint32_t)(hash64(dh_[3] ^ (uint64_t)c0_) & dmask_))];
+#elif FUS_USE_MSLOW
+        in_[10] = G_TAB.stretch12[o1s_.p12_update((c1_bank << 8) | c0_, bit)];
+#else
+        in_[10] = G_TAB.stretch12[word2_.predict_update(nib_ctx, bit, sm_cond)];
+#endif
+        in_[11] = G_TAB.stretch12[sp13_.predict_update(nib_ctx, bit, sm_cond)];
+        in_[12] = G_TAB.stretch12[sp24_.predict_update(nib_ctx, bit, sm_cond)];
+        in_[13] = G_TAB.stretch12[rec0_.predict_update(nib_ctx, bit, sm_cond)];
+        int ml_pre = match_.length();
+        {
+            const int exact_q = match_.predict_update(bit, bit_idx);
+            int sparse_q = 2048;
+#if FUS_USE_SPARSE_MATCH
+            sparse_q = sparse_.predict_update(bit_idx, c0_, bit);
+#endif
+            int combined_q = exact_q;
+            int direct_d = 0;
+            bool use_direct_d = false;
+#if FUS_USE_SPARSE_MATCH
+            if (sparse_q != 2048) {
+                if (ml_pre == 0) {
+                    combined_q = sparse_q;
+                } else {
+                    direct_d = std::clamp((int)G_TAB.stretch12[exact_q] + (int)G_TAB.stretch12[sparse_q], -2048, 2047);
+                    use_direct_d = true;
+                }
+            }
+#endif
+            in_[14] = use_direct_d ? (int16_t)direct_d : G_TAB.stretch12[combined_q];
+        }
+        if (ml_pre > 0 && match_.length() == 0) {
+            match_broke_this_byte_ = true;
+            mstate_ = 3;
+        }
+#if FUS_USE_O2D
+        uint32_t o2k = (uint32_t)c0_ | ((uint32_t)c1_ctx_ << 8) | ((uint32_t)c2_ << 16) |
+                       ((uint32_t)is_b2_ << 24) | ((uint32_t)after_tok2_ << 25);
+        in_[15] = G_TAB.stretch12[o2d_.p12(hash32(o2k) & o2d_mask_)];
+#elif FUS_REP15
+        in_[15] = G_TAB.stretch12[dd2_.p12((uint32_t)(hash64(dh_[2] ^ ((uint64_t)c0_ << 8)) & dmask_))];
+#elif FUS_USE_MSLOW
+        in_[15] = G_TAB.stretch12[o1t_.p12_update((c1_bank << 8) | c0_, bit)];
+#else
+        in_[15] = G_TAB.stretch12[icm_.predict(icm_h)];
+#endif
+#if FUS_USE_TOP3
+        top_.predict_all(in_ + 16);
+        for (int i = 0; i < 16; ++i) {
+            if ((FUS_TOP3_LANES & (1u << i)) == 0) in_[16 + i] = 0;
+        }
+        top_.update_bit(bit);
+        if (bit_idx == 1 || bit_idx == 3 || bit_idx == 5) top_.decay_esc();
+#else
+        for (int i = 16; i < NUM_MODELS; ++i) in_[i] = 0;
+#endif
+
+        for (int i = 0; i < 16; ++i) {
+            if ((FUS_INPUT_MASK & (1u << i)) == 0) in_[i] = 0;
+        }
+
+#if FUS_PPMD_ENABLE
+        static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
+        const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
+        in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
+#if FUS_PPMD_SECOND
+        const int ppmd_hi_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi_p];
+#endif
+#endif
+
+#if FUS_TL_TEXT || FUS_TL_GAP
+        topx_.predict_all(in_ + 32);
+        topx_.update_bit(bit);
+        if (bit_idx == 1 || bit_idx == 3 || bit_idx == 5) topx_.decay_esc();
+#else
+        in_[32] = in_[33] = in_[34] = in_[35] = 0;
+#endif
+#if FUS_TL_SYNSKEL
+        if (syn2_act_) {
+            int q = synskel2_.predict_update(nib_ctx, bit, sm_cond);
+            in_[35] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        } else {
+            in_[35] = 0;
+        }
+#else
+        in_[35] = 0;
+#endif
+        in_[36] = 0;
+        in_[37] = 0;
+        in_[38] = 0;
+        in_[39] = 0;
+#if FUS_TL_SYNSKEL
+        if (syn_act_) {
+            int q = synskel_.predict_update(nib_ctx, bit, sm_cond);
+            in_[36] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_BALANCE
+        if (balance_act_) {
+            int q = balance_.predict_update(nib_ctx, bit, sm_cond);
+            in_[37] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_BALANCE
+        if (balance2_act_) {
+            int q = balance2_.predict_update(nib_ctx, bit, sm_cond);
+            in_[38] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+        }
+#endif
+#if FUS_TL_DMC
+        {
+            uint16_t q = dmc_.input_q12();
+            in_[39] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            dmc_.update_bit(bit);
+        }
+#endif
+
+        in_[LANE_DBLIND_A] = 0;
+        in_[LANE_DBLIND_B] = 0;
+        in_[LANE_DBLIND_C] = 0;
+        in_[LANE_WORDIND_CUR] = 0;
+        in_[LANE_WORDIND_PREV] = 0;
+        in_[LANE_WORDIND_BIGRAM] = 0;
+        in_[46] = 0;
+        in_[47] = 0;
+        const uint8_t crown_bitctx8 = (uint8_t)c0_;
+        if (uint16_t q = dblind_a_.input(crown_bitctx8, 0x1D1BEC71000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_A] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = dblind_b_.input(crown_bitctx8, 0x1D1BEC72000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_B] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = dblind_c_.input(crown_bitctx8, 0x1D1BEC73000ULL)) {
+            if (crown_evidence_active()) in_[LANE_DBLIND_C] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_cur_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_CUR] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_prev_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_PREV] = G_TAB.stretch12[q];
+        }
+        if (uint16_t q = wordind_bigram_.input(crown_bitctx8)) {
+            if (crown_evidence_active()) in_[LANE_WORDIND_BIGRAM] = G_TAB.stretch12[q];
+        }
+        if (crown_evidence_active()) {
+            dblind_a_.update_bit(bit);
+            dblind_b_.update_bit(bit);
+            dblind_c_.update_bit(bit);
+            wordind_cur_.update_bit(bit);
+            wordind_prev_.update_bit(bit);
+            wordind_bigram_.update_bit(bit);
+        }
+
+        // Text-structure lanes are valuable on plaintext but are pure noise once
+        // the validated binary residual domain is active.  Gate them for exactly
+        // those bytes; the decision is byte-invariant and identical in decode.
+        if (u16_.awake()) {
+            for (int i = 32; i < 40; ++i) in_[i] = 0;
+        }
+
+        if constexpr (ACTIVE_MODELS >= W4_END) {
+            if (u16_.awake() || zip_.awake()) {
+                for (int i = CROWN_DOMAIN_END; i < W4_END; ++i) in_[i] = 0;
+            } else {
+                w4_.fill_inputs(bit_idx, nib_ctx, c0_, in_ + CROWN_DOMAIN_END, G_TAB.stretch12);
+            }
+        }
+
+        if constexpr (ACTIVE_MODELS >= U16_DOMAIN_END) {
+            if (u16_.awake()) {
+                uint8_t partial = (uint8_t)(c0_ - (1 << bit_idx));
+                auto up = u16_.input_pairs(bit_idx, partial, G_TAB.stretch12);
+                in_[U16_DOMAIN_BASE + 0] = up[0].first;
+                in_[U16_DOMAIN_BASE + 1] = up[1].first;
+                in_[U16_DOMAIN_BASE + 2] = up[2].first;
+                in_[U16_DOMAIN_BASE + 3] = up[3].first;
+                auto rp = u16_.raster_input_pairs(bit_idx, partial, G_TAB.stretch12);
+                in_[U16_DOMAIN_BASE + 4] = rp[0].first;
+                in_[U16_DOMAIN_BASE + 5] = rp[1].first;
+                in_[U16_DOMAIN_BASE + 6] = rp[2].first;
+                in_[U16_DOMAIN_BASE + 7] = rp[3].first;
+                if (!zip_.awake()) {
+                    auto ap = u16_.asr_input_pairs(bit_idx, partial, G_TAB.stretch12);
+                    for (int i = 0; i < 8; ++i) in_[U16_DOMAIN_END + i] = ap[i].first;
+                }
+            } else {
+                for (int i = U16_DOMAIN_BASE; i < U16_DOMAIN_END; ++i) in_[i] = 0;
+            }
+        }
+        if constexpr (ACTIVE_MODELS >= ZIP_DOMAIN_END) {
+            if (!zip_.awake() && !u16_.awake()) {
+                for (int i = U16_DOMAIN_END; i < ZIP_DOMAIN_END; ++i) in_[i] = 0;
+            }
+            if (zip_.awake()) {
+            uint8_t partial = (uint8_t)(c0_ - (1 << bit_idx));
+            uint8_t bitctx = (uint8_t)c0_;
+            auto zscale = [](int16_t v) noexcept {
+                if constexpr (FUS_ZIP_INPUT_SCALE == 256) return v;
+                else return (int16_t)std::clamp((int)v * FUS_ZIP_INPUT_SCALE / 256, -32768, 32767);
+            };
+            uint16_t q = 0;
+            bool live = zip_.sig_input(bitctx, q);
+            in_[U16_DOMAIN_END + 0] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            live = zip_.meta_input(bitctx, q);
+            in_[U16_DOMAIN_END + 1] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            live = zip_.size_input(bitctx, q);
+            in_[U16_DOMAIN_END + 2] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            live = zip_.len_input(bitctx, q);
+            in_[U16_DOMAIN_END + 3] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            live = zip_.name_input(bitctx, q);
+            in_[U16_DOMAIN_END + 4] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            live = zip_.vert_input(bit_idx, partial, bitctx, q);
+            in_[U16_DOMAIN_END + 5] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            in_[U16_DOMAIN_END + 6] = zscale(zip_.vert_direct_input(bit_idx, partial, G_TAB.stretch12));
+            live = zip_.extra_payload_input(bitctx, q);
+            in_[U16_DOMAIN_END + 7] = live ? zscale(G_TAB.stretch12[q]) : 0;
+            zip_.update_bit((uint8_t)bit);
+            }
+        }
+
+        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+            if (domain_.needs_inputs()) {
+                uint8_t dom_partial = (uint8_t)(c0_ - (1 << bit_idx));
+                domain_.fill_inputs(bit_idx, dom_partial, (uint8_t)c0_, in_);
+            }
+        }
+        w4_.update_bit(bit);
+        domain_.update_bit(bit);
+
+        int ml = ml_pre;
+        int mb = dict_
+            ? ((ml == 0) ? 0 : (ml < 4 ? 1 : (ml < 7 ? 2 : (ml < 12 ? 3 : (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7)))))))
+            : ((ml == 0) ? 0 : (ml < 6 ? 1 : (ml < 10 ? 2 : (ml < 16 ? 3 : (ml < 32 ? 4 : (ml < 64 ? 5 : (ml < 128 ? 6 : 7)))))));
+
+#if FUS_USE_SSE_CASCADE
+        sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_,
+                           sse_key4_, sse_bankbit_, mb);
+#endif
+        int mix0_bank = c1_bank;
+        if (u16_.awake()) {
+            int role = u16_.role_state();
+            mix0_bank = ((u16_.activity_bin() & 7) << 4) | ((role == 2 ? 1 : 0) << 3) | (c1_ & 7);
+        }
+        int d0 = mix0_.predict_update<ACTIVE_MODELS>((mix0_bank << 3) | bit_idx, in_, bit);
+        int m1_hi = (bits_ & 8) ? ((is_b2_ << 3) | mb) : mb;
+        if (u16_.awake()) m1_hi = u16_.activity_bin() & 7;
+        int d1 = mix1_.predict_update<ACTIVE_MODELS>((m1_hi << 8) | c0_, in_, bit);
+        int col_b = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
+        int d2 = mix2_.predict_update<ACTIVE_MODELS>((col_b << 4) | c1_class_, in_, bit);
+        int d3 = 0, d4 = 0, d5 = 0;
+#if FUS_USE_EXTRA_MIXERS
+        d3 = mix3_.predict_update<ACTIVE_MODELS>((c1_class_ << 7) | (c2_class_ << 3) | bit_idx, in_, bit);
+        // Token/match regime signature: unlike CMTurbo's raw-byte hit mask, this
+        // uses the transform-specific byte role state that actually exists here.
+        const int mreg4 = (mstate_ == 0) ? 0 : ((mstate_ == 1 || mstate_ == 2) ? 1 : (mstate_ == 3 ? 2 : 3));
+        int h4 = (mreg4 << 3) | (is_b2_ ? 4 : 0) | (after_tok2_ ? 2 : 0) |
+                 ((tok_state_ != 0) ? 1 : 0);
+        d4 = mix4_.predict_update<ACTIVE_MODELS>((h4 << 7) | (c1_class_ << 3) | bit_idx, in_, bit);
+        int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
+                   (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 16 ? 5 :
+                   (wlen_ < 24 ? 6 : 7))))));
+        d5 = mix5_.predict_update<ACTIVE_MODELS>((wbin << 7) | (c1_class_ << 3) | bit_idx, in_, bit);
+#endif
+
+#if FUS_PCMIX
+        const int16_t pd[6] = {
+            (int16_t)d0, (int16_t)d1, (int16_t)d2,
+            (int16_t)d3, (int16_t)d4, (int16_t)d5
+        };
+        int d_mix = pc_.predict(bit_idx, pd, mb, c1_class_, mstate_);
+        uint16_t p_mix = G_TAB.squash(d_mix);
+#elif FUS_USE_METAMIX
+        alignas(16) int16_t mv[8] = {
+            (int16_t)d0, (int16_t)d1, (int16_t)d2, (int16_t)d3,
+            (int16_t)d4, (int16_t)d5, in_[14], 256
+        };
+        int meta_cx = (((mb << 1) | is_b2_) << 5) | ((c1_class_ & 3) << 3) | bit_idx;
+        int d_mix = meta_.predict(meta_cx, mv);
+        meta_.update(bit);
+        uint16_t p_mix = meta_.last_p16();
+#else
+#if FUS_USE_EXTRA_MIXERS
+        int d_mix = (d0 * FUS_FIXED_W0 + d1 * FUS_FIXED_W1 + d2 * FUS_FIXED_W2 +
+                     d3 * FUS_FIXED_W3 + d4 * FUS_FIXED_W4 + d5 * FUS_FIXED_W5) >> 3;
+#else
+        int d_mix = (d0 * 2 + d1 * 2 + d2) / 5;
+#endif
+        uint16_t p_mix = G_TAB.squash(d_mix);
+#endif
+
+        const int surp_bin = surprise_bin(surp_ema_q8_);
+        uint16_t p_a0 = apm0_.p_update(d_mix, (c1_bank << 4) | (nib_ctx & 15), bit);
+        int d_a0 = G_TAB.stretch_p16(p_a0);
+        int a1_cx = (bits_ & 8) ? ((c0_ << 4) | (is_b2_ << 3) | mb) : ((c0_ << 3) | mb);
+#if FUS_USE_APM3
+        int d_1 = (d_mix * 3 + d_a0) >> 2;
+        uint16_t p_a1 = apm1_.p_update(d_1, a1_cx, bit);
+        int d_a1 = G_TAB.stretch_p16(p_a1);
+        int d_2 = (d_1 + d_a1) >> 1;
+        int apm2_cx = (c1_class_ << 7) | (c2_class_ << 3) | bit_idx;
+        uint16_t p_a2 = apm2_.p_update(d_2, apm2_cx, bit);
+        uint32_t p_legacy = ((uint32_t)p_mix * 2u + (uint32_t)p_a0 * 3u +
+                             (uint32_t)p_a1 * 6u + (uint32_t)p_a2 * 5u) >> 4;
+        uint32_t p_final = p_legacy;
+#if FUS_USE_SSE_CASCADE
+#if FUS_SSE_MODE == 2 || FUS_SSE_MODE == 3 || FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
+        uint32_t sse_src16 = p_mix;
+#else
+        uint32_t sse_src16 = p_legacy;
+#endif
+        int sse_q12 = sse_.predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
+                                   sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
+        uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
+        sse_.update(bit);
+#if FUS_FINALMIX
+        const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
+        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, fp);
+#else
+#if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
+        constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
+        constexpr uint32_t blend_half = blend_den >> 1;
+        static_assert(FUS_SSE_BLEND_SHIFT >= 4 && FUS_SSE_BLEND_SHIFT <= 6);
+        static_assert(FUS_SSE_BLEND_W >= 1 && FUS_SSE_BLEND_W < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_RAW >= 1 && FUS_SSE_BLEND_W_RAW < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_DOMAIN >= 1 && FUS_SSE_BLEND_W_DOMAIN < (1 << FUS_SSE_BLEND_SHIFT));
+        static_assert(FUS_SSE_BLEND_W_ZIP >= 0 && FUS_SSE_BLEND_W_ZIP < (1 << FUS_SSE_BLEND_SHIFT));
+        uint32_t blend_w = (uint32_t)(u16_.awake() ? FUS_SSE_BLEND_W_DOMAIN
+                                                   : (zip_.awake() ? FUS_SSE_BLEND_W_ZIP
+                                                                   : (dict_ ? FUS_SSE_BLEND_W : FUS_SSE_BLEND_W_RAW)));
+        if (FUS_SSE_MODE == 5 || dict_) {
+            int d_legacy = G_TAB.stretch_p16((uint16_t)p_legacy);
+            int d_sse = G_TAB.stretch_p16((uint16_t)p_sse16);
+            int d_blend = (d_legacy * ((int)blend_den - (int)blend_w) + d_sse * (int)blend_w + (int)blend_half) >> FUS_SSE_BLEND_SHIFT;
+            p_final = G_TAB.squash(d_blend);
+        } else {
+            p_final = (p_legacy * (blend_den - blend_w) + p_sse16 * blend_w + blend_half) >> FUS_SSE_BLEND_SHIFT;
+        }
+#else
+        p_final = p_sse16;
+#endif
+#endif
+#endif
+#else
+        uint16_t p_a1 = apm1_.p_update((d_mix + d_a0) >> 1, a1_cx, bit);
+        uint32_t p_final = ((uint32_t)p_mix + (uint32_t)p_a0 * 2u + (uint32_t)p_a1 * 3u) / 6u;
+#endif
+
+        // Exact B2 upper-bound clamping on last prefix block.  Updates above
+        // still occur exactly as in the split path; only the coded probability
+        // is replaced by the hard zero constraint.
+        uint32_t p_ret = std::clamp<uint32_t>(p_final, 1, 65535);
+        if (b2_max_ < 255) {
+            int rem_bits = 7 - bit_idx;
+            int prefix_val = (c0_ - (1 << bit_idx)) << (rem_bits + 1);
+            int min_if_1 = prefix_val | (1 << rem_bits);
+            if (min_if_1 > b2_max_) p_ret = 1;
+        }
+#if FUS_PCMIX
+        pc_.update(bit);
+#endif
+#if FUS_FINALMIX
+        finalmix_.update(bit);
+#endif
+        last_p_final_ = (uint16_t)p_ret;
+        byte_cost_q8_ += bitcost::cost_q8(last_p_final_, bit);
+        c0_ = (c0_ << 1) | bit;
+        return (uint16_t)p_ret;
     }
 
     template <int ACTIVE_MODELS>
     inline void update_bit_impl(int bit, int bit_idx) noexcept {
+        if (bit_idx == 3) {
+            uint64_t hn = (uint64_t)((c0_ << 1) | bit) * 0x9e3779b97f4a7c15ULL;
+            o2_.prefetch(bh_[0] ^ hn);
+            o3_.prefetch(bh_[1] ^ hn);
+            o4_.prefetch(bh_[2] ^ hn);
+            o6_.prefetch(bh_[3] ^ hn);
+            o8_.prefetch(bh_[4] ^ hn);
+            o12_.prefetch(bh_[5] ^ hn);
+            word0_.prefetch(bh_[6] ^ hn);
+            word1_.prefetch(bh_[7] ^ hn);
+            word2_.prefetch(bh_[8] ^ hn);
+            sp13_.prefetch(bh_[9] ^ hn);
+            sp24_.prefetch(bh_[10] ^ hn);
+            rec0_.prefetch(bh_[11] ^ hn);
+            if (syn_act_) synskel_.prefetch(xk_syn_ ^ hn);
+            if (syn2_act_) synskel2_.prefetch(xk_syn2_ ^ hn);
+            if (balance_act_) balance_.prefetch(xk_balance_ ^ hn);
+            if (balance2_act_) balance2_.prefetch(xk_balance2_ ^ hn);
+        }
+        if (bit_idx == 7 && plaintext_len_ == 0) {
+            const uint8_t nb = (uint8_t)((c0_ << 1) | bit);
+            const uint32_t npos = pos_ + 1;
+            uint64_t h2 = (uint64_t)nb | ((uint64_t)c1_ << 8);
+            uint64_t h3 = h2 | ((uint64_t)c2_ << 16);
+            uint64_t h4 = h3 | ((uint64_t)c3_ << 24);
+            uint64_t h6 = h4 | ((uint64_t)c4_ << 32) | ((uint64_t)c5_ << 40);
+            uint64_t h8 = h6;
+            if (npos >= 8) {
+                h8 = (uint64_t)buf_[npos - 8] |
+                     ((uint64_t)c6_ << 8) | ((uint64_t)c5_ << 16) |
+                     ((uint64_t)c4_ << 24) | ((uint64_t)c3_ << 32) |
+                     ((uint64_t)c2_ << 40) | ((uint64_t)c1_ << 48) |
+                     ((uint64_t)nb << 56);
+                match_.prefetch_index_for_pos_w8(npos, h8);
+            }
+            uint64_t h12 = h8;
+            if (npos >= 12) {
+                uint32_t hi4;
+                std::memcpy(&hi4, buf_ + npos - 12, 4);
+                h12 = hash64(h8) ^ ((uint64_t)hi4 * 0x9e3779b97f4a7c15ULL);
+            }
+            o2_.prefetch(hash64(h2 ^ 0x1111ULL));
+            o3_.prefetch(hash64(h3 ^ 0x2222ULL));
+            o4_.prefetch(hash64(h4 ^ 0x3333ULL));
+            o6_.prefetch(hash64(h6 ^ 0x4444ULL));
+            o8_.prefetch(hash64(h8 ^ 0x5555ULL));
+            o12_.prefetch(hash64(h12 ^ 0x6666ULL));
+        }
+#if FUS_USE_SSE_CASCADE
+        if (bit_idx < 7) {
+            sse_.prefetch_rows((c0_ << 1) | bit, sse_prev1_hi_, sse_hash2_, sse_hash3_,
+                               sse_key4_, sse_bankbit_, 0);
+        }
+        sse_.update(bit);
+#endif
+
+        mix0_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+#if FUS_USE_EXTRA_MIXERS
+        if constexpr (!FUS_USE_RMSPROP ||
+                      (FUS_RMSPROP_MIXER_MASK & ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5))) == 0) {
+            Mixer::update_batch4_simple<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_,
+                                                       &mix1_, &mix2_, &mix3_, &mix5_);
+        } else {
+            mix1_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+            mix2_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+            mix3_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+            mix5_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+        }
+        mix4_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+#else
+        mix1_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+        mix2_.update<ACTIVE_MODELS>(bit, in_, in_nonzero_mask_);
+#endif
+#if FUS_USE_METAMIX
+        meta_.update(bit);
+#endif
+        apm0_.update(bit);
+        apm1_.update(bit);
+#if FUS_USE_APM3
+        apm2_.update(bit);
+#endif
+
         o0_.update(bit);
         o1_.update(bit);
         o2_.update(bit);
@@ -5949,8 +11696,13 @@ public:
         if (FUS_REP6 || FUS_REP15) dd2_.update(bit);
         if (FUS_REP10) dd3_.update(bit);
 #endif
+        const bool match_live_before_bit = (match_.length() > 0);
         match_.update(bit, bit_idx);
-        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+        if (match_live_before_bit && match_.length() == 0) {
+            match_broke_this_byte_ = true;
+            mstate_ = 3;
+        }
+        if constexpr (ACTIVE_MODELS >= ZIP_DOMAIN_END) {
             if (FUS_USE_ZIPSTRUCT) zip_.update_bit((uint8_t)bit);
         }
 #if FUS_USE_O2D
@@ -5977,47 +11729,56 @@ public:
 #if FUS_TL_DMC
         dmc_.update_bit(bit);
 #endif
-#if FUS_USE_SSE_CASCADE
-        sse_.update(bit);
+        if (crown_evidence_active()) {
+            dblind_a_.update_bit(bit);
+            dblind_b_.update_bit(bit);
+            dblind_c_.update_bit(bit);
+            wordind_cur_.update_bit(bit);
+            wordind_prev_.update_bit(bit);
+            wordind_bigram_.update_bit(bit);
+        }
+        w4_.update_bit(bit);
+        domain_.update_bit(bit);
+#if FUS_PCMIX
+        pc_.update(bit);
 #endif
-
-        mix0_.update<ACTIVE_MODELS>(bit, in_);
-        mix1_.update<ACTIVE_MODELS>(bit, in_);
-        mix2_.update<ACTIVE_MODELS>(bit, in_);
-#if FUS_USE_EXTRA_MIXERS
-        mix3_.update<ACTIVE_MODELS>(bit, in_);
-        mix4_.update<ACTIVE_MODELS>(bit, in_);
-        mix5_.update<ACTIVE_MODELS>(bit, in_);
+#if FUS_FINALMIX
+        finalmix_.update(bit);
 #endif
-#if FUS_USE_METAMIX
-        meta_.update(bit);
-#endif
-        apm0_.update(bit);
-        apm1_.update(bit);
-#if FUS_USE_APM3
-        apm2_.update(bit);
-#endif
+        byte_cost_q8_ += bitcost::cost_q8(last_p_final_, bit);
 
         c0_ = (c0_ << 1) | bit;
     }
 
     inline uint16_t predict_bit(int bit_idx) noexcept {
-        if (active_models_ == BASE_MODELS) return predict_bit_impl<BASE_MODELS>(bit_idx);
+        if (active_models_ == CROWN_DOMAIN_END) return predict_bit_impl<CROWN_DOMAIN_END>(bit_idx);
+        if (active_models_ == W4_END) return predict_bit_impl<W4_END>(bit_idx);
         if (active_models_ == U16_DOMAIN_END) return predict_bit_impl<U16_DOMAIN_END>(bit_idx);
+        if (active_models_ == ZIP_DOMAIN_END) return predict_bit_impl<ZIP_DOMAIN_END>(bit_idx);
         return predict_bit_impl<NUM_MODELS>(bit_idx);
     }
 
     inline void update_bit(int bit, int bit_idx) noexcept {
-        if (active_models_ == BASE_MODELS) {
-            update_bit_impl<BASE_MODELS>(bit, bit_idx);
+        if (active_models_ == CROWN_DOMAIN_END) {
+            update_bit_impl<CROWN_DOMAIN_END>(bit, bit_idx);
+        } else if (active_models_ == W4_END) {
+            update_bit_impl<W4_END>(bit, bit_idx);
         } else if (active_models_ == U16_DOMAIN_END) {
             update_bit_impl<U16_DOMAIN_END>(bit, bit_idx);
+        } else if (active_models_ == ZIP_DOMAIN_END) {
+            update_bit_impl<ZIP_DOMAIN_END>(bit, bit_idx);
         } else {
             update_bit_impl<NUM_MODELS>(bit, bit_idx);
         }
     }
 
     inline void finish_byte(uint8_t b) noexcept {
+        w4_.finish_byte(pos_, b);
+        match_broke_prev_byte_ = match_broke_this_byte_;
+        constexpr int ema_div = 1 << FUS_SURP_EMA_SHIFT;
+        const int delta = byte_cost_q8_ - surp_ema_q8_;
+        const int ema_step = (delta + (delta >= 0 ? ema_div / 2 : -ema_div / 2)) / ema_div;
+        surp_ema_q8_ = std::clamp(surp_ema_q8_ + ema_step, 0, 4096);
 #if FUS_USE_TOP3
         top_.finish_byte(b);
 #else
@@ -6030,16 +11791,42 @@ public:
 #if FUS_TL_TEXT || FUS_TL_GAP
         topx_.finish_byte(b);
 #endif
-        if (FUS_USE_U16RES) u16_.update_byte(b, pos_);
+        if (FUS_USE_U16RES) {
+            bool was_awake = u16_.awake();
+            u16_.update_byte(b, pos_);
+            if (!was_awake && u16_.awake() && FUS_ASR_SEED != 0) {
+                int16_t seed = (int16_t)FUS_ASR_SEED;
+                for (int lane = U16_DOMAIN_BASE; lane < ZIP_DOMAIN_END; ++lane) {
+                    mix0_.seed_input_weight(lane, seed);
+                    mix1_.seed_input_weight(lane, seed);
+                    mix2_.seed_input_weight(lane, seed);
+                    mix3_.seed_input_weight(lane, seed);
+                    mix4_.seed_input_weight(lane, seed);
+                    mix5_.seed_input_weight(lane, seed);
+                }
+            }
+        }
+        dblind_a_.update_byte(b);
+        dblind_b_.update_byte(b);
+        dblind_c_.update_byte(b);
+        crown_lex_.update_byte(b);
         if (FUS_USE_ZIPSTRUCT) zip_.update_byte(b, pos_);
+        domain_.update_byte(b, pos_);
     }
 
     inline int active_models() const noexcept { return active_models_; }
     inline int domain_awake() const noexcept { return u16_.awake() ? 1 : 0; }
     inline int domain_raster_width() const noexcept { return u16_.raster_width(); }
     inline uint64_t domain_trained() const noexcept { return u16_.trained(); }
+    inline void u16_debug_print() const { u16_.debug_print(); }
+    inline int u16_role_state() const noexcept { return u16_.role_state(); }
+    inline int u16_activity_bin() const noexcept { return u16_.activity_bin(); }
 
 private:
+    static inline int surprise_bin(int ema_q8) noexcept {
+        return (ema_q8 < 128) ? 0 : (ema_q8 < 512 ? 1 : (ema_q8 < 1152 ? 2 : 3));
+    }
+
     inline void feed_orig_byte(uint8_t ch) noexcept {
         oc3_ = oc2_;
         oc2_ = oc1_;
@@ -6131,6 +11918,7 @@ private:
     }
 
     const uint8_t *buf_;
+    uint32_t plaintext_len_ = 0;
     const DynDict *dict_;
     int level_ = 1;
     uint16_t bits_;
@@ -6143,6 +11931,14 @@ private:
     int is_b2_ = 0;
     int after_tok2_ = 0;
     int b2_max_ = 255;
+
+    int mstate_ = 0;
+    bool match_start_live_ = false;
+    bool match_broke_this_byte_ = false;
+    bool match_broke_prev_byte_ = false;
+    int surp_ema_q8_ = FUS_SURP_EMA_INIT_Q8;
+    int byte_cost_q8_ = 0;
+    uint16_t last_p_final_ = 32768;
 
     uint64_t w0_ = 0xcbf29ce484222325ULL;
     uint64_t w1_ = 0;
@@ -6167,14 +11963,19 @@ private:
     std::array<uint32_t, 256> cur_tline_;
     int tcol_ = 0;
 
-    uint64_t bh_[12];
+    uint64_t bh_[12] = {};
     bool ppmd_skip_ = false;
     uint64_t th_[16] = {};
     int active_models_ = BASE_MODELS;
     U16ResExperts u16_;
     ZipStructExperts zip_{(FUS_USE_ZIPSTRUCT != 0) ? ZIPSTRUCT_ALL : (uint8_t)0};
-    alignas(16) int16_t in_[NUM_MODELS];
+    DomainPluginHub domain_;
+    alignas(16) int16_t in_[NUM_MODELS] = {};
+    uint32_t in_nonzero_mask_ = 0xffffffffu;
 
+    DoubleIndirectExpert dblind_a_, dblind_b_, dblind_c_;
+    CrownLexical crown_lex_;
+    WordIndirectExpert wordind_cur_, wordind_prev_, wordind_bigram_;
     DirectMap o0_, o1_;
 #if FUS_USE_MSLOW
     DirectMap o0s_, o1s_, o1t_;
@@ -6204,8 +12005,18 @@ private:
     DmcModelLite dmc_;
     Top3Bank16 top_;
     MatchModel match_;
+#if FUS_USE_SPARSE_MATCH
+    SparseMatchModel sparse_;
+#endif
     IndirectModel icm_;
+    W4Model w4_;
     Mixer mix0_, mix1_, mix2_, mix3_, mix4_, mix5_;
+#if FUS_PCMIX
+    PCMix6 pc_;
+#endif
+#if FUS_FINALMIX
+    FinalMix5 finalmix_;
+#endif
     APM apm0_, apm1_;
     MetaMixer8 meta_;
     APM apm2_;
@@ -6454,17 +12265,26 @@ template <int ACTIVE_MODELS>
 static inline void encode_byte_bits(Predictor &pred, RangeEncoder &enc, uint8_t b) {
     for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
         int bit = (b >> (7 - bit_idx)) & 1;
+#if FUS_FUSED_ENCODE
+        uint16_t p = pred.predict_update_bit_encode<ACTIVE_MODELS>(bit_idx, bit);
+        enc.encode(bit, p);
+#else
         uint16_t p = pred.predict_bit_impl<ACTIVE_MODELS>(bit_idx);
         enc.encode(bit, p);
         pred.update_bit_impl<ACTIVE_MODELS>(bit, bit_idx);
+#endif
     }
 }
 
 static inline void encode_byte_dispatch(Predictor &pred, RangeEncoder &enc, uint8_t b) {
-    if (pred.active_models() == BASE_MODELS) {
-        encode_byte_bits<BASE_MODELS>(pred, enc, b);
+    if (pred.active_models() == CROWN_DOMAIN_END) {
+        encode_byte_bits<CROWN_DOMAIN_END>(pred, enc, b);
+    } else if (pred.active_models() == W4_END) {
+        encode_byte_bits<W4_END>(pred, enc, b);
     } else if (pred.active_models() == U16_DOMAIN_END) {
         encode_byte_bits<U16_DOMAIN_END>(pred, enc, b);
+    } else if (pred.active_models() == ZIP_DOMAIN_END) {
+        encode_byte_bits<ZIP_DOMAIN_END>(pred, enc, b);
     } else {
         encode_byte_bits<NUM_MODELS>(pred, enc, b);
     }
@@ -6483,8 +12303,10 @@ static inline uint8_t decode_byte_bits(Predictor &pred, RangeDecoder &dec) {
 }
 
 static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
-    if (pred.active_models() == BASE_MODELS) return decode_byte_bits<BASE_MODELS>(pred, dec);
+    if (pred.active_models() == CROWN_DOMAIN_END) return decode_byte_bits<CROWN_DOMAIN_END>(pred, dec);
+    if (pred.active_models() == W4_END) return decode_byte_bits<W4_END>(pred, dec);
     if (pred.active_models() == U16_DOMAIN_END) return decode_byte_bits<U16_DOMAIN_END>(pred, dec);
+    if (pred.active_models() == ZIP_DOMAIN_END) return decode_byte_bits<ZIP_DOMAIN_END>(pred, dec);
     return decode_byte_bits<NUM_MODELS>(pred, dec);
 }
 
@@ -6493,10 +12315,12 @@ static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
 // ---------------------------------------------------------------------------
 static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
-                                           int lr_shift = 7, int apm_rate = 7) {
+                                           int lr_shift = 7, int apm_rate = 7,
+                                           const ModelGeom &geom = ModelGeom{}) {
     std::vector<uint8_t> out;
-    out.reserve(len / 4 + 64);
-    Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate);
+    out.reserve(len + 64);
+    Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    pred.enable_plaintext_lookahead(len);
     RangeEncoder enc(out);
     for (uint32_t pos = 0; pos < len; ++pos) {
         pred.start_byte(pos);
@@ -6505,17 +12329,22 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
         pred.finish_byte(b);
     }
     enc.finish();
+#ifdef PIPR_ASR_DEBUG
+    pred.u16_debug_print();
+    for (int i = 0; i < 4; ++i) if (g_count_role[i]) std::fprintf(stderr, "FINALCOST role%d n=%llu bits=%.1f avg=%.5f\n", i, (unsigned long long)g_count_role[i], g_cost_role[i], g_cost_role[i]/(double)g_count_role[i]);
+#endif
     return out;
 }
 
 static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32_t len, int level,
-                                                        const DynDict *dict, uint16_t cm_bits,
-                                                        int lr_shift, int apm_rate) {
+                                                       const DynDict *dict, uint16_t cm_bits,
+                                                       int lr_shift, int apm_rate,
+                                                       const ModelGeom &geom = ModelGeom{}) {
     const qrecord::Detected det = qrecord::detect(in, len);
     if (!det.stride) return {};
     std::vector<uint8_t> xfm;
     if (!qrecord::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
-    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate);
+    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom);
     std::vector<uint8_t> out;
     out.reserve(cm.size() + 16 + det.fields.size() * 24);
     qrecord::serialize_header(out, det, (uint32_t)xfm.size());
@@ -6525,7 +12354,8 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
 
 static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
-                                           int lr_shift = 7, int apm_rate = 7) {
+                                           int lr_shift = 7, int apm_rate = 7,
+                                           const ModelGeom &geom = ModelGeom{}) {
 #if FUS_USE_RLESTORE
     const size_t rle_size = rle_encoded_size(in, len);
 
@@ -6543,7 +12373,7 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     }
 
-    std::vector<uint8_t> cm = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate);
+    std::vector<uint8_t> cm = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
     size_t best_size = cm.size();
     uint8_t best_method = METHOD_CM;
     if ((size_t)len < best_size) {
@@ -6556,7 +12386,7 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
             return CompressedBlock{METHOD_RLE, std::move(rle)};
         }
     }
-    std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate);
+    std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
     if (!qr.empty() && qr.size() < best_size) {
         return CompressedBlock{METHOD_QRECORD, std::move(qr)};
     }
@@ -6565,14 +12395,15 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
     }
     return CompressedBlock{METHOD_CM, std::move(cm)};
 #else
-    return CompressedBlock{METHOD_CM, compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate)};
+    return CompressedBlock{METHOD_CM, compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom)};
 #endif
 }
 
 static void decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level,
                              const DynDict *dict = nullptr, uint16_t cm_bits = 0,
-                             int lr_shift = 7, int apm_rate = 7) {
-    Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate);
+                             int lr_shift = 7, int apm_rate = 7,
+                             const ModelGeom &geom = ModelGeom{}) {
+    Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
         pred.start_byte(pos);
@@ -6584,7 +12415,8 @@ static void decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
 
 static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
                                      int level, const DynDict *dict, uint16_t cm_bits,
-                                     int lr_shift, int apm_rate) {
+                                     int lr_shift, int apm_rate,
+                                     const ModelGeom &geom = ModelGeom{}) {
     qrecord::PayloadInfo info;
     if (!qrecord::parse_header(in, in_len, info) || info.header_len >= in_len) return false;
     if (info.base >= raw_len || info.stride < qrecord::MIN_STRIDE || info.stride > qrecord::MAX_STRIDE) return false;
@@ -6592,7 +12424,7 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
     if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
     std::vector<uint8_t> xfm(info.xfm_len);
     decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
-                     level, dict, cm_bits, lr_shift, apm_rate);
+                     level, dict, cm_bits, lr_shift, apm_rate, geom);
     return qrecord::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
                                       info.fields, out);
 }
@@ -6600,11 +12432,13 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
 static std::vector<uint8_t> compress_block_capture(const uint8_t *in, uint32_t len, int level,
                                                    const DynDict *dict, uint16_t cm_bits,
                                                    int lr_shift, int apm_rate,
-                                                   std::unique_ptr<Predictor> &trained) {
+                                                   std::unique_ptr<Predictor> &trained,
+                                                   const ModelGeom &geom = ModelGeom{}) {
     std::vector<uint8_t> out;
     out.reserve(len / 4 + 64);
-    trained = std::make_unique<Predictor>(in, level, dict, cm_bits, lr_shift, apm_rate);
+    trained = std::make_unique<Predictor>(in, level, dict, cm_bits, lr_shift, apm_rate, geom);
     Predictor &pred = *trained;
+    pred.enable_plaintext_lookahead(len);
     RangeEncoder enc(out);
     for (uint32_t pos = 0; pos < len; ++pos) {
         pred.start_byte(pos);
@@ -6681,8 +12515,9 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
 static void decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
                                      int level, const DynDict *dict, uint16_t cm_bits,
                                      int lr_shift, int apm_rate,
-                                     std::unique_ptr<Predictor> &trained) {
-    trained = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate);
+                                     std::unique_ptr<Predictor> &trained,
+                                     const ModelGeom &geom = ModelGeom{}) {
+    trained = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
     Predictor &pred = *trained;
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
@@ -6730,6 +12565,11 @@ static void write_u32(std::vector<uint8_t> &buf, uint32_t v) {
 static void write_u64(std::vector<uint8_t> &buf, uint64_t v) {
     for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)(v >> (i * 8)));
 }
+[[maybe_unused]] static void write_uvar(std::vector<uint8_t> &buf, uint64_t v) {
+    while (v >= 128) { buf.push_back((uint8_t)((v & 127u) | 128u)); v >>= 7; }
+    buf.push_back((uint8_t)v);
+}
+
 static uint16_t read_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -7443,29 +13283,25 @@ static std::vector<uint8_t> serialize_dict(const DynDict &d) {
     }
     write_varint(buf, (uint32_t)d.dict2.size());
 
-    auto write_columnar = [&](const std::vector<std::string> &vec) {
-        std::vector<uint8_t> lcps;
-        std::vector<uint8_t> slens;
-        std::vector<uint8_t> chars;
-        lcps.reserve(vec.size());
-        slens.reserve(vec.size());
-        chars.reserve(vec.size() * 5);
-        std::string prev;
+    // Separator-delimited token strings with a two-byte escape alphabet.
+    // Byte 0 is the token boundary; byte 1 quotes any literal 0 or 1.  Unlike
+    // front-compression, this preserves natural byte contexts across each token
+    // for the small CM dictionary coder while remaining fully binary-safe.
+    auto write_escaped = [&](const std::vector<std::string> &vec) {
         for (const auto &s : vec) {
-            size_t lcp = 0;
-            size_t m = std::min<size_t>({prev.size(), s.size(), 255});
-            while (lcp < m && prev[lcp] == s[lcp]) ++lcp;
-            lcps.push_back((uint8_t)lcp);
-            write_varint(slens, (uint32_t)(s.size() - lcp));
-            chars.insert(chars.end(), s.begin() + lcp, s.end());
-            prev = s;
+            for (uint8_t c : s) {
+                if (c == 0 || c == 1) {
+                    buf.push_back(1);
+                    buf.push_back(c);
+                } else {
+                    buf.push_back(c);
+                }
+            }
+            buf.push_back(0);
         }
-        buf.insert(buf.end(), lcps.begin(), lcps.end());
-        buf.insert(buf.end(), slens.begin(), slens.end());
-        buf.insert(buf.end(), chars.begin(), chars.end());
     };
-    write_columnar(d.dict1);
-    write_columnar(d.dict2);
+    write_escaped(d.dict1);
+    write_escaped(d.dict2);
     return buf;
 }
 
@@ -7493,33 +13329,31 @@ static bool deserialize_dict(const uint8_t *p, size_t len, DynDict &d) {
     if (!read_varint(p, len, off, n2)) return false;
     if (n2 > (uint32_t)p2 * 256u) return false;
 
-    auto read_columnar = [&](std::vector<std::string> &vec, size_t count) -> bool {
+    auto read_escaped = [&](std::vector<std::string> &vec, size_t count) -> bool {
         vec.clear();
         vec.reserve(count);
-        if (off + count > len) return false;
-        const uint8_t *lcps = p + off;
-        off += count;
-        std::vector<uint32_t> slens(count);
         for (size_t i = 0; i < count; ++i) {
-            if (!read_varint(p, len, off, slens[i])) return false;
-        }
-        std::string prev;
-        for (size_t i = 0; i < count; ++i) {
-            uint8_t lcp = lcps[i];
-            uint32_t sl = slens[i];
-            if (lcp > prev.size() || off + sl > len) return false;
             std::string s;
-            s.reserve(lcp + sl);
-            s.append(prev.data(), lcp);
-            s.append((const char *)(p + off), sl);
-            off += sl;
-            vec.push_back(s);
-            prev = std::move(s);
+            bool terminated = false;
+            while (off < len) {
+                uint8_t c = p[off++];
+                if (c == 0) {
+                    terminated = true;
+                    break;
+                }
+                if (c == 1) {
+                    if (off >= len) return false;
+                    c = p[off++];
+                }
+                s.push_back((char)c);
+            }
+            if (!terminated) return false;
+            vec.push_back(std::move(s));
         }
         return true;
     };
-    if (!read_columnar(d.dict1, n1)) return false;
-    if (!read_columnar(d.dict2, n2)) return false;
+    if (!read_escaped(d.dict1, n1)) return false;
+    if (!read_escaped(d.dict2, n2)) return false;
     if (off != len) return false;
     d.build_tables();
     return true;
@@ -7529,20 +13363,34 @@ static bool deserialize_dict(const uint8_t *p, size_t len, DynDict &d) {
 // Pre-Transform Config & Tokenizers
 // ---------------------------------------------------------------------------
 enum class XfmMode { None, Subword, SubwordDual, SubwordFold };
-enum class CodeOrder { Freq, Alpha, Suffix, ClassFreq, ClassAlpha };
+enum class CodeOrder { Freq, Alpha, Suffix, ClassFreq, ClassAlpha, LenClassAlpha, ClassLenAlpha, TransPrev, TransSucc, TransCtx, TransChain };
 
 struct XfmConfig {
     XfmMode mode = XfmMode::SubwordFold;
     CodeOrder order1 = CodeOrder::Alpha;
-    CodeOrder order2 = CodeOrder::Alpha;
+    CodeOrder order2 = CodeOrder::ClassAlpha;
     int max_mods = 5;        // bare, ' ', Cap, ' '+Cap, '_'
-    int max_p2 = 4;          // up to 4 prefix blocks (1024 canonical stems -> up to 5120 folded forms!)
+    int mod_disable = 0;     // bitmask of adaptive modifiers forbidden for this input
+    int max_p2 = 3;          // up to 3 prefix blocks; larger caps are not profitable at MiB scale
     int max_n2 = 1024;
     int min_freq1 = 6;
     int min_freq2 = 6;
     int min_save_2b = 12;
+    int cost1_mult = 0;      // 0 = existing size-adaptive default
+    int cost1_bias = -1;     // -1 = existing size-adaptive default
+    int cost2_mult = 0;      // 0 = size-adaptive (3 small, 4 for large/saturated inputs)
     int reclaim_mode = 2;    // exact 2-pass zero-escape residual byte reclamation
+    int esc_reclaim = 0;     // optionally turn a proven-unused escape marker into one more 1-byte code
+    int reclaim_max = 0;     // mode-1 residual frequency cap; 0 = legacy n/20000
+    int reclaim_cap = 180;   // maximum mode-1 code-pool size
     bool merge_brackets = false;
+    int phrase_mode = 4;     // adaptive syntax-aligned two-pass phrase recombination
+    int phrase_min = 32;     // minimum exact occurrences before a syntactic phrase is eligible
+    int phrase_max = 8;      // maximum number of distinct phrase idioms per pass
+    int phrase_max1 = 0;     // two-pass first-shape quota; 0 = phrase_max / 2
+    int phrase_len = 24;     // maximum merged phrase byte length
+    int phrase_score = 0;    // 0 frequency, 1 frequency * (len - 1)
+    int phrase_shape = 0;    // 0 all; otherwise bitmask of syntax-shape classes
     uint16_t cm_bits = 1 | 2 | 4 | 8 | 16 | 64 | 256 | 2048 | 8192; // 10591
     int lr_shift = 8;
     int apm_rate = 7;
@@ -7707,6 +13555,174 @@ struct StrViewHash {
     }
 };
 
+// Frequency-gated, syntax-aligned causal phrase merging.  The base tokenizer
+// remains the only segmentation oracle: candidate phrases are exact contiguous
+// byte strings whose boundaries align with two (optionally three) adjacent
+// syntactic spans.  Selection and application are deterministic left-to-right
+// processes over the input, so encode/decode need no additional side data --
+// merged phrases simply compete in the ordinary reversible dictionaries.
+static void merge_phrase_spans(const uint8_t *data, std::vector<Span> &spans,
+                               int mode, int min_freq, int max_phrases,
+                               int max_len, int score_mode, int shape_mask) {
+    if (mode <= 0 || min_freq <= 0 || max_phrases <= 0 || spans.size() < 2) return;
+    max_len = std::clamp(max_len, 2, 24);
+    int rounds = (mode == 3) ? 2 : 1;
+    for (int round = 0; round < rounds; ++round) {
+        struct PStats {
+            uint64_t freq = 0;
+            uint64_t left_adj = 0;
+            uint64_t right_adj = 0;
+            uint16_t len1 = 0;
+            uint16_t len2 = 0;
+        };
+        std::unordered_map<std::string_view, PStats, StrViewHash> pcnt;
+        pcnt.reserve(spans.size() / 2 + 64);
+        std::unordered_map<std::string_view, uint64_t, StrViewHash> left_total;
+        std::unordered_map<std::string_view, uint64_t, StrViewHash> right_total;
+        left_total.reserve(spans.size() / 2 + 64);
+        right_total.reserve(spans.size() / 2 + 64);
+        auto contiguous_len = [&](size_t i, size_t width) -> size_t {
+            size_t total = 0;
+            for (size_t k = 0; k < width; ++k) total += spans[i + k].len;
+            return total;
+        };
+        auto pure_alpha = [&](size_t i) -> bool {
+            if (spans[i].len == 0) return false;
+            for (size_t k = 0; k < spans[i].len; ++k) {
+                if (!is_alpha(data[spans[i].off + k])) return false;
+            }
+            return true;
+        };
+        auto wordish = [&](size_t i) -> bool {
+            size_t st = 0;
+            uint8_t c0 = data[spans[i].off];
+            if ((c0 == ' ' || c0 == '_' || c0 == '.' || c0 == '(') && spans[i].len > 1) st = 1;
+            if (st >= spans[i].len) return false;
+            for (size_t k = st; k < spans[i].len; ++k) {
+                if (!is_alpha(data[spans[i].off + k])) return false;
+            }
+            return true;
+        };
+        auto pure_punct = [&](size_t i) -> bool {
+            if (spans[i].len == 0 || spans[i].len > 4) return false;
+            for (size_t k = 0; k < spans[i].len; ++k) {
+                uint8_t c = data[spans[i].off + k];
+                if (!(c >= 33 && c < 127 && !is_wordc(c))) return false;
+            }
+            return true;
+        };
+        auto shape_bit = [&](size_t i) -> int {
+            bool a_alpha = pure_alpha(i), b_alpha = pure_alpha(i + 1);
+            bool a_word = wordish(i), b_word = wordish(i + 1);
+            bool a_punct = pure_punct(i), b_punct = pure_punct(i + 1);
+            if (a_alpha && b_alpha) return 1;       // intra-word Camel/snake fragment chain
+            if (a_word && b_punct) return 2;        // token + trailing punctuation
+            if (a_punct && b_word) return 4;        // punctuation + token
+            if (data[spans[i].off] == '\n') return 8; // newline/indentation initiated idiom
+            if (a_punct && b_punct) return 16;      // punctuation cluster
+            if (a_word && b_word) return 32;        // broader word/prefixed-word chain
+            return 64;
+        };
+        for (size_t i = 0; i + 1 < spans.size(); ++i) {
+            std::string_view lsv((const char *)(data + spans[i].off), spans[i].len);
+            std::string_view rsv((const char *)(data + spans[i + 1].off), spans[i + 1].len);
+            left_total[lsv]++;
+            right_total[rsv]++;
+            int sh = shape_bit(i);
+            if (shape_mask != 0 && (sh & shape_mask) == 0) continue;
+            size_t len2 = contiguous_len(i, 2);
+            if (len2 <= (size_t)max_len) {
+                auto &ps = pcnt[std::string_view((const char *)(data + spans[i].off), len2)];
+                if (ps.freq == 0) {
+                    ps.len1 = spans[i].len;
+                    ps.len2 = spans[i + 1].len;
+                }
+                ++ps.freq;
+            }
+            if (mode == 2 && i + 2 < spans.size()) {
+                size_t len3 = len2 + spans[i + 2].len;
+                if (len3 <= (size_t)max_len) {
+                    auto &ps = pcnt[std::string_view((const char *)(data + spans[i].off), len3)];
+                    if (ps.freq == 0) {
+                        ps.len1 = (uint16_t)len2;
+                        ps.len2 = spans[i + 2].len;
+                    }
+                    ++ps.freq;
+                }
+            }
+        }
+        struct PCand { std::string_view s; uint64_t freq; long double score; };
+        std::vector<PCand> cands;
+        cands.reserve(pcnt.size());
+        for (const auto &kv : pcnt) {
+            const PStats &ps = kv.second;
+            if (ps.freq < (uint64_t)min_freq) continue;
+            long double f = (long double)ps.freq;
+            long double sc = f;
+            if (score_mode == 1) {
+                sc = f * (long double)(kv.first.size() > 0 ? kv.first.size() - 1 : 0);
+            } else if (score_mode >= 2 && score_mode <= 6) {
+                std::string_view lsv(kv.first.data(), ps.len1);
+                std::string_view rsv(kv.first.data() + ps.len1, ps.len2);
+                uint64_t lt = 1, rt = 1;
+                auto il = left_total.find(lsv);
+                auto ir = right_total.find(rsv);
+                if (il != left_total.end()) lt = il->second;
+                if (ir != right_total.end()) rt = ir->second;
+                long double cp = f / (long double)std::max<uint64_t>(1, lt);
+                long double cn = f / (long double)std::max<uint64_t>(1, rt);
+                if (score_mode == 2) sc = f * cp;
+                else if (score_mode == 3) sc = f * std::max(cp, cn);
+                else if (score_mode == 4) sc = f * std::min(cp, cn);
+                else if (score_mode == 5) sc = f * cp * cp;
+                else sc = f * (cp + cn) * 0.5L;
+            }
+            cands.push_back({kv.first, ps.freq, sc});
+        }
+        if (cands.empty()) break;
+        std::sort(cands.begin(), cands.end(), [](const PCand &a, const PCand &b) {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.freq != b.freq) return a.freq > b.freq;
+            return a.s < b.s;
+        });
+        if (cands.size() > (size_t)max_phrases) cands.resize((size_t)max_phrases);
+        std::unordered_map<std::string_view, uint8_t, StrViewHash> selected;
+        selected.reserve(cands.size() * 2 + 8);
+        for (const auto &c : cands) selected.emplace(c.s, 1);
+
+        std::vector<Span> merged;
+        merged.reserve(spans.size());
+        size_t i = 0;
+        size_t merged_count = 0;
+        while (i < spans.size()) {
+            size_t best_width = 0;
+            size_t best_len = 0;
+            size_t max_width = (mode == 2) ? 3 : 2;
+            for (size_t width = max_width; width >= 2; --width) {
+                if (i + width > spans.size()) continue;
+                size_t total = contiguous_len(i, width);
+                if (total > (size_t)max_len) continue;
+                std::string_view key((const char *)(data + spans[i].off), total);
+                if (selected.find(key) != selected.end()) {
+                    best_width = width;
+                    best_len = total;
+                    break;
+                }
+            }
+            if (best_width != 0) {
+                merged.push_back({spans[i].off, (uint16_t)best_len});
+                i += best_width;
+                ++merged_count;
+            } else {
+                merged.push_back(spans[i]);
+                ++i;
+            }
+        }
+        spans.swap(merged);
+        if (merged_count == 0 || mode != 3) break;
+    }
+}
+
 static int token_semantic_class(const std::string &s) {
     if (s.empty()) return 11;
     uint8_t c0 = (uint8_t)s[0];
@@ -7759,6 +13775,27 @@ static void order_tokens(std::vector<std::pair<std::string, uint64_t>> &items, C
             if (a.second != b.second) return a.second > b.second;
             return a.first < b.first;
         });
+    } else if (order == CodeOrder::LenClassAlpha) {
+        std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) {
+            if (a.first.size() != b.first.size()) return a.first.size() < b.first.size();
+            int ca = token_semantic_class(a.first);
+            int cb = token_semantic_class(b.first);
+            if (ca != cb) return ca < cb;
+            return a.first < b.first;
+        });
+    } else if (order == CodeOrder::ClassLenAlpha) {
+        std::array<uint64_t, 16> cls_freq{};
+        for (const auto &it : items) cls_freq[token_semantic_class(it.first)] += it.second;
+        std::sort(items.begin(), items.end(), [&](const auto &a, const auto &b) {
+            int ca = token_semantic_class(a.first);
+            int cb = token_semantic_class(b.first);
+            if (ca != cb) {
+                if (cls_freq[ca] != cls_freq[cb]) return cls_freq[ca] > cls_freq[cb];
+                return ca < cb;
+            }
+            if (a.first.size() != b.first.size()) return a.first.size() < b.first.size();
+            return a.first < b.first;
+        });
     } else {
         std::array<uint64_t, 16> cls_freq{};
         for (const auto &it : items) cls_freq[token_semantic_class(it.first)] += it.second;
@@ -7772,6 +13809,200 @@ static void order_tokens(std::vector<std::pair<std::string, uint64_t>> &items, C
             return a.first < b.first;
         });
     }
+}
+
+static inline bool is_transition_order(CodeOrder order) noexcept {
+    return order == CodeOrder::TransPrev || order == CodeOrder::TransSucc ||
+           order == CodeOrder::TransCtx || order == CodeOrder::TransChain;
+}
+
+static bool decompose_span(std::string_view sv, XfmMode mode, int &mod, std::string &stem_out);
+
+struct TokenTransitionStats {
+    size_t n1 = 0;
+    size_t n2 = 0;
+    std::vector<uint64_t> freq;
+    std::vector<std::unordered_map<int, uint32_t>> ctx;
+    std::vector<std::unordered_map<int, uint32_t>> pred;
+    std::vector<std::unordered_map<int, uint32_t>> succ;
+};
+
+static TokenTransitionStats collect_token_transitions(
+        const uint8_t *data, const std::vector<Span> &spans, XfmMode mode, int max_mods,
+        size_t real_p2, const std::array<bool, NUM_MODS> &mod_active,
+        const std::vector<std::pair<std::string, uint64_t>> &top1,
+        const std::vector<std::pair<std::string, uint64_t>> &top2) {
+    TokenTransitionStats st;
+    st.n1 = top1.size();
+    st.n2 = top2.size();
+    const size_t n = st.n1 + st.n2;
+    st.freq.assign(n, 0);
+    st.ctx.resize(n);
+    st.pred.resize(n);
+    st.succ.resize(n);
+    if (n == 0) return st;
+
+    std::unordered_map<std::string_view, uint32_t, StrViewHash> id1;
+    std::unordered_map<std::string_view, uint32_t, StrViewHash> id2;
+    id1.reserve(st.n1 * 2 + 16);
+    id2.reserve(st.n2 * 2 + 16);
+    for (size_t i = 0; i < st.n1; ++i) {
+        id1.emplace(top1[i].first, (uint32_t)i);
+        st.freq[i] = top1[i].second;
+    }
+    for (size_t i = 0; i < st.n2; ++i) {
+        id2.emplace(top2[i].first, (uint32_t)i);
+        st.freq[st.n1 + i] = top2[i].second;
+    }
+
+    std::vector<int> occ;
+    occ.reserve(spans.size());
+    std::string tmp_stem;
+    for (const auto &sp : spans) {
+        std::string_view sv((const char *)(data + sp.off), sp.len);
+        int cur = -1;
+        if (sp.len >= 2) {
+            auto it1 = id1.find(sv);
+            if (it1 != id1.end()) cur = (int)it1->second;
+        }
+        if (cur < 0 && sp.len >= 3 && real_p2 > 0) {
+            int m = 0;
+            if (decompose_span(sv, mode, m, tmp_stem) && m < max_mods && mod_active[m]) {
+                auto it2 = id2.find(tmp_stem);
+                if (it2 != id2.end()) cur = (int)(st.n1 + it2->second);
+            }
+        }
+        occ.push_back(cur);
+    }
+
+    int prev = -1;
+    for (int cur : occ) {
+        if (cur < 0) continue;
+        if (prev >= 0) {
+            st.succ[prev][cur]++;
+            st.pred[cur][prev]++;
+            st.ctx[prev][cur * 2]++;
+            st.ctx[cur][prev * 2 + 1]++;
+        }
+        prev = cur;
+    }
+    return st;
+}
+
+static void apply_transition_order(std::vector<std::pair<std::string, uint64_t>> &items,
+                                   const TokenTransitionStats &st, size_t global_off,
+                                   CodeOrder order) {
+    const size_t m = items.size();
+    if (m <= 2) return;
+    std::vector<size_t> ids(m);
+    std::iota(ids.begin(), ids.end(), 0);
+
+    if (order == CodeOrder::TransPrev || order == CodeOrder::TransSucc) {
+        // Cluster tokens by their dominant causal neighbour.  The neighbour
+        // reference order itself is frequency/lexicographic over the union of
+        // both token banks, keeping the permutation input-driven and stable.
+        const size_t n = st.n1 + st.n2;
+        std::vector<size_t> ref(n);
+        std::iota(ref.begin(), ref.end(), 0);
+        std::sort(ref.begin(), ref.end(), [&](size_t a, size_t b) {
+            if (st.freq[a] != st.freq[b]) return st.freq[a] > st.freq[b];
+            return a < b;
+        });
+        std::vector<size_t> ref_rank(n);
+        for (size_t i = 0; i < n; ++i) ref_rank[ref[i]] = i;
+        std::stable_sort(ids.begin(), ids.end(), [&](size_t ia, size_t ib) {
+            auto dom = [&](size_t x) -> size_t {
+                int g = (int)(global_off + x);
+                const auto &mp = (order == CodeOrder::TransPrev) ? st.pred[g] : st.succ[g];
+                int best = -1;
+                uint32_t bc = 0;
+                for (const auto &kv : mp) {
+                    if (kv.second > bc || (kv.second == bc && best >= 0 && ref_rank[kv.first] < ref_rank[best])) {
+                        best = kv.first;
+                        bc = kv.second;
+                    }
+                }
+                return best >= 0 ? ref_rank[best] : n;
+            };
+            size_t da = dom(ia), db = dom(ib);
+            if (da != db) return da < db;
+            if (items[ia].second != items[ib].second) return items[ia].second > items[ib].second;
+            return items[ia].first < items[ib].first;
+        });
+    } else {
+        // Greedy nearest-neighbour/context-similarity ordering.  For TransCtx the
+        // affinity is cosine similarity of sparse left/right causal context
+        // distributions; for TransChain it is direct normalized transition mass.
+        auto dot_ctx = [&](int a, int b) -> long double {
+            const auto *pa = &st.ctx[a], *pb = &st.ctx[b];
+            if (pa->size() > pb->size()) std::swap(pa, pb);
+            uint64_t dot = 0;
+            for (const auto &kv : *pa) {
+                auto it = pb->find(kv.first);
+                if (it != pb->end()) dot += (uint64_t)kv.second * it->second;
+            }
+            return (long double)dot;
+        };
+        auto direct_aff = [&](int a, int b) -> long double {
+            uint64_t ab = 0, ba = 0;
+            auto ia = st.succ[a].find(b);
+            auto ib = st.succ[b].find(a);
+            if (ia != st.succ[a].end()) ab = ia->second;
+            if (ib != st.succ[b].end()) ba = ib->second;
+            long double den = (long double)std::max<uint64_t>(1, st.freq[a] + st.freq[b]);
+            return (long double)(ab + ba) / den;
+        };
+        std::vector<long double> norm(st.n1 + st.n2, 0.0);
+        if (order == CodeOrder::TransCtx) {
+            for (size_t i = 0; i < norm.size(); ++i) {
+                uint64_t q = 0;
+                for (const auto &kv : st.ctx[i]) q += (uint64_t)kv.second * kv.second;
+                norm[i] = std::sqrt((long double)q);
+            }
+        }
+        auto seed_cmp = [&](size_t a, size_t b) {
+            if (items[a].second != items[b].second) return items[a].second > items[b].second;
+            return items[a].first < items[b].first;
+        };
+        std::vector<size_t> remaining = ids;
+        std::sort(remaining.begin(), remaining.end(), seed_cmp);
+        std::vector<size_t> out;
+        out.reserve(m);
+        size_t cur = remaining.front();
+        out.push_back(cur);
+        remaining.erase(remaining.begin());
+        while (!remaining.empty()) {
+            int gcur = (int)(global_off + cur);
+            size_t best = remaining.front();
+            long double best_aff = -1.0;
+            size_t best_pos = 0;
+            for (size_t pos = 0; pos < remaining.size(); ++pos) {
+                size_t cand = remaining[pos];
+                int gc = (int)(global_off + cand);
+                long double aff = 0.0;
+                if (order == CodeOrder::TransCtx) {
+                    long double dn = norm[gcur] * norm[gc];
+                    if (dn > 0.0) aff = dot_ctx(gcur, gc) / dn;
+                } else {
+                    aff = direct_aff(gcur, gc);
+                }
+                if (aff > best_aff || (aff == best_aff && seed_cmp(cand, best))) {
+                    best_aff = aff;
+                    best = cand;
+                    best_pos = pos;
+                }
+            }
+            cur = best;
+            out.push_back(cur);
+            remaining.erase(remaining.begin() + best_pos);
+        }
+        ids = std::move(out);
+    }
+
+    std::vector<std::pair<std::string, uint64_t>> reordered;
+    reordered.reserve(m);
+    for (size_t id : ids) reordered.push_back(std::move(items[id]));
+    items = std::move(reordered);
 }
 
 // Decompose a span into (modifier 0..5, canonical bare stem) for Fold / Dual modes!
@@ -7871,6 +14102,25 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
     int max_mods = (cfg.mode == XfmMode::Subword) ? 1 : (cfg.mode == XfmMode::SubwordDual ? 2 : std::clamp(cfg.max_mods, 1, NUM_MODS));
     std::vector<Span> spans;
     tokenize_subword(data, n, (cfg.mode == XfmMode::SubwordFold) ? max_mods : 0, cfg.merge_brackets, spans);
+    if (cfg.phrase_mode == 4) {
+        // Two-pass syntax alignment: recompose frequent intra-word chains first,
+        // then attach only the strongest trailing-punctuation idioms.  The two
+        // shapes have very different frequency scales, so independent frequency
+        // gates avoid punctuation crowding out morphological atoms.
+        int first_quota = (cfg.phrase_max1 > 0) ? cfg.phrase_max1 : std::max(1, cfg.phrase_max / 2);
+        merge_phrase_spans(data, spans, 1, cfg.phrase_min, first_quota,
+                           cfg.phrase_len, cfg.phrase_score, 1);
+        // Large inputs saturate the 2-byte stem dictionary.  There the broad
+        // punctuation pass displaces more valuable stems, so keep only the
+        // conservative intra-word pass; small inputs still have spare capacity.
+        if (n < (2u << 20)) {
+            merge_phrase_spans(data, spans, 1, cfg.phrase_min, cfg.phrase_max,
+                               cfg.phrase_len, cfg.phrase_score, 2);
+        }
+    } else {
+        merge_phrase_spans(data, spans, cfg.phrase_mode, cfg.phrase_min, cfg.phrase_max,
+                           cfg.phrase_len, cfg.phrase_score, cfg.phrase_shape);
+    }
 
     std::unordered_map<std::string_view, uint64_t, StrViewHash> exact_cnt;
     exact_cnt.reserve(std::min<size_t>(spans.size() / 2 + 1024, 200000));
@@ -7937,12 +14187,21 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
         }
     } else {
         // reclaim_mode == 1: rare bytes <= n / 20000
-        uint64_t max_res = std::max<uint64_t>(2, n / 20000);
+        uint64_t max_res = (cfg.reclaim_max > 0) ? (uint64_t)cfg.reclaim_max : std::max<uint64_t>(2, n / 20000);
         if (!zero_raw.empty()) {
             dict.has_esc = true;
             dict.esc_byte = zero_raw.back();
             for (size_t i = 0; i + 1 < zero_raw.size(); ++i) pool.push_back(zero_raw[i]);
-            for (int b = 0; b < 256 && pool.size() < 180; ++b) {
+            std::vector<int> rare_order(256);
+            std::iota(rare_order.begin(), rare_order.end(), 0);
+            std::stable_sort(rare_order.begin(), rare_order.end(), [&](int a, int b) {
+                if (res_freq[a] != res_freq[b]) return res_freq[a] < res_freq[b];
+                if (raw_freq[a] != raw_freq[b]) return raw_freq[a] < raw_freq[b];
+                return a < b;
+            });
+            int cap = std::clamp(cfg.reclaim_cap, 16, 240);
+            for (int b : rare_order) {
+                if ((int)pool.size() >= cap) break;
                 if (raw_freq[b] > 0 && res_freq[b] <= max_res) pool.push_back((uint8_t)b);
             }
         }
@@ -7985,6 +14244,8 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
     int eff_mf1 = (n < 131072) ? std::max(cfg.min_freq1, 10) : cfg.min_freq1;
     int eff_c1_mult = (n < 131072) ? 6 : 3;
     int eff_c1_bias = (n < 131072) ? 28 : 12;
+    if (cfg.cost1_mult > 0) eff_c1_mult = cfg.cost1_mult;
+    if (cfg.cost1_bias >= 0) eff_c1_bias = cfg.cost1_bias;
     struct Cand1 { std::string s; uint64_t freq; int64_t score; };
     std::vector<Cand1> cands1;
     cands1.reserve(exact_cnt.size());
@@ -8017,7 +14278,7 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
     // Aggregate stems across all modifiers (excluding tokens already in tent_d1)
     struct StemStats { std::array<uint64_t, NUM_MODS> f{}; };
     std::unordered_map<std::string, StemStats> stems;
-    stems.reserve(exact_cnt.size() / 2 + 64);
+    stems.reserve((n > (3ULL * 1024 * 1024) / 2 ? exact_cnt.size() : exact_cnt.size() / 2) + 64);
     std::string tmp_stem;
     for (const auto &kv : exact_cnt) {
         if (tent_d1.count(kv.first)) continue;
@@ -8052,6 +14313,9 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
         }
     }
 
+    for (int m = 0; m < NUM_MODS; ++m) {
+        if (cfg.mod_disable & (1 << m)) mod_active[m] = false;
+    }
     int num_active_mods = 0;
     for (int m = 0; m < NUM_MODS; ++m) if (mod_active[m]) ++num_active_mods;
 
@@ -8059,7 +14323,7 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
     auto build_top2 = [&](const std::unordered_map<std::string_view, int32_t, StrViewHash> &excl_d1,
                           size_t max_n2_cap) -> std::vector<std::pair<std::string, uint64_t>> {
         std::unordered_map<std::string, StemStats> st;
-        st.reserve(exact_cnt.size() / 2 + 64);
+        st.reserve((n > (3ULL * 1024 * 1024) / 2 ? exact_cnt.size() : exact_cnt.size() / 2) + 64);
         for (const auto &kv : exact_cnt) {
             if (excl_d1.count(kv.first)) continue;
             int m = 0;
@@ -8086,7 +14350,8 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
             }
             bool is_u = ((uint8_t)kv.first[0] >= 128);
             bool must_u = (cfg.reclaim_mode == 2 && is_u && uses >= 2);
-            int64_t sc = gross - (3 * len + cfg.min_save_2b);
+            int eff_cost2_mult = cfg.cost2_mult > 0 ? cfg.cost2_mult : (n >= (2u << 20) ? 4 : 3);
+            int64_t sc = gross - ((int64_t)eff_cost2_mult * len + cfg.min_save_2b);
             if (must_u || ((int64_t)uses >= cfg.min_freq2 && sc > 0)) {
                 c2.push_back({kv.first, uses, sc, must_u});
             }
@@ -8122,7 +14387,7 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
     std::unordered_map<std::string_view, int32_t, StrViewHash> final_d1;
     final_d1.reserve(max_n1 * 2 + 16);
     for (size_t i = 0; i < cands1.size() && top1.size() < max_n1; ++i) {
-        top1.push_back({cands1[i].s, cands1[i].freq});
+        top1.push_back({std::string(cands1[i].s), cands1[i].freq});
         final_d1.emplace(cands1[i].s, (int32_t)i);
     }
     if (real_p2 > 0) {
@@ -8187,15 +14452,70 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
             // Pull additional tokens into top1 (never removing from top2 so exact_res stays 0!)
             for (size_t i = top1.size(); i < cands1.size() && top1.size() < dict.codes1.size(); ++i) {
                 if (!final_d1.count(cands1[i].s)) {
-                    top1.push_back({cands1[i].s, cands1[i].freq});
+                    top1.push_back({std::string(cands1[i].s), cands1[i].freq});
                     final_d1.emplace(cands1[i].s, (int32_t)top1.size());
                 }
             }
         }
     }
 
-    order_tokens(top1, cfg.order1);
-    order_tokens(top2, cfg.order2);
+    // Zero-escape safety-byte reclamation.  The escape byte is only a marker;
+    // when the exact causal encoding simulation proves that no literal byte
+    // needs escaping, the marker never occurs in the transformed stream.  It
+    // can therefore become one additional one-byte dictionary code, coverage
+    // strictly increases, and the zero-escape invariant is preserved.
+    if (cfg.esc_reclaim != 0 && dict.has_esc && top1.size() < cands1.size()) {
+        std::unordered_map<std::string_view, uint8_t, StrViewHash> sim2;
+        sim2.reserve(top2.size() * 2 + 16);
+        for (const auto &kv : top2) sim2.emplace(kv.first, 1);
+        uint64_t simulated_escapes = 0;
+        for (const auto &sp : spans) {
+            std::string_view sv((const char *)(data + sp.off), sp.len);
+            bool covered = false;
+            if (sp.len >= 2 && final_d1.count(sv)) covered = true;
+            if (!covered && sp.len >= 3 && real_p2 > 0) {
+                int m = 0;
+                if (decompose_span(sv, cfg.mode, m, tmp_stem) && m < max_mods && mod_active[m] && sim2.count(tmp_stem)) {
+                    covered = true;
+                }
+            }
+            if (!covered) {
+                for (size_t k = 0; k < sp.len; ++k) {
+                    uint8_t b = data[sp.off + k];
+                    if (dict.role[b] != 0) ++simulated_escapes;
+                }
+            }
+        }
+        if (simulated_escapes == 0) {
+            size_t add = cands1.size();
+            for (size_t i = 0; i < cands1.size(); ++i) {
+                if (!final_d1.count(cands1[i].s)) {
+                    add = i;
+                    break;
+                }
+            }
+            if (add < cands1.size()) {
+                dict.codes1.push_back(dict.esc_byte);
+                top1.push_back({cands1[add].s, cands1[add].freq});
+                final_d1.emplace(cands1[add].s, (int32_t)top1.size());
+                dict.has_esc = false;
+                dict.esc_byte = 0;
+                dict.build_tables();
+            }
+        }
+    }
+
+    if (is_transition_order(cfg.order1) || is_transition_order(cfg.order2)) {
+        TokenTransitionStats trans = collect_token_transitions(
+            data, spans, cfg.mode, max_mods, real_p2, mod_active, top1, top2);
+        if (is_transition_order(cfg.order1)) apply_transition_order(top1, trans, 0, cfg.order1);
+        else order_tokens(top1, cfg.order1);
+        if (is_transition_order(cfg.order2)) apply_transition_order(top2, trans, top1.size(), cfg.order2);
+        else order_tokens(top2, cfg.order2);
+    } else {
+        order_tokens(top1, cfg.order1);
+        order_tokens(top2, cfg.order2);
+    }
 
     dict.codes1.resize(top1.size());
     dict.dict1.clear();
@@ -8385,8 +14705,10 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         }
     }
 
-    if (!use_nctr && cfg.mode != XfmMode::None && fsize >= 4096) {
-        bool ok = build_and_encode_subword(input_data, fsize, cfg, dict, xfm_data);
+    XfmConfig eff_cfg = cfg;
+    if (fsize > (3ULL * 1024 * 1024) / 2 && eff_cfg.max_mods == 5) eff_cfg.max_mods = 6;
+    if (!use_nctr && eff_cfg.mode != XfmMode::None && fsize >= 4096) {
+        bool ok = build_and_encode_subword(input_data, fsize, eff_cfg, dict, xfm_data);
         if (ok && !xfm_data.empty()) {
             dict_raw = serialize_dict(dict);
             if ((__uint128_t)(xfm_data.size() + dict_raw.size() / 2) * FUS_XFM_GATE_NUM <= (__uint128_t)fsize * FUS_XFM_GATE_DEN) {
@@ -8447,12 +14769,30 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         }
     }
 
+    const bool scale_models = stream_size > (3ULL * 1024 * 1024) / 2;
+    const int geom_hs = scale_models ? 2 : 0;
+    const ModelGeom geom = ModelGeom::policy_geom(geom_hs, threads <= 1);
+
     uint32_t npar = 1;
     if (stream_size > 0) {
         if (block_size > 0) {
             npar = (uint32_t)((stream_size + block_size - 1) / block_size);
         } else {
-            uint64_t max_blk = std::max<uint64_t>(1, stream_size / (128 * 1024));
+            uint64_t min_payload_blk = 128 * 1024ULL;
+            bool round_up = false;
+            if (seed_kb != 0) {
+                min_payload_blk = 512 * 1024ULL;
+                if (stream_size >= 12ULL * 1024 * 1024) {
+                    min_payload_blk = 4ULL * 1024 * 1024;
+                    round_up = true;
+                } else if (stream_size >= 4ULL * 1024 * 1024) {
+                    min_payload_blk = 2ULL * 1024 * 1024;
+                }
+            }
+            uint64_t max_blk = round_up
+                ? (stream_size + min_payload_blk - 1) / min_payload_blk
+                : stream_size / min_payload_blk;
+            max_blk = std::max<uint64_t>(1, max_blk);
             npar = (uint32_t)std::min<uint64_t>(threads, max_blk);
         }
     }
@@ -8461,7 +14801,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     uint64_t seed_target = 0;
     if (seed_kb < 0) {
         if (threads > 1 && npar > 1 && fsize >= 2ULL * 1024 * 1024) {
-            seed_target = (fsize >= 8ULL * 1024 * 1024) ? 512ULL * 1024 : 256ULL * 1024;
+            seed_target = (fsize >= 8ULL * 1024 * 1024) ? 1024ULL * 1024 : 256ULL * 1024;
         }
     } else if (seed_kb > 0) {
         seed_target = (uint64_t)(uint32_t)seed_kb * 1024ULL;
@@ -8519,7 +14859,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         std::unique_ptr<Predictor> seed_pred;
         comp_blocks[0].payload = compress_block_capture(
             stream_ptr, seed_len, level, use_xfm ? &dict : nullptr,
-            eff_bits, eff_lr, eff_apm, seed_pred);
+            eff_bits, eff_lr, eff_apm, seed_pred, geom);
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
         std::atomic<uint32_t> next_blk{1};
@@ -8551,7 +14891,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                     if (bi >= nblocks) break;
                     comp_blocks[bi] = compress_block_auto(
                         stream_ptr + ranges[bi].off, ranges[bi].len, level,
-                        use_xfm ? &dict : nullptr, eff_bits, eff_lr, eff_apm);
+                        use_xfm ? &dict : nullptr, eff_bits, eff_lr, eff_apm, geom);
                 }
             });
         }
@@ -8564,7 +14904,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     uint8_t archive_version = use_nctr ? 7 : ((seed_len > 0) ? 6 : 5);
     header.push_back(archive_version);
     header.push_back((uint8_t)level);
-    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u)));
+    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u) | ((uint8_t)geom.policy_id() << 4)));
     header.push_back((uint8_t)((eff_lr & 15) | ((eff_apm & 15) << 4)));
     write_u64(header, fsize);
     if (use_xfm) {
@@ -8695,8 +15035,9 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     int level = comp[5];
     bool use_xfm = (comp[6] & 1u) != 0;
     bool use_nctr = (comp[6] & 2u) != 0;
+    const ModelGeom geom = ModelGeom::from_policy_id((comp[6] >> 4) & 7);
     uint8_t rates = comp[7];
-    if (ver != 4 && ver != 5 && ver != FORMAT_VERSION && ver != 7 && ver != 8) {
+    if (ver < 4 || ver > FORMAT_VERSION) {
         std::fprintf(stderr, "unsupported format version %u\n", ver);
         return result;
     }
@@ -8827,7 +15168,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         decompress_block_capture(comp + metas[0].comp_off, metas[0].comp_len,
                                  stream_out.data(), seed_len, level,
                                  use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
-                                 lr_shift, apm_rate, seed_pred);
+                                 lr_shift, apm_rate, seed_pred, geom);
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
         std::atomic<uint32_t> next_blk{1};
@@ -8900,14 +15241,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                         if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
                                                       stream_out.data() + m.raw_off, m.raw_len,
                                                       level, use_xfm ? &dict : nullptr,
-                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate)) {
+                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom)) {
                             blocks_ok = false;
                             break;
                         }
                     } else {
                         decompress_block(comp + m.comp_off, m.comp_len,
                                          stream_out.data() + m.raw_off, m.raw_len, level,
-                                         use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate);
+                                         use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom);
                     }
                 }
             });
@@ -8991,6 +15332,12 @@ static pipr_fusion::CodeOrder parse_order(const std::string &o) {
     if (o == "suffix") return pipr_fusion::CodeOrder::Suffix;
     if (o == "class_freq") return pipr_fusion::CodeOrder::ClassFreq;
     if (o == "class_alpha") return pipr_fusion::CodeOrder::ClassAlpha;
+    if (o == "len_class_alpha") return pipr_fusion::CodeOrder::LenClassAlpha;
+    if (o == "class_len_alpha") return pipr_fusion::CodeOrder::ClassLenAlpha;
+    if (o == "trans_prev") return pipr_fusion::CodeOrder::TransPrev;
+    if (o == "trans_succ") return pipr_fusion::CodeOrder::TransSucc;
+    if (o == "trans_ctx") return pipr_fusion::CodeOrder::TransCtx;
+    if (o == "trans_chain") return pipr_fusion::CodeOrder::TransChain;
     std::fprintf(stderr, "unknown order %s\n", o.c_str());
     std::exit(1);
 }
@@ -9043,13 +15390,27 @@ int main(int argc, char **argv) {
         } else if (a == "--order1" && i + 1 < argc) cfg.order1 = parse_order(argv[++i]);
         else if (a == "--order2" && i + 1 < argc) cfg.order2 = parse_order(argv[++i]);
         else if (a == "--max-mods" && i + 1 < argc) cfg.max_mods = std::atoi(argv[++i]);
+        else if (a == "--mod-disable" && i + 1 < argc) cfg.mod_disable = std::atoi(argv[++i]);
         else if (a == "--max-p2" && i + 1 < argc) cfg.max_p2 = std::atoi(argv[++i]);
         else if (a == "--max-n2" && i + 1 < argc) cfg.max_n2 = std::atoi(argv[++i]);
         else if (a == "--min-freq1" && i + 1 < argc) cfg.min_freq1 = std::atoi(argv[++i]);
         else if (a == "--min-freq2" && i + 1 < argc) cfg.min_freq2 = std::atoi(argv[++i]);
         else if (a == "--min-save" && i + 1 < argc) cfg.min_save_2b = std::atoi(argv[++i]);
+        else if (a == "--cost1-mult" && i + 1 < argc) cfg.cost1_mult = std::atoi(argv[++i]);
+        else if (a == "--cost1-bias" && i + 1 < argc) cfg.cost1_bias = std::atoi(argv[++i]);
+        else if (a == "--cost2-mult" && i + 1 < argc) cfg.cost2_mult = std::atoi(argv[++i]);
         else if (a == "--reclaim" && i + 1 < argc) cfg.reclaim_mode = std::atoi(argv[++i]);
+        else if (a == "--esc-reclaim" && i + 1 < argc) cfg.esc_reclaim = std::atoi(argv[++i]);
+        else if (a == "--reclaim-max" && i + 1 < argc) cfg.reclaim_max = std::atoi(argv[++i]);
+        else if (a == "--reclaim-cap" && i + 1 < argc) cfg.reclaim_cap = std::atoi(argv[++i]);
         else if (a == "--brackets" && i + 1 < argc) cfg.merge_brackets = (std::atoi(argv[++i]) != 0);
+        else if (a == "--phrase-mode" && i + 1 < argc) cfg.phrase_mode = std::atoi(argv[++i]);
+        else if (a == "--phrase-min" && i + 1 < argc) cfg.phrase_min = std::atoi(argv[++i]);
+        else if (a == "--phrase-max" && i + 1 < argc) cfg.phrase_max = std::atoi(argv[++i]);
+        else if (a == "--phrase-max1" && i + 1 < argc) cfg.phrase_max1 = std::atoi(argv[++i]);
+        else if (a == "--phrase-len" && i + 1 < argc) cfg.phrase_len = std::atoi(argv[++i]);
+        else if (a == "--phrase-score" && i + 1 < argc) cfg.phrase_score = std::atoi(argv[++i]);
+        else if (a == "--phrase-shape" && i + 1 < argc) cfg.phrase_shape = std::atoi(argv[++i]);
         else if (a == "--cm-bits" && i + 1 < argc) cfg.cm_bits = (uint16_t)std::atoi(argv[++i]);
         else if (a == "--lr-shift" && i + 1 < argc) cfg.lr_shift = std::atoi(argv[++i]);
         else if (a == "--apm-rate" && i + 1 < argc) cfg.apm_rate = std::atoi(argv[++i]);
