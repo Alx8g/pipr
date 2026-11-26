@@ -96,6 +96,58 @@ static bool write_bytes(const fs::path &path, const std::vector<uint8_t> &data) 
     return !!out;
 }
 
+static void append_uv64(std::vector<uint8_t> &out, uint64_t v) {
+    while (v >= 128) {
+        out.push_back((uint8_t)((v & 0x7f) | 0x80));
+        v >>= 7;
+    }
+    out.push_back((uint8_t)v);
+}
+
+static void store_u64le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (i * 8));
+}
+
+static void store_u32le(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (i * 8));
+}
+
+static uint64_t fnv1a64_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static std::vector<uint8_t> hostile_fastcm_archive(uint64_t raw_size, uint32_t nblocks) {
+    std::vector<uint8_t> b({'P','I','P','R',6,0,0,0x77});
+    append_uv64(b, raw_size);
+    append_uv64(b, nblocks);
+    append_uv64(b, raw_size);
+    append_uv64(b, 1);
+    b.push_back(0);
+    b.push_back(0);
+    // Seal the framing with the backend's representation checksum so the test
+    // reaches the huge-count/impossible-expansion validator rather than being
+    // rejected merely as a corrupt outer bitstream.
+    for (int i = 0; i < 8; ++i) b.push_back(0);
+    const uint64_t archive_checksum = fnv1a64_bytes(b.data(), b.size());
+    for (int i = 0; i < 8; ++i) b.push_back((uint8_t)(archive_checksum >> (i * 8)));
+    return b;
+}
+
+static std::vector<uint8_t> replace_turbo_backend(std::vector<uint8_t> archive,
+                                                   const std::vector<uint8_t> &backend) {
+    if (archive.size() < 78) return {};
+    archive.resize(78);
+    archive.insert(archive.end(), backend.begin(), backend.end());
+    store_u64le(archive.data() + 66, backend.size());
+    store_u32le(archive.data() + 74, pipr_solid::Crc32::compute(archive.data(), 74));
+    return archive;
+}
+
 static bool write_text(const fs::path &path, const std::string &text) {
     return write_bytes(path, std::vector<uint8_t>(text.begin(), text.end()));
 }
@@ -555,7 +607,7 @@ int main(int argc, char **argv) {
     write_bytes(small / "empty.bin", {});
     write_text(small / "one.bin", "A");
     write_text(small / "hello.txt", "hello hello hello hello hello\n");
-    for (const std::string mode : {"fast", "balanced", "ultra"}) {
+    for (const std::string mode : {"fast", "balanced", "ultra", "turbo"}) {
         for (const std::string name : {"empty.bin", "one.bin", "hello.txt"}) {
             const fs::path in = small / name;
             const fs::path arc = small / (name + "." + mode + ".pipr");
@@ -734,7 +786,7 @@ int main(int argc, char **argv) {
     std::vector<StandardRow> rows;
     const fs::path standard_dir = root / "standard";
     fs::create_directories(standard_dir);
-    for (const std::string mode : {"fast", "balanced"}) {
+    for (const std::string mode : {"fast", "balanced", "turbo"}) {
         for (const std::string &name : standard_names) {
             const fs::path in = inputs / name;
             const fs::path arc = standard_dir / (name + "." + mode + ".pipr");
@@ -821,6 +873,39 @@ int main(int argc, char **argv) {
         expect(write_bytes(ezblocks10m_path, std::vector<uint8_t>(ezblocks10m_archive, ezblocks10m_archive + sizeof(ezblocks10m_archive))), "bomb-ezblocks10m-write");
         CmdResult ezblocks10m_r = run_pipr(pipr, "t " + shell_quote(ezblocks10m_path));
         expect(ezblocks10m_r.rc != 0 && ezblocks10m_r.seconds * 1000.0 < 20.0, "bomb-ezblocks10m-fast-reject");
+    }
+
+    // Turbo-backend hostile framing: huge block counts and impossible expansion
+    // ratios are rejected by the backend before any large output allocation.
+    {
+        const fs::path seed_in = small / "hello.txt";
+        const fs::path valid_arc = root / "turbo-valid.pipr";
+        CmdResult c = run_pipr(pipr, "c --mode turbo " + shell_quote(seed_in) + " " + shell_quote(valid_arc));
+        expect(c.rc == 0, "security-turbo-valid-created");
+        std::vector<uint8_t> valid;
+        expect(read_bytes(valid_arc, valid), "security-turbo-valid-read");
+        if (!valid.empty()) {
+            std::vector<uint8_t> huge_nb = replace_turbo_backend(valid, hostile_fastcm_archive(1, 1000000));
+            write_bytes(root / "turbo-huge-nblocks.pipr", huge_nb);
+            CmdResult r = run_pipr(pipr, "t " + shell_quote(root / "turbo-huge-nblocks.pipr"));
+            expect(r.rc != 0 && r.seconds < 1.0, "security-turbo-huge-nblocks-reject");
+
+            std::vector<uint8_t> huge_raw = replace_turbo_backend(valid, hostile_fastcm_archive(uint64_t(1) << 30, 1));
+            write_bytes(root / "turbo-huge-raw.pipr", huge_raw);
+            r = run_pipr(pipr, "t " + shell_quote(root / "turbo-huge-raw.pipr"));
+            expect(r.rc != 0 && r.seconds < 1.0, "security-turbo-huge-raw-reject");
+
+            std::vector<uint8_t> flip = valid;
+            if (flip.size() > 100) flip[flip.size() - 20] ^= 1u;
+            write_bytes(root / "turbo-bitflip.pipr", flip);
+            r = run_pipr(pipr, "t " + shell_quote(root / "turbo-bitflip.pipr"));
+            expect(r.rc != 0, "security-turbo-bitflip-reject");
+
+            std::vector<uint8_t> trunc(valid.begin(), valid.end() - 1);
+            write_bytes(root / "turbo-truncated.pipr", trunc);
+            r = run_pipr(pipr, "t " + shell_quote(root / "turbo-truncated.pipr"));
+            expect(r.rc != 0, "security-turbo-truncated-reject");
+        }
     }
 
     // Synthetic path traversal injection into a STORE-backed solid archive.

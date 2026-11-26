@@ -43,6 +43,7 @@
 #define PIPR_EMBEDDED_LIB 1
 #include "exp_fusion.cpp"
 #include "exp_lzpfinal.cpp"
+#include "exp_fastcm.cpp"
 
 namespace pipr_product {
 
@@ -56,8 +57,8 @@ static constexpr uint8_t FLAG_FILTERS = 1u << 1;
 static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
 static constexpr unsigned BACKEND_SHIFT = 2;
 
-enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2 };
+enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -128,6 +129,7 @@ inline const char *backend_name(Backend b) noexcept {
         case Backend::Fast: return "fast";
         case Backend::Balanced: return "balanced";
         case Backend::Ultra: return "ultra";
+        case Backend::Turbo: return "turbo";
     }
     return "unknown";
 }
@@ -137,6 +139,7 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         case Mode::Fast: return Backend::Fast;
         case Mode::Balanced: return Backend::Balanced;
         case Mode::Ultra: return Backend::Ultra;
+        case Mode::Turbo: return Backend::Turbo;
     }
     return Backend::Balanced;
 }
@@ -269,6 +272,14 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
             }
             out.bytes = std::move(r.archive);
             out.seconds = r.total_seconds;
+        } else if (mode == Mode::Turbo) {
+            pipr_fastcm::CompressResult r;
+            if (!pipr_fastcm::compress_memory(input.data(), input.size(), threads, r)) {
+                out.error = "turbo backend compression failed";
+                return out;
+            }
+            out.bytes = std::move(r.data);
+            out.seconds = r.seconds;
         } else {
             pipr_fusion::XfmConfig cfg;
             const int level = mode == Mode::Ultra ? 2 : 0;
@@ -302,6 +313,14 @@ inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_
             }
             out.bytes = std::move(r.data);
             out.seconds = r.total_seconds;
+        } else if (backend == Backend::Turbo) {
+            pipr_fastcm::DecompressResult r;
+            if (!pipr_fastcm::decompress_memory(data, size, threads, r)) {
+                out.error = "turbo backend decompression failed";
+                return out;
+            }
+            out.bytes = std::move(r.data);
+            out.seconds = r.seconds;
         } else {
             pipr_fusion::DecompressResult r = pipr_fusion::decompress_buffer(data, size, threads);
             if (!r.ok) {
@@ -341,7 +360,7 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         return false;
     }
     const unsigned backend_bits = (flags >> BACKEND_SHIFT) & 3u;
-    if (backend_bits > 2) {
+    if (backend_bits > 3) {
         error = "unsupported PPR2 backend id";
         return false;
     }
@@ -673,6 +692,7 @@ inline void usage(const char *argv0) {
         "  -1, --mode fast       NCTR-Deflate + U16RASTER + LZP/PPM fast engine\n"
         "  -2, --mode balanced   NCTR-X + deep context-mixing engine (default)\n"
         "  -3, --mode ultra      high-ratio fusion settings (neural-ready hook)\n"
+        "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
@@ -698,6 +718,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     if (a == "-1") opt.mode = Mode::Fast;
     else if (a == "-2") opt.mode = Mode::Balanced;
     else if (a == "-3") opt.mode = Mode::Ultra;
+    else if (a == "-4") opt.mode = Mode::Turbo;
     else if (a == "--mode") {
         const char *v = need_value("--mode");
         if (!v) return false;
@@ -705,6 +726,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         if (m == "fast") opt.mode = Mode::Fast;
         else if (m == "balanced") opt.mode = Mode::Balanced;
         else if (m == "ultra") opt.mode = Mode::Ultra;
+        else if (m == "turbo") opt.mode = Mode::Turbo;
         else {
             error = "unknown mode: " + m;
             return false;
@@ -758,7 +780,7 @@ inline int cmd_compress(int argc, char **argv) {
                 std::fprintf(stderr, "pipr: internal option parse error\n");
                 return 2;
             }
-            if (a == "-1" || a == "-2" || a == "-3" || a == "--mode" || a == "--threads" ||
+            if (a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode" || a == "--threads" ||
                 a == "-T" || a == "--no-filter" || a == "--neural") {
                 continue;
             }
@@ -874,7 +896,7 @@ inline int cmd_decode(int argc, char **argv) {
                 return 2;
             }
             if (a == "--threads" || a == "-T" || a == "--neural" || a == "--no-filter" ||
-                a == "-1" || a == "-2" || a == "-3" || a == "--mode") {
+                a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode") {
                 continue;
             }
             std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
@@ -945,7 +967,7 @@ inline int cmd_test(int argc, char **argv) {
                 return 2;
             }
             if (a == "--threads" || a == "-T" || a == "--neural" || a == "--no-filter" ||
-                a == "-1" || a == "-2" || a == "-3" || a == "--mode") {
+                a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode") {
                 continue;
             }
             std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());

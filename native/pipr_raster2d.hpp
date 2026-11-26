@@ -110,13 +110,22 @@ public:
         }
         return bit;
     }
+public:
+    inline bool failed() const noexcept { return failed_; }
+    inline size_t bytes_read() const noexcept { return pos_; }
+
 private:
     inline uint8_t read_byte() {
-        return pos_ < len_ ? data_[pos_++] : 0;
+        if (pos_ < len_) return data_[pos_++];
+        ++overread_;
+        if (overread_ > 8) failed_ = true;
+        return 0;
     }
     const uint8_t *data_;
     size_t len_;
     size_t pos_ = 0;
+    size_t overread_ = 0;
+    bool failed_ = false;
     uint32_t x1_ = 0;
     uint32_t x2_ = 0xffffffffu;
     uint32_t x_ = 0;
@@ -766,7 +775,7 @@ inline bool decompress_raster(const uint8_t *in, size_t in_len, uint8_t *out, ui
         }
     }
     for (uint32_t i = 0; i < trailing; ++i) out[raw_len - trailing + i] = bytes.decode(dec);
-    return true;
+    return !dec.failed() && dec.bytes_read() == in_len - pos;
 }
 
 } // namespace pipr_raster2d
