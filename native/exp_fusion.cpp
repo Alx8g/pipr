@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "nctr_codec.hpp"
+
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #define PIPR_NEON 1
@@ -6721,6 +6723,486 @@ static bool read_varint(const uint8_t *p, size_t len, size_t &off, uint32_t &out
     return false;
 }
 
+
+// ---------------------------------------------------------------------------
+// NCTR causal semantic coder
+// ---------------------------------------------------------------------------
+//
+// The byte-oriented NCTR logical format is intentionally simple, but the
+// entropy coder does not treat it as an opaque byte string in Stage B.  Token
+// control bytes and literal/output bytes are coded while the predictor's raw
+// byte-context window is primed with the causal cross-member uncompressed
+// output history.  Those virtual bytes are never serialized; encoder and
+// decoder update the same 32 KiB causal ring after every literal/stored byte
+// and after each fully decoded match control tuple.
+
+#ifndef NCTR_VIRT_BYTES
+#define NCTR_VIRT_BYTES 12
+#endif
+#ifndef NCTR_VIRT_CONTROL_SALT
+#define NCTR_VIRT_CONTROL_SALT 1
+#endif
+
+enum class NctrByteClass : uint8_t {
+    Residual,
+    Metadata,
+    TokenControl,
+    TypeControl,
+    LengthControl,
+    DistanceControl,
+    LiteralOutput,
+    StoredOutput,
+    ExtraBits,
+    PackedBits,
+};
+
+struct NctrVirtualHistory {
+    std::array<uint8_t, 32768> ring{};
+    uint64_t pos = 0;
+
+    inline void append(uint8_t b) noexcept {
+        ring[pos & 32767u] = b;
+        ++pos;
+    }
+    inline void copy_match(uint32_t len, uint32_t dist) {
+        if (dist == 0 || dist > pos || dist > 32768) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR virtual match exceeds causal output history");
+        }
+        for (uint32_t i = 0; i < len; ++i) {
+            uint8_t b = ring[(pos - dist) & 32767u];
+            append(b);
+        }
+    }
+    inline uint8_t byte_back(uint64_t back) const noexcept {
+        return ring[(pos - back) & 32767u];
+    }
+};
+
+static inline bool nctr_uses_virtual_context(NctrByteClass cls) noexcept {
+    return cls == NctrByteClass::TokenControl ||
+           cls == NctrByteClass::TypeControl ||
+           cls == NctrByteClass::LengthControl ||
+           cls == NctrByteClass::DistanceControl ||
+           cls == NctrByteClass::LiteralOutput ||
+           cls == NctrByteClass::StoredOutput;
+}
+
+class NctrEncoderIo {
+public:
+    NctrEncoderIo(uint8_t *work, size_t work_size, int level, bool use_virtual,
+                  std::vector<uint8_t> &compressed)
+        : work_(work), work_size_(work_size), use_virtual_(use_virtual),
+          pred_(work, level, nullptr, 0, 7, 7), enc_(compressed) {}
+
+    inline uint8_t transfer(uint8_t v, NctrByteClass cls) {
+        if (pos_ >= work_size_) throw nctr::Error(nctr::ErrorKind::Resource, "NCTR logical stream position overflow");
+        std::array<uint8_t, NCTR_VIRT_BYTES> saved{};
+        size_t primed = 0;
+        if (use_virtual_ && nctr_uses_virtual_context(cls)) primed = prime_virtual(saved, cls);
+        pred_.start_byte((uint32_t)pos_);
+        encode_byte_dispatch(pred_, enc_, v);
+        work_[pos_] = v;
+        pred_.finish_byte(v);
+        if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
+        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) virt_.append(v);
+        ++pos_;
+        return v;
+    }
+
+    inline void complete_match(uint32_t len, uint32_t dist) {
+        virt_.copy_match(len, dist);
+    }
+
+    inline void transfer_bits(uint32_t v, unsigned width) {
+        for (unsigned i = 0; i < width; ++i) enc_.encode((int)((v >> i) & 1u), 32768);
+    }
+
+    void finish() { enc_.finish(); }
+    size_t pos() const noexcept { return pos_; }
+
+private:
+    inline size_t prime_virtual(std::array<uint8_t, NCTR_VIRT_BYTES> &saved, NctrByteClass cls) noexcept {
+        uint64_t n64 = std::min<uint64_t>(NCTR_VIRT_BYTES, std::min<uint64_t>(pos_, virt_.pos));
+        size_t n = (size_t)n64;
+        for (size_t i = 0; i < n; ++i) {
+            saved[i] = work_[pos_ - n + i];
+            work_[pos_ - n + i] = virt_.byte_back(n - i);
+        }
+#if NCTR_VIRT_CONTROL_SALT
+        if (n) {
+            if (cls == NctrByteClass::TypeControl) work_[pos_ - 1] ^= 0x5a;
+            else if (cls == NctrByteClass::LengthControl) work_[pos_ - 1] ^= 0xa5;
+            else if (cls == NctrByteClass::DistanceControl) work_[pos_ - 1] ^= 0xc3;
+            else if (cls == NctrByteClass::TokenControl) work_[pos_ - 1] ^= 0x5a;
+        }
+#endif
+        return n;
+    }
+
+    uint8_t *work_;
+    size_t work_size_;
+    bool use_virtual_;
+    size_t pos_ = 0;
+    NctrVirtualHistory virt_;
+    Predictor pred_;
+    RangeEncoder enc_;
+};
+
+class NctrDecoderIo {
+public:
+    NctrDecoderIo(uint8_t *work, size_t work_size, int level, bool use_virtual,
+                  const uint8_t *compressed, size_t compressed_size)
+        : work_(work), work_size_(work_size), use_virtual_(use_virtual),
+          pred_(work, level, nullptr, 0, 7, 7), dec_(compressed, compressed_size) {}
+
+    inline uint8_t transfer(uint8_t, NctrByteClass cls) {
+        if (pos_ >= work_size_) throw nctr::Error(nctr::ErrorKind::Resource, "NCTR logical stream position overflow");
+        std::array<uint8_t, NCTR_VIRT_BYTES> saved{};
+        size_t primed = 0;
+        if (use_virtual_ && nctr_uses_virtual_context(cls)) primed = prime_virtual(saved, cls);
+        pred_.start_byte((uint32_t)pos_);
+        uint8_t b = decode_byte_dispatch(pred_, dec_);
+        work_[pos_] = b;
+        pred_.finish_byte(b);
+        if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
+        if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) virt_.append(b);
+        ++pos_;
+        return b;
+    }
+
+    inline void complete_match(uint32_t len, uint32_t dist) {
+        virt_.copy_match(len, dist);
+    }
+
+    inline uint32_t transfer_bits(unsigned width) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < width; ++i) v |= (uint32_t)dec_.decode(32768) << i;
+        return v;
+    }
+
+    size_t pos() const noexcept { return pos_; }
+
+private:
+    inline size_t prime_virtual(std::array<uint8_t, NCTR_VIRT_BYTES> &saved, NctrByteClass cls) noexcept {
+        uint64_t n64 = std::min<uint64_t>(NCTR_VIRT_BYTES, std::min<uint64_t>(pos_, virt_.pos));
+        size_t n = (size_t)n64;
+        for (size_t i = 0; i < n; ++i) {
+            saved[i] = work_[pos_ - n + i];
+            work_[pos_ - n + i] = virt_.byte_back(n - i);
+        }
+#if NCTR_VIRT_CONTROL_SALT
+        if (n) {
+            if (cls == NctrByteClass::TypeControl) work_[pos_ - 1] ^= 0x5a;
+            else if (cls == NctrByteClass::LengthControl) work_[pos_ - 1] ^= 0xa5;
+            else if (cls == NctrByteClass::DistanceControl) work_[pos_ - 1] ^= 0xc3;
+            else if (cls == NctrByteClass::TokenControl) work_[pos_ - 1] ^= 0x5a;
+        }
+#endif
+        return n;
+    }
+
+    uint8_t *work_;
+    size_t work_size_;
+    bool use_virtual_;
+    size_t pos_ = 0;
+    NctrVirtualHistory virt_;
+    Predictor pred_;
+    RangeDecoder dec_;
+};
+
+static inline void nctr_emit_byte(NctrEncoderIo &io, uint8_t b, NctrByteClass cls) {
+    (void)io.transfer(b, cls);
+}
+
+static inline void nctr_emit_uv(NctrEncoderIo &io, uint64_t v, NctrByteClass cls) {
+    while (v >= 128) {
+        nctr_emit_byte(io, (uint8_t)((v & 0x7f) | 0x80), cls);
+        v >>= 7;
+    }
+    nctr_emit_byte(io, (uint8_t)v, cls);
+}
+
+static inline uint8_t nctr_read_byte(NctrDecoderIo &io, NctrByteClass cls) {
+    return io.transfer(0, cls);
+}
+
+static inline uint64_t nctr_read_uv(NctrDecoderIo &io, NctrByteClass cls) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        uint8_t b = nctr_read_byte(io, cls);
+        if (shift == 63 && (b & 0x7e)) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR varint overflow");
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) return v;
+        shift += 7;
+    }
+    throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR varint too long");
+}
+
+static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr::ZipMember> &members, bool direct_extra_bits) {
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'H', 'Y', 'B', '2'};
+    for (uint8_t b : magic) nctr_emit_byte(io, b, NctrByteClass::Metadata);
+    nctr_emit_uv(io, members.size(), NctrByteClass::Metadata);
+    nctr::BitWriter trailing_writer;
+    nctr::BitWriter stored_pad_writer;
+    size_t previous_start = 0;
+    for (size_t mi = 0; mi < members.size(); ++mi) {
+        const nctr::ZipMember &m = members[mi];
+        if (mi == 0) nctr_emit_uv(io, m.data_start, NctrByteClass::Metadata);
+        else {
+            if (m.data_start < previous_start) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR members are not in scan order");
+            nctr_emit_uv(io, m.data_start - previous_start, NctrByteClass::Metadata);
+        }
+        previous_start = m.data_start;
+        nctr_emit_uv(io, m.compressed_size, NctrByteClass::Metadata);
+        nctr_emit_uv(io, m.uncompressed_size, NctrByteClass::Metadata);
+        nctr_emit_uv(io, m.parse.blocks.size(), NctrByteClass::Metadata);
+        nctr_emit_uv(io, m.parse.trailing_bits.size(), NctrByteClass::Metadata);
+        trailing_writer.write_bit_list(m.parse.trailing_bits);
+        for (const nctr::Block &b : m.parse.blocks) {
+            nctr_emit_uv(io, ((uint64_t)b.btype << 1) | b.bfinal, NctrByteClass::Metadata);
+            if (b.btype == 0) {
+                nctr_emit_uv(io, b.stored_pad_bits.size(), NctrByteClass::Metadata);
+                nctr_emit_uv(io, b.stored_len, NctrByteClass::Metadata);
+                nctr_emit_uv(io, b.stored_nlen, NctrByteClass::Metadata);
+                stored_pad_writer.write_bit_list(b.stored_pad_bits);
+                for (uint8_t x : b.stored_data) nctr_emit_byte(io, x, NctrByteClass::StoredOutput);
+                continue;
+            }
+            if (b.btype == 2) {
+                const nctr::DynamicHeader &h = b.dynamic_header;
+                nctr_emit_uv(io, h.hlit, NctrByteClass::Metadata);
+                nctr_emit_uv(io, h.hdist, NctrByteClass::Metadata);
+                nctr_emit_uv(io, h.hclen, NctrByteClass::Metadata);
+                for (uint8_t x : h.clen_lengths) nctr_emit_byte(io, x, NctrByteClass::Metadata);
+                nctr_emit_uv(io, h.ops.size(), NctrByteClass::Metadata);
+                for (const nctr::DynamicOp &op : h.ops) {
+                    nctr_emit_byte(io, op.sym, NctrByteClass::Metadata);
+                    nctr_emit_byte(io, op.extra, NctrByteClass::Metadata);
+                }
+            }
+            for (const nctr::Token &t : b.tokens) {
+                if (t.kind == nctr::TokenKind::Literal) {
+                    nctr_emit_byte(io, 0, NctrByteClass::TypeControl);
+                    nctr_emit_byte(io, t.literal, NctrByteClass::LiteralOutput);
+                } else if (t.kind == nctr::TokenKind::EndOfBlock) {
+                    nctr_emit_byte(io, 2, NctrByteClass::TypeControl);
+                } else {
+                    nctr_emit_byte(io, 1, NctrByteClass::TypeControl);
+                    uint8_t li = (uint8_t)(t.len_sym - 257);
+                    nctr_emit_byte(io, li, NctrByteClass::LengthControl);
+                    if (direct_extra_bits) {
+                        io.transfer_bits(t.len_extra, nctr::LEN_EXTRA[li]);
+                    } else {
+                        nctr_emit_uv(io, t.len_extra, NctrByteClass::ExtraBits);
+                    }
+                    nctr_emit_byte(io, t.dist_sym, NctrByteClass::DistanceControl);
+                    if (direct_extra_bits) {
+                        io.transfer_bits(t.dist_extra, nctr::DIST_EXTRA[t.dist_sym]);
+                    } else {
+                        nctr_emit_uv(io, t.dist_extra, NctrByteClass::ExtraBits);
+                    }
+                    uint32_t len = (uint32_t)nctr::LEN_BASE[li] + t.len_extra;
+                    uint32_t dist = (uint32_t)nctr::DIST_BASE[t.dist_sym] + t.dist_extra;
+                    io.complete_match(len, dist);
+                }
+            }
+        }
+    }
+    for (uint8_t b : trailing_writer.to_bytes()) nctr_emit_byte(io, b, NctrByteClass::PackedBits);
+    for (uint8_t b : stored_pad_writer.to_bytes()) nctr_emit_byte(io, b, NctrByteClass::PackedBits);
+}
+
+static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io, bool direct_extra_bits) {
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'H', 'Y', 'B', '2'};
+    for (int i = 0; i < 8; ++i) {
+        if (nctr_read_byte(io, NctrByteClass::Metadata) != (uint8_t)magic[i]) {
+            throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR logical magic");
+        }
+    }
+    uint64_t nmembers = nctr_read_uv(io, NctrByteClass::Metadata);
+    if (nmembers > 100000) throw nctr::Error(nctr::ErrorKind::Resource, "too many NCTR members");
+    std::vector<nctr::ZipMember> members;
+    members.reserve((size_t)nmembers);
+    uint64_t total_trailing_bits = 0;
+    uint64_t total_stored_pad_bits = 0;
+    size_t current_start = 0;
+    for (uint64_t mi = 0; mi < nmembers; ++mi) {
+        uint64_t delta = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (mi == 0) current_start = (size_t)delta;
+        else {
+            if (delta > std::numeric_limits<size_t>::max() - current_start) throw nctr::Error(nctr::ErrorKind::Resource, "member offset overflow");
+            current_start += (size_t)delta;
+        }
+        nctr::ZipMember m;
+        m.data_start = current_start;
+        m.compressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
+        m.uncompressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
+        uint64_t nblocks = nctr_read_uv(io, NctrByteClass::Metadata);
+        uint64_t trailing_count = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (nblocks > 1024 * 1024 || trailing_count > 7) throw nctr::Error(nctr::ErrorKind::Resource, "unreasonable NCTR block/trailing count");
+        total_trailing_bits += trailing_count;
+        for (uint64_t bi = 0; bi < nblocks; ++bi) {
+            uint64_t typefinal = nctr_read_uv(io, NctrByteClass::Metadata);
+            nctr::Block b;
+            b.bfinal = (uint8_t)(typefinal & 1);
+            b.btype = (uint8_t)(typefinal >> 1);
+            if (b.btype > 2) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized block type");
+            if (b.btype == 0) {
+                uint64_t padn = nctr_read_uv(io, NctrByteClass::Metadata);
+                uint64_t len = nctr_read_uv(io, NctrByteClass::Metadata);
+                uint64_t nlen = nctr_read_uv(io, NctrByteClass::Metadata);
+                if (padn > 7 || len > 65535 || nlen > 65535) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized stored block");
+                b.stored_len = (uint16_t)len;
+                b.stored_nlen = (uint16_t)nlen;
+                total_stored_pad_bits += padn;
+                b.stored_pad_bits.assign((size_t)padn, 0);
+                b.stored_data.reserve((size_t)len);
+                for (uint64_t i = 0; i < len; ++i) b.stored_data.push_back(nctr_read_byte(io, NctrByteClass::StoredOutput));
+            } else {
+                if (b.btype == 2) {
+                    nctr::DynamicHeader h;
+                    h.hlit = (uint16_t)nctr_read_uv(io, NctrByteClass::Metadata);
+                    h.hdist = (uint8_t)nctr_read_uv(io, NctrByteClass::Metadata);
+                    h.hclen = (uint8_t)nctr_read_uv(io, NctrByteClass::Metadata);
+                    if (h.hlit < 257 || h.hlit > 288 || h.hdist < 1 || h.hdist > 32 || h.hclen < 4 || h.hclen > 19) {
+                        throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized dynamic header counts");
+                    }
+                    for (int i = 0; i < 19; ++i) h.clen_lengths[i] = nctr_read_byte(io, NctrByteClass::Metadata);
+                    uint64_t nops = nctr_read_uv(io, NctrByteClass::Metadata);
+                    if (nops > 4 * 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "too many serialized dynamic ops");
+                    for (uint64_t oi = 0; oi < nops; ++oi) {
+                        nctr::DynamicOp op;
+                        op.sym = nctr_read_byte(io, NctrByteClass::Metadata);
+                        op.extra = nctr_read_byte(io, NctrByteClass::Metadata);
+                        if (op.sym > 18) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized dynamic op");
+                        h.ops.push_back(op);
+                    }
+                    std::vector<uint8_t> expanded = nctr::expand_dynamic_ops(h.ops, (size_t)h.hlit + h.hdist);
+                    h.litlen_lengths.assign(expanded.begin(), expanded.begin() + h.hlit);
+                    h.litlen_lengths.resize(288, 0);
+                    h.dist_lengths.assign(expanded.begin() + h.hlit, expanded.end());
+                    h.dist_lengths.resize(32, 0);
+                    nctr::validate_dynamic_tree_policy(h.litlen_lengths, h.dist_lengths);
+                    b.has_dynamic = true;
+                    b.dynamic_header = std::move(h);
+                }
+                bool got_eob = false;
+                uint64_t ntok = 0;
+                while (!got_eob) {
+                    if (++ntok > 32ull * 1024ull * 1024ull) throw nctr::Error(nctr::ErrorKind::Resource, "too many serialized tokens");
+                    uint8_t type = nctr_read_byte(io, NctrByteClass::TypeControl);
+                    nctr::Token t;
+                    if (type == 0) {
+                        t.kind = nctr::TokenKind::Literal;
+                        t.literal = nctr_read_byte(io, NctrByteClass::LiteralOutput);
+                    } else if (type == 2) {
+                        t.kind = nctr::TokenKind::EndOfBlock;
+                        got_eob = true;
+                    } else if (type == 1) {
+                        t.kind = nctr::TokenKind::Match;
+                        uint8_t li = nctr_read_byte(io, NctrByteClass::LengthControl);
+                        if (li > 28) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized length symbol");
+                        t.len_sym = (uint16_t)257 + li;
+                        unsigned lw = nctr::LEN_EXTRA[li];
+                        uint64_t le = direct_extra_bits ? io.transfer_bits(lw) : nctr_read_uv(io, NctrByteClass::ExtraBits);
+                        uint8_t ds = nctr_read_byte(io, NctrByteClass::DistanceControl);
+                        if (ds > 29) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized distance symbol");
+                        unsigned dw = nctr::DIST_EXTRA[ds];
+                        uint64_t de = direct_extra_bits ? io.transfer_bits(dw) : nctr_read_uv(io, NctrByteClass::ExtraBits);
+                        if (le >= (lw ? (1ull << lw) : 1ull) || de >= (dw ? (1ull << dw) : 1ull)) {
+                            throw nctr::Error(nctr::ErrorKind::Invalid, "serialized extra value exceeds exact bit width");
+                        }
+                        t.len_extra = (uint8_t)le;
+                        t.dist_sym = ds;
+                        t.dist_extra = (uint16_t)de;
+                        t.length = (uint16_t)((uint32_t)nctr::LEN_BASE[li] + le);
+                        t.distance = (uint16_t)((uint32_t)nctr::DIST_BASE[ds] + de);
+                        io.complete_match(t.length, t.distance);
+                    } else {
+                        throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized token type");
+                    }
+                    b.tokens.push_back(t);
+                }
+            }
+            m.parse.blocks.push_back(std::move(b));
+        }
+        m.parse.trailing_bits.assign((size_t)trailing_count, 0);
+        members.push_back(std::move(m));
+    }
+
+    size_t trailing_bytes = (size_t)((total_trailing_bits + 7) / 8);
+    size_t stored_bytes = (size_t)((total_stored_pad_bits + 7) / 8);
+    std::vector<uint8_t> trailing_packed(trailing_bytes);
+    for (uint8_t &b : trailing_packed) b = nctr_read_byte(io, NctrByteClass::PackedBits);
+    std::vector<uint8_t> stored_packed(stored_bytes);
+    for (uint8_t &b : stored_packed) b = nctr_read_byte(io, NctrByteClass::PackedBits);
+
+    size_t bit_cursor = 0;
+    for (nctr::ZipMember &m : members) {
+        size_t n = m.parse.trailing_bits.size();
+        for (size_t i = 0; i < n; ++i) {
+            size_t bit_index = bit_cursor + i;
+            m.parse.trailing_bits[i] = (uint8_t)((trailing_packed[bit_index >> 3] >> (bit_index & 7)) & 1);
+        }
+        bit_cursor += n;
+    }
+    bit_cursor = 0;
+    for (nctr::ZipMember &m : members) {
+        for (nctr::Block &b : m.parse.blocks) {
+            if (b.btype != 0) continue;
+            size_t n = b.stored_pad_bits.size();
+            for (size_t i = 0; i < n; ++i) {
+                size_t bit_index = bit_cursor + i;
+                b.stored_pad_bits[i] = (uint8_t)((stored_packed[bit_index >> 3] >> (bit_index & 7)) & 1);
+            }
+            bit_cursor += n;
+        }
+    }
+    for (nctr::ZipMember &m : members) {
+        nctr::finalize_output_stats(m.parse);
+        if (m.parse.output_size != m.uncompressed_size) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR member uncompressed size mismatch");
+        m.parse.compressed_size = m.compressed_size;
+    }
+    return members;
+}
+
+static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &residual,
+                                                   const std::vector<uint8_t> &logical,
+                                                   const std::vector<nctr::ZipMember> &members,
+                                                   int level, bool use_virtual, bool direct_extra_bits,
+                                                   uint64_t &semantic_stream_size) {
+    size_t capacity = residual.size() + logical.size();
+    std::vector<uint8_t> work(capacity, 0);
+    std::vector<uint8_t> payload;
+    payload.reserve(capacity / 3 + 64);
+    NctrEncoderIo io(work.data(), work.size(), level, use_virtual, payload);
+    for (uint8_t b : residual) nctr_emit_byte(io, b, NctrByteClass::Residual);
+    nctr_encode_logical_events(io, members, direct_extra_bits);
+    if (!direct_extra_bits && io.pos() != capacity) {
+        throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR semantic encoder length mismatch");
+    }
+    io.finish();
+    semantic_stream_size = io.pos();
+    return payload;
+}
+
+static std::vector<uint8_t> decompress_nctr_semantic(const uint8_t *payload, size_t payload_size,
+                                                     uint64_t stream_size, uint64_t residual_len,
+                                                     size_t raw_size, int level, bool use_virtual, bool direct_extra_bits) {
+    if (residual_len > stream_size || stream_size > UINT32_MAX) {
+        throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR stream geometry");
+    }
+    std::vector<uint8_t> work((size_t)stream_size, 0);
+    NctrDecoderIo io(work.data(), work.size(), level, use_virtual, payload, payload_size);
+    std::vector<uint8_t> residual;
+    residual.reserve((size_t)residual_len);
+    for (uint64_t i = 0; i < residual_len; ++i) residual.push_back(io.transfer(0, NctrByteClass::Residual));
+    std::vector<nctr::ZipMember> members = nctr_decode_logical_events(io, direct_extra_bits);
+    if (io.pos() != stream_size) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR semantic decoder length mismatch");
+    return nctr::reconstruct_outer_bytes(residual.data(), residual.size(), raw_size, members);
+}
+
 static std::vector<uint8_t> serialize_dict(const DynDict &d) {
     std::vector<uint8_t> buf;
     buf.reserve(4096);
@@ -7611,7 +8093,7 @@ static size_t align_to_token_boundary(const uint8_t *xfm, size_t xlen, size_t ta
 // ---------------------------------------------------------------------------
 static int run_compress(const std::string &inpath, const std::string &outpath,
                         int threads, int level, uint64_t block_size, uint64_t max_bytes,
-                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode) {
+                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode) {
     std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
     if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
     uint64_t fsize = (uint64_t)fin.tellg();
@@ -7628,7 +8110,35 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     std::vector<uint8_t> dict_raw, dict_comp;
     bool use_xfm = false;
 
-    if (cfg.mode != XfmMode::None && fsize >= 4096) {
+    // Parse-preserving DEFLATE recompression is attempted before the text
+    // subword transform.  The scanner is purely container/validation driven:
+    // every accepted member has already been bit-exactly parsed, re-encoded,
+    // size-checked, and CRC-checked, while all non-members remain opaque bytes.
+    bool use_nctr = false;
+    nctr::ZipScanResult nctr_scan;
+    std::vector<uint8_t> nctr_residual;
+    std::vector<uint8_t> nctr_logical;
+    std::vector<uint8_t> nctr_stream;
+    if (fsize >= 4096) {
+        try {
+            nctr_scan = nctr::scan_zip_deflate_members(data.data(), data.size());
+            if (nctr_scan.deflate_bytes >= 4096 && !nctr_scan.members.empty()) {
+                nctr_residual = nctr::excise_deflate_residual(data.data(), data.size(), nctr_scan.members);
+                nctr_logical = nctr::serialize_nctr_logical(nctr_scan.members);
+                nctr_stream.reserve(nctr_residual.size() + nctr_logical.size());
+                nctr_stream.insert(nctr_stream.end(), nctr_residual.begin(), nctr_residual.end());
+                nctr_stream.insert(nctr_stream.end(), nctr_logical.begin(), nctr_logical.end());
+                use_nctr = true;
+            }
+        } catch (const std::exception &) {
+            use_nctr = false;
+            nctr_residual.clear();
+            nctr_logical.clear();
+            nctr_stream.clear();
+        }
+    }
+
+    if (!use_nctr && cfg.mode != XfmMode::None && fsize >= 4096) {
         bool ok = build_and_encode_subword(data.data(), fsize, cfg, dict, xfm_data);
         if (ok && !xfm_data.empty()) {
             dict_raw = serialize_dict(dict);
@@ -7646,8 +8156,50 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     auto t_xfm = std::chrono::steady_clock::now();
     double dt_xfm = std::chrono::duration<double>(t_xfm - t0).count();
 
-    const uint8_t *stream_ptr = use_xfm ? xfm_data.data() : data.data();
-    uint64_t stream_size = use_xfm ? (uint64_t)xfm_data.size() : fsize;
+    const uint8_t *stream_ptr = use_nctr ? nctr_stream.data() : (use_xfm ? xfm_data.data() : data.data());
+    uint64_t stream_size = use_nctr ? (uint64_t)nctr_stream.size() : (use_xfm ? (uint64_t)xfm_data.size() : fsize);
+
+    if (use_nctr && nctr_mode != 1) {
+        try {
+            bool use_virtual = (nctr_mode == 2 || nctr_mode == 4);
+            bool direct_extra_bits = (nctr_mode >= 4);
+            uint64_t semantic_stream_size = 0;
+            std::vector<uint8_t> payload = compress_nctr_semantic(
+                nctr_residual, nctr_logical, nctr_scan.members, level, use_virtual,
+                direct_extra_bits, semantic_stream_size);
+            stream_size = semantic_stream_size;
+            std::vector<uint8_t> header;
+            write_u32(header, MAGIC);
+            header.push_back(8);
+            header.push_back((uint8_t)level);
+            header.push_back(2); // NCTR transform, semantic-coder container
+            header.push_back((uint8_t)((7 & 15) | ((7 & 15) << 4)));
+            write_u64(header, fsize);
+            write_u64(header, stream_size);
+            write_u64(header, (uint64_t)nctr_residual.size());
+            write_u32(header, (uint32_t)nctr_mode);
+            uint64_t total_comp = (uint64_t)header.size() + payload.size();
+            std::ofstream fout(outpath, std::ios::binary);
+            if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
+            fout.write((const char *)header.data(), (std::streamsize)header.size());
+            if (!payload.empty()) fout.write((const char *)payload.data(), (std::streamsize)payload.size());
+            fout.close();
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double shrink = stream_size ? (double)fsize / (double)stream_size : 1.0;
+            std::fprintf(stderr,
+                "COMPRESSED raw=%llu xfm=%llu (%.2fx) dict=0/0B(n1=0,n2=0,p2=0,mods=0,esc=0) "
+                "comp=%llu (%.4f bpb, %.2f%%) blocks=1 seed=0KB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=0 bits=0 nctr=%d members=%zu]\n",
+                (unsigned long long)fsize, (unsigned long long)stream_size, shrink,
+                (unsigned long long)total_comp,
+                fsize ? 8.0 * total_comp / fsize : 0.0,
+                fsize ? 100.0 * total_comp / fsize : 0.0,
+                (unsigned)seed_mode, dt_xfm, dt, fsize / std::max(dt, 1e-9) / 1e6,
+                nctr_mode, nctr_scan.members.size());
+            return 0;
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "NCTR semantic coder fallback: %s\n", e.what());
+        }
+    }
 
     uint32_t npar = 1;
     if (stream_size > 0) {
@@ -7763,10 +8315,10 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     // Serialize framed archive
     std::vector<uint8_t> header;
     write_u32(header, MAGIC);
-    uint8_t archive_version = (seed_len > 0) ? 6 : 5;
+    uint8_t archive_version = use_nctr ? 7 : ((seed_len > 0) ? 6 : 5);
     header.push_back(archive_version);
     header.push_back((uint8_t)level);
-    header.push_back(use_xfm ? 1u : 0u);
+    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u)));
     header.push_back((uint8_t)((eff_lr & 15) | ((eff_apm & 15) << 4)));
     write_u64(header, fsize);
     if (use_xfm) {
@@ -7774,9 +8326,12 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
         write_u64(header, stream_size);
         write_u32(header, (uint32_t)dict_raw.size());
         write_u32(header, (uint32_t)dict_comp.size());
+    } else if (use_nctr) {
+        write_u64(header, stream_size);
+        write_u64(header, (uint64_t)nctr_residual.size());
     }
     write_u32(header, nblocks);
-    if (seed_len > 0) {
+    if (seed_len > 0 || archive_version >= 7) {
         write_u32(header, seed_len);
         write_u32(header, (uint32_t)seed_mode);
     }
@@ -7808,7 +8363,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     double shrink = stream_size ? (double)fsize / (double)stream_size : 1.0;
     std::fprintf(stderr,
         "COMPRESSED raw=%llu xfm=%llu (%.2fx) dict=%zu/%zuB(n1=%zu,n2=%zu,p2=%zu,mods=%d,esc=%d) "
-        "comp=%llu (%.4f bpb, %.2f%%) blocks=%u seed=%uKB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=%d bits=%u]\n",
+        "comp=%llu (%.4f bpb, %.2f%%) blocks=%u seed=%uKB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=%d bits=%u nctr=%d members=%zu]\n",
         (unsigned long long)fsize, (unsigned long long)stream_size, shrink,
         dict_comp.size(), dict_raw.size(), dict.dict1.size(), dict.dict2.size(),
         dict.p2, nmods, (int)dict.has_esc,
@@ -7817,7 +8372,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
         fsize ? 100.0 * total_comp / fsize : 0.0,
         nblocks, seed_len / 1024u, (unsigned)seed_mode,
         dt_xfm, dt, fsize / std::max(dt, 1e-9) / 1e6,
-        (int)use_xfm, (unsigned)eff_bits);
+        (int)use_xfm, (unsigned)eff_bits, (int)use_nctr, nctr_scan.members.size());
     return 0;
 }
 
@@ -7838,9 +8393,14 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
     uint8_t ver = comp[4];
     int level = comp[5];
     bool use_xfm = (comp[6] & 1u) != 0;
+    bool use_nctr = (comp[6] & 2u) != 0;
     uint8_t rates = comp[7];
-    if (ver != 4 && ver != 5 && ver != FORMAT_VERSION) {
+    if (ver != 4 && ver != 5 && ver != FORMAT_VERSION && ver != 7 && ver != 8) {
         std::fprintf(stderr, "unsupported format version %u\n", ver);
+        return 1;
+    }
+    if ((use_xfm && use_nctr) || (use_nctr && ver != 7 && ver != 8) || (!use_nctr && (ver == 7 || ver == 8))) {
+        std::fprintf(stderr, "inconsistent archive transform flags\n");
         return 1;
     }
     int lr_shift = rates & 15;
@@ -7850,15 +8410,53 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
 
     size_t off = 8;
     uint64_t raw_size = read_u64(comp.data() + off); off += 8;
+    if (ver == 8) {
+        if (!use_nctr || use_xfm) {
+            std::fprintf(stderr, "inconsistent semantic NCTR archive flags\n");
+            return 1;
+        }
+        if (off + 20 > csize) { std::fprintf(stderr, "truncated semantic NCTR header\n"); return 1; }
+        uint64_t stream_size_v8 = read_u64(comp.data() + off); off += 8;
+        uint64_t residual_len_v8 = read_u64(comp.data() + off); off += 8;
+        uint32_t nctr_mode_archive = read_u32(comp.data() + off); off += 4;
+        if (nctr_mode_archive < 2 || nctr_mode_archive > 5) {
+            std::fprintf(stderr, "unsupported semantic NCTR mode %u\n", nctr_mode_archive);
+            return 1;
+        }
+        try {
+            std::vector<uint8_t> out = decompress_nctr_semantic(
+                comp.data() + off, csize - off, stream_size_v8, residual_len_v8,
+                (size_t)raw_size, level, nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4);
+            std::ofstream fout(outpath, std::ios::binary);
+            if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
+            if (!out.empty()) fout.write((const char *)out.data(), (std::streamsize)out.size());
+            fout.close();
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                "DECOMPRESSED comp=%zu raw=%llu blocks=1 seed=0KB mode=%u threads=%d time=%.3fs (%.2f MB/s)\n",
+                csize, (unsigned long long)raw_size, nctr_mode_archive,
+                threads, dt, raw_size / std::max(dt, 1e-9) / 1e6);
+            return 0;
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "semantic NCTR decode failed: %s\n", e.what());
+            return 1;
+        }
+    }
     uint64_t stream_size = raw_size;
     uint16_t cm_bits = 0;
     uint32_t dict_raw_len = 0, dict_comp_len = 0;
+    uint64_t nctr_residual_len = 0;
     if (use_xfm) {
         if (off + 18 > csize) { std::fprintf(stderr, "truncated xfm header\n"); return 1; }
         cm_bits = read_u16(comp.data() + off); off += 2;
         stream_size = read_u64(comp.data() + off); off += 8;
         dict_raw_len = read_u32(comp.data() + off); off += 4;
         dict_comp_len = read_u32(comp.data() + off); off += 4;
+    } else if (use_nctr) {
+        if (off + 16 > csize) { std::fprintf(stderr, "truncated NCTR header\n"); return 1; }
+        stream_size = read_u64(comp.data() + off); off += 8;
+        nctr_residual_len = read_u64(comp.data() + off); off += 8;
+        if (nctr_residual_len > stream_size) { std::fprintf(stderr, "corrupt NCTR residual length\n"); return 1; }
     }
     if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return 1; }
     uint32_t nblocks = read_u32(comp.data() + off); off += 4;
@@ -8013,6 +8611,20 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
         }
         out_ptr = final_out.data();
         out_len = final_out.size();
+    } else if (use_nctr) {
+        try {
+            if (nctr_residual_len > stream_out.size()) throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR residual split");
+            const uint8_t *logical = stream_out.data() + nctr_residual_len;
+            size_t logical_len = stream_out.size() - (size_t)nctr_residual_len;
+            std::vector<nctr::ZipMember> members = nctr::deserialize_nctr_logical(logical, logical_len);
+            final_out = nctr::reconstruct_outer_bytes(stream_out.data(), (size_t)nctr_residual_len,
+                                                      (size_t)raw_size, members);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "NCTR inverse transform failed: %s\n", e.what());
+            return 1;
+        }
+        out_ptr = final_out.data();
+        out_len = final_out.size();
     }
 
     std::ofstream fout(outpath, std::ios::binary);
@@ -8044,7 +8656,7 @@ int main(int argc, char **argv) {
     if (argc < 4) {
         std::fprintf(stderr,
             "Usage: %s c|d <in> <out> [--threads N] [--level 0|1|2|3] [--block-mb M] [--max-bytes B]\n"
-            "          [--seed-kb N] [--seed-mode stats|full]\n"
+            "          [--seed-kb N] [--seed-mode stats|full] [--nctr-mode 1|2|3]\n"
             "          [--xfm none|subword|subword_dual|subword_fold] [--order1 O] [--order2 O]\n"
             "          [--max-p2 P] [--max-n2 N] [--min-freq1 F] [--min-freq2 F] [--min-save S]\n"
             "          [--reclaim 0|1|2] [--brackets 0|1] [--cm-bits M] [--lr-shift L] [--apm-rate R]\n",
@@ -8061,6 +8673,7 @@ int main(int argc, char **argv) {
     uint64_t max_bytes = 0;
     int seed_kb = -1;
     pipr::SeedMode seed_mode = pipr::SeedMode::Full;
+    int nctr_mode = 2;
     pipr::XfmConfig cfg;
 
     for (int i = 4; i < argc; ++i) {
@@ -8070,6 +8683,7 @@ int main(int argc, char **argv) {
         else if (a == "--block-mb" && i + 1 < argc) block_size = (uint64_t)std::atoll(argv[++i]) * 1024ULL * 1024ULL;
         else if (a == "--max-bytes" && i + 1 < argc) max_bytes = (uint64_t)std::atoll(argv[++i]);
         else if (a == "--seed-kb" && i + 1 < argc) seed_kb = std::atoi(argv[++i]);
+        else if (a == "--nctr-mode" && i + 1 < argc) nctr_mode = std::atoi(argv[++i]);
         else if (a == "--seed-mode" && i + 1 < argc) {
             std::string sm = argv[++i];
             if (sm == "stats") seed_mode = pipr::SeedMode::Stats;
@@ -8097,7 +8711,13 @@ int main(int argc, char **argv) {
         else if (a == "--lr-shift" && i + 1 < argc) cfg.lr_shift = std::atoi(argv[++i]);
         else if (a == "--apm-rate" && i + 1 < argc) cfg.apm_rate = std::atoi(argv[++i]);
     }
-    if (mode == "c") return pipr::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode);
+    if (mode == "c") {
+        if (nctr_mode < 1 || nctr_mode > 5) {
+            std::fprintf(stderr, "unsupported NCTR mode %d (expected 1..5)\n", nctr_mode);
+            return 1;
+        }
+        return pipr::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode);
+    }
     if (mode == "d") return pipr::run_decompress(inpath, outpath, threads);
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
     return 1;
