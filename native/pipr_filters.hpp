@@ -5,11 +5,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "pipr_jpeg.hpp"
 
 namespace pipr_filters {
 
@@ -37,6 +40,10 @@ struct Stats {
     size_t adrp_conversions = 0;
     size_t media_items = 0;
     size_t media_bytes = 0;
+    size_t jpeg_items = 0;
+    size_t jpeg_bytes = 0;
+    size_t csv_rows = 0;
+    size_t csv_columns = 0;
 };
 
 struct ApplyResult {
@@ -54,6 +61,8 @@ static constexpr uint64_t OP_BASE64 = 1;
 static constexpr uint64_t OP_EXEC = 2;
 static constexpr uint64_t OP_WAV = 3;
 static constexpr uint64_t OP_RGB = 4;
+static constexpr uint64_t OP_CSV = 5;
+static constexpr uint64_t OP_JPEG = 6;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -938,16 +947,52 @@ inline int32_t sign_extend_bits(uint32_t x, unsigned bits) {
     return (int32_t)((int64_t)(x ^ m) - (int64_t)m);
 }
 
-inline bool wav_forward_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
-                             unsigned mode, std::vector<uint8_t> &out) {
+inline uint32_t wav_zigzag_encode(int32_t x) {
+    return ((uint32_t)x << 1) ^ (uint32_t)(x >> 31);
+}
+
+inline int32_t wav_zigzag_decode(uint32_t x) {
+    return (int32_t)(x >> 1) ^ -(int32_t)(x & 1u);
+}
+
+inline bool wav_orders_from_mode(unsigned mode, unsigned channels, unsigned &order0, unsigned &order1) {
+    if (mode & (1u << 10)) {
+        order0 = (mode >> 4) & 7u;
+        order1 = (mode >> 7) & 7u;
+    } else {
+        order0 = (mode >> 4) & 3u;
+        order1 = order0;
+    }
+    if (order0 > 4 || order1 > 4) return false;
+    if (channels == 1 && order1 > 4) return false;
+    return true;
+}
+
+inline uint32_t wav_fixed_predict(unsigned order, const uint32_t *hist, size_t frame,
+                                  unsigned bits, uint32_t mask) {
+    if (!frame || !order) return 0;
+    const unsigned effective = std::min<unsigned>(order, (unsigned)frame);
+    const int64_t x1 = sign_extend_bits(hist[0], bits);
+    const int64_t x2 = sign_extend_bits(hist[1], bits);
+    const int64_t x3 = sign_extend_bits(hist[2], bits);
+    const int64_t x4 = sign_extend_bits(hist[3], bits);
+    int64_t pred = 0;
+    if (effective == 1) pred = x1;
+    else if (effective == 2) pred = 2 * x1 - x2;
+    else if (effective == 3) pred = 3 * x1 - 3 * x2 + x3;
+    else pred = 4 * x1 - 6 * x2 + 4 * x3 - x4;
+    return (uint32_t)pred & mask;
+}
+
+inline bool wav_load_samples(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                             std::vector<uint32_t> &v, size_t &frames) {
     if ((channels != 1 && channels != 2) || (bits != 16 && bits != 24)) return false;
     const unsigned bytes = bits / 8;
     const size_t frame_bytes = (size_t)channels * bytes;
     if (!frame_bytes || len % frame_bytes != 0) return false;
-    const size_t frames = len / frame_bytes;
+    frames = len / frame_bytes;
     if (!frames) return false;
-    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
-    std::vector<uint32_t> v(frames * channels);
+    v.resize(frames * channels);
     for (size_t f = 0; f < frames; ++f) {
         for (unsigned c = 0; c < channels; ++c) {
             const uint8_t *p = src + f * frame_bytes + c * bytes;
@@ -956,39 +1001,92 @@ inline bool wav_forward_core(const uint8_t *src, size_t len, unsigned channels, 
             v[f * channels + c] = x;
         }
     }
-    if (channels == 2 && (mode & 1)) {
-        for (size_t f = 0; f < frames; ++f) {
-            const uint32_t l = v[f * 2];
-            const uint32_t r = v[f * 2 + 1];
-            const uint32_t d = (l - r) & mask;
-            const int32_t ds = sign_extend_bits(d, bits);
-            const uint32_t m = (r + (uint32_t)(ds >> 1)) & mask;
-            v[f * 2] = m;
-            v[f * 2 + 1] = d;
+    return true;
+}
+
+inline void wav_ms_forward(std::vector<uint32_t> &v, size_t frames, unsigned bits) {
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    for (size_t f = 0; f < frames; ++f) {
+        const uint32_t l = v[f * 2];
+        const uint32_t r = v[f * 2 + 1];
+        const uint32_t d = (l - r) & mask;
+        const int32_t ds = sign_extend_bits(d, bits);
+        const uint32_t m = (r + (uint32_t)(ds >> 1)) & mask;
+        v[f * 2] = m;
+        v[f * 2 + 1] = d;
+    }
+}
+
+inline unsigned wav_choose_mode(const uint8_t *src, size_t len, unsigned channels, unsigned bits) {
+    std::vector<uint32_t> v;
+    size_t frames = 0;
+    if (!wav_load_samples(src, len, channels, bits, v, frames)) return 3u | (2u << 4);
+    if (channels == 2) wav_ms_forward(v, frames, bits);
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    const unsigned bytes_per_sample = bits / 8;
+    unsigned best[2] = {2, 2};
+    const size_t sample_frames = std::min<size_t>(frames, 4096);
+    for (unsigned c = 0; c < channels; ++c) {
+        double best_cost = std::numeric_limits<double>::max();
+        for (unsigned order = 1; order <= 4; ++order) {
+            std::array<std::array<uint32_t, 256>, 3> counts{};
+            uint32_t hist[4] = {0, 0, 0, 0};
+            for (size_t f = 0; f < sample_frames; ++f) {
+                const uint32_t cur = v[f * channels + c];
+                const uint32_t pred = wav_fixed_predict(order, hist, f, bits, mask);
+                const uint32_t raw_res = (cur - pred) & mask;
+                const uint32_t res = wav_zigzag_encode(sign_extend_bits(raw_res, bits));
+                for (unsigned b = 0; b < bytes_per_sample; ++b) {
+                    ++counts[b][(res >> (8 * b)) & 0xffu];
+                }
+                hist[3] = hist[2];
+                hist[2] = hist[1];
+                hist[1] = hist[0];
+                hist[0] = cur;
+            }
+            double cost = 0.0;
+            for (unsigned b = 0; b < bytes_per_sample; ++b) {
+                for (uint32_t n : counts[b]) {
+                    if (n) cost += (double)n * std::log2((double)sample_frames / (double)n);
+                }
+            }
+            if (cost < best_cost) {
+                best_cost = cost;
+                best[c] = order;
+            }
         }
     }
-    const unsigned order = (mode >> 4) & 3;
-    if (order) {
-        for (unsigned c = 0; c < channels; ++c) {
-            uint32_t x0 = 0, x1 = 0;
-            for (size_t f = 0; f < frames; ++f) {
-                const size_t idx = f * channels + c;
-                const uint32_t cur = v[idx];
-                uint32_t pred = 0;
-                if (order == 1) {
-                    pred = f ? x1 : 0;
-                } else if (order == 2) {
-                    if (f == 1) pred = x1;
-                    else if (f >= 2) {
-                        const int64_t pp = 2ll * sign_extend_bits(x1, bits) - sign_extend_bits(x0, bits);
-                        pred = (uint32_t)pp & mask;
-                    }
-                }
-                const uint32_t res = (cur - pred) & mask;
-                x0 = x1;
-                x1 = cur;
-                v[idx] = res;
-            }
+    unsigned mode = 7u | (1u << 10) | (best[0] << 4);
+    if (channels == 2) mode |= best[1] << 7;
+    return mode;
+}
+
+inline bool wav_forward_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                             unsigned mode, std::vector<uint8_t> &out) {
+    if ((channels != 1 && channels != 2) || (bits != 16 && bits != 24)) return false;
+    const unsigned bytes = bits / 8;
+    size_t frames = 0;
+    std::vector<uint32_t> v;
+    if (!wav_load_samples(src, len, channels, bits, v, frames)) return false;
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    if (channels == 2 && (mode & 1)) wav_ms_forward(v, frames, bits);
+    unsigned order0 = 0, order1 = 0;
+    if (!wav_orders_from_mode(mode, channels, order0, order1)) return false;
+    for (unsigned c = 0; c < channels; ++c) {
+        const unsigned order = c ? order1 : order0;
+        if (!order) continue;
+        uint32_t hist[4] = {0, 0, 0, 0};
+        for (size_t f = 0; f < frames; ++f) {
+            const size_t idx = f * channels + c;
+            const uint32_t cur = v[idx];
+            const uint32_t pred = wav_fixed_predict(order, hist, f, bits, mask);
+            uint32_t res = (cur - pred) & mask;
+            if (mode & 4) res = wav_zigzag_encode(sign_extend_bits(res, bits));
+            hist[3] = hist[2];
+            hist[2] = hist[1];
+            hist[1] = hist[0];
+            hist[0] = cur;
+            v[idx] = res;
         }
     }
     out.assign(len, 0);
@@ -1041,28 +1139,23 @@ inline bool wav_inverse_core(const uint8_t *src, size_t len, unsigned channels, 
             }
         }
     }
-    const unsigned order = (mode >> 4) & 3;
-    if (order) {
-        for (unsigned c = 0; c < channels; ++c) {
-            uint32_t x0 = 0, x1 = 0;
-            for (size_t f = 0; f < frames; ++f) {
-                const size_t idx = f * channels + c;
-                const uint32_t res = v[idx];
-                uint32_t pred = 0;
-                if (order == 1) {
-                    pred = f ? x1 : 0;
-                } else if (order == 2) {
-                    if (f == 1) pred = x1;
-                    else if (f >= 2) {
-                        const int64_t pp = 2ll * sign_extend_bits(x1, bits) - sign_extend_bits(x0, bits);
-                        pred = (uint32_t)pp & mask;
-                    }
-                }
-                const uint32_t cur = (res + pred) & mask;
-                x0 = x1;
-                x1 = cur;
-                v[idx] = cur;
-            }
+    unsigned order0 = 0, order1 = 0;
+    if (!wav_orders_from_mode(mode, channels, order0, order1)) return false;
+    for (unsigned c = 0; c < channels; ++c) {
+        const unsigned order = c ? order1 : order0;
+        if (!order) continue;
+        uint32_t hist[4] = {0, 0, 0, 0};
+        for (size_t f = 0; f < frames; ++f) {
+            const size_t idx = f * channels + c;
+            uint32_t res = v[idx];
+            if (mode & 4) res = (uint32_t)wav_zigzag_decode(res) & mask;
+            const uint32_t pred = wav_fixed_predict(order, hist, f, bits, mask);
+            const uint32_t cur = (res + pred) & mask;
+            hist[3] = hist[2];
+            hist[2] = hist[1];
+            hist[1] = hist[0];
+            hist[0] = cur;
+            v[idx] = cur;
         }
     }
     if (channels == 2 && (mode & 1)) {
@@ -1364,6 +1457,301 @@ inline bool parse_tga_at(const uint8_t *d, size_t n, size_t pos, RgbRec &rec) {
     return true;
 }
 
+struct CsvRowInfo {
+    uint32_t start = 0;
+    uint32_t content_end = 0;
+    uint32_t end = 0;
+    uint8_t newline_len = 0;
+};
+
+struct CsvDetect {
+    uint8_t delimiter = 0;
+    uint8_t newline_len = 0;
+    uint32_t columns = 0;
+    uint32_t regular_rows = 0;
+    uint32_t irregular_rows = 0;
+    bool final_regular_has_newline = true;
+};
+
+inline bool csv_parse_rows(const uint8_t *d, size_t n, std::vector<CsvRowInfo> &rows) {
+    if (!d || n < 256 || n > (uint64_t)std::numeric_limits<uint32_t>::max()) return false;
+    rows.clear();
+    size_t pos = 0;
+    while (pos < n) {
+        const size_t start = pos;
+        while (pos < n && d[pos] != '\n') ++pos;
+        size_t content_end = pos;
+        uint8_t nl = 0;
+        if (pos < n) {
+            nl = 1;
+            if (content_end > start && d[content_end - 1] == '\r') {
+                --content_end;
+                nl = 2;
+            }
+            ++pos;
+        }
+        if (rows.size() >= (1u << 22)) return false;
+        rows.push_back({(uint32_t)start, (uint32_t)content_end, (uint32_t)pos, nl});
+    }
+    return rows.size() >= 8;
+}
+
+inline bool csv_detect_layout(const uint8_t *d, size_t, const std::vector<CsvRowInfo> &rows,
+                              CsvDetect &det) {
+    bool found = false;
+    for (uint8_t candidate : {(uint8_t)',', (uint8_t)'\t'}) {
+        uint32_t best_delims = 0;
+        uint32_t best_count = 0;
+        std::array<uint32_t, 65> histogram{};
+        uint32_t overflow = 0;
+        for (const CsvRowInfo &row : rows) {
+            uint32_t nd = 0;
+            for (uint32_t p = row.start; p < row.content_end; ++p) nd += d[p] == candidate;
+            if (nd < 64) ++histogram[nd + 1];
+            else ++overflow;
+        }
+        for (unsigned cols = 2; cols <= 64; ++cols) {
+            if (histogram[cols] > best_count) {
+                best_count = histogram[cols];
+                best_delims = cols - 1;
+            }
+        }
+        if (!best_count || overflow) continue;
+        const uint32_t regular = best_count;
+        const uint32_t irregular = (uint32_t)rows.size() - regular;
+        if (regular < 6 || regular * 10 < (uint32_t)rows.size() * 9) continue;
+        uint8_t newline_len = 0;
+        bool mixed = false;
+        for (const CsvRowInfo &row : rows) {
+            uint32_t nd = 0;
+            for (uint32_t p = row.start; p < row.content_end; ++p) nd += d[p] == candidate;
+            if (nd != best_delims) continue;
+            if (!row.newline_len) continue;
+            const uint8_t nl = row.newline_len;
+            if (!newline_len) newline_len = nl;
+            else if (newline_len != nl) mixed = true;
+        }
+        if (!newline_len || mixed) continue;
+        if (!found || regular > det.regular_rows ||
+            (regular == det.regular_rows && best_delims + 1 > det.columns)) {
+            det.delimiter = candidate;
+            det.newline_len = newline_len;
+            det.columns = best_delims + 1;
+            det.regular_rows = regular;
+            det.irregular_rows = irregular;
+            found = true;
+        }
+    }
+    if (!found) return false;
+    const CsvRowInfo &last = rows.back();
+    uint32_t nd = 0;
+    for (uint32_t p = last.start; p < last.content_end; ++p) nd += d[p] == det.delimiter;
+    det.final_regular_has_newline = !(nd + 1 == det.columns && !last.newline_len);
+    return det.columns >= 2;
+}
+
+inline void csv_split_row_offsets(const uint8_t *d, const CsvRowInfo &row, uint8_t delim,
+                                  uint32_t columns, uint32_t *offsets) {
+    offsets[0] = row.start;
+    uint32_t col = 1;
+    for (uint32_t p = row.start; p < row.content_end; ++p) {
+        if (d[p] == delim && col < columns) offsets[col++] = p + 1;
+    }
+    while (col < columns) offsets[col++] = row.content_end;
+    offsets[columns] = row.content_end;
+}
+
+inline bool csv_forward(const uint8_t *d, size_t n, std::vector<uint8_t> &out) {
+    std::vector<CsvRowInfo> rows;
+    CsvDetect det;
+    if (!csv_parse_rows(d, n, rows) || !csv_detect_layout(d, n, rows, det)) return false;
+    const uint32_t row_count = (uint32_t)rows.size();
+    if ((uint64_t)det.regular_rows * det.columns > (20u << 20)) return false;
+
+    std::vector<uint32_t> regular_index(row_count, 0xffffffffu);
+    std::vector<uint32_t> irregular_index(row_count, 0xffffffffu);
+    std::vector<uint32_t> irregular_rows;
+    uint32_t ri = 0, ii = 0;
+    for (uint32_t rowi = 0; rowi < row_count; ++rowi) {
+        uint32_t nd = 0;
+        for (uint32_t p = rows[rowi].start; p < rows[rowi].content_end; ++p) nd += d[p] == det.delimiter;
+        if (nd + 1 == det.columns) regular_index[rowi] = ri++;
+        else {
+            irregular_index[rowi] = ii++;
+            irregular_rows.push_back(rowi);
+        }
+    }
+    if (ri != det.regular_rows || ii != det.irregular_rows) return false;
+
+    std::vector<uint32_t> offsets((size_t)det.regular_rows * (det.columns + 1));
+    std::vector<uint32_t> rowoff(65);
+    for (uint32_t rowi = 0; rowi < row_count; ++rowi) {
+        const uint32_t r = regular_index[rowi];
+        if (r == 0xffffffffu) continue;
+        csv_split_row_offsets(d, rows[rowi], det.delimiter, det.columns, rowoff.data());
+        for (uint32_t c = 0; c <= det.columns; ++c) offsets[(size_t)r * (det.columns + 1) + c] = rowoff[c];
+    }
+
+    out.clear();
+    out.reserve(n + 64 + (size_t)det.irregular_rows * 8);
+    out.insert(out.end(), {'P', 'C', 'S', '1'});
+    put_uvar(out, n);
+    put_uvar(out, row_count);
+    put_uvar(out, det.columns);
+    put_uvar(out, det.regular_rows);
+    put_uvar(out, det.irregular_rows);
+    out.push_back(det.delimiter);
+    out.push_back(det.newline_len);
+    out.push_back(det.final_regular_has_newline ? 1 : 0);
+    uint32_t prev_irregular = 0;
+    for (uint32_t rowi : irregular_rows) {
+        put_uvar(out, rowi - prev_irregular);
+        prev_irregular = rowi;
+    }
+    for (uint32_t rowi : irregular_rows) {
+        const CsvRowInfo &row = rows[rowi];
+        put_uvar(out, row.end - row.start);
+        out.insert(out.end(), d + row.start, d + row.end);
+    }
+
+    const uint8_t nl0 = det.newline_len == 2 ? (uint8_t)'\r' : (uint8_t)'\n';
+    for (uint32_t c = 0; c < det.columns; ++c) {
+        for (uint32_t r = 0; r < det.regular_rows; ++r) {
+            const size_t base = (size_t)r * (det.columns + 1);
+            const uint32_t fs = offsets[base + c];
+            const uint32_t fe = offsets[base + c + 1] - (c + 1 == det.columns ? 0 : 1);
+            if (fe < fs || fe > n) return false;
+            out.insert(out.end(), d + fs, d + fe);
+            if (c + 1 < det.columns) {
+                out.push_back(det.delimiter);
+            } else {
+                const bool is_last_regular = r + 1 == det.regular_rows;
+                if (!is_last_regular || det.final_regular_has_newline) {
+                    if (det.newline_len == 2) out.push_back(nl0);
+                    out.push_back('\n');
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+struct CsvFieldRef {
+    uint32_t off = 0;
+    uint32_t len = 0;
+};
+
+inline bool csv_inverse(const uint8_t *d, size_t n, std::vector<uint8_t> &out) {
+    if (!d || n < 12 || std::memcmp(d, "PCS1", 4) != 0) return false;
+    const uint8_t *p = d + 4;
+    const uint8_t *end = d + n;
+    uint64_t original_len, row_count, columns, regular_count, irregular_count;
+    if (!get_uvar(p, end, original_len) || !get_uvar(p, end, row_count) ||
+        !get_uvar(p, end, columns) || !get_uvar(p, end, regular_count) ||
+        !get_uvar(p, end, irregular_count)) return false;
+    if (original_len > (uint64_t)std::numeric_limits<size_t>::max() || row_count > (1u << 22) ||
+        !columns || columns > 64 || !regular_count || regular_count > row_count ||
+        irregular_count > row_count || regular_count + irregular_count != row_count) return false;
+    if ((uint64_t)regular_count * columns > (20u << 20)) return false;
+    if (end - p < 3) return false;
+    const uint8_t delim = *p++;
+    const uint8_t newline_len = *p++;
+    const uint8_t final_has_nl = *p++;
+    if ((delim != ',' && delim != '\t') || (newline_len != 1 && newline_len != 2) || final_has_nl > 1) return false;
+
+    std::vector<uint32_t> irregular_rows;
+    irregular_rows.reserve((size_t)irregular_count);
+    uint32_t currow = 0;
+    for (uint64_t i = 0; i < irregular_count; ++i) {
+        uint64_t delta;
+        if (!get_uvar(p, end, delta) || delta > row_count || currow + delta >= row_count) return false;
+        currow += (uint32_t)delta;
+        if (!irregular_rows.empty() && currow <= irregular_rows.back()) return false;
+        irregular_rows.push_back(currow);
+    }
+    std::vector<CsvFieldRef> irregular((size_t)irregular_count);
+    for (uint64_t i = 0; i < irregular_count; ++i) {
+        uint64_t len;
+        if (!get_uvar(p, end, len) || len > (uint64_t)(end - p) || len > (uint64_t)std::numeric_limits<uint32_t>::max()) return false;
+        irregular[(size_t)i] = {(uint32_t)(p - d), (uint32_t)len};
+        p += len;
+    }
+
+    std::vector<CsvFieldRef> fields((size_t)regular_count * columns);
+    const uint8_t *base = d;
+    for (uint32_t c = 0; c < columns; ++c) {
+        for (uint32_t r = 0; r < regular_count; ++r) {
+            const uint32_t off = (uint32_t)(p - base);
+            const bool final_missing = c + 1 == columns && r + 1 == regular_count && !final_has_nl;
+            if (final_missing) {
+                fields[(size_t)r * columns + c] = {off, (uint32_t)(end - p)};
+                p = end;
+                continue;
+            }
+            const uint8_t *q;
+            if (c + 1 < columns) {
+                q = (const uint8_t *)std::memchr(p, delim, (size_t)(end - p));
+                if (!q) return false;
+                fields[(size_t)r * columns + c] = {off, (uint32_t)(q - p)};
+                p = q + 1;
+            } else {
+                if (newline_len == 1) {
+                    q = (const uint8_t *)std::memchr(p, '\n', (size_t)(end - p));
+                    if (!q) return false;
+                    fields[(size_t)r * columns + c] = {off, (uint32_t)(q - p)};
+                    p = q + 1;
+                } else {
+                    q = nullptr;
+                    for (const uint8_t *x = p; x + 1 < end; ++x) {
+                        if (x[0] == '\r' && x[1] == '\n') {
+                            q = x;
+                            break;
+                        }
+                    }
+                    if (!q) return false;
+                    fields[(size_t)r * columns + c] = {off, (uint32_t)(q - p)};
+                    p = q + 2;
+                }
+            }
+        }
+    }
+    if (p != end) return false;
+
+    std::vector<int32_t> regular_index((size_t)row_count, -1);
+    std::vector<int32_t> irregular_index((size_t)row_count, -1);
+    uint32_t rnext = 0;
+    for (uint32_t i = 0; i < irregular_count; ++i) irregular_index[irregular_rows[i]] = (int32_t)i;
+    for (uint32_t row = 0; row < row_count; ++row) {
+        if (irregular_index[row] < 0) regular_index[row] = (int32_t)rnext++;
+    }
+    if (rnext != regular_count) return false;
+
+    out.clear();
+    out.reserve((size_t)original_len);
+    for (uint32_t row = 0; row < row_count; ++row) {
+        if (irregular_index[row] >= 0) {
+            const CsvFieldRef &raw = irregular[(size_t)irregular_index[row]];
+            if ((uint64_t)raw.off + raw.len > n) return false;
+            out.insert(out.end(), d + raw.off, d + raw.off + raw.len);
+            continue;
+        }
+        const uint32_t r = (uint32_t)regular_index[row];
+        for (uint32_t c = 0; c < columns; ++c) {
+            const CsvFieldRef &f = fields[(size_t)r * columns + c];
+            if ((uint64_t)f.off + f.len > n) return false;
+            out.insert(out.end(), d + f.off, d + f.off + f.len);
+            if (c + 1 < columns) out.push_back(delim);
+        }
+        const bool missing_nl = r + 1 == regular_count && !final_has_nl;
+        if (!missing_nl) {
+            if (newline_len == 2) out.push_back('\r');
+            out.push_back('\n');
+        }
+    }
+    return out.size() == original_len;
+}
+
 struct MediaItem {
     uint64_t kind = 0;
     WavRec wav;
@@ -1421,6 +1809,49 @@ inline std::vector<MediaItem> scan_media_items(const uint8_t *d, size_t n) {
         }
     }
     return clean;
+}
+
+struct JpegRec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t outlen = 0;
+};
+
+inline bool expand_jpeg_inverse(const std::vector<uint8_t> &cur, const uint8_t *payload,
+                                size_t payload_len, std::vector<uint8_t> &out) {
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_len;
+    uint64_t count = 0, pre_size = 0;
+    if (!get_uvar(p, end, count) || !get_uvar(p, end, pre_size) || !count || count > 100000 ||
+        pre_size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    std::vector<JpegRec> recs((size_t)count);
+    uint64_t prev_end = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        JpegRec &r = recs[(size_t)i];
+        if (!get_uvar(p, end, r.start) || !get_uvar(p, end, r.len) || !get_uvar(p, end, r.outlen) ||
+            !r.len || !r.outlen || r.start < prev_end || !add_leq(r.start, r.len, pre_size)) return false;
+        prev_end = r.start + r.len;
+    }
+    if (p != end) return false;
+    out.clear();
+    out.reserve((size_t)pre_size);
+    size_t ip = 0;
+    uint64_t logical = 0;
+    for (const JpegRec &r : recs) {
+        if (r.start < logical || r.start - logical > cur.size() - ip) return false;
+        const size_t gap = (size_t)(r.start - logical);
+        out.insert(out.end(), cur.begin() + (ptrdiff_t)ip, cur.begin() + (ptrdiff_t)(ip + gap));
+        ip += gap;
+        if (r.outlen > cur.size() - ip) return false;
+        std::vector<uint8_t> jpeg;
+        if (!pipr_jpeg::decompress(cur.data() + ip, (size_t)r.outlen, jpeg) || jpeg.size() != r.len) return false;
+        out.insert(out.end(), jpeg.begin(), jpeg.end());
+        ip += (size_t)r.outlen;
+        logical = r.start + r.len;
+    }
+    if (logical > pre_size || pre_size - logical != cur.size() - ip) return false;
+    out.insert(out.end(), cur.begin() + (ptrdiff_t)ip, cur.end());
+    return out.size() == pre_size;
 }
 
 inline std::vector<uint8_t> make_envelope(uint64_t original_size,
@@ -1521,6 +1952,15 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
             if (q != qe) return false;
+        } else if (op.type == OP_CSV) {
+            if (op.len != 0) return false;
+            std::vector<uint8_t> expanded;
+            if (!csv_inverse(cur.data(), cur.size(), expanded)) return false;
+            cur.swap(expanded);
+        } else if (op.type == OP_JPEG) {
+            std::vector<uint8_t> expanded;
+            if (!expand_jpeg_inverse(cur, op.payload, op.len, expanded)) return false;
+            cur.swap(expanded);
         } else if (op.type == OP_BASE64) {
             std::vector<uint8_t> expanded;
             if (!expand_base64_inverse(cur, op.payload, op.len, original_size, expanded)) return false;
@@ -1537,6 +1977,20 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
     if (!data && size) return result;
     if (size) result.data.assign(data, data + size);
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ops;
+
+    if (options.enable_media && size >= 256) {
+        std::vector<uint8_t> csv;
+        if (csv_forward(result.data.data(), result.data.size(), csv)) {
+            result.data = std::move(csv);
+            std::vector<CsvRowInfo> rows;
+            CsvDetect det;
+            if (csv_parse_rows(data, size, rows) && csv_detect_layout(data, size, rows, det)) {
+                result.stats.csv_rows = rows.size();
+                result.stats.csv_columns = det.columns;
+            }
+            ops.push_back({OP_CSV, {}});
+        }
+    }
 
     if (options.enable_base64 && size >= options.min_base64_chars) {
         std::vector<B64SpanRec> spans;
@@ -1603,7 +2057,9 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         std::vector<RgbRec> rgbs;
         for (const MediaItem &it : items) {
             if (it.kind == 1) {
-                const WavRec &r = it.wav;
+                WavRec r = it.wav;
+                r.mode = wav_choose_mode(result.data.data() + r.start, (size_t)r.len,
+                                         (unsigned)r.channels, (unsigned)r.bits);
                 std::vector<uint8_t> tmp;
                 if (wav_forward_core(result.data.data() + r.start, (size_t)r.len, (unsigned)r.channels,
                                      (unsigned)r.bits, (unsigned)r.mode, tmp) && tmp.size() == r.len) {
@@ -1649,6 +2105,51 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
                 put_uvar(payload, r.mode);
             }
             ops.push_back({OP_RGB, std::move(payload)});
+        }
+    }
+
+    if (options.enable_media && ops.empty() && result.data.size() >= 32) {
+        const std::vector<uint8_t> &src = result.data;
+        std::vector<uint8_t> replaced;
+        std::vector<JpegRec> recs;
+        size_t cursor = 0;
+        size_t pos = 0;
+        while (pos + 4 <= src.size()) {
+            if (src[pos] == 0xff && src[pos + 1] == 0xd8 && src[pos + 2] == 0xff &&
+                ((src[pos + 3] >= 0xe0 && src[pos + 3] <= 0xef) || src[pos + 3] == 0xdb ||
+                 src[pos + 3] == 0xc4 || src[pos + 3] == 0xc0 || src[pos + 3] == 0xdd ||
+                 src[pos + 3] == 0xfe)) {
+                std::vector<uint8_t> packed;
+                size_t consumed = 0;
+                pipr_jpeg::Stats jst;
+                if (pipr_jpeg::compress(src.data() + pos, src.size() - pos, packed, consumed, &jst) &&
+                    consumed >= 256 && consumed < src.size() - pos + 1 && packed.size() + 32 < consumed) {
+                    if (replaced.empty()) replaced.reserve(src.size());
+                    replaced.insert(replaced.end(), src.begin() + (ptrdiff_t)cursor, src.begin() + (ptrdiff_t)pos);
+                    replaced.insert(replaced.end(), packed.begin(), packed.end());
+                    recs.push_back({pos, consumed, packed.size()});
+                    result.stats.jpeg_items += 1;
+                    result.stats.jpeg_bytes += consumed;
+                    cursor = pos + consumed;
+                    pos = cursor;
+                    continue;
+                }
+            }
+            ++pos;
+        }
+        if (!recs.empty()) {
+            replaced.insert(replaced.end(), src.begin() + (ptrdiff_t)cursor, src.end());
+            const uint64_t pre_size = result.data.size();
+            result.data = std::move(replaced);
+            std::vector<uint8_t> payload;
+            put_uvar(payload, recs.size());
+            put_uvar(payload, pre_size);
+            for (const JpegRec &r : recs) {
+                put_uvar(payload, r.start);
+                put_uvar(payload, r.len);
+                put_uvar(payload, r.outlen);
+            }
+            ops.push_back({OP_JPEG, std::move(payload)});
         }
     }
 

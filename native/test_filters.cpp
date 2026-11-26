@@ -100,6 +100,100 @@ static std::vector<uint8_t> make_wav() {
     return v;
 }
 
+static std::vector<uint8_t> make_jpeg() {
+    static const char *encoded =
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIj"
+        "JSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+        "JCQkJCQkJCT/wAARCACQAMADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF"
+        "BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVW"
+        "V1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi"
+        "4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC"
+        "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVm"
+        "Z2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq"
+        "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDqYgB90lx27A1ah28D8sjp3qjEy84A47A5z6+wq6nKjkE85rxI0Tz8Mi3GF8zkg7eP6c1M"
+        "Djkr1Pp0qtETk88emOlTADryMnha2jTsevTWhIzg45B5zkHioZGBPTdT92EbODnrjuMVCzABgAT7d8VvGNhVFoMdtwC4Pr071Vn5"
+        "GCntjHX/ADmppSxGcYBH6mqkzncOAfX61vFnjYmJBMThiDyff9KpTH+EAfQnpViV2JzkbT1HrVOVySGBJAOMe9U5nzuJiMY4Chtu"
+        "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";
+    std::vector<uint8_t> out;
+    const size_t n = std::strlen(encoded);
+    CHECK(pipr_filters::detail::b64_decode_strict((const uint8_t *)encoded, n, out), "embedded JPEG base64");
+    return out;
+}
+
+static std::vector<uint8_t> make_csv() {
+    std::string s = "# irregular provenance line\n";
+    for (int i = 0; i < 120; ++i) {
+        s += "2026-11-" + std::to_string(i % 30 + 1) + ",host" + std::to_string(i % 7) +
+             ",INFO," + std::to_string(1000 + i * 17) + ",worker" + std::to_string(i % 3) +
+             ",value\n";
+    }
+    s += "not,a,regular,line,with,too,many,columns\n";
+    for (int i = 120; i < 150; ++i) {
+        s += "2026-12-" + std::to_string(i % 30 + 1) + ",host" + std::to_string(i % 7) +
+             ",INFO," + std::to_string(1000 + i * 17) + ",worker" + std::to_string(i % 3) +
+             ",value\n";
+    }
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
 static std::vector<uint8_t> make_bmp() {
     const unsigned width = 117;
     const unsigned height = 89;
@@ -375,6 +469,19 @@ static void test_media_primitives() {
             }
         }
     }
+    for (unsigned bits : {16u, 24u}) {
+        for (unsigned order = 1; order <= 4; ++order) {
+            const unsigned bytes = bits / 8;
+            const size_t len = 2 * bytes * 991;
+            std::vector<uint8_t> a(len), f, inv;
+            for (uint8_t &x : a) x = (uint8_t)rng.next();
+            const unsigned order1 = order <= 3 ? order + 1 : 1;
+            const unsigned mode = 7u | (1u << 10) | (order << 4) | (order1 << 7);
+            CHECK(pipr_filters::detail::wav_forward_core(a.data(), a.size(), 2, bits, mode, f), "wav lpc forward core");
+            CHECK(pipr_filters::detail::wav_inverse_core(f.data(), f.size(), 2, bits, mode, inv), "wav lpc inverse core");
+            CHECK(inv == a, "wav lpc core roundtrip");
+        }
+    }
     for (unsigned mode = 0; mode <= 2; ++mode) {
         const size_t width = 37, height = 29;
         const size_t stride = ((width * 3 + 3) / 4) * 4;
@@ -389,6 +496,18 @@ static void test_media_primitives() {
 
 static void test_format_fixtures() {
     CHECK(roundtrip_apply(make_base64_doc(), "base64 document", true), "base64 document fixture");
+    CHECK(roundtrip_apply(make_jpeg(), "jpeg fixture", true), "jpeg fixture");
+    std::vector<uint8_t> jpeg_trailing = make_jpeg();
+    const std::string jpeg_tail = "trailing bytes after EOI";
+    jpeg_trailing.insert(jpeg_trailing.end(), jpeg_tail.begin(), jpeg_tail.end());
+    CHECK(roundtrip_apply(jpeg_trailing, "jpeg trailing fixture", true), "jpeg trailing fixture");
+    std::vector<uint8_t> jpeg_embedded;
+    for (int i = 0; i < 517; ++i) jpeg_embedded.push_back((uint8_t)(i * 37 + 11));
+    const std::vector<uint8_t> jpeg_mid = make_jpeg();
+    jpeg_embedded.insert(jpeg_embedded.end(), jpeg_mid.begin(), jpeg_mid.end());
+    for (int i = 0; i < 389; ++i) jpeg_embedded.push_back((uint8_t)(i * 19 + 3));
+    CHECK(roundtrip_apply(jpeg_embedded, "embedded jpeg fixture", true), "embedded jpeg fixture");
+    CHECK(roundtrip_apply(make_csv(), "csv fixture", true), "csv fixture");
     CHECK(roundtrip_apply(make_wav(), "wav fixture", true), "wav fixture");
     CHECK(roundtrip_apply(make_bmp(), "bmp fixture", true), "bmp fixture");
     CHECK(roundtrip_apply(make_ppm(), "ppm fixture", true), "ppm fixture");
@@ -404,6 +523,12 @@ static void test_format_fixtures() {
     CHECK(elf.stats.x86_branch_conversions >= 4, "ELF x86 conversions present");
     CHECK(macho.stats.arm_branch_conversions >= 4, "Mach-O ARM conversions present");
     CHECK(pe.stats.x86_branch_conversions >= 4, "PE x86 conversions present");
+    pipr_filters::ApplyResult jpeg = pipr_filters::apply(make_jpeg());
+    pipr_filters::ApplyResult csv = pipr_filters::apply(make_csv());
+    CHECK(jpeg.stats.jpeg_items == 1 && jpeg.stats.jpeg_bytes == make_jpeg().size(), "JPEG filter stats");
+    pipr_filters::ApplyResult embedded = pipr_filters::apply(jpeg_embedded);
+    CHECK(embedded.stats.jpeg_items == 1 && embedded.stats.jpeg_bytes == make_jpeg().size(), "embedded JPEG stats");
+    CHECK(csv.stats.csv_rows >= 100 && csv.stats.csv_columns == 6, "CSV filter stats");
 }
 
 static void test_base64_matrix() {
@@ -440,6 +565,8 @@ static void test_fuzz() {
 
     std::vector<std::vector<uint8_t>> seeds;
     seeds.push_back(make_base64_doc());
+    seeds.push_back(make_jpeg());
+    seeds.push_back(make_csv());
     seeds.push_back(make_wav());
     seeds.push_back(make_bmp());
     seeds.push_back(make_ppm());
