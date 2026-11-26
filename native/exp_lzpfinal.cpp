@@ -22,6 +22,7 @@
 #include <array>
 #include <numeric>
 #include <string_view>
+#include "nctr_deflate.hpp"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define LZPFINAL_HAVE_NEON 1
@@ -2638,7 +2639,7 @@ static Byte ppmd_mem_read(IByteInPtr p) {
     return self->pos < self->len ? self->data[self->pos++] : 0;
 }
 
-static constexpr uint32_t MAGIC = 0x455a4c50u; // "EZLP"
+[[maybe_unused]] static constexpr uint32_t MAGIC = 0x455a4c50u; // "EZLP"
 static constexpr uint8_t FORMAT_VERSION = 4;
 static constexpr unsigned PPMD_ORDER = 17;
 
@@ -2650,6 +2651,8 @@ static constexpr uint8_t METHOD_LZ = 4;
 static constexpr uint8_t METHOD_HYBRID = 5;
 static constexpr uint8_t METHOD_LZ_E8E9 = 6;
 static constexpr uint8_t METHOD_SUBWORD_PPM = 7;
+static constexpr uint8_t METHOD_U16RASTER = 8;
+static constexpr uint8_t METHOD_ZIPRECOMP = 9;
 
 struct EncodedBlock {
     uint8_t method;
@@ -3865,7 +3868,7 @@ static bool inverse_transform(const uint8_t *xfm, size_t xlen, const DynDict &d,
     return raw_out.size() == expected_raw;
 }
 
-static size_t align_to_token_boundary(const uint8_t *xfm, size_t xlen, size_t target, const DynDict &d) {
+[[maybe_unused]] static size_t align_to_token_boundary(const uint8_t *xfm, size_t xlen, size_t target, const DynDict &d) {
     size_t i = 0;
     while (i < target && i < xlen) {
         uint8_t r = d.role[xfm[i]];
@@ -3912,9 +3915,9 @@ static inline uint32_t lz_match_len(const uint8_t *a, const uint8_t *b, const ui
     return n;
 }
 
-static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len) {
+static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int chain_limit = 512) {
     constexpr uint32_t MIN_MATCH = 4;
-    constexpr int CHAIN_LIMIT = 512;
+    const int CHAIN_LIMIT = chain_limit;
     constexpr uint32_t WINDOW = 16u << 20;
     std::vector<LzToken> tokens;
     if (len < MIN_MATCH) return tokens;
@@ -4013,10 +4016,13 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len) {
             bool was_rep = false;
             for (int ri = 0; ri < (int)parse_nreps; ++ri) {
                 if (parse_reps[ri] == dist) {
+                    const int hit = ri;
                     while (ri > 0) {
                         parse_reps[ri] = parse_reps[ri - 1];
                         --ri;
                     }
+                    (void)hit;
+                    parse_reps[0] = dist;
                     was_rep = true;
                     break;
                 }
@@ -4283,6 +4289,7 @@ static inline void lz_update_reps(uint32_t (&reps)[4], unsigned &nreps, uint32_t
                     reps[i] = reps[i - 1];
                     --i;
                 }
+                reps[0] = dist;
                 return;
             }
         }
@@ -4431,6 +4438,95 @@ static bool decompress_lz_block(const uint8_t *in, size_t in_len, uint8_t *out, 
     return op == raw_len && lp == literal_len;
 }
 
+
+static bool read_uleb128_u32(const uint8_t *&p, const uint8_t *end, uint32_t &v) noexcept;
+
+// Byte-aligned variant of the LZ sequence format used inside reversible ZIP
+// recompression.  It trades a few percent of ratio for very fast decode and is
+// only selected when exact compressed-size comparison makes it profitable.
+static void lz_encode_tokens_bytealigned(const std::vector<LzToken> &tokens, std::vector<uint8_t> &out) {
+    out.reserve(tokens.size() * 4 + 16);
+    for (const LzToken &t : tokens) {
+        write_uleb128_u32(out, t.lit);
+        write_uleb128_u32(out, t.dist - 1);
+        write_uleb128_u32(out, t.len - 4);
+    }
+}
+
+static bool lz_decode_tokens_bytealigned(const uint8_t *data, size_t len, uint32_t nmatch,
+                                         std::vector<LzToken> &tokens) {
+    tokens.clear();
+    tokens.reserve(nmatch);
+    const uint8_t *p = data;
+    const uint8_t *end = data + len;
+    for (uint32_t i = 0; i < nmatch; ++i) {
+        LzToken t{};
+        uint32_t dm1 = 0, lm4 = 0;
+        if (!read_uleb128_u32(p, end, t.lit) || !read_uleb128_u32(p, end, dm1) ||
+            !read_uleb128_u32(p, end, lm4)) return false;
+        t.dist = dm1 + 1;
+        t.len = lm4 + 4;
+        tokens.push_back(t);
+    }
+    return p == end;
+}
+
+static bool lz_reconstruct_tokens(const std::vector<LzToken> &tokens, const uint8_t *lits,
+                                  uint32_t literal_len, uint8_t *out, uint32_t raw_len) {
+    uint32_t op = 0, lp = 0;
+    for (const LzToken &t : tokens) {
+        if (t.lit > raw_len - op || t.lit > literal_len - lp) return false;
+        std::memcpy(out + op, lits + lp, t.lit);
+        op += t.lit;
+        lp += t.lit;
+        if (t.len > raw_len - op || t.dist == 0 || t.dist > op) return false;
+        const uint32_t msrc = op - t.dist;
+        for (uint32_t k = 0; k < t.len; ++k) out[op + k] = out[msrc + k];
+        op += t.len;
+    }
+    if (lp > literal_len || literal_len - lp > raw_len - op) return false;
+    const uint32_t tail = literal_len - lp;
+    std::memcpy(out + op, lits + lp, tail);
+    op += tail;
+    return op == raw_len;
+}
+
+static std::vector<uint8_t> compress_lz_fast_block(const uint8_t *in, uint32_t len) {
+    std::vector<LzToken> tokens = lz_parse_block(in, len, 16);
+    std::vector<uint8_t> token_bytes;
+    lz_encode_tokens_bytealigned(tokens, token_bytes);
+    std::vector<uint8_t> literals;
+    literals.reserve(len / 2 + 16);
+    uint32_t pos = 0;
+    for (const LzToken &t : tokens) {
+        if (t.lit > len - pos || t.len > len - pos - t.lit || t.dist == 0 || t.dist > pos + t.lit)
+            return std::vector<uint8_t>(in, in + len);
+        literals.insert(literals.end(), in + pos, in + pos + t.lit);
+        pos += t.lit + t.len;
+    }
+    literals.insert(literals.end(), in + pos, in + len);
+    std::vector<uint8_t> out;
+    out.reserve(13 + token_bytes.size() + literals.size());
+    out.push_back(1);
+    lz_append_u32(out, (uint32_t)tokens.size());
+    lz_append_u32(out, (uint32_t)token_bytes.size());
+    lz_append_u32(out, (uint32_t)literals.size());
+    out.insert(out.end(), token_bytes.begin(), token_bytes.end());
+    out.insert(out.end(), literals.begin(), literals.end());
+    return out;
+}
+
+static bool decompress_lz_fast_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    if (in_len < 13 || in[0] != 1) return false;
+    const uint32_t nmatch = lz_read_u32(in + 1);
+    const uint32_t token_len = lz_read_u32(in + 5);
+    const uint32_t literal_len = lz_read_u32(in + 9);
+    if ((uint64_t)token_len + literal_len + 13 != in_len) return false;
+    std::vector<LzToken> tokens;
+    if (!lz_decode_tokens_bytealigned(in + 13, token_len, nmatch, tokens)) return false;
+    return lz_reconstruct_tokens(tokens, in + 13 + token_len, literal_len, out, raw_len);
+}
+
 static std::vector<uint8_t> compress_ppm_block(const uint8_t *in, uint32_t len, unsigned ppm_order = PPMD_ORDER) {
     std::vector<uint8_t> out;
     out.reserve(len / 6 + 64);
@@ -4463,7 +4559,7 @@ static bool read_uleb128_u32(const uint8_t *&p, const uint8_t *end, uint32_t &v)
 // flags bit 0 means the serialized dictionary is itself PPM-compressed;
 // otherwise it is stored.  The transform is only used on a measured win.
 // ---------------------------------------------------------------------------
-static std::vector<uint8_t> compress_subword_ppm_block(const uint8_t *in, uint32_t len, unsigned ppm_order) {
+[[maybe_unused]] static std::vector<uint8_t> compress_subword_ppm_block(const uint8_t *in, uint32_t len, unsigned ppm_order) {
     XfmConfig cfg;
     cfg.mode = XfmMode::SubwordFold;
     cfg.order1 = CodeOrder::Alpha;
@@ -4520,6 +4616,372 @@ static bool decompress_subword_ppm_block(const uint8_t *in, size_t in_len, uint8
     if (!inverse_transform(xfm.data(), xfm.size(), dict, raw, raw_len)) return false;
     if (raw.size() != raw_len) return false;
     std::memcpy(out, raw.data(), raw_len);
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Fast adaptive range-coder primitives used by the raster-residual lane.
+// This is a byte-oriented LZMA-style range coder; the bitwise adaptive models
+// remain exact and deterministic in both directions.
+// ---------------------------------------------------------------------------
+struct FastRangeEnc {
+    static constexpr uint32_t TOP = 1u << 24;
+    uint64_t low = 0;
+    uint32_t range = 0xffffffffu;
+    uint8_t cache = 0;
+    uint64_t cache_size = 1;
+    std::vector<uint8_t> out;
+    inline void shift_low() {
+        if ((uint32_t)low < 0xff000000u || (uint32_t)(low >> 32) != 0) {
+            uint8_t temp = cache;
+            const uint8_t carry = (uint8_t)(low >> 32);
+            do {
+                out.push_back((uint8_t)(temp + carry));
+                temp = 0xff;
+            } while (--cache_size != 0);
+            cache = (uint8_t)(low >> 24);
+        }
+        ++cache_size;
+        low = (uint64_t)((uint32_t)low << 8);
+    }
+    inline void encode(uint32_t cum, uint32_t freq, uint32_t total) {
+        range /= total;
+        low += (uint64_t)cum * range;
+        range *= freq;
+        while (range < TOP) {
+            range <<= 8;
+            shift_low();
+        }
+    }
+    inline void encode_bit_p(uint32_t p0, unsigned bit) {
+        if (bit) encode(p0, 4096 - p0, 4096);
+        else encode(0, p0, 4096);
+    }
+    inline void finish() {
+        for (int i = 0; i < 5; ++i) shift_low();
+    }
+};
+
+struct FastRangeDec {
+    static constexpr uint32_t TOP = 1u << 24;
+    const uint8_t *p;
+    size_t len;
+    size_t pos = 0;
+    uint32_t range = 0xffffffffu;
+    uint32_t code = 0;
+    FastRangeDec(const uint8_t *p_, size_t len_) : p(p_), len(len_) {
+        if (len) ++pos;
+        for (int i = 0; i < 4; ++i) code = (code << 8) | read();
+    }
+    inline uint8_t read() { return pos < len ? p[pos++] : 0; }
+    inline uint32_t freq(uint32_t total) const { return code / (range / total); }
+    inline void remove(uint32_t cum, uint32_t f, uint32_t total) {
+        range /= total;
+        code -= cum * range;
+        range *= f;
+        while (range < TOP) {
+            range <<= 8;
+            code = (code << 8) | read();
+        }
+    }
+    inline unsigned decode_bit_p(uint32_t p0) {
+        const uint32_t f = freq(4096);
+        const unsigned bit = f >= p0;
+        if (bit) remove(p0, 4096 - p0, 4096);
+        else remove(0, p0, 4096);
+        return bit;
+    }
+};
+
+static inline void fast_adapt_bit(uint16_t &p, unsigned bit, int shift) noexcept {
+    const int target = (1 - (int)bit) << 12;
+    p = (uint16_t)std::max(16, std::min(4080, (int)p + ((target - (int)p) >> shift)));
+}
+
+static inline void fast_encode_adaptive_bit(FastRangeEnc &e, uint16_t &p, unsigned bit, int shift) {
+    e.encode_bit_p(p, bit);
+    fast_adapt_bit(p, bit, shift);
+}
+
+static inline unsigned fast_decode_adaptive_bit(FastRangeDec &d, uint16_t &p, int shift) {
+    const unsigned bit = d.decode_bit_p(p);
+    fast_adapt_bit(p, bit, shift);
+    return bit;
+}
+
+// ---------------------------------------------------------------------------
+// Auto-detected little-endian u16 raster residual lane.  The wake test is the
+// integer lag-2 even/odd phase-equality contrast required for 16-bit sample
+// data.  Width and row phase are estimated only from integer horizontal and
+// vertical sample differences.  The coder uses a CALIC-style GAP predictor,
+// sign-folded residuals, and two mixed sparse binary context families for the
+// low residual byte.  The high byte is almost implied by the low byte for
+// small residuals, so it is coded as a tiny exception stream.
+// ---------------------------------------------------------------------------
+struct U16DetectResult {
+    bool ok = false;
+    int high_phase = 0;
+    int width = 0;
+    int phase = 0;
+};
+
+static inline int u16_absdiff_at(const std::vector<uint16_t> &s, size_t i, size_t back) noexcept {
+    return std::abs((int)s[i] - (int)s[i - back]);
+}
+
+static U16DetectResult detect_u16_raster(const uint8_t *in, uint32_t len) noexcept {
+    U16DetectResult r;
+    if (len < 32768 || (len & 1)) return r;
+    const uint32_t nscan = std::min<uint32_t>(len, 65536);
+    uint32_t eq2[2] = {0, 0}, eq1[2] = {0, 0}, tot[2] = {0, 0};
+    for (uint32_t i = 2; i < nscan; ++i) {
+        const unsigned ph = i & 1;
+        eq2[ph] += in[i] == in[i - 2];
+        eq1[ph] += in[i] == in[i - 1];
+        ++tot[ph];
+    }
+    int hp = -1;
+    for (unsigned p0 = 0; p0 < 2; ++p0) {
+        const unsigned lp = p0 ^ 1;
+        if (!tot[p0] || !tot[lp]) continue;
+        const uint64_t q2h = ((uint64_t)eq2[p0] << 12) / tot[p0];
+        const uint64_t q2l = ((uint64_t)eq2[lp] << 12) / tot[lp];
+        const uint64_t q1h = ((uint64_t)eq1[p0] << 12) / tot[p0];
+        if (q2h >= 1434 && (int64_t)q2h - (int64_t)q2l >= 1024 &&
+            (int64_t)q2h - (int64_t)q1h >= 819) {
+            hp = (int)p0;
+            break;
+        }
+    }
+    if (hp < 0) return r;
+
+    // Convert to sample order.  high_phase=1 is normal little-endian low/high
+    // byte order starting at byte zero; high_phase=0 is the phase-shifted case.
+    const size_t ns = len / 2;
+    std::vector<uint16_t> s(ns);
+    for (size_t i = 0; i < ns; ++i) {
+        const size_t lo_i = 2 * i + (hp ? 0 : 1);
+        const size_t hi_i = 2 * i + (hp ? 1 : 0);
+        if (hi_i < len) s[i] = (uint16_t)(in[lo_i] | ((uint16_t)in[hi_i] << 8));
+    }
+    const size_t nuse = std::min<size_t>(ns, 50000);
+    if (nuse < 12000) return r;
+
+    constexpr int WMIN = 256, WMAX = 4096;
+    constexpr int COARSE_MAX = (WMAX - WMIN) / 16;
+    std::vector<uint64_t> acc(COARSE_MAX + 1, 0);
+    std::vector<uint32_t> cnt(COARSE_MAX + 1, 0);
+    const size_t start = 4096;
+    for (int k = 0; k <= COARSE_MAX; ++k) {
+        const int w = WMIN + 16 * k;
+        if ((size_t)w >= nuse) break;
+        uint64_t a = 0;
+        for (size_t i = start; i < nuse; ++i) a += (uint32_t)std::min(u16_absdiff_at(s, i, (size_t)w), 255);
+        acc[k] = a;
+        cnt[k] = (uint32_t)(nuse - start);
+    }
+    int best = 0;
+    for (int k = 1; k <= COARSE_MAX; ++k) if (cnt[k] && (!cnt[best] || acc[k] * cnt[best] < acc[best] * cnt[k])) best = k;
+    if (!cnt[best]) return r;
+    const int cw = WMIN + 16 * best;
+    uint64_t bestscore = UINT64_MAX;
+    int bestw = 0;
+    const int rl = std::max(WMIN, cw - 16), rr = std::min((int)std::min<size_t>(WMAX, nuse - 2), cw + 16);
+    const size_t rstart = std::min<size_t>(8192, nuse / 3);
+    for (int w = rl; w <= rr; ++w) {
+        uint64_t a = 0;
+        for (size_t i = rstart; i < nuse; ++i) a += (uint32_t)std::min(u16_absdiff_at(s, i, (size_t)w), 255);
+        if (a < bestscore) { bestscore = a; bestw = w; }
+    }
+    if (!bestw) return r;
+
+    // Row phase is the modulo position with a large horizontal-difference peak.
+    const int w = bestw;
+    const size_t rows = std::min<size_t>(64, ns / w);
+    if (rows < 8) return r;
+    std::vector<uint64_t> sums(w, 0), cnts(w, 0);
+    const size_t lim = rows * (size_t)w;
+    for (size_t i = 1; i < lim; ++i) {
+        sums[i % (size_t)w] += (uint64_t)std::abs((int)s[i] - (int)s[i - 1]);
+        ++cnts[i % (size_t)w];
+    }
+    int mp = 0;
+    for (int i = 1; i < w; ++i) if (sums[i] * cnts[mp] > sums[mp] * cnts[i]) mp = i;
+    std::vector<uint64_t> means(w);
+    for (int i = 0; i < w; ++i) means[i] = cnts[i] ? sums[i] / cnts[i] : 0;
+    std::vector<uint64_t> ord = means;
+    std::sort(ord.begin(), ord.end());
+    const uint64_t med = ord[w / 2];
+    if (!med || means[mp] < med * 4) return r;
+    r.ok = true;
+    r.high_phase = hp;
+    r.width = w;
+    r.phase = 0;
+    return r;
+}
+
+static inline int u16_qgrad(int g) noexcept {
+    const int a = std::abs(g);
+    const int mag = a == 0 ? 0 : a <= 2 ? 1 : a <= 6 ? 2 : a <= 20 ? 3 : 4;
+    return g < 0 ? -mag : mag;
+}
+
+static inline std::pair<int, bool> u16_fold365(int q1, int q2, int q3) noexcept {
+    const int raw = (q1 + 4) + 9 * (q2 + 4) + 81 * (q3 + 4);
+    return {std::min(raw, 728 - raw), raw > 364};
+}
+
+struct U16GapState {
+    int pred = 0;
+    int fold_ctx = 0;
+    int act_ctx = 0;
+    bool flip = false;
+};
+
+static inline U16GapState u16_gap_state(const std::vector<uint16_t> &s, size_t i, int width, int phase) noexcept {
+    int col = (int)((i + (size_t)width - (size_t)phase) % (size_t)width);
+    const int a = (i && col) ? s[i - 1] : 0;
+    const int aa = (i >= 2 && col >= 2) ? s[i - 2] : 0;
+    const int t = i >= (size_t)width ? s[i - width] : 0;
+    const int nw = (i >= (size_t)width && col) ? s[i - width - 1] : 0;
+    const int ne = (i >= (size_t)width && col < width - 1) ? s[i - width + 1] : 0;
+    const int nn = i >= (size_t)2 * width ? s[i - 2 * width] : 0;
+    const int nne = (i >= (size_t)2 * width && col < width - 1) ? s[i - 2 * width + 1] : 0;
+    const int dh = std::abs(a - aa) + std::abs(t - nw) + std::abs(t - ne);
+    const int dv = std::abs(a - nw) + std::abs(t - nn) + std::abs(ne - nne);
+    const int d = dv - dh;
+    const int base = ((a + t) >> 1) + ((ne - nw) >> 2);
+    int p;
+    if (d > 80) p = a;
+    else if (d < -80) p = t;
+    else if (d > 32) p = (base + a) >> 1;
+    else if (d > 8) p = (3 * base + a) >> 2;
+    else if (d < -32) p = (base + t) >> 1;
+    else if (d < -8) p = (3 * base + t) >> 2;
+    else p = base;
+    const int q1 = u16_qgrad(ne - t), q2 = u16_qgrad(t - nw), q3 = u16_qgrad(nw - a);
+    const auto f = u16_fold365(q1, q2, q3);
+    const int qa = std::min(std::abs(q1) + std::abs(q2) + std::abs(q3), 12);
+    int ah = a >> 8;
+    if (ah < 32) ah = std::max(ah, 0);
+    else ah = 32 + std::min((ah - 32) >> 3, 7);
+    ah = std::min(ah, 39);
+    return {p, f.first, qa * 40 + ah, f.second};
+}
+
+static inline int u16_bit_node(int bitpos, int prefix) noexcept {
+    return (1 << bitpos) - 1 + prefix;
+}
+
+static inline void u16_encode_mixed_bit(FastRangeEnc &e, uint16_t &pa, uint16_t &pb, unsigned bit, int shift) {
+    const uint32_t pm = ((uint32_t)pa + pb) >> 1;
+    e.encode_bit_p(pm, bit);
+    fast_adapt_bit(pa, bit, shift);
+    fast_adapt_bit(pb, bit, shift);
+}
+
+static inline unsigned u16_decode_mixed_bit(FastRangeDec &d, uint16_t &pa, uint16_t &pb, int shift) {
+    const uint32_t pm = ((uint32_t)pa + pb) >> 1;
+    const unsigned bit = d.decode_bit_p(pm);
+    fast_adapt_bit(pa, bit, shift);
+    fast_adapt_bit(pb, bit, shift);
+    return bit;
+}
+
+static std::vector<uint8_t> compress_u16raster_block(const uint8_t *in, uint32_t len, const U16DetectResult &det) {
+    constexpr int SHIFT = 5;
+    const size_t ns = len / 2;
+    std::vector<uint16_t> s(ns);
+    for (size_t i = 0; i < ns; ++i) {
+        const size_t lo_i = 2 * i + (det.high_phase ? 0 : 1);
+        const size_t hi_i = 2 * i + (det.high_phase ? 1 : 0);
+        s[i] = (uint16_t)(in[lo_i] | ((uint16_t)in[hi_i] << 8));
+    }
+
+    std::vector<uint16_t> plow((size_t)520 * 255, 2048);
+    std::vector<uint16_t> pexc((size_t)520 * 256, 3900);
+    FastRangeEnc loenc, hienc;
+    for (size_t i = 0; i < ns; ++i) {
+        const U16GapState gs = u16_gap_state(s, i, det.width, det.phase);
+        int r = (int)s[i] - gs.pred;
+        if (gs.flip) r = -r;
+        const uint16_t rr = (uint16_t)r;
+        const unsigned lo = rr & 255;
+        const unsigned hi = rr >> 8;
+        const size_t base_a = (size_t)gs.act_ctx * 255;
+        const size_t base_f = (size_t)gs.fold_ctx * 255;
+        int prefix = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const unsigned bit = (lo >> (7 - bp)) & 1u;
+            const int node = u16_bit_node(bp, prefix);
+            u16_encode_mixed_bit(loenc, plow[base_a + node], plow[base_f + node], bit, SHIFT);
+            prefix = (prefix << 1) | (int)bit;
+        }
+        const int expected = lo < 128 ? 0 : 255;
+        const unsigned exc = (int)hi != expected;
+        fast_encode_adaptive_bit(hienc, pexc[(size_t)gs.act_ctx * 256 + lo], exc, SHIFT);
+        if (exc) hienc.encode(hi, 1, 256);
+    }
+    loenc.finish();
+    hienc.finish();
+
+    std::vector<uint8_t> out;
+    out.reserve(12 + loenc.out.size() + hienc.out.size());
+    out.push_back(1); // format revision
+    out.push_back((uint8_t)det.high_phase);
+    write_uleb128_u32(out, (uint32_t)det.width);
+    write_uleb128_u32(out, (uint32_t)det.phase);
+    write_uleb128_u32(out, (uint32_t)loenc.out.size());
+    out.insert(out.end(), loenc.out.begin(), loenc.out.end());
+    out.insert(out.end(), hienc.out.begin(), hienc.out.end());
+    return out;
+}
+
+static bool decompress_u16raster_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    if (in_len < 5 || in[0] != 1 || in[1] > 1 || (raw_len & 1)) return false;
+    constexpr int SHIFT = 5;
+    const uint8_t *p = in + 2;
+    const uint8_t *end = in + in_len;
+    uint32_t width = 0, phase = 0, lo_len = 0;
+    if (!read_uleb128_u32(p, end, width) || !read_uleb128_u32(p, end, phase) ||
+        !read_uleb128_u32(p, end, lo_len)) return false;
+    if (!width || width > 4096 || phase >= width || lo_len > (size_t)(end - p)) return false;
+    const int high_phase = in[1];
+    const size_t ns = raw_len / 2;
+    FastRangeDec lod(p, lo_len), hid(p + lo_len, (size_t)(end - p) - lo_len);
+    std::vector<uint16_t> s(ns);
+    std::vector<uint16_t> plow((size_t)520 * 255, 2048);
+    std::vector<uint16_t> pexc((size_t)520 * 256, 3900);
+    for (size_t i = 0; i < ns; ++i) {
+        const U16GapState gs = u16_gap_state(s, i, (int)width, (int)phase);
+        const size_t base_a = (size_t)gs.act_ctx * 255;
+        const size_t base_f = (size_t)gs.fold_ctx * 255;
+        unsigned lo = 0;
+        int prefix = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const int node = u16_bit_node(bp, prefix);
+            const unsigned bit = u16_decode_mixed_bit(lod, plow[base_a + node], plow[base_f + node], SHIFT);
+            lo = (lo << 1) | bit;
+            prefix = (prefix << 1) | (int)bit;
+        }
+        const int expected = lo < 128 ? 0 : 255;
+        const unsigned exc = fast_decode_adaptive_bit(hid, pexc[(size_t)gs.act_ctx * 256 + lo], SHIFT);
+        unsigned hi = (unsigned)expected;
+        if (exc) {
+            uint32_t sym = hid.freq(256);
+            if (sym > 255) sym = 255;
+            hid.remove(sym, 1, 256);
+            hi = sym;
+        }
+        int r = (int)((hi << 8) | lo);
+        if (gs.flip) r = -r;
+        s[i] = (uint16_t)(gs.pred + r);
+        const size_t lo_i = 2 * i + (high_phase ? 0 : 1);
+        const size_t hi_i = 2 * i + (high_phase ? 1 : 0);
+        out[lo_i] = (uint8_t)s[i];
+        out[hi_i] = (uint8_t)(s[i] >> 8);
+    }
     return true;
 }
 
@@ -4603,6 +5065,1086 @@ static bool read_uleb128_u32(const uint8_t *&p, const uint8_t *end, uint32_t &v)
         if (!(x & 0x80)) return true;
         shift += 7;
     }
+}
+
+
+static std::atomic<int> g_runtime_threads{1};
+
+// ---------------------------------------------------------------------------
+// Reversible ZIP/deflate recompression lane.  Local-entry headers, central
+// directory, stored entries, and non-reproducible deflate entries are copied
+// byte-for-byte.  Method-8 entries are transformed only when the self-contained
+// NCTR parser can re-encode them bit-for-bit; every other payload remains an
+// opaque exact byte string.  No zlib runtime or shared library is involved.
+// ---------------------------------------------------------------------------
+struct ZipLocalEntry {
+    uint32_t pos = 0;
+    uint32_t hlen = 0;
+    uint32_t method = 0;
+    uint32_t csize = 0;
+    uint32_t usize = 0;
+};
+
+static bool zip_parse_local_entries(const uint8_t *in, uint32_t len,
+                                    std::vector<ZipLocalEntry> &entries, uint32_t &data_end) {
+    entries.clear();
+    uint32_t pos = 0;
+    while (pos + 30 <= len && zip_le32(in + pos) == 0x04034b50u) {
+        const uint32_t method = zip_le16(in + pos + 8);
+        const uint32_t flags = zip_le16(in + pos + 6);
+        const uint32_t csize = zip_le32(in + pos + 18);
+        const uint32_t usize = zip_le32(in + pos + 22);
+        const uint32_t nl = zip_le16(in + pos + 26);
+        const uint32_t xl = zip_le16(in + pos + 28);
+        const uint32_t hlen = 30u + nl + xl;
+        if ((flags & 8) || (method != 0 && method != 8) || hlen > len - pos ||
+            csize > len - pos - hlen) return false;
+        entries.push_back({pos, hlen, method, csize, usize});
+        pos += hlen + csize;
+    }
+    data_end = pos;
+    return entries.size() >= 16 && pos < len;
+}
+
+// ---------------------------------------------------------------------------
+// Parse-preserving ZIP/DEFLATE recompression (NCTR).  The transform below is
+// representation-changing but not inference-based: every dynamic Huffman RLE
+// choice, exact length/distance symbol, exact extra-bit value, block type,
+// stored-block padding pattern, and final-byte padding pattern is explicitly
+// serialized.  Encode additionally re-encodes every entry in memory and
+// memcmp()s it against the original member bytes; any mismatch is copied as an
+// opaque entry instead of being transformed.
+// ---------------------------------------------------------------------------
+enum NctrStreamId : unsigned {
+    NCTR_SKELETON = 0,
+    NCTR_CTRL = 1,
+    NCTR_LITRUN = 2,
+    NCTR_LIT = 3,
+    NCTR_LENSYM = 4,
+    NCTR_LENX = 5,
+    NCTR_DISTSYM = 6,
+    NCTR_DISTX = 7,
+    NCTR_CLSYM = 8,
+    NCTR_CLX = 9,
+    NCTR_STORED = 10,
+    NCTR_STREAM_COUNT = 11
+};
+
+struct NctrStreamSet {
+    std::array<std::vector<uint8_t>, NCTR_STREAM_COUNT> s;
+};
+
+struct NctrPackBits {
+    std::vector<uint8_t> out;
+    uint64_t bitpos = 0;
+    inline void write(uint32_t v, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) {
+            if ((bitpos >> 3) == out.size()) out.push_back(0);
+            if ((v >> i) & 1u) out[(size_t)(bitpos >> 3)] |= (uint8_t)(1u << (bitpos & 7u));
+            ++bitpos;
+        }
+    }
+};
+
+struct NctrUnpackBits {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    uint64_t bitpos = 0;
+    NctrUnpackBits() = default;
+    void reset(const std::vector<uint8_t> &v) {
+        data = v.data();
+        size = v.size();
+        bitpos = 0;
+    }
+    inline bool read(unsigned n, uint32_t &v) {
+        v = 0;
+        if ((uint64_t)n > (uint64_t)size * 8u - std::min(bitpos, (uint64_t)size * 8u)) return false;
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t b = (data[bitpos >> 3] >> (bitpos & 7u)) & 1u;
+            v |= b << i;
+            ++bitpos;
+        }
+        return true;
+    }
+    inline bool finished() const {
+        return bitpos <= (uint64_t)size * 8u && (uint64_t)size * 8u - bitpos < 8u;
+    }
+};
+
+static inline void nctr_uvar(std::vector<uint8_t> &out, uint32_t v) {
+    write_uleb128_u32(out, v);
+}
+
+// Serialize a central directory without duplicating fields that are already
+// byte-identical in the local headers.  This is a strict validation transform:
+// any mismatch or structural surprise makes the caller retain the original
+// central-directory bytes verbatim instead.
+static bool zip_build_central_semantic(const uint8_t *in, uint32_t len,
+                                       const std::vector<ZipLocalEntry> &entries,
+                                       uint32_t data_end,
+                                       std::vector<uint8_t> &central_out) {
+    central_out.clear();
+    uint32_t pos = data_end;
+    central_out.reserve(entries.size() * 24 + 64);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (pos + 46 > len || zip_le32(in + pos) != 0x02014b50u) return false;
+        const ZipLocalEntry &e = entries[i];
+        const uint8_t *lh = in + e.pos;
+        const uint32_t local_nl = zip_le16(lh + 26);
+        const uint32_t nl = zip_le16(in + pos + 28);
+        const uint32_t xl = zip_le16(in + pos + 30);
+        const uint32_t cl = zip_le16(in + pos + 32);
+        if (nl != local_nl || pos + 46u + nl + xl + cl > len) return false;
+        // Central fields that duplicate local-header fields must match exactly.
+        if (zip_le16(in + pos + 6) != zip_le16(lh + 4) ||   // version needed
+            zip_le16(in + pos + 8) != zip_le16(lh + 6) ||   // flags
+            zip_le16(in + pos + 10) != zip_le16(lh + 8) ||  // method
+            zip_le16(in + pos + 12) != zip_le16(lh + 10) || // time
+            zip_le16(in + pos + 14) != zip_le16(lh + 12) || // date
+            zip_le32(in + pos + 16) != zip_le32(lh + 14) || // crc
+            zip_le32(in + pos + 20) != zip_le32(lh + 18) || // compressed size
+            zip_le32(in + pos + 24) != zip_le32(lh + 22) || // uncompressed size
+            zip_le32(in + pos + 42) != e.pos) return false; // local-header offset
+        if (std::memcmp(in + pos + 46, lh + 30, nl) != 0) return false;
+
+        // Central-specific fixed fields, in original little-endian byte order:
+        // version-made-by, disk number, internal attrs, external attrs.
+        central_out.push_back(in[pos + 4]);
+        central_out.push_back(in[pos + 5]);
+        central_out.push_back(in[pos + 34]);
+        central_out.push_back(in[pos + 35]);
+        central_out.push_back(in[pos + 36]);
+        central_out.push_back(in[pos + 37]);
+        for (unsigned k = 38; k < 42; ++k) central_out.push_back(in[pos + k]);
+        nctr_uvar(central_out, xl);
+        nctr_uvar(central_out, cl);
+        const uint8_t *xc = in + pos + 46 + nl;
+        central_out.insert(central_out.end(), xc, xc + xl + cl);
+        pos += 46u + nl + xl + cl;
+    }
+    // Exactly one central record per local entry.  A further central signature
+    // means the archive layout is not the strict layout represented here.
+    if (pos + 4 <= len && zip_le32(in + pos) == 0x02014b50u) return false;
+    central_out.insert(central_out.end(), in + pos, in + len);
+    return true;
+}
+
+static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSet &ns,
+                                   uint64_t *stats_exact_entries = nullptr,
+                                   uint64_t *stats_exact_compressed = nullptr) {
+    std::vector<ZipLocalEntry> entries;
+    uint32_t data_end = 0;
+    if (!zip_parse_local_entries(in, len, entries, data_end)) return false;
+    if (entries.size() > 100000) return false;
+
+    uint64_t exact_entries = 0, exact_compressed = 0;
+    std::vector<uint8_t> &skel = ns.s[NCTR_SKELETON];
+    std::vector<uint8_t> &ctrl = ns.s[NCTR_CTRL];
+    std::vector<uint8_t> &litrun = ns.s[NCTR_LITRUN];
+    std::vector<uint8_t> &lits = ns.s[NCTR_LIT];
+    std::vector<uint8_t> &lensym = ns.s[NCTR_LENSYM];
+    std::vector<uint8_t> &distsym = ns.s[NCTR_DISTSYM];
+    std::vector<uint8_t> &clsym = ns.s[NCTR_CLSYM];
+    std::vector<uint8_t> &stored = ns.s[NCTR_STORED];
+    NctrPackBits lenx, distx, clx;
+
+    std::vector<uint8_t> central_semantic;
+    const bool central_mode = zip_build_central_semantic(in, len, entries, data_end, central_semantic);
+    skel.reserve(len / 5 + 4096);
+    ctrl.reserve(entries.size() * 24);
+    nctr_uvar(ctrl, (uint32_t)entries.size());
+    ctrl.push_back(central_mode ? 1 : 0);
+
+    std::vector<uint8_t> trial;
+    for (size_t ei = 0; ei < entries.size(); ++ei) {
+        const ZipLocalEntry &e = entries[ei];
+        skel.insert(skel.end(), in + e.pos, in + e.pos + e.hlen);
+        const uint8_t *payload = in + e.pos + e.hlen;
+        nctr::ParsedDeflate p;
+        bool exact = false;
+        if (e.method == 8 && e.csize && e.usize <= 64u * 1024 * 1024 &&
+            nctr::parse_deflate(payload, e.csize, p) &&
+            p.uncompressed_size == e.usize &&
+            nctr::reencode_deflate(p, trial) &&
+            trial.size() == e.csize &&
+            std::memcmp(trial.data(), payload, e.csize) == 0) {
+            exact = true;
+        }
+
+        ctrl.push_back(exact ? 1 : 0);
+        if (!exact) {
+            skel.insert(skel.end(), payload, payload + e.csize);
+            continue;
+        }
+        ++exact_entries;
+        exact_compressed += e.csize;
+
+        nctr_uvar(ctrl, (uint32_t)p.blocks.size());
+        ctrl.push_back(p.trailing_pad_count);
+        ctrl.push_back(p.trailing_pad_bits);
+        for (const nctr::NctrDeflateBlock &blk : p.blocks) {
+            ctrl.push_back(blk.type);
+            if (blk.type == 0) {
+                nctr_uvar(ctrl, blk.stored_len);
+                ctrl.push_back(blk.stored_pad_count);
+                ctrl.push_back(blk.stored_pad_bits);
+                stored.insert(stored.end(), blk.stored_payload.begin(), blk.stored_payload.end());
+                continue;
+            }
+
+            uint32_t nmatch = 0;
+            for (const nctr::NctrDeflateToken &t : blk.tokens) nmatch += t.kind == 1;
+            nctr_uvar(ctrl, nmatch);
+
+            if (blk.type == 2) {
+                ctrl.push_back((uint8_t)(blk.hlit - 257));
+                ctrl.push_back((uint8_t)(blk.hdist - 1));
+                ctrl.push_back((uint8_t)(blk.hclen - 4));
+                for (unsigned ii = 0; ii < blk.hclen; ++ii)
+                    ctrl.push_back(blk.cl_code_lengths[nctr::detail::CL_ORDER[ii]]);
+                nctr_uvar(ctrl, (uint32_t)blk.cl_tokens.size());
+                for (const nctr::NctrCodeLengthToken &ct : blk.cl_tokens) {
+                    clsym.push_back(ct.sym);
+                    clx.write(ct.extra, nctr::detail::cl_extra_bits(ct.sym));
+                }
+            }
+
+            uint32_t run = 0;
+            for (const nctr::NctrDeflateToken &t : blk.tokens) {
+                if (t.kind == 0) {
+                    ++run;
+                    lits.push_back(t.literal);
+                } else {
+                    nctr_uvar(litrun, run);
+                    run = 0;
+                    if (t.len_sym < 257 || t.len_sym > 285 || t.dist_sym >= 30) return false;
+                    lensym.push_back((uint8_t)(t.len_sym - 257));
+                    lenx.write(t.len_extra, nctr::detail::LENGTH_EXTRA_BITS[t.len_sym - 257]);
+                    distsym.push_back(t.dist_sym);
+                    distx.write(t.dist_extra, nctr::detail::DIST_EXTRA_BITS[t.dist_sym]);
+                }
+            }
+            nctr_uvar(litrun, run);
+        }
+    }
+    if (central_mode) skel.insert(skel.end(), central_semantic.begin(), central_semantic.end());
+    else skel.insert(skel.end(), in + data_end, in + len);
+    ns.s[NCTR_LENX] = std::move(lenx.out);
+    ns.s[NCTR_DISTX] = std::move(distx.out);
+    ns.s[NCTR_CLX] = std::move(clx.out);
+
+    if (stats_exact_entries) *stats_exact_entries = exact_entries;
+    if (stats_exact_compressed) *stats_exact_compressed = exact_compressed;
+    return exact_compressed >= 32768;
+}
+
+// Order-0/order-1 mixed adaptive bitwise byte coder.  This is deliberately
+// small and deterministic: each bit tree probability adapts with shift 4 and
+// the two context orders are averaged.  It is much faster than PPMd on small
+// categorical streams while staying within a percent of their compressed cost.
+static void nctr_abit_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
+    constexpr int SHIFT = 4;
+    std::vector<uint16_t> p0(256, 2048);
+    std::vector<uint16_t> p1((size_t)256 * 256, 2048);
+    FastRangeEnc enc;
+    enc.out.reserve(len / 2 + 16);
+    uint8_t prev = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t x = in[i];
+        const size_t base1 = (size_t)prev * 256;
+        unsigned node = 1;
+        for (int bp = 7; bp >= 0; --bp) {
+            const unsigned bit = (x >> bp) & 1u;
+            uint16_t &pa = p0[node];
+            uint16_t &pb = p1[base1 + node];
+            enc.encode_bit_p(((uint32_t)pa + pb) >> 1, bit);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            node = (node << 1) | bit;
+        }
+        prev = x;
+    }
+    enc.finish();
+    out = std::move(enc.out);
+}
+
+static bool nctr_abit_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t raw_len) {
+    constexpr int SHIFT = 4;
+    FastRangeDec dec(in, in_len);
+    std::vector<uint16_t> p0(256, 2048);
+    std::vector<uint16_t> p1((size_t)256 * 256, 2048);
+    uint8_t prev = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        const size_t base1 = (size_t)prev * 256;
+        unsigned node = 1;
+        unsigned x = 0;
+        for (int bp = 7; bp >= 0; --bp) {
+            uint16_t &pa = p0[node];
+            uint16_t &pb = p1[base1 + node];
+            const unsigned bit = dec.decode_bit_p(((uint32_t)pa + pb) >> 1);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            x |= bit << bp;
+            node = (node << 1) | bit;
+        }
+        out[i] = (uint8_t)x;
+        prev = (uint8_t)x;
+    }
+    return true;
+}
+
+// Five-bit categorical symbol coder shared by the DEFLATE length- and
+// distance-symbol channels.  The fixed-width byte coder above wastes most of
+// three high-bit positions; this version uses a 32-node binary tree and mixes
+// global, order-1, and order-2 binary contexts.  Values 29..31 are impossible
+// in valid streams but remain representable for format robustness.
+static void nctr_sym5_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
+    constexpr int SHIFT = 3;
+    std::vector<uint16_t> pg(64, 2048);
+    std::vector<uint16_t> p1((size_t)30 * 64, 2048);
+    std::vector<uint16_t> p2((size_t)30 * 30 * 64, 2048);
+    FastRangeEnc enc;
+    enc.out.reserve(len / 2 + 16);
+    unsigned prev = 0, prev2 = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned x = in[i];
+        unsigned node = 1;
+        const size_t b1 = (size_t)prev * 64;
+        const size_t b2 = (size_t)(prev * 30 + prev2) * 64;
+        for (int bp = 4; bp >= 0; --bp) {
+            const unsigned bit = (x >> bp) & 1u;
+            uint16_t &pa = pg[node];
+            uint16_t &pb = p1[b1 + node];
+            uint16_t &pc = p2[b2 + node];
+            enc.encode_bit_p(((uint32_t)pa + pb + pc) / 3, bit);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            fast_adapt_bit(pc, bit, SHIFT);
+            node = (node << 1) | bit;
+        }
+        prev2 = prev;
+        prev = x;
+    }
+    enc.finish();
+    out = std::move(enc.out);
+}
+
+static bool nctr_sym5_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t raw_len) {
+    constexpr int SHIFT = 3;
+    FastRangeDec dec(in, in_len);
+    std::vector<uint16_t> pg(64, 2048);
+    std::vector<uint16_t> p1((size_t)30 * 64, 2048);
+    std::vector<uint16_t> p2((size_t)30 * 30 * 64, 2048);
+    unsigned prev = 0, prev2 = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        unsigned node = 1;
+        unsigned x = 0;
+        const size_t b1 = (size_t)prev * 64;
+        const size_t b2 = (size_t)(prev * 30 + prev2) * 64;
+        for (int bp = 4; bp >= 0; --bp) {
+            uint16_t &pa = pg[node];
+            uint16_t &pb = p1[b1 + node];
+            uint16_t &pc = p2[b2 + node];
+            const unsigned bit = dec.decode_bit_p(((uint32_t)pa + pb + pc) / 3);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            fast_adapt_bit(pc, bit, SHIFT);
+            x |= bit << bp;
+            node = (node << 1) | bit;
+        }
+        out[i] = (uint8_t)x;
+        prev2 = prev;
+        prev = x;
+    }
+    return true;
+}
+
+// Three-way order-0/order-1/order-2 bitwise byte coder used for the ULEB
+// literal-run channel.  The exact order-2 lane is sparse but small enough here
+// (32 MiB of uint16 bit probabilities) and materially improves the highly
+// repetitive zero/run-length byte patterns over order-1 mixing.
+[[maybe_unused]] static void nctr_abit3_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
+    constexpr int SHIFT = 4;
+    std::vector<uint16_t> p0(256, 2048);
+    std::vector<uint16_t> p1((size_t)256 * 256, 2048);
+    std::vector<uint16_t> p2((size_t)256 * 256 * 256, 2048);
+    FastRangeEnc enc;
+    enc.out.reserve(len / 3 + 16);
+    uint8_t a = 0, b = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t x = in[i];
+        const size_t b1 = (size_t)a * 256;
+        const size_t b2 = ((size_t)a * 256 + b) * 256;
+        unsigned node = 1;
+        for (int bp = 7; bp >= 0; --bp) {
+            const unsigned bit = (x >> bp) & 1u;
+            uint16_t &pa = p0[node];
+            uint16_t &pb = p1[b1 + node];
+            uint16_t &pc = p2[b2 + node];
+            enc.encode_bit_p(((uint32_t)pa + pb + pc) / 3, bit);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            fast_adapt_bit(pc, bit, SHIFT);
+            node = (node << 1) | bit;
+        }
+        b = a;
+        a = x;
+    }
+    enc.finish();
+    out = std::move(enc.out);
+}
+
+static bool nctr_abit3_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t raw_len) {
+    constexpr int SHIFT = 4;
+    FastRangeDec dec(in, in_len);
+    std::vector<uint16_t> p0(256, 2048);
+    std::vector<uint16_t> p1((size_t)256 * 256, 2048);
+    std::vector<uint16_t> p2((size_t)256 * 256 * 256, 2048);
+    uint8_t a = 0, b = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        const size_t b1 = (size_t)a * 256;
+        const size_t b2 = ((size_t)a * 256 + b) * 256;
+        unsigned node = 1;
+        unsigned x = 0;
+        for (int bp = 7; bp >= 0; --bp) {
+            uint16_t &pa = p0[node];
+            uint16_t &pb = p1[b1 + node];
+            uint16_t &pc = p2[b2 + node];
+            const unsigned bit = dec.decode_bit_p(((uint32_t)pa + pb + pc) / 3);
+            fast_adapt_bit(pa, bit, SHIFT);
+            fast_adapt_bit(pb, bit, SHIFT);
+            fast_adapt_bit(pc, bit, SHIFT);
+            x |= bit << bp;
+            node = (node << 1) | bit;
+        }
+        out[i] = (uint8_t)x;
+        b = a;
+        a = (uint8_t)x;
+    }
+    return true;
+}
+
+// LZ compression of the DEFLATE literal byte stream with entropy-coded
+// residual literals.  The parse catches cross-member repeated text that the
+// literal-only byte stream still contains; the residuals are then bit-coded
+// instead of stored raw.  This is both smaller and several times faster than
+// a whole-stream PPMd pass for this lane.
+static std::vector<uint8_t> nctr_lzbit_compress(const std::vector<uint8_t> &raw) {
+    if (raw.empty() || raw.size() > 0xffffffffu) return {};
+    const uint32_t len = (uint32_t)raw.size();
+    std::vector<LzToken> tokens = lz_parse_block(raw.data(), len, 16);
+    std::vector<uint8_t> token_bits;
+    lz_encode_tokens(tokens, token_bits);
+
+    std::vector<uint8_t> literals;
+    literals.reserve(len / 2 + 16);
+    uint32_t pos = 0;
+    for (const LzToken &t : tokens) {
+        if (t.lit > len - pos || t.len > len - pos - t.lit || t.dist == 0 || t.dist > pos + t.lit) return {};
+        literals.insert(literals.end(), raw.begin() + pos, raw.begin() + pos + t.lit);
+        pos += t.lit + t.len;
+    }
+    literals.insert(literals.end(), raw.begin() + pos, raw.end());
+    std::vector<uint8_t> lit_bits;
+    nctr_abit_encode(literals.data(), literals.size(), lit_bits);
+
+    std::vector<uint8_t> out;
+    out.reserve(16 + token_bits.size() + lit_bits.size());
+    out.push_back(1);
+    write_uleb128_u32(out, (uint32_t)tokens.size());
+    write_uleb128_u32(out, (uint32_t)token_bits.size());
+    write_uleb128_u32(out, (uint32_t)literals.size());
+    out.insert(out.end(), token_bits.begin(), token_bits.end());
+    out.insert(out.end(), lit_bits.begin(), lit_bits.end());
+    return out;
+}
+
+static bool nctr_lzbit_decompress(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    if (in_len < 4 || in[0] != 1) return false;
+    const uint8_t *p = in + 1;
+    const uint8_t *end = in + in_len;
+    uint32_t nmatch = 0, token_len = 0, literal_len = 0;
+    if (!read_uleb128_u32(p, end, nmatch) || !read_uleb128_u32(p, end, token_len) ||
+        !read_uleb128_u32(p, end, literal_len) || token_len > (size_t)(end - p)) return false;
+    std::vector<LzToken> tokens;
+    if (!lz_decode_tokens(p, token_len, nmatch, tokens)) return false;
+    p += token_len;
+    const size_t lit_comp_len = (size_t)(end - p);
+    std::vector<uint8_t> literals(literal_len);
+    if (!nctr_abit_decode(p, lit_comp_len, literals.data(), literal_len)) return false;
+    return lz_reconstruct_tokens(tokens, literals.data(), literal_len, out, raw_len);
+}
+
+// Stream codecs inside the NCTR container lane.  Exact sizes are known before
+// selection, so incompressible bitplanes fall back to byte-exact storage rather
+// than expanding.
+enum NctrStreamCodec : uint8_t {
+    NCTR_CODEC_STORE = 0,
+    NCTR_CODEC_PPM = 1,
+    NCTR_CODEC_LZFAST = 2,
+    NCTR_CODEC_ABIT = 3,
+    NCTR_CODEC_LZBIT = 4,
+    NCTR_CODEC_SYM5 = 5,
+    NCTR_CODEC_ABIT3 = 6
+};
+
+static void nctr_compress_one_stream(unsigned stream_id, const std::vector<uint8_t> &raw,
+                                     std::vector<uint8_t> &comp, uint8_t &codec) {
+    if (raw.empty()) {
+        comp.clear();
+        codec = NCTR_CODEC_STORE;
+        return;
+    }
+    size_t best_size = raw.size();
+    codec = NCTR_CODEC_STORE;
+    comp.clear();
+
+    if (raw.size() >= 32 && raw.size() <= 0xffffffffu) {
+        // Dense extra-bit planes are already bit-packed.  PPMd is both slower
+        // and usually worse on them, while the byte-aligned LZ lane catches
+        // occasional long-period distance patterns at very low cost.  The
+        // symbolic/textual streams have the opposite profile, so avoid paying
+        // for a predictable-losing LZ pass there.
+        if (stream_id == NCTR_LIT) {
+            std::vector<uint8_t> lb = nctr_lzbit_compress(raw);
+            if (!lb.empty() && lb.size() < best_size) {
+                best_size = lb.size();
+                comp = std::move(lb);
+                codec = NCTR_CODEC_LZBIT;
+            }
+        } else if (stream_id == NCTR_LENSYM || stream_id == NCTR_DISTSYM) {
+            std::vector<uint8_t> ab;
+            nctr_sym5_encode(raw.data(), raw.size(), ab);
+            if (ab.size() < best_size) {
+                best_size = ab.size();
+                comp = std::move(ab);
+                codec = NCTR_CODEC_SYM5;
+            }
+        }
+        const bool dense_bits = stream_id == NCTR_LENX || stream_id == NCTR_DISTX;
+        const bool fast_symbolic = stream_id == NCTR_LIT || stream_id == NCTR_LENSYM ||
+                                   stream_id == NCTR_DISTSYM;
+        const bool try_lz = !fast_symbolic && (dense_bits || stream_id == NCTR_SKELETON || stream_id == NCTR_STORED);
+        const bool try_ppm = !dense_bits && !fast_symbolic;
+        if (try_lz) {
+            std::vector<uint8_t> lz = compress_lz_fast_block(raw.data(), (uint32_t)raw.size());
+            if (!lz.empty() && lz.size() < best_size) {
+                best_size = lz.size();
+                comp = std::move(lz);
+                codec = NCTR_CODEC_LZFAST;
+            }
+        }
+        if (try_ppm) {
+            std::vector<uint8_t> ppm = compress_ppm_block(raw.data(), (uint32_t)raw.size());
+            if (!ppm.empty() && ppm.size() < best_size) {
+                best_size = ppm.size();
+                comp = std::move(ppm);
+                codec = NCTR_CODEC_PPM;
+            }
+        }
+    }
+    if (codec == NCTR_CODEC_STORE) comp = raw;
+}
+
+static bool nctr_decompress_one_stream(const uint8_t *in, size_t in_len, uint8_t codec,
+                                       std::vector<uint8_t> &raw, uint32_t raw_len) {
+    raw.assign(raw_len, 0);
+    if (codec == NCTR_CODEC_STORE) {
+        if (in_len != raw_len) return false;
+        if (raw_len) std::memcpy(raw.data(), in, raw_len);
+        return true;
+    }
+    if (codec == NCTR_CODEC_LZFAST)
+        return decompress_lz_fast_block(in, in_len, raw.data(), raw_len);
+    if (codec == NCTR_CODEC_PPM)
+        return decompress_ppm_block(in, in_len, raw.data(), raw_len);
+    if (codec == NCTR_CODEC_ABIT)
+        return nctr_abit_decode(in, in_len, raw.data(), raw_len);
+    if (codec == NCTR_CODEC_LZBIT)
+        return nctr_lzbit_decompress(in, in_len, raw.data(), raw_len);
+    if (codec == NCTR_CODEC_SYM5)
+        return nctr_sym5_decode(in, in_len, raw.data(), raw_len);
+    if (codec == NCTR_CODEC_ABIT3)
+        return nctr_abit3_decode(in, in_len, raw.data(), raw_len);
+    return false;
+}
+
+static std::vector<uint8_t> compress_ziprecomp_mid(const uint8_t *in, uint32_t len) {
+    NctrStreamSet ns;
+    uint64_t exact_entries = 0, exact_compressed = 0;
+    if (!zip_build_nctr_streams(in, len, ns, &exact_entries, &exact_compressed)) return {};
+
+    std::array<std::vector<uint8_t>, NCTR_STREAM_COUNT> comp;
+    std::array<uint8_t, NCTR_STREAM_COUNT> codecs{};
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i)
+        if (!ns.s[i].empty()) mask |= 1u << i;
+
+    const int threads = std::max(1, g_runtime_threads.load());
+    std::atomic<uint32_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const uint32_t i = next.fetch_add(1);
+            if (i >= NCTR_STREAM_COUNT) break;
+            if (mask & (1u << i)) nctr_compress_one_stream(i, ns.s[i], comp[i], codecs[i]);
+        }
+    };
+    if (threads <= 1) {
+        worker();
+    } else {
+        const int nw = std::min<int>(threads, NCTR_STREAM_COUNT);
+        std::vector<std::thread> pool;
+        pool.reserve(nw);
+        for (int i = 0; i < nw; ++i) pool.emplace_back(worker);
+        for (std::thread &th : pool) th.join();
+    }
+
+    size_t total = 8;
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        total += uleb128_size_u32((uint32_t)ns.s[i].size()) + uleb128_size_u32((uint32_t)comp[i].size()) + 1 + comp[i].size();
+    }
+    if (total > 0xffffffffu) return {};
+    std::vector<uint8_t> out;
+    out.reserve(total);
+    out.push_back(2); // NCTR parse-preserving multi-stream format
+    write_uleb128_u32(out, mask);
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        write_uleb128_u32(out, (uint32_t)ns.s[i].size());
+        write_uleb128_u32(out, (uint32_t)comp[i].size());
+        out.push_back(codecs[i]);
+    }
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        out.insert(out.end(), comp[i].begin(), comp[i].end());
+    }
+    return out;
+}
+
+static bool nctr_rebuild_code_lengths(const std::vector<nctr::NctrCodeLengthToken> &tokens,
+                                      unsigned total,
+                                      std::vector<uint8_t> &lens) {
+    lens.clear();
+    lens.reserve(total);
+    for (const nctr::NctrCodeLengthToken &ct : tokens) {
+        if (ct.sym <= 15) {
+            lens.push_back(ct.sym);
+        } else {
+            unsigned rep = 0;
+            uint8_t val = 0;
+            if (ct.sym == 16) {
+                if (lens.empty()) return false;
+                rep = 3u + ct.extra;
+                val = lens.back();
+            } else if (ct.sym == 17) {
+                rep = 3u + ct.extra;
+            } else if (ct.sym == 18) {
+                rep = 11u + ct.extra;
+            } else {
+                return false;
+            }
+            if (rep > total - lens.size()) return false;
+            for (unsigned r = 0; r < rep; ++r) lens.push_back(val);
+        }
+    }
+    return lens.size() == total;
+}
+
+static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int threads) {
+    if (in_len < 3 || in[0] != 2) return false;
+    const uint8_t *p = in + 1;
+    const uint8_t *end = in + in_len;
+    uint32_t mask = 0;
+    if (!read_uleb128_u32(p, end, mask) || mask >= (1u << NCTR_STREAM_COUNT)) return false;
+
+    std::array<uint32_t, NCTR_STREAM_COUNT> rawlens{};
+    std::array<uint32_t, NCTR_STREAM_COUNT> complens{};
+    std::array<uint8_t, NCTR_STREAM_COUNT> codecs{};
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        if (!read_uleb128_u32(p, end, rawlens[i]) || !read_uleb128_u32(p, end, complens[i]) || p >= end) return false;
+        codecs[i] = *p++;
+        if (codecs[i] > NCTR_CODEC_ABIT3) return false;
+    }
+    std::array<const uint8_t *, NCTR_STREAM_COUNT> compptr{};
+    for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
+        if (!(mask & (1u << i))) continue;
+        if (complens[i] > (size_t)(end - p)) return false;
+        compptr[i] = p;
+        p += complens[i];
+    }
+    if (p != end) return false;
+
+    std::array<std::vector<uint8_t>, NCTR_STREAM_COUNT> ss;
+    std::atomic<uint32_t> next_stream{0};
+    std::atomic<bool> streams_good{true};
+    auto stream_worker = [&]() {
+        for (;;) {
+            const uint32_t i = next_stream.fetch_add(1);
+            if (i >= NCTR_STREAM_COUNT) break;
+            if (!(mask & (1u << i))) continue;
+            if (!nctr_decompress_one_stream(compptr[i], complens[i], codecs[i], ss[i], rawlens[i])) {
+                streams_good.store(false);
+                return;
+            }
+        }
+    };
+    const int nw = std::max(1, std::min<int>(threads, (int)NCTR_STREAM_COUNT));
+    if (nw <= 1) {
+        stream_worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nw);
+        for (int i = 0; i < nw; ++i) pool.emplace_back(stream_worker);
+        for (std::thread &th : pool) th.join();
+    }
+    if (!streams_good.load()) return false;
+
+    const std::vector<uint8_t> &skel = ss[NCTR_SKELETON];
+    const std::vector<uint8_t> &ctrl = ss[NCTR_CTRL];
+    const std::vector<uint8_t> &litrun = ss[NCTR_LITRUN];
+    const std::vector<uint8_t> &lits = ss[NCTR_LIT];
+    const std::vector<uint8_t> &lensym = ss[NCTR_LENSYM];
+    const std::vector<uint8_t> &distsym = ss[NCTR_DISTSYM];
+    const std::vector<uint8_t> &clsym = ss[NCTR_CLSYM];
+    const std::vector<uint8_t> &stored = ss[NCTR_STORED];
+
+    const uint8_t *cp = ctrl.data();
+    const uint8_t *ce = cp + ctrl.size();
+    const uint8_t *lp = litrun.data();
+    const uint8_t *le = lp + litrun.size();
+    uint32_t entry_count = 0;
+    if (!read_uleb128_u32(cp, ce, entry_count) || !entry_count || entry_count > 100000 || cp >= ce) return false;
+    const uint8_t central_mode = *cp++;
+    if (central_mode > 1) return false;
+
+    struct NctrLocalMeta {
+        std::vector<uint8_t> name;
+        std::array<uint8_t, 24> fixed{};
+        uint32_t lho = 0;
+    };
+    std::vector<NctrLocalMeta> locals(entry_count);
+
+    size_t litpos = 0, lensympos = 0, distsympos = 0, clsympos = 0, storedpos = 0;
+    NctrUnpackBits lenxb, distxb, clxb;
+    lenxb.reset(ss[NCTR_LENX]);
+    distxb.reset(ss[NCTR_DISTX]);
+    clxb.reset(ss[NCTR_CLX]);
+
+    size_t sp = 0, op = 0;
+    struct NctrReencodeTask {
+        uint32_t outpos = 0;
+        uint32_t csize = 0;
+        nctr::ParsedDeflate pd;
+    };
+    std::vector<NctrReencodeTask> reencode_tasks;
+    reencode_tasks.reserve(entry_count);
+    for (uint32_t ei = 0; ei < entry_count; ++ei) {
+        if (cp >= ce) return false;
+        const uint8_t mode = *cp++;
+        if (mode > 1) return false;
+        if (sp + 30 > skel.size() || zip_le32(skel.data() + sp) != 0x04034b50u) return false;
+        const uint32_t method = zip_le16(skel.data() + sp + 8);
+        const uint32_t csize = zip_le32(skel.data() + sp + 18);
+        const uint32_t usize = zip_le32(skel.data() + sp + 22);
+        const uint32_t nl = zip_le16(skel.data() + sp + 26);
+        const uint32_t xl = zip_le16(skel.data() + sp + 28);
+        const uint32_t hlen = 30u + nl + xl;
+        if ((method != 0 && method != 8) || hlen > skel.size() - sp || hlen > raw_len - op) return false;
+        NctrLocalMeta &lm = locals[ei];
+        lm.lho = op;
+        // Local fixed bytes 4..27 contain every central-duplicated field and
+        // both length fields.  They are copied here so the central record can
+        // be reconstructed without storing those bytes twice.
+        std::memcpy(lm.fixed.data(), skel.data() + sp + 4, 24);
+        lm.name.assign(skel.data() + sp + 30, skel.data() + sp + 30 + nl);
+        std::memcpy(out + op, skel.data() + sp, hlen);
+        sp += hlen;
+        op += hlen;
+
+        if (!mode) {
+            if (csize > skel.size() - sp || csize > raw_len - op) return false;
+            std::memcpy(out + op, skel.data() + sp, csize);
+            sp += csize;
+            op += csize;
+            continue;
+        }
+        if (method != 8 || csize > raw_len - op) return false;
+
+        uint32_t nblocks = 0;
+        if (!read_uleb128_u32(cp, ce, nblocks) || !nblocks || nblocks > 100000) return false;
+        if ((size_t)(ce - cp) < 2) return false;
+        nctr::ParsedDeflate pd;
+        pd.trailing_pad_count = *cp++;
+        pd.trailing_pad_bits = *cp++;
+        if (pd.trailing_pad_count > 7) return false;
+        pd.compressed_size = csize;
+        uint64_t member_output = 0;
+
+        for (uint32_t bi = 0; bi < nblocks; ++bi) {
+            if (cp >= ce) return false;
+            nctr::NctrDeflateBlock blk;
+            blk.final = bi + 1 == nblocks;
+            blk.type = *cp++;
+            if (blk.type > 2) return false;
+            if (blk.type == 0) {
+                uint32_t slen = 0;
+                if (!read_uleb128_u32(cp, ce, slen) || slen > 65535 || (size_t)(ce - cp) < 2) return false;
+                blk.stored_len = (uint16_t)slen;
+                blk.stored_pad_count = *cp++;
+                blk.stored_pad_bits = *cp++;
+                if (blk.stored_pad_count > 7 || slen > stored.size() - storedpos) return false;
+                blk.stored_payload.assign(stored.begin() + storedpos, stored.begin() + storedpos + slen);
+                storedpos += slen;
+                member_output += slen;
+                pd.blocks.push_back(std::move(blk));
+                continue;
+            }
+
+            uint32_t nmatch = 0;
+            if (!read_uleb128_u32(cp, ce, nmatch) || nmatch > 16u * 1024 * 1024) return false;
+            if (blk.type == 2) {
+                if ((size_t)(ce - cp) < 3) return false;
+                blk.hlit = (uint16_t)(*cp++ + 257);
+                blk.hdist = (uint8_t)(*cp++ + 1);
+                blk.hclen = (uint8_t)(*cp++ + 4);
+                if (blk.hlit > nctr::NCTR_MAX_LITLEN_SYMBOLS || blk.hdist > nctr::NCTR_MAX_DIST_SYMBOLS ||
+                    blk.hclen > nctr::NCTR_CL_SYMBOLS || (size_t)(ce - cp) < blk.hclen) return false;
+                blk.cl_code_lengths.fill(0);
+                for (unsigned ii = 0; ii < blk.hclen; ++ii) {
+                    const uint8_t x = *cp++;
+                    if (x > 7) return false;
+                    blk.cl_code_lengths[nctr::detail::CL_ORDER[ii]] = x;
+                }
+                uint32_t ncl = 0;
+                if (!read_uleb128_u32(cp, ce, ncl) || ncl > 4096) return false;
+                blk.cl_tokens.reserve(ncl);
+                for (uint32_t ci = 0; ci < ncl; ++ci) {
+                    if (clsympos >= clsym.size()) return false;
+                    nctr::NctrCodeLengthToken ct;
+                    ct.sym = clsym[clsympos++];
+                    if (ct.sym > 18) return false;
+                    uint32_t x = 0;
+                    if (!clxb.read(nctr::detail::cl_extra_bits(ct.sym), x) || x > 127) return false;
+                    ct.extra = (uint8_t)x;
+                    blk.cl_tokens.push_back(ct);
+                }
+                std::vector<uint8_t> all_lens;
+                const unsigned total = (unsigned)blk.hlit + blk.hdist;
+                if (!nctr_rebuild_code_lengths(blk.cl_tokens, total, all_lens)) return false;
+                blk.litlen_lengths.fill(0);
+                blk.dist_lengths.fill(0);
+                for (unsigned ii = 0; ii < blk.hlit; ++ii) blk.litlen_lengths[ii] = all_lens[ii];
+                for (unsigned ii = 0; ii < blk.hdist; ++ii) blk.dist_lengths[ii] = all_lens[(size_t)blk.hlit + ii];
+                if (!blk.litlen_lengths[256]) return false;
+            }
+
+            blk.tokens.reserve((size_t)nmatch * 2 + 8);
+            for (uint32_t mi = 0; mi < nmatch; ++mi) {
+                uint32_t run = 0;
+                if (!read_uleb128_u32(lp, le, run) || run > lits.size() - litpos) return false;
+                for (uint32_t r = 0; r < run; ++r) {
+                    nctr::NctrDeflateToken lt;
+                    lt.kind = 0;
+                    lt.literal = lits[litpos++];
+                    blk.tokens.push_back(lt);
+                }
+                member_output += run;
+                if (lensympos >= lensym.size() || distsympos >= distsym.size()) return false;
+                const uint32_t lsym = 257u + lensym[lensympos++];
+                const uint32_t dsym = distsym[distsympos++];
+                if (lsym > 285 || dsym >= 30) return false;
+                uint16_t lbase = 0, dbase = 0;
+                unsigned lebits = 0, debits = 0;
+                if (!nctr::detail::length_code_fields(lsym, lbase, lebits) ||
+                    !nctr::detail::dist_code_fields(dsym, dbase, debits)) return false;
+                uint32_t lex = 0, dex = 0;
+                if (!lenxb.read(lebits, lex) || !distxb.read(debits, dex)) return false;
+                const uint32_t mlen = (uint32_t)lbase + lex;
+                const uint32_t mdist = (uint32_t)dbase + dex;
+                if (!mdist || mdist > member_output || mlen > 258 || mdist > 32768) return false;
+                nctr::NctrDeflateToken mt;
+                mt.kind = 1;
+                mt.len_sym = (uint16_t)lsym;
+                mt.len_extra = (uint8_t)lex;
+                mt.dist_sym = (uint8_t)dsym;
+                mt.dist_extra = (uint16_t)dex;
+                mt.length = (uint16_t)mlen;
+                mt.distance = (uint16_t)mdist;
+                blk.tokens.push_back(mt);
+                member_output += mlen;
+            }
+            uint32_t tailrun = 0;
+            if (!read_uleb128_u32(lp, le, tailrun) || tailrun > lits.size() - litpos) return false;
+            for (uint32_t r = 0; r < tailrun; ++r) {
+                nctr::NctrDeflateToken lt;
+                lt.kind = 0;
+                lt.literal = lits[litpos++];
+                blk.tokens.push_back(lt);
+            }
+            member_output += tailrun;
+            pd.blocks.push_back(std::move(blk));
+        }
+        if (member_output != usize) return false;
+        pd.uncompressed_size = member_output;
+        reencode_tasks.push_back({(uint32_t)op, csize, std::move(pd)});
+        op += csize;
+    }
+
+    if (cp != ce || lp != le || litpos != lits.size() || lensympos != lensym.size() ||
+        distsympos != distsym.size() || clsympos != clsym.size() || storedpos != stored.size() ||
+        !lenxb.finished() || !distxb.finished() || !clxb.finished()) return false;
+
+    // Re-encoding independent ZIP members is embarrassingly parallel once the
+    // sequential control streams have been replayed.  Keep the same deterministic
+    // output bytes while shortening the multicore critical path.
+    auto run_reencode_tasks = [&]() -> bool {
+        std::atomic<uint32_t> next_task{0};
+        std::atomic<bool> good{true};
+        auto worker = [&]() {
+            std::vector<uint8_t> zout;
+            for (;;) {
+                const uint32_t i = next_task.fetch_add(1);
+                if (i >= reencode_tasks.size()) break;
+                const NctrReencodeTask &t = reencode_tasks[i];
+                if (!nctr::reencode_deflate(t.pd, zout) || zout.size() != t.csize) {
+                    good.store(false);
+                    return;
+                }
+                std::memcpy(out + t.outpos, zout.data(), t.csize);
+            }
+        };
+        const int nw = std::max(1, std::min<int>(threads, (int)std::min<size_t>(reencode_tasks.size(), 64)));
+        if (nw <= 1 || reencode_tasks.size() < 8) {
+            worker();
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(nw);
+            for (int i = 0; i < nw; ++i) pool.emplace_back(worker);
+            for (std::thread &th : pool) th.join();
+        }
+        return good.load();
+    };
+    if (!central_mode) {
+        if (skel.size() - sp > raw_len - op) return false;
+        std::memcpy(out + op, skel.data() + sp, skel.size() - sp);
+        op += skel.size() - sp;
+        return op == raw_len && run_reencode_tasks();
+    }
+
+    // Rebuild central-directory records.  The serialized form contains only
+    // central-specific attributes, lengths, extra/comment payloads, and tail;
+    // every duplicated fixed field and every filename comes from the local
+    // headers that have already been reconstructed byte-for-byte.
+    for (uint32_t ei = 0; ei < entry_count; ++ei) {
+        if (sp + 8 > skel.size() || op + 46 > raw_len) return false;
+        const NctrLocalMeta &lm = locals[ei];
+        uint8_t hdr[46] = {};
+        hdr[0] = 'P'; hdr[1] = 'K'; hdr[2] = 1; hdr[3] = 2;
+        hdr[4] = skel[sp];
+        hdr[5] = skel[sp + 1];
+        hdr[34] = skel[sp + 2];
+        hdr[35] = skel[sp + 3];
+        hdr[36] = skel[sp + 4];
+        hdr[37] = skel[sp + 5];
+        hdr[38] = skel[sp + 6];
+        hdr[39] = skel[sp + 7];
+        hdr[40] = skel[sp + 8];
+        hdr[41] = skel[sp + 9];
+        sp += 10;
+        // lm.fixed holds local bytes 4..27.  Central version-needed starts at
+        // byte 6 and otherwise uses the same contiguous fields in a different
+        // arrangement, so copy field-by-field.
+        hdr[6] = lm.fixed[0]; hdr[7] = lm.fixed[1];
+        hdr[8] = lm.fixed[2]; hdr[9] = lm.fixed[3];
+        hdr[10] = lm.fixed[4]; hdr[11] = lm.fixed[5];
+        hdr[12] = lm.fixed[6]; hdr[13] = lm.fixed[7];
+        hdr[14] = lm.fixed[8]; hdr[15] = lm.fixed[9];
+        for (unsigned k = 0; k < 12; ++k) hdr[16 + k] = lm.fixed[10 + k];
+        const uint32_t nl = zip_le16(lm.fixed.data() + 22);
+        const uint8_t *xp = skel.data() + sp;
+        const uint8_t *xe = skel.data() + skel.size();
+        uint32_t xcen = 0, ccen = 0;
+        if (!read_uleb128_u32(xp, xe, xcen) || !read_uleb128_u32(xp, xe, ccen)) return false;
+        sp = (size_t)(xp - skel.data());
+        if (nl > 65535 || xcen > 65535 || ccen > 65535) return false;
+        hdr[28] = (uint8_t)nl;
+        hdr[29] = (uint8_t)(nl >> 8);
+        hdr[30] = (uint8_t)xcen;
+        hdr[31] = (uint8_t)(xcen >> 8);
+        hdr[32] = (uint8_t)ccen;
+        hdr[33] = (uint8_t)(ccen >> 8);
+        hdr[42] = (uint8_t)lm.lho;
+        hdr[43] = (uint8_t)(lm.lho >> 8);
+        hdr[44] = (uint8_t)(lm.lho >> 16);
+        hdr[45] = (uint8_t)(lm.lho >> 24);
+        if (nl != lm.name.size() || xcen + ccen > skel.size() - sp ||
+            46u + nl + xcen + ccen > raw_len - op) return false;
+        std::memcpy(out + op, hdr, 46);
+        op += 46;
+        std::memcpy(out + op, lm.name.data(), nl);
+        op += nl;
+        std::memcpy(out + op, skel.data() + sp, xcen + ccen);
+        op += xcen + ccen;
+        sp += xcen + ccen;
+    }
+    if (skel.size() - sp > raw_len - op) return false;
+    std::memcpy(out + op, skel.data() + sp, skel.size() - sp);
+    op += skel.size() - sp;
+    return op == raw_len && run_reencode_tasks();
+}
+
+static std::vector<uint8_t> compress_hybrid_ziprecomp_block(const uint8_t *in, uint32_t len,
+                                                             uint32_t zstart, uint32_t zend) {
+    std::vector<uint8_t> pre, mid, post;
+    if (zstart) pre = compress_ppm_block(in, zstart);
+    if (zend > zstart) mid = compress_ziprecomp_mid(in + zstart, zend - zstart);
+    if (mid.empty()) return {};
+    if (zend < len) post = compress_ppm_block(in + zend, len - zend);
+    std::vector<uint8_t> out;
+    out.reserve(16 + pre.size() + mid.size() + post.size());
+    out.push_back(0);
+    write_uleb128_u32(out, zstart);
+    write_uleb128_u32(out, zend);
+    write_uleb128_u32(out, (uint32_t)pre.size());
+    write_uleb128_u32(out, (uint32_t)mid.size());
+    out.insert(out.end(), pre.begin(), pre.end());
+    out.insert(out.end(), mid.begin(), mid.end());
+    out.insert(out.end(), post.begin(), post.end());
+    return out;
+}
+
+static bool decompress_hybrid_ziprecomp_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int threads) {
+    if (in_len < 2 || in[0] != 0) return false;
+    const uint8_t *p = in + 1;
+    const uint8_t *end = in + in_len;
+    uint32_t zstart, zend, pre_len, mid_len;
+    if (!read_uleb128_u32(p, end, zstart) || !read_uleb128_u32(p, end, zend) ||
+        !read_uleb128_u32(p, end, pre_len) || !read_uleb128_u32(p, end, mid_len)) return false;
+    if (zstart > raw_len || zend < zstart || zend > raw_len) return false;
+    const uint64_t head_len = (uint64_t)pre_len + mid_len;
+    if (head_len > (uint64_t)(end - p)) return false;
+    const uint8_t *pre = p;
+    const uint8_t *mid = pre + pre_len;
+    const uint8_t *post = mid + mid_len;
+    const size_t post_len = (size_t)(end - post);
+    const uint32_t mid_raw = zend - zstart;
+    const uint32_t post_raw = raw_len - zend;
+    if ((zstart == 0) != (pre_len == 0) || (mid_raw == 0) != (mid_len == 0) ||
+        (post_raw == 0) != (post_len == 0)) return false;
+
+    bool pre_ok = true, mid_ok = true, post_ok = true;
+    auto run_pre = [&]() { if (zstart) pre_ok = decompress_ppm_block(pre, pre_len, out, zstart); };
+    auto run_mid = [&]() { if (mid_raw) mid_ok = decompress_ziprecomp_mid(mid, mid_len, out + zstart, mid_raw, std::max(1, threads - 2)); };
+    auto run_post = [&]() { if (post_raw) post_ok = decompress_ppm_block(post, post_len, out + zend, post_raw); };
+    if (threads > 1 && ((zstart != 0) + (mid_raw != 0) + (post_raw != 0) > 1)) {
+        std::thread tpre(run_pre), tmid(run_mid), tpost(run_post);
+        tpre.join(); tmid.join(); tpost.join();
+    } else {
+        run_pre(); run_mid(); run_post();
+    }
+    return pre_ok && mid_ok && post_ok;
 }
 
 static std::vector<uint8_t> compress_hybrid_zip_block(const uint8_t *in, uint32_t len,
@@ -4694,7 +6236,9 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
 
     size_t best_size = len;
     uint8_t best_method = METHOD_STORE;
-    std::vector<uint8_t> ppm, rle, lz, hybrid, eppm, elz;
+    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r;
+
+    const U16DetectResult u16det = detect_u16_raster(in, len);
 
     if (rle_size < best_size) {
         rle = rle_encode(in, len);
@@ -4713,7 +6257,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         analyze_block_sample(in + zstart, zend - zstart, zentropy, znul, zctrl, zbranch);
     }
     const bool fast_container = has_zip && (uint64_t)(zend - zstart) * 3 >= (uint64_t)len && zentropy > 7.3;
-    const bool need_ppm = !fast_container && !random_like;
+    const bool need_ppm = !u16det.ok && !fast_container && !random_like;
     if (need_ppm) {
         ppm = compress_ppm_block(in, len);
         if (ppm.size() < best_size) {
@@ -4722,7 +6266,16 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         }
     }
 
-    const bool try_lz = !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
+    if (has_zip) {
+        zrecomp = compress_hybrid_ziprecomp_block(in, len, zstart, zend);
+        if (!zrecomp.empty() && zrecomp.size() < best_size) {
+            best_size = zrecomp.size();
+            best_method = METHOD_ZIPRECOMP;
+        }
+    }
+    const bool ziprecomp_active = best_method == METHOD_ZIPRECOMP;
+
+    const bool try_lz = !ziprecomp_active && !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
     if (len >= 4096 && try_lz) {
         lz = compress_lz_block(in, len);
         if (!lz.empty() && lz.size() < best_size) {
@@ -4731,11 +6284,19 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         }
     }
 
-    if (has_zip) {
+    if (has_zip && !ziprecomp_active) {
         hybrid = compress_hybrid_zip_block(in, len, zstart, zend);
         if (!hybrid.empty() && hybrid.size() < best_size) {
             best_size = hybrid.size();
             best_method = METHOD_HYBRID;
+        }
+    }
+
+    if (u16det.ok) {
+        u16r = compress_u16raster_block(in, len, u16det);
+        if (!u16r.empty() && u16r.size() < best_size) {
+            best_size = u16r.size();
+            best_method = METHOD_U16RASTER;
         }
     }
 
@@ -4761,8 +6322,10 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
     if (best_method == METHOD_RLE) return EncodedBlock{METHOD_RLE, std::move(rle)};
     if (best_method == METHOD_LZ) return EncodedBlock{METHOD_LZ, std::move(lz)};
     if (best_method == METHOD_HYBRID) return EncodedBlock{METHOD_HYBRID, std::move(hybrid)};
+    if (best_method == METHOD_ZIPRECOMP) return EncodedBlock{METHOD_ZIPRECOMP, std::move(zrecomp)};
     if (best_method == METHOD_PPM_E8E9) return EncodedBlock{METHOD_PPM_E8E9, std::move(eppm)};
     if (best_method == METHOD_LZ_E8E9) return EncodedBlock{METHOD_LZ_E8E9, std::move(elz)};
+    if (best_method == METHOD_U16RASTER) return EncodedBlock{METHOD_U16RASTER, std::move(u16r)};
     if (best_method == METHOD_PPM) return EncodedBlock{METHOD_PPM, std::move(ppm)};
     return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
 }
@@ -4818,18 +6381,18 @@ static inline bool read_uleb128_u64(const uint8_t *&p, const uint8_t *end, uint6
     }
 }
 
-static void write_u32(std::vector<uint8_t> &buf, uint32_t v) {
+[[maybe_unused]] static void write_u32(std::vector<uint8_t> &buf, uint32_t v) {
     for (int i = 0; i < 4; ++i) buf.push_back((uint8_t)(v >> (i * 8)));
 }
-static void write_u64(std::vector<uint8_t> &buf, uint64_t v) {
+[[maybe_unused]] static void write_u64(std::vector<uint8_t> &buf, uint64_t v) {
     for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)(v >> (i * 8)));
 }
-static uint32_t read_u32(const uint8_t *p) {
+[[maybe_unused]] static uint32_t read_u32(const uint8_t *p) {
     uint32_t v = 0;
     for (int i = 0; i < 4; ++i) v |= (uint32_t)p[i] << (i * 8);
     return v;
 }
-static uint64_t read_u64(const uint8_t *p) {
+[[maybe_unused]] static uint64_t read_u64(const uint8_t *p) {
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (i * 8);
     return v;
@@ -4846,6 +6409,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
     fin.close();
 
+    g_runtime_threads.store(threads);
     auto t0 = std::chrono::steady_clock::now();
 
     uint32_t nblocks = 1;
@@ -4924,6 +6488,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
 }
 
 static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
+    g_runtime_threads.store(threads);
     std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
     if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
     size_t csize = (size_t)fin.tellg();
@@ -5018,6 +6583,12 @@ static int run_decompress(const std::string &inpath, const std::string &outpath,
                 ok = decompress_lz_block(comp.data() + m.comp_off, m.comp_len,
                                          out.get() + m.raw_off, m.raw_len);
                 if (ok) e8e9_transform_in_place(out.get() + m.raw_off, m.raw_len, true);
+            } else if (m.method == METHOD_ZIPRECOMP) {
+                ok = decompress_hybrid_ziprecomp_block(comp.data() + m.comp_off, m.comp_len,
+                                                       out.get() + m.raw_off, m.raw_len, threads);
+            } else if (m.method == METHOD_U16RASTER) {
+                ok = decompress_u16raster_block(comp.data() + m.comp_off, m.comp_len,
+                                                out.get() + m.raw_off, m.raw_len);
             } else if (m.method == METHOD_SUBWORD_PPM) {
                 ok = decompress_subword_ppm_block(comp.data() + m.comp_off, m.comp_len,
                                                   out.get() + m.raw_off, m.raw_len);
