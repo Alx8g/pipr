@@ -246,6 +246,38 @@ inline int auto_decode_threads() noexcept {
 inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
                                 pipr_solid::Sha256 *sha, pipr_solid::Crc32 *crc,
                                 std::string &error) {
+    if (sha == nullptr && crc == nullptr && out.empty()) {
+        // Regular files: one read into a buffer sized from fstat (no 1 MiB
+        // chunk loop, no vector regrowth copies).  Falls through to the
+        // streaming loop if the size is unknown or the file changes size.
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            struct stat st {};
+            if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                const size_t want = (size_t)st.st_size;
+                out.resize(want);
+                size_t got = 0;
+                bool ok = true;
+                while (got < want) {
+                    const ssize_t r = ::read(fd, out.data() + got, std::min<size_t>(want - got, (size_t)1 << 30));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        ok = false;
+                        break;
+                    }
+                    if (r == 0) break;
+                    got += (size_t)r;
+                }
+                uint8_t probe = 0;
+                const ssize_t extra = ok && got == want ? ::read(fd, &probe, 1) : 0;
+                ::close(fd);
+                if (ok && got == want && extra == 0) return true;
+                out.clear();
+            } else {
+                ::close(fd);
+            }
+        }
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         error = "cannot open " + path.string();
@@ -385,7 +417,15 @@ inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error) {
 }
 
 inline void hash_memory(const std::vector<uint8_t> &data,
-                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out) {
+                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out, bool allow_thread = false) {
+    // SHA-256 is one serial chain; CRC-32 runs beside it on a second thread
+    // for large buffers so the integrity pass costs max(SHA, CRC), not the sum.
+    if (allow_thread && data.size() >= (size_t{4} << 20)) {
+        std::thread crc_thread([&] { crc_out = pipr_solid::Crc32::compute(data.data(), data.size()); });
+        sha_out = pipr_solid::Sha256::compute(data.data(), data.size());
+        crc_thread.join();
+        return;
+    }
     pipr_solid::Sha256 sha;
     pipr_solid::Crc32 crc;
     constexpr size_t chunk = 1024 * 1024;
@@ -667,7 +707,7 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
 
     std::array<uint8_t, 32> sha{};
     uint32_t crc = 0;
-    hash_memory(raw, sha, crc);
+    hash_memory(raw, sha, crc, threads > 1);
     if (crc != out.info.raw_crc32) {
         out.error = "CRC-32 mismatch: archive integrity check failed";
         return out;
@@ -719,9 +759,27 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     info.solid = solid;
     info.backend = stats.backend;
     info.raw_size = raw.size();
-    hash_memory(raw, info.raw_sha256, info.raw_crc32);
+    // The integrity hashes are only needed for the header, so on large inputs
+    // they run beside the engine instead of in front of it.
+    // With -T 1 everything stays on the calling thread.
+    const bool async_hash = threads > 1 && raw.size() >= (size_t{4} << 20);
+    std::thread hash_thread;
+    if (async_hash) {
+        hash_thread = std::thread([&] { hash_memory(raw, info.raw_sha256, info.raw_crc32); });
+    } else {
+        hash_memory(raw, info.raw_sha256, info.raw_crc32);
+    }
+    struct HashJoin {
+        std::thread &t;
+        ~HashJoin() {
+            if (t.joinable()) t.join();
+        }
+    } hash_join{hash_thread};
 
-    std::vector<uint8_t> engine_input = raw;
+    // A separate engine-input buffer exists only when a filter (or the solid
+    // store lane) rewrites the payload; otherwise the engine reads `raw`.
+    std::vector<uint8_t> filtered_input;
+    const std::vector<uint8_t> *engine_input = &raw;
     std::vector<uint8_t> filter_meta;
     EncodedPayload encoded;
     bool have_encoded = false;
@@ -731,8 +789,9 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     if (split_store_lane) {
         const size_t prefix = raw.size() - (size_t)bypass_size;
-        engine_input.assign(raw.begin(), raw.begin() + (ptrdiff_t)prefix);
-        encoded = encode_backend(mode, engine_input, threads);
+        filtered_input.assign(raw.begin(), raw.begin() + (ptrdiff_t)prefix);
+        engine_input = &filtered_input;
+        encoded = encode_backend(mode, filtered_input, threads);
         if (!encoded.ok) {
             error = encoded.error;
             return false;
@@ -749,7 +808,26 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     if (!split_store_lane && enable_filters && !solid) {
         pipr_filters::Options fopt;
-        pipr_filters::ApplyResult filtered = pipr_filters::apply(raw, fopt);
+        // Fast mode on large inputs: the filter scan is a serial whole-file
+        // pass whose answer is usually "no filter" (or a tiny span the skip
+        // rule below discards).  Run it beside the raw encode so its cost
+        // overlaps the engine; every decision and the output are unchanged.
+        const bool overlap_raw = mode == Mode::Fast && threads > 1 && raw.size() >= 4u * 1024u * 1024u;
+        EncodedPayload raw_encoded;
+        bool have_raw_encoded = false;
+        pipr_filters::ApplyResult filtered;
+        if (overlap_raw) {
+            std::thread filter_thread([&] { filtered = pipr_filters::apply(raw, fopt); });
+            raw_encoded = encode_backend(mode, raw, threads);
+            filter_thread.join();
+            have_raw_encoded = true;
+            if (!raw_encoded.ok) {
+                error = raw_encoded.error;
+                return false;
+            }
+        } else {
+            filtered = pipr_filters::apply(raw, fopt);
+        }
         if (filtered.active()) {
             const uint64_t touched_bytes =
                 (uint64_t)filtered.stats.base64_encoded_bytes +
@@ -771,6 +849,10 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 !whole_file_filter && touched_bytes * 100u < raw.size();
             if (skip_tiny_large_fast) {
                 fallback = true;
+                if (have_raw_encoded) {
+                    encoded = std::move(raw_encoded);
+                    have_encoded = true;
+                }
             } else {
                 const bool confident_jpeg_win = filtered.stats.jpeg_items != 0 &&
                                                 filtered.stats.jpeg_bytes * 2 >= raw.size() &&
@@ -786,42 +868,50 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 const uint64_t filtered_total = (uint64_t)filtered_encoded.bytes.size() + filtered.metadata.size();
                 if (confident_jpeg_win) {
                     use_filters = true;
-                    engine_input = std::move(filtered.data);
+                    filtered_input = std::move(filtered.data);
+                    engine_input = &filtered_input;
                     filter_meta = std::move(filtered.metadata);
                     encoded = std::move(filtered_encoded);
                 } else {
-                    EncodedPayload raw_encoded = encode_backend(mode, raw, threads);
-                    if (!raw_encoded.ok) {
-                        error = raw_encoded.error;
-                        return false;
+                    if (!have_raw_encoded) {
+                        raw_encoded = encode_backend(mode, raw, threads);
+                        if (!raw_encoded.ok) {
+                            error = raw_encoded.error;
+                            return false;
+                        }
                     }
                     const uint64_t raw_total = (uint64_t)raw_encoded.bytes.size();
                     if (filtered_total < raw_total) {
                         use_filters = true;
-                        engine_input = std::move(filtered.data);
+                        filtered_input = std::move(filtered.data);
+                        engine_input = &filtered_input;
                         filter_meta = std::move(filtered.metadata);
                         encoded = std::move(filtered_encoded);
                     } else {
                         fallback = true;
-                        engine_input = raw;
+                        engine_input = &raw;
                         encoded = std::move(raw_encoded);
                     }
                 }
                 have_encoded = true;
             }
+        } else if (have_raw_encoded) {
+            encoded = std::move(raw_encoded);
+            have_encoded = true;
         }
     }
 
     if (!have_encoded) {
-        encoded = encode_backend(mode, engine_input, threads);
+        encoded = encode_backend(mode, *engine_input, threads);
         if (!encoded.ok) {
             error = encoded.error;
             return false;
         }
     }
 
+    if (hash_thread.joinable()) hash_thread.join();
     info.filters = use_filters;
-    info.filtered_size = split_store_lane ? raw.size() : engine_input.size();
+    info.filtered_size = split_store_lane ? raw.size() : engine_input->size();
     info.filter_meta_size = filter_meta.size();
     info.backend_size = encoded.bytes.size() - (split_store_lane ? bypass_size : 0);
     std::vector<uint8_t> header = make_header(info);
@@ -833,7 +923,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     stats.filters = use_filters;
     stats.filter_fallback = fallback;
-    stats.filtered_size = split_store_lane ? raw.size() : engine_input.size();
+    stats.filtered_size = split_store_lane ? raw.size() : engine_input->size();
     stats.meta_size = filter_meta.size();
     stats.archive_size = archive_out.size();
     stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1099,9 +1189,9 @@ inline int cmd_compress(int argc, char **argv) {
         file_count = packed.manifest.file_count;
         dir_count = packed.manifest.directory_count;
     } else {
-        pipr_solid::Sha256 sha;
-        pipr_solid::Crc32 crc;
-        if (!read_file_streaming(inputs[0], raw, &sha, &crc, error)) {
+        // compress_raw_stream hashes the payload itself; hashing here as
+        // well was a discarded second SHA-256 + CRC-32 pass.
+        if (!read_file_streaming(inputs[0], raw, nullptr, nullptr, error)) {
             std::fprintf(stderr, "pipr: %s\n", error.c_str());
             return 1;
         }

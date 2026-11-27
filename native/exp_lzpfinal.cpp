@@ -8003,12 +8003,8 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     // keeps forged inner lengths subordinate to the archive's expansion caps.
     if (zip_le32(in) != pipr_bwt_detail::kMagic || in[4] != pipr_bwt_detail::kVersion ||
         zip_le64(in + 8) != raw_len || raw_len > pipr_bwt::kAbsoluteMaxOutputSize) return false;
-    std::vector<uint8_t> decoded;
     std::string err;
-    if (!pipr_bwt::decompress(in, in_len, decoded, std::max(1, g_bwt_threads.load()), &err, raw_len)) return false;
-    if (decoded.size() != raw_len) return false;
-    if (raw_len) std::memcpy(out, decoded.data(), raw_len);
-    return true;
+    return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, g_bwt_threads.load()), &err, raw_len);
 }
 
 static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false) {
@@ -8396,7 +8392,13 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     }
 
     std::vector<EncodedBlock> comp_blocks(nblocks);
-    int nworkers = large_deterministic_layout ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    // Large inputs are cut into deterministic 64 MiB blocks.  Their forward
+    // BWTs are single-threaded, so several blocks are compressed at once and
+    // each gets an equal share of the threads for its entropy segments.  At
+    // most four run together to bound peak memory (~8x block size each).
+    int nworkers = large_deterministic_layout
+        ? (int)std::min<uint32_t>(std::min<uint32_t>((uint32_t)std::max(1, threads), nblocks), 4u)
+        : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
     g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
     if (seeded_layout) {
         std::atomic<int> compress_error{0};
@@ -8648,7 +8650,8 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     result.data.resize((size_t)raw_size);
     uint8_t *out = result.data.data();
     std::atomic<int> decode_error{0};
-    int nworkers = has_bwt_block ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    int nworkers = has_bwt_block ? (int)std::min<uint32_t>(std::min<uint32_t>((uint32_t)std::max(1, threads), nblocks), 4u)
+                                 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
     g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
     std::vector<std::unique_ptr<PpmdModelSnapshot>> snapshots(nblocks);
     const uint32_t shared_model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(raw_size, 0xffffffffULL));

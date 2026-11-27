@@ -2,13 +2,19 @@
 //
 // Copyright (c) 2026 Cognition / pipr war-room contributors.
 //
-// The suffix-array core embedded below is a source-level adaptation of libsais
-// 2.12.1, Copyright (c) 2021-2026 Ilya Grebnov <ilya.grebnov@gmail.com>,
+// The suffix sorting and inverse BWT come from libsais 2.12.2 (pipr_libsais.hpp,
+// generated with its OpenMP pragmas rewritten onto the std::thread runtime in
+// pipr_omp.hpp), Copyright (c) 2021-2026 Ilya Grebnov <ilya.grebnov@gmail.com>,
 // licensed under Apache-2.0 WITH LLVM-exception.  The QLFC entropy stage is a
 // clean self-contained implementation of the published libbsc QLFC design
 // (Apache-2.0, Copyright Ilya Grebnov and contributors); no libbsc or libsais
 // object files, shared libraries, OpenMP runtime, or other external
 // dependencies are required.  See the upstream projects for full license texts.
+//
+// PBWT v2 block: LZP (prefetched; optional chunk table for very large blocks),
+// libsais_bwt_aux in BWT mode (no separate SA->L pass) with sampled aux
+// indexes, QLFC in 8-aligned independent segments, libsais_unbwt_aux decoding
+// two symbols per LF step on parallel chains.
 //
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
@@ -39,5153 +45,12 @@
 #define PIPR_BWT_HAVE_HW_CRC32 0
 #endif
 
-/*--
 
-This file is a part of libsais, a library for linear time suffix array,
-longest common prefix array and burrows wheeler transform construction.
+#include "pipr_libsais.hpp"
 
-   Copyright (c) 2021-2026 Ilya Grebnov <ilya.grebnov@gmail.com>
-
-   Licensed under the Apache License, Version 2.0 with LLVM Exceptions
-   (the "License"); you may not use this file except in compliance with
-   the License. You may obtain a copy of the License in the file LICENSE
-   distributed with this software or at
-
-       https://llvm.org/LICENSE.txt
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-   SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-
-Please see the file LICENSE for full copyright information.
-
---*/
-
-
-
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <limits.h>
-
-    #define UNUSED(_x)                  (void)(_x)
-
-typedef int32_t                         sa_sint_t;
-typedef uint32_t                        sa_uint_t;
-typedef ptrdiff_t                       fast_sint_t;
-typedef size_t                          fast_uint_t;
-
-#define SAINT_BIT                       (32)
-#define SAINT_MAX                       INT32_MAX
-#define SAINT_MIN                       INT32_MIN
-
-#define ALPHABET_SIZE                   (1 << CHAR_BIT)
-#define UNBWT_FASTBITS                  (17)
-#define UNBWT_CHAINS                    (24)
-#define UNBWT_CHAINS_LARGE              (64)
-#define UNBWT_CHAINS_LARGE_MIN_SIZE     (16777216)
-#define UNBWT_CHAIN_MARKS               (4096)
-#define UNBWT_CHAIN_MIN_SIZE            (65536)
-#define UNBWT_CHAIN_THREADS_MIN_SIZE    (262144)
-#define UNBWT_CHAIN_MIN_SIZE_AUX        (1048576)
-#define UNBWT_CHAIN_ANY_BLOCKS_MIN_SIZE (33554432)
-#define UNBWT_CHUNK_SIZE                (16320)
-#define UNBWT_CHUNK_SIZE_SMALL          (4080)
-#define UNBWT_DECODE_12_MIN_SIZE        (262144)
-#define UNBWT_DECODE_16_MIN_SIZE        (8388608)
-#define UNBWT_PACKED_MAX_SIZE           (65535)
-#define UNBWT_SYMBOL_ROWS_MAX_SIZE      (8388607)
-#define UNBWT_FIRST_SYMBOLS             (15)
-#define UNBWT_MARK                      (((sa_uint_t)1) << (SAINT_BIT - 1))
-
-#define SUFFIX_GROUP_BIT                (SAINT_BIT - 1)
-#define SUFFIX_GROUP_MARKER             (((sa_sint_t)1) << (SUFFIX_GROUP_BIT - 1))
-
-#define BUCKETS_INDEX2(_c, _s)          (((_c) << 1) + (_s))
-#define BUCKETS_INDEX4(_c, _s)          (((_c) << 2) + (_s))
-
-#define LIBSAIS_LOCAL_BUFFER_SIZE       (2000)
-#define LIBSAIS_PER_THREAD_CACHE_SIZE   (24576)
-
-#define LIBSAIS_NONUNIQUE_INSERTION_SORT_SIZE   (16)
-#define LIBSAIS_NONUNIQUE_PREFETCH_GROUPS       (16)
-#define LIBSAIS_NONUNIQUE_PREFETCH_MEMBERS      (32)
-#define LIBSAIS_NONUNIQUE_DEFERRED_STEPS        (16)
-#define LIBSAIS_NONUNIQUE_BUDGET_STEPS          (4)
-#define LIBSAIS_NONUNIQUE_SAMPLES               (512)
-
-#define LIBSAIS_FLAGS_NONE              (0)
-#define LIBSAIS_FLAGS_BWT               (1)
-#define LIBSAIS_FLAGS_GSA               (2)
-#define LIBSAIS_FLAGS_CYCLIC            (4)
-
-typedef struct LIBSAIS_THREAD_CACHE
-{
-        sa_sint_t                       symbol;
-        sa_sint_t                       index;
-} LIBSAIS_THREAD_CACHE;
-
-typedef struct LIBSAIS_NONUNIQUE_SUFFIX
-{
-        sa_sint_t                       name;
-        sa_sint_t                       cursor;
-        sa_sint_t                       index;
-} LIBSAIS_NONUNIQUE_SUFFIX;
-
-typedef union LIBSAIS_THREAD_STATE
-{
-    struct
-    {
-        fast_sint_t                     position;
-        fast_sint_t                     count;
-
-        fast_sint_t                     m;
-
-        sa_sint_t *                     buckets;
-        LIBSAIS_THREAD_CACHE *          cache;
-    } state;
-
-    uint8_t padding[64];
-} LIBSAIS_THREAD_STATE;
-
-typedef struct LIBSAIS_CONTEXT
-{
-    sa_sint_t *                         buckets;
-    LIBSAIS_THREAD_STATE *              thread_state;
-    fast_sint_t                         threads;
-} LIBSAIS_CONTEXT;
-
-typedef struct LIBSAIS_UNBWT_CHAIN
-{
-    sa_uint_t                           row;
-    sa_uint_t                           next;
-    sa_uint_t                           lf;
-    sa_uint_t                           lf_next;
-    sa_uint_t                           chunk;
-    sa_uint_t                           offset;
-    sa_uint_t                           length;
-    sa_uint_t                           successor;
-    sa_uint_t                           position;
-    sa_uint_t                           gap;
-} LIBSAIS_UNBWT_CHAIN;
-
-typedef struct LIBSAIS_UNBWT_SLOT
-{
-    fast_uint_t                         p;
-    fast_uint_t                         chain;
-    fast_uint_t                         chunk;
-    fast_sint_t                         length;
-    uint8_t *                           out;
-    uint8_t *                           end;
-} LIBSAIS_UNBWT_SLOT;
-
-typedef struct LIBSAIS_UNBWT_CONTEXT
-{
-    sa_uint_t *                         bucket2;
-    uint16_t *                          fastbits;
-    sa_uint_t *                         buckets;
-    sa_uint_t *                         marks;
-    LIBSAIS_UNBWT_CHAIN *               chains;
-    uint8_t *                           slack;
-    sa_uint_t *                         links;
-    fast_sint_t                         threads;
-} LIBSAIS_UNBWT_CONTEXT;
-
-#if defined(__GNUC__) || defined(__clang__)
-    #define RESTRICT __restrict__
-#elif defined(_MSC_VER) || defined(__INTEL_COMPILER)
-    #define RESTRICT __restrict
-#else
-    #error Your compiler, configuration or platform is not supported.
+#ifndef ALPHABET_SIZE
+#define ALPHABET_SIZE 256
 #endif
-
-#if defined(__GNUC__) || defined(__clang__)
-    #define LIBSAIS_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-    #define LIBSAIS_NOINLINE __declspec(noinline)
-#else
-    #define LIBSAIS_NOINLINE
-#endif
-
-#if defined(__has_builtin)
-    #if __has_builtin(__builtin_prefetch)
-        #define HAS_BUILTIN_PREFETCH
-    #endif
-#elif defined(__GNUC__) && (((__GNUC__ == 3) && (__GNUC_MINOR__ >= 2)) || (__GNUC__ >= 4))
-    #define HAS_BUILTIN_PREFETCH
-#endif
-
-#if defined(__has_builtin)
-    #if __has_builtin(__builtin_bswap16)
-        #define HAS_BUILTIN_BSWAP16
-    #endif
-#elif defined(__GNUC__) && (((__GNUC__ == 4) && (__GNUC_MINOR__ >= 8)) || (__GNUC__ >= 5))
-    #define HAS_BUILTIN_BSWAP16
-#endif
-
-#define LIBSAIS_CPU_FEATURE_NONE    0
-#define LIBSAIS_CPU_FEATURE_A64     1
-#define LIBSAIS_CPU_FEATURE_SSE2    2
-#define LIBSAIS_CPU_FEATURE_AVX2    3
-
-#ifndef LIBSAIS_CPU_FEATURE
-    #if defined(__AVX2__)
-        #define LIBSAIS_CPU_FEATURE LIBSAIS_CPU_FEATURE_AVX2
-    #elif (defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(_M_AMD64) || defined(_M_X64)) && !defined(_M_ARM64EC)
-        #define LIBSAIS_CPU_FEATURE LIBSAIS_CPU_FEATURE_SSE2
-    #elif (defined(__aarch64__) && !defined(__AARCH64EB__)) || defined(_M_ARM64)
-        #define LIBSAIS_CPU_FEATURE LIBSAIS_CPU_FEATURE_A64
-    #else
-        #define LIBSAIS_CPU_FEATURE LIBSAIS_CPU_FEATURE_NONE
-    #endif
-#endif
-
-#if (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_NONE) && (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_A64) && (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_SSE2) && (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_AVX2)
-    #error Your compiler, configuration or platform is not supported.
-#endif
-
-#if LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_SSE2
-    #if defined(_MSC_VER)
-        #include <intrin.h>
-    #elif defined(__GNUC__)
-        #include <x86intrin.h>
-    #endif
-#elif LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64
-    #include <arm_neon.h>
-    #if defined(_MSC_VER) && !defined(__clang__)
-        #pragma warning(disable: 4223)
-    #endif
-#endif
-
-#if defined(HAS_BUILTIN_PREFETCH)
-    #define libsais_prefetchr(address) __builtin_prefetch((const void *)(address), 0, 3)
-    #define libsais_prefetchw(address) __builtin_prefetch((const void *)(address), 1, 3)
-#elif (defined (_M_IX86) || defined (_M_AMD64)) && !defined (_M_ARM64EC)
-    #include <intrin.h>
-    #define libsais_prefetchr(address) _mm_prefetch((const void *)(address), _MM_HINT_T0)
-    #define libsais_prefetchw(address) _m_prefetchw((const void *)(address))
-#elif defined (_M_ARM)
-    #include <intrin.h>
-    #define libsais_prefetchr(address) __prefetch((const void *)(address))
-    #define libsais_prefetchw(address) __prefetchw((const void *)(address))
-#elif defined (_M_ARM64) || defined (_M_ARM64EC)
-    #include <intrin.h>
-    #define libsais_prefetchr(address) __prefetch2((const void *)(address), 0)
-    #define libsais_prefetchw(address) __prefetch2((const void *)(address), 16)
-#else
-    #error Your compiler, configuration or platform is not supported.
-#endif
-
-#if !defined(__LITTLE_ENDIAN__) && !defined(__BIG_ENDIAN__)
-    #if (defined(_LITTLE_ENDIAN) && !defined(_BIG_ENDIAN)) \
-            || (defined(BYTE_ORDER) && defined(LITTLE_ENDIAN) && BYTE_ORDER == LITTLE_ENDIAN) \
-            || (defined(_BYTE_ORDER) && defined(_LITTLE_ENDIAN) && _BYTE_ORDER == _LITTLE_ENDIAN) \
-            || (defined(__BYTE_ORDER) && defined(__LITTLE_ENDIAN) && __BYTE_ORDER == __LITTLE_ENDIAN) \
-            || (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        #define __LITTLE_ENDIAN__
-    #elif (defined(_BIG_ENDIAN) && !defined(_LITTLE_ENDIAN)) \
-            || (defined(BYTE_ORDER) && defined(BIG_ENDIAN) && BYTE_ORDER == BIG_ENDIAN) \
-            || (defined(_BYTE_ORDER) && defined(_BIG_ENDIAN) && _BYTE_ORDER == _BIG_ENDIAN) \
-            || (defined(__BYTE_ORDER) && defined(__BIG_ENDIAN) && __BYTE_ORDER == __BIG_ENDIAN) \
-            || (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-        #define __BIG_ENDIAN__
-    #elif defined(_WIN32)
-        #define __LITTLE_ENDIAN__
-    #else
-        #error Your compiler, configuration or platform is not supported.
-    #endif
-#endif
-
-#if defined(__LITTLE_ENDIAN__) && !defined(__BIG_ENDIAN__)
-    #if defined(HAS_BUILTIN_BSWAP16)
-        #define libsais_bswap16(x) (__builtin_bswap16(x))
-    #elif defined(_MSC_VER) && !defined(__INTEL_COMPILER)
-        #define libsais_bswap16(x) (_byteswap_ushort(x))
-    #else
-        #define libsais_bswap16(x) ((uint16_t)(x >> 8) | (uint16_t)(x << 8))
-    #endif
-#elif !defined(__LITTLE_ENDIAN__) && defined(__BIG_ENDIAN__)
-    #define libsais_bswap16(x) (x)
-#else
-    #error Your compiler, configuration or platform is not supported.
-#endif
-
-#if (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_NONE) && defined(__BIG_ENDIAN__)
-    #error Your compiler, configuration or platform is not supported.
-#endif
-
-static void * libsais_align_up(const void * address, size_t alignment)
-{
-    return (void *)((((ptrdiff_t)address) + ((ptrdiff_t)alignment) - 1) & (-((ptrdiff_t)alignment)));
-}
-
-static void * libsais_alloc_aligned(size_t size, size_t alignment)
-{
-    void * address = malloc(size + sizeof(short) + alignment - 1);
-    if (address != NULL)
-    {
-        void * aligned_address = libsais_align_up((void *)((ptrdiff_t)address + (ptrdiff_t)(sizeof(short))), alignment);
-        ((short *)aligned_address)[-1] = (short)((ptrdiff_t)aligned_address - (ptrdiff_t)address);
-
-        return aligned_address;
-    }
-
-    return NULL;
-}
-
-static void libsais_free_aligned(void * aligned_address)
-{
-    if (aligned_address != NULL)
-    {
-        free((void *)((ptrdiff_t)aligned_address - ((short *)aligned_address)[-1]));
-    }
-}
-
-static LIBSAIS_THREAD_STATE * libsais_alloc_thread_state(sa_sint_t threads)
-{
-    if ((size_t)threads > SIZE_MAX / (LIBSAIS_PER_THREAD_CACHE_SIZE * sizeof(LIBSAIS_THREAD_CACHE)) || (fast_sint_t)threads > PTRDIFF_MAX / (32 * (fast_sint_t)threads)) { return NULL; }
-
-    LIBSAIS_THREAD_STATE *  RESTRICT thread_state    = (LIBSAIS_THREAD_STATE *)libsais_alloc_aligned((size_t)threads * sizeof(LIBSAIS_THREAD_STATE), 4096);
-    sa_sint_t *             RESTRICT thread_buckets  = (sa_sint_t *)libsais_alloc_aligned((size_t)threads * 4 * ALPHABET_SIZE * sizeof(sa_sint_t), 4096);
-    LIBSAIS_THREAD_CACHE *  RESTRICT thread_cache    = (LIBSAIS_THREAD_CACHE *)libsais_alloc_aligned((size_t)threads * LIBSAIS_PER_THREAD_CACHE_SIZE * sizeof(LIBSAIS_THREAD_CACHE), 4096);
-
-    if (thread_state != NULL && thread_buckets != NULL && thread_cache != NULL)
-    {
-        fast_sint_t t;
-        for (t = 0; t < threads; ++t)
-        { 
-            thread_state[t].state.buckets   = thread_buckets;   thread_buckets  += 4 * ALPHABET_SIZE;
-            thread_state[t].state.cache     = thread_cache;     thread_cache    += LIBSAIS_PER_THREAD_CACHE_SIZE;
-        }
-
-        return thread_state;
-    }
-
-    libsais_free_aligned(thread_cache);
-    libsais_free_aligned(thread_buckets);
-    libsais_free_aligned(thread_state);
-    return NULL;
-}
-
-static void libsais_free_thread_state(LIBSAIS_THREAD_STATE * thread_state)
-{
-    if (thread_state != NULL)
-    {
-        libsais_free_aligned(thread_state[0].state.cache);
-        libsais_free_aligned(thread_state[0].state.buckets);
-        libsais_free_aligned(thread_state);
-    }
-}
-
-
-static void libsais_flip_suffix_markers_omp(sa_sint_t * RESTRICT SA, sa_sint_t l, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (l / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : l - omp_block_start;
-
-        fast_sint_t i; for (i = omp_block_start; i < omp_block_start + omp_block_size; ++i) { SA[i] ^= SAINT_MIN; }
-    }
-}
-
-#if LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_NONE
-
-typedef uint16_t libsais_index_t;
-
-#endif
-
-#if LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_AVX2
-
-#define LIBSAIS_LANES (32)
-
-typedef __m256i libsais_lanes_t;
-
-static libsais_lanes_t libsais_lanes_broadcast(fast_sint_t c)
-{
-    return _mm256_set1_epi8((char)(c));
-}
-
-static libsais_lanes_t libsais_load_reversed(const uint8_t * RESTRICT p)
-{
-    const __m256i reverse_bytes = _mm256_broadcastsi128_si256(_mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
-
-    __m256i v = _mm256_load_si256((const __m256i *)(const void *)p);
-
-    return _mm256_shuffle_epi8(_mm256_permute2x128_si256(v, v, 1), reverse_bytes);
-}
-
-#define libsais_lanes_shift_in(cur, prev)   _mm256_alignr_epi8((cur), _mm256_permute2x128_si256((prev), (cur), 0x21), 15)
-#define libsais_lanes_shift_out(cur, next)  _mm256_alignr_epi8(_mm256_permute2x128_si256((cur), (next), 0x21), (cur), 1)
-#define libsais_lanes_type_pair(own, pred)  _mm256_sub_epi8(_mm256_and_si256((own), _mm256_set1_epi8(2)), (pred))
-
-static uint64_t libsais_mask_greater_or_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(c0, c1), c0));
-}
-
-static uint64_t libsais_mask_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, c1));
-}
-
-static void libsais_lanes_from_mask(uint64_t bits, libsais_lanes_t * RESTRICT lanes)
-{
-    const __m256i weights = _mm256_broadcastsi128_si256(_mm_set_epi8(-128, 64, 32, 16, 8, 4, 2, 1, -128, 64, 32, 16, 8, 4, 2, 1));
-    const __m256i bytes0  = _mm256_set_epi8(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
-    const __m256i bytes1  = _mm256_set_epi8(7, 7, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4);
-
-    __m256i v = _mm256_set1_epi64x((long long)bits);
-
-    lanes[0] = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(v, bytes0), weights), weights);
-    lanes[1] = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(v, bytes1), weights), weights);
-}
-
-static void libsais_store_indices(libsais_lanes_t c, libsais_lanes_t t, libsais_index_t * RESTRICT index)
-{
-    _mm256_storeu_si256((__m256i *)(void *)&index[0], _mm256_unpacklo_epi8(c, t));
-    _mm256_storeu_si256((__m256i *)(void *)&index[16], _mm256_unpackhi_epi8(c, t));
-}
-
-#define LIBSAIS_LMS_MARGIN (36)
-
-#if SAINT_BIT == 32
-
-typedef __m256i libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return _mm256_set1_epi32((int)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    _mm256_storeu_si256((__m256i *)(void *)p, _mm256_sub_epi32(base, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)lanes))));
-
-    return _mm256_sub_epi32(base, _mm256_set1_epi32(8));
-}
-
-#else
-
-typedef __m256i libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return _mm256_set1_epi64x((long long)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)lanes);
-
-    _mm256_storeu_si256((__m256i *)(void *)&p[0], _mm256_sub_epi64(base, _mm256_cvtepu8_epi64(v)));
-    _mm256_storeu_si256((__m256i *)(void *)&p[4], _mm256_sub_epi64(base, _mm256_cvtepu8_epi64(_mm_srli_si128(v, 4))));
-
-    return _mm256_sub_epi64(base, _mm256_set1_epi64x(8));
-}
-
-#endif
-
-#if SAINT_BIT == 32
-
-#define LIBSAIS_LANES_32S (32)
-
-typedef struct libsais_lanes_32s_t
-{
-    __m256i                             v0, v1, v2, v3;
-} libsais_lanes_32s_t;
-
-static __m256i libsais_load_reversed_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return _mm256_shuffle_epi32(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128((const __m128i *)(const void *)&p[16])), _mm_load_si128((const __m128i *)(const void *)&p[0]), 1), _MM_SHUFFLE(0, 1, 2, 3));
-}
-
-static libsais_lanes_32s_t libsais_lanes_broadcast_32s(fast_sint_t c)
-{
-    libsais_lanes_32s_t r; r.v0 = r.v1 = r.v2 = r.v3 = _mm256_set1_epi32((int)(c));
-
-    return r;
-}
-
-static libsais_lanes_32s_t libsais_load_reversed_32s(const sa_sint_t * RESTRICT p)
-{
-    libsais_lanes_32s_t r; r.v0 = libsais_load_reversed_8x32s(&p[12]); r.v1 = libsais_load_reversed_8x32s(&p[8]); r.v2 = libsais_load_reversed_8x32s(&p[4]); r.v3 = libsais_load_reversed_8x32s(&p[0]);
-
-    return r;
-}
-
-static libsais_lanes_32s_t libsais_lanes_shift_in_32s(libsais_lanes_32s_t cur, libsais_lanes_32s_t prev)
-{
-    libsais_lanes_32s_t r;
-
-    r.v0 = _mm256_alignr_epi8(cur.v0, _mm256_permute2x128_si256(prev.v3, cur.v3, 0x21), 12);
-    r.v1 = _mm256_alignr_epi8(cur.v1, cur.v0, 12);
-    r.v2 = _mm256_alignr_epi8(cur.v2, cur.v1, 12);
-    r.v3 = _mm256_alignr_epi8(cur.v3, cur.v2, 12);
-
-    return r;
-}
-
-static uint64_t libsais_mask_32s(__m256i m0, __m256i m1, __m256i m2, __m256i m3)
-{
-    return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_packs_epi16(_mm256_packs_epi32(m0, m1), _mm256_packs_epi32(m2, m3)));
-}
-
-static uint64_t libsais_mask_greater_or_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(_mm256_cmpeq_epi32(_mm256_max_epi32(c0.v0, c1.v0), c0.v0), _mm256_cmpeq_epi32(_mm256_max_epi32(c0.v1, c1.v1), c0.v1), _mm256_cmpeq_epi32(_mm256_max_epi32(c0.v2, c1.v2), c0.v2), _mm256_cmpeq_epi32(_mm256_max_epi32(c0.v3, c1.v3), c0.v3));
-}
-
-static uint64_t libsais_mask_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(_mm256_cmpeq_epi32(c0.v0, c1.v0), _mm256_cmpeq_epi32(c0.v1, c1.v1), _mm256_cmpeq_epi32(c0.v2, c1.v2), _mm256_cmpeq_epi32(c0.v3, c1.v3));
-}
-
-static uint64_t libsais_mask_negative_32s(libsais_lanes_32s_t c)
-{
-    return libsais_mask_32s(c.v0, c.v1, c.v2, c.v3);
-}
-
-#else
-
-#define LIBSAIS_LANES_32S (4)
-
-typedef __m256i libsais_lanes_32s_t;
-
-static libsais_lanes_32s_t libsais_lanes_broadcast_32s(fast_sint_t c)
-{
-    return _mm256_set1_epi64x((long long)(c));
-}
-
-static libsais_lanes_32s_t libsais_load_reversed_32s(const sa_sint_t * RESTRICT p)
-{
-    return _mm256_permute4x64_epi64(_mm256_load_si256((const __m256i *)(const void *)p), _MM_SHUFFLE(0, 1, 2, 3));
-}
-
-#define libsais_lanes_shift_in_32s(cur, prev)           _mm256_alignr_epi8((cur), _mm256_permute2x128_si256((prev), (cur), 0x21), 8)
-
-static uint64_t libsais_mask_greater_or_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return (uint64_t)(uint32_t)(_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(c1, c0))) ^ 15);
-}
-
-static uint64_t libsais_mask_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return (uint64_t)(uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(c0, c1)));
-}
-
-static uint64_t libsais_mask_negative_32s(libsais_lanes_32s_t c)
-{
-    return (uint64_t)(uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(c));
-}
-
-#endif
-
-
-#elif LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_SSE2
-
-#define LIBSAIS_LANES (16)
-
-typedef __m128i libsais_lanes_t;
-
-static libsais_lanes_t libsais_lanes_broadcast(fast_sint_t c)
-{
-    return _mm_set1_epi8((char)(c));
-}
-
-static libsais_lanes_t libsais_load_reversed(const uint8_t * RESTRICT p)
-{
-    __m128i v = _mm_load_si128((const __m128i *)(const void *)p);
-
-    v = _mm_shuffle_epi32(v, _MM_SHUFFLE(0, 1, 2, 3));
-    v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1));
-
-    return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
-}
-
-#define libsais_lanes_shift_in(cur, prev)   _mm_or_si128(_mm_slli_si128((cur), 1), _mm_srli_si128((prev), 15))
-#define libsais_lanes_shift_out(cur, next)  _mm_or_si128(_mm_srli_si128((cur), 1), _mm_slli_si128((next), 15))
-#define libsais_lanes_type_pair(own, pred)  _mm_sub_epi8(_mm_and_si128((own), _mm_set1_epi8(2)), (pred))
-
-static uint64_t libsais_mask_greater_or_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(c0, c1), c0));
-}
-
-static uint64_t libsais_mask_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, c1));
-}
-
-static void libsais_lanes_from_mask(uint64_t bits, libsais_lanes_t * RESTRICT lanes)
-{
-    const __m128i weights = _mm_set_epi8(-128, 64, 32, 16, 8, 4, 2, 1, -128, 64, 32, 16, 8, 4, 2, 1);
-
-    __m128i v = _mm_set_epi64x(0, (long long)bits); v = _mm_unpacklo_epi8(v, v);
-    __m128i lo = _mm_unpacklo_epi16(v, v), hi = _mm_unpackhi_epi16(v, v);
-
-    lanes[0] = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi32(lo, _MM_SHUFFLE(1, 1, 0, 0)), weights), weights);
-    lanes[1] = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi32(lo, _MM_SHUFFLE(3, 3, 2, 2)), weights), weights);
-    lanes[2] = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi32(hi, _MM_SHUFFLE(1, 1, 0, 0)), weights), weights);
-    lanes[3] = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi32(hi, _MM_SHUFFLE(3, 3, 2, 2)), weights), weights);
-}
-
-static void libsais_store_indices(libsais_lanes_t c, libsais_lanes_t t, libsais_index_t * RESTRICT index)
-{
-    _mm_storeu_si128((__m128i *)(void *)&index[0], _mm_unpacklo_epi8(c, t));
-    _mm_storeu_si128((__m128i *)(void *)&index[8], _mm_unpackhi_epi8(c, t));
-}
-
-#define LIBSAIS_LMS_MARGIN (36)
-
-#if SAINT_BIT == 32
-
-typedef __m128i libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return _mm_set1_epi32((int)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    __m128i v = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)lanes), _mm_setzero_si128());
-
-    _mm_storeu_si128((__m128i *)(void *)&p[0], _mm_sub_epi32(base, _mm_unpacklo_epi16(v, _mm_setzero_si128())));
-    _mm_storeu_si128((__m128i *)(void *)&p[4], _mm_sub_epi32(base, _mm_unpackhi_epi16(v, _mm_setzero_si128())));
-
-    return _mm_sub_epi32(base, _mm_set1_epi32(8));
-}
-
-#else
-
-typedef __m128i libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return _mm_set1_epi64x((long long)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    __m128i z = _mm_setzero_si128(), v = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)lanes), z);
-    __m128i lo = _mm_unpacklo_epi16(v, z), hi = _mm_unpackhi_epi16(v, z);
-
-    _mm_storeu_si128((__m128i *)(void *)&p[0], _mm_sub_epi64(base, _mm_unpacklo_epi32(lo, z)));
-    _mm_storeu_si128((__m128i *)(void *)&p[2], _mm_sub_epi64(base, _mm_unpackhi_epi32(lo, z)));
-    _mm_storeu_si128((__m128i *)(void *)&p[4], _mm_sub_epi64(base, _mm_unpacklo_epi32(hi, z)));
-    _mm_storeu_si128((__m128i *)(void *)&p[6], _mm_sub_epi64(base, _mm_unpackhi_epi32(hi, z)));
-
-    return _mm_sub_epi64(base, _mm_set1_epi64x(8));
-}
-
-#endif
-
-#if SAINT_BIT == 32
-
-#define LIBSAIS_LANES_32S (16)
-
-typedef struct libsais_lanes_32s_t
-{
-    __m128i                             v0, v1, v2, v3;
-} libsais_lanes_32s_t;
-
-static __m128i libsais_load_reversed_4x32s(const sa_sint_t * RESTRICT p)
-{
-    return _mm_shuffle_epi32(_mm_load_si128((const __m128i *)(const void *)p), _MM_SHUFFLE(0, 1, 2, 3));
-}
-
-static libsais_lanes_32s_t libsais_lanes_broadcast_32s(fast_sint_t c)
-{
-    libsais_lanes_32s_t r; r.v0 = r.v1 = r.v2 = r.v3 = _mm_set1_epi32((int)(c));
-
-    return r;
-}
-
-static libsais_lanes_32s_t libsais_load_reversed_32s(const sa_sint_t * RESTRICT p)
-{
-    libsais_lanes_32s_t r; r.v0 = libsais_load_reversed_4x32s(&p[12]); r.v1 = libsais_load_reversed_4x32s(&p[8]); r.v2 = libsais_load_reversed_4x32s(&p[4]); r.v3 = libsais_load_reversed_4x32s(&p[0]);
-
-    return r;
-}
-
-static uint64_t libsais_mask_32s(__m128i m0, __m128i m1, __m128i m2, __m128i m3)
-{
-    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_packs_epi16(_mm_packs_epi32(m0, m1), _mm_packs_epi32(m2, m3)));
-}
-
-static uint64_t libsais_mask_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(_mm_cmpeq_epi32(c0.v0, c1.v0), _mm_cmpeq_epi32(c0.v1, c1.v1), _mm_cmpeq_epi32(c0.v2, c1.v2), _mm_cmpeq_epi32(c0.v3, c1.v3));
-}
-
-static uint64_t libsais_mask_negative_32s(libsais_lanes_32s_t c)
-{
-    return libsais_mask_32s(c.v0, c.v1, c.v2, c.v3);
-}
-
-#define libsais_lanes_funnel_32s(cur, prev)             _mm_or_si128(_mm_slli_si128((cur), 4), _mm_srli_si128((prev), 12))
-
-static uint64_t libsais_mask_greater_or_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(_mm_cmpgt_epi32(c1.v0, c0.v0), _mm_cmpgt_epi32(c1.v1, c0.v1), _mm_cmpgt_epi32(c1.v2, c0.v2), _mm_cmpgt_epi32(c1.v3, c0.v3)) ^ 0xffff;
-}
-
-static libsais_lanes_32s_t libsais_lanes_shift_in_32s(libsais_lanes_32s_t cur, libsais_lanes_32s_t prev)
-{
-    libsais_lanes_32s_t r; r.v0 = libsais_lanes_funnel_32s(cur.v0, prev.v3); r.v1 = libsais_lanes_funnel_32s(cur.v1, cur.v0); r.v2 = libsais_lanes_funnel_32s(cur.v2, cur.v1); r.v3 = libsais_lanes_funnel_32s(cur.v3, cur.v2);
-
-    return r;
-}
-
-#else
-
-#define LIBSAIS_LANES_32S (8)
-
-typedef struct libsais_lanes_32s_t
-{
-    __m128i                             v0, v1, v2, v3;
-} libsais_lanes_32s_t;
-
-static __m128i libsais_load_reversed_2x64s(const sa_sint_t * RESTRICT p)
-{
-    return _mm_shuffle_epi32(_mm_load_si128((const __m128i *)(const void *)p), _MM_SHUFFLE(1, 0, 3, 2));
-}
-
-static libsais_lanes_32s_t libsais_lanes_broadcast_32s(fast_sint_t c)
-{
-    libsais_lanes_32s_t r; r.v0 = r.v1 = r.v2 = r.v3 = _mm_set1_epi64x((long long)(c));
-
-    return r;
-}
-
-static libsais_lanes_32s_t libsais_load_reversed_32s(const sa_sint_t * RESTRICT p)
-{
-    libsais_lanes_32s_t r; r.v0 = libsais_load_reversed_2x64s(&p[6]); r.v1 = libsais_load_reversed_2x64s(&p[4]); r.v2 = libsais_load_reversed_2x64s(&p[2]); r.v3 = libsais_load_reversed_2x64s(&p[0]);
-
-    return r;
-}
-
-static __m128i libsais_lanes_high_32s(__m128i a, __m128i b)
-{
-    return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(3, 1, 3, 1)));
-}
-
-static __m128i libsais_lanes_low_32s(__m128i a, __m128i b)
-{
-    return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(2, 0, 2, 0)));
-}
-
-static uint64_t libsais_mask_32s(__m128i m0, __m128i m1)
-{
-    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_packs_epi16(_mm_packs_epi32(m0, m1), _mm_setzero_si128())) & 0xff;
-}
-
-static __m128i libsais_lanes_greater_4x64s(__m128i h0, __m128i l0, __m128i h1, __m128i l1)
-{
-    const __m128i bias = _mm_set1_epi32((int)0x80000000u);
-
-    return _mm_or_si128(_mm_cmpgt_epi32(h1, h0), _mm_and_si128(_mm_cmpeq_epi32(h1, h0), _mm_cmpgt_epi32(_mm_xor_si128(l1, bias), _mm_xor_si128(l0, bias))));
-}
-
-static uint64_t libsais_mask_greater_or_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    __m128i h0a = libsais_lanes_high_32s(c0.v0, c0.v1), h0b = libsais_lanes_high_32s(c0.v2, c0.v3), l0a = libsais_lanes_low_32s(c0.v0, c0.v1), l0b = libsais_lanes_low_32s(c0.v2, c0.v3);
-    __m128i h1a = libsais_lanes_high_32s(c1.v0, c1.v1), h1b = libsais_lanes_high_32s(c1.v2, c1.v3), l1a = libsais_lanes_low_32s(c1.v0, c1.v1), l1b = libsais_lanes_low_32s(c1.v2, c1.v3);
-
-    return libsais_mask_32s(libsais_lanes_greater_4x64s(h0a, l0a, h1a, l1a), libsais_lanes_greater_4x64s(h0b, l0b, h1b, l1b)) ^ 0xff;
-}
-
-static uint64_t libsais_mask_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    __m128i e0 = _mm_cmpeq_epi32(c0.v0, c1.v0), e1 = _mm_cmpeq_epi32(c0.v1, c1.v1), e2 = _mm_cmpeq_epi32(c0.v2, c1.v2), e3 = _mm_cmpeq_epi32(c0.v3, c1.v3);
-
-    return libsais_mask_32s(_mm_and_si128(libsais_lanes_high_32s(e0, e1), libsais_lanes_low_32s(e0, e1)), _mm_and_si128(libsais_lanes_high_32s(e2, e3), libsais_lanes_low_32s(e2, e3)));
-}
-
-static uint64_t libsais_mask_negative_32s(libsais_lanes_32s_t c)
-{
-    return libsais_mask_32s(libsais_lanes_high_32s(c.v0, c.v1), libsais_lanes_high_32s(c.v2, c.v3));
-}
-
-#define libsais_lanes_funnel_32s(cur, prev)             _mm_or_si128(_mm_slli_si128((cur), 8), _mm_srli_si128((prev), 8))
-
-static libsais_lanes_32s_t libsais_lanes_shift_in_32s(libsais_lanes_32s_t cur, libsais_lanes_32s_t prev)
-{
-    libsais_lanes_32s_t r; r.v0 = libsais_lanes_funnel_32s(cur.v0, prev.v3); r.v1 = libsais_lanes_funnel_32s(cur.v1, cur.v0); r.v2 = libsais_lanes_funnel_32s(cur.v2, cur.v1); r.v3 = libsais_lanes_funnel_32s(cur.v3, cur.v2);
-
-    return r;
-}
-
-#endif
-
-
-#elif LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64
-
-#define LIBSAIS_LANES (16)
-
-typedef uint8x16_t libsais_lanes_t;
-
-static libsais_lanes_t libsais_lanes_broadcast(fast_sint_t c)
-{
-    return vdupq_n_u8((uint8_t)(c));
-}
-
-static libsais_lanes_t libsais_load_reversed(const uint8_t * RESTRICT p)
-{
-    uint8x16_t v = vld1q_u8(p);
-
-    return vrev64q_u8(vextq_u8(v, v, 8));
-}
-
-#define libsais_lanes_shift_in(cur, prev)   vextq_u8((prev), (cur), 15)
-#define libsais_lanes_shift_out(cur, next)  vextq_u8((cur), (next), 1)
-#define libsais_lanes_type_pair(own, pred)  vsubq_u8(vandq_u8((own), vdupq_n_u8(2)), (pred))
-
-static uint64_t libsais_mask(uint8x16_t m)
-{
-    const uint8x16_t weights = vcombine_u8(vcreate_u8(UINT64_C(0x8040201008040201)), vcreate_u8(UINT64_C(0x8040201008040201)));
-
-    m = vandq_u8(m, weights);
-
-    return (uint64_t)vaddv_u8(vget_low_u8(m)) | ((uint64_t)vaddv_u8(vget_high_u8(m)) << 8);
-}
-
-static uint64_t libsais_mask_greater_or_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return libsais_mask(vcgeq_u8(c0, c1));
-}
-
-static uint64_t libsais_mask_equal(libsais_lanes_t c0, libsais_lanes_t c1)
-{
-    return libsais_mask(vceqq_u8(c0, c1));
-}
-
-static void libsais_lanes_from_mask(uint64_t bits, libsais_lanes_t * RESTRICT lanes)
-{
-    const uint8x16_t weights = vcombine_u8(vcreate_u8(UINT64_C(0x8040201008040201)), vcreate_u8(UINT64_C(0x8040201008040201)));
-
-    uint8x16_t v = vreinterpretq_u8_u64(vdupq_n_u64(bits)); fast_sint_t j;
-
-    for (j = 0; j < 4; j += 1)
-    {
-        lanes[j] = vtstq_u8(vqtbl1q_u8(v, vcombine_u8(vdup_n_u8((uint8_t)(2 * j)), vdup_n_u8((uint8_t)(2 * j + 1)))), weights);
-    }
-}
-
-static void libsais_store_indices(libsais_lanes_t c, libsais_lanes_t t, libsais_index_t * RESTRICT index)
-{
-    uint8x16x2_t v; v.val[0] = c; v.val[1] = t;
-
-    vst2q_u8((uint8_t *)(void *)index, v);
-}
-
-#define LIBSAIS_LMS_MARGIN (36)
-
-#if SAINT_BIT == 32
-
-typedef int32x4_t libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return vdupq_n_s32((int32_t)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    uint16x8_t v = vmovl_u8(vld1_u8(lanes));
-
-    vst1q_s32(&p[0], vsubq_s32(base, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(v)))));
-    vst1q_s32(&p[4], vsubq_s32(base, vreinterpretq_s32_u32(vmovl_high_u16(v))));
-
-    return vsubq_s32(base, vdupq_n_s32(8));
-}
-
-#else
-
-typedef int64x2_t libsais_lms_base_t;
-
-static libsais_lms_base_t libsais_lms_base(fast_sint_t base)
-{
-    return vdupq_n_s64((int64_t)base);
-}
-
-static libsais_lms_base_t libsais_store_lms_lanes(sa_sint_t * RESTRICT p, libsais_lms_base_t base, const uint8_t * RESTRICT lanes)
-{
-    uint16x8_t v = vmovl_u8(vld1_u8(lanes)); uint32x4_t lo = vmovl_u16(vget_low_u16(v)), hi = vmovl_high_u16(v);
-
-    vst1q_s64(&p[0], vsubq_s64(base, vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(lo)))));
-    vst1q_s64(&p[2], vsubq_s64(base, vreinterpretq_s64_u64(vmovl_high_u32(lo))));
-    vst1q_s64(&p[4], vsubq_s64(base, vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(hi)))));
-    vst1q_s64(&p[6], vsubq_s64(base, vreinterpretq_s64_u64(vmovl_high_u32(hi))));
-
-    return vsubq_s64(base, vdupq_n_s64(8));
-}
-
-#endif
-
-#if SAINT_BIT == 32
-
-#define LIBSAIS_LANES_32S (4)
-
-typedef int32x4_t libsais_lanes_32s_t;
-
-static libsais_lanes_32s_t libsais_lanes_broadcast_32s(fast_sint_t c)
-{
-    return vdupq_n_s32((int32_t)(c));
-}
-
-static libsais_lanes_32s_t libsais_load_reversed_32s(const sa_sint_t * RESTRICT p)
-{
-    int32x4_t v = vld1q_s32(p);
-
-    return vrev64q_s32(vextq_s32(v, v, 2));
-}
-
-#define libsais_lanes_shift_in_32s(cur, prev)           vextq_s32((prev), (cur), 3)
-
-static uint64_t libsais_mask_32s(uint32x4_t m)
-{
-    static const uint32_t lanes[4] = { 1, 2, 4, 8 };
-
-    return (uint64_t)vaddvq_u32(vandq_u32(m, vld1q_u32(lanes)));
-}
-
-static uint64_t libsais_mask_greater_or_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(vcgeq_s32(c0, c1));
-}
-
-static uint64_t libsais_mask_equal_32s(libsais_lanes_32s_t c0, libsais_lanes_32s_t c1)
-{
-    return libsais_mask_32s(vceqq_s32(c0, c1));
-}
-
-static uint64_t libsais_mask_negative_32s(libsais_lanes_32s_t c)
-{
-    return libsais_mask_32s(vcltzq_s32(c));
-}
-
-#endif
-
-
-#endif
-
-#if defined(LIBSAIS_LANES)
-
-#define LIBSAIS_LMS_HISTOGRAMS (4 * 4 * ALPHABET_SIZE)
-
-static void libsais_count_indexed_suffixes_8u(const libsais_index_t * RESTRICT index, sa_sint_t * RESTRICT histograms)
-{
-    sa_sint_t * RESTRICT histograms1 = &histograms[1 * 4 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT histograms2 = &histograms[2 * 4 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT histograms3 = &histograms[3 * 4 * ALPHABET_SIZE];
-
-    fast_sint_t j;
-
-    for (j = 0; j < 60; j += 4)
-    {
-        histograms[index[j + 0]]++; histograms1[index[j + 1]]++; histograms2[index[j + 2]]++; histograms3[index[j + 3]]++;
-    }
-
-    histograms[index[60]]++; histograms1[index[61]]++; histograms2[index[62]]++;
-}
-
-static void libsais_merge_lms_histograms(sa_sint_t * RESTRICT buckets, const sa_sint_t * RESTRICT histograms)
-{
-    fast_sint_t j;
-
-    for (j = 0; j < 4 * ALPHABET_SIZE; j += 1) { buckets[BUCKETS_INDEX4((fast_uint_t)j % ALPHABET_SIZE, (fast_uint_t)j / ALPHABET_SIZE)] += histograms[j] + histograms[j + 1 * 4 * ALPHABET_SIZE] + histograms[j + 2 * 4 * ALPHABET_SIZE] + histograms[j + 3 * 4 * ALPHABET_SIZE]; }
-}
-
-static const uint8_t libsais_lms_lanes[256][8] =
-{
-    { 0, 0, 0, 0, 0, 0, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0, 1 }, { 1, 0, 0, 0, 0, 0, 0, 2 }, { 2, 0, 0, 0, 0, 0, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 3 }, { 2, 0, 0, 0, 0, 0, 3, 1 }, { 2, 0, 0, 0, 0, 0, 3, 2 }, { 3, 0, 0, 0, 0, 3, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 4 }, { 2, 0, 0, 0, 0, 0, 4, 1 }, { 2, 0, 0, 0, 0, 0, 4, 2 }, { 3, 0, 0, 0, 0, 4, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 4, 3 }, { 3, 0, 0, 0, 0, 4, 3, 1 }, { 3, 0, 0, 0, 0, 4, 3, 2 }, { 4, 0, 0, 0, 4, 3, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 5 }, { 2, 0, 0, 0, 0, 0, 5, 1 }, { 2, 0, 0, 0, 0, 0, 5, 2 }, { 3, 0, 0, 0, 0, 5, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 5, 3 }, { 3, 0, 0, 0, 0, 5, 3, 1 }, { 3, 0, 0, 0, 0, 5, 3, 2 }, { 4, 0, 0, 0, 5, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 5, 4 }, { 3, 0, 0, 0, 0, 5, 4, 1 }, { 3, 0, 0, 0, 0, 5, 4, 2 }, { 4, 0, 0, 0, 5, 4, 2, 1 },
-    { 3, 0, 0, 0, 0, 5, 4, 3 }, { 4, 0, 0, 0, 5, 4, 3, 1 }, { 4, 0, 0, 0, 5, 4, 3, 2 }, { 5, 0, 0, 5, 4, 3, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 6 }, { 2, 0, 0, 0, 0, 0, 6, 1 }, { 2, 0, 0, 0, 0, 0, 6, 2 }, { 3, 0, 0, 0, 0, 6, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 6, 3 }, { 3, 0, 0, 0, 0, 6, 3, 1 }, { 3, 0, 0, 0, 0, 6, 3, 2 }, { 4, 0, 0, 0, 6, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 6, 4 }, { 3, 0, 0, 0, 0, 6, 4, 1 }, { 3, 0, 0, 0, 0, 6, 4, 2 }, { 4, 0, 0, 0, 6, 4, 2, 1 },
-    { 3, 0, 0, 0, 0, 6, 4, 3 }, { 4, 0, 0, 0, 6, 4, 3, 1 }, { 4, 0, 0, 0, 6, 4, 3, 2 }, { 5, 0, 0, 6, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 6, 5 }, { 3, 0, 0, 0, 0, 6, 5, 1 }, { 3, 0, 0, 0, 0, 6, 5, 2 }, { 4, 0, 0, 0, 6, 5, 2, 1 },
-    { 3, 0, 0, 0, 0, 6, 5, 3 }, { 4, 0, 0, 0, 6, 5, 3, 1 }, { 4, 0, 0, 0, 6, 5, 3, 2 }, { 5, 0, 0, 6, 5, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 6, 5, 4 }, { 4, 0, 0, 0, 6, 5, 4, 1 }, { 4, 0, 0, 0, 6, 5, 4, 2 }, { 5, 0, 0, 6, 5, 4, 2, 1 },
-    { 4, 0, 0, 0, 6, 5, 4, 3 }, { 5, 0, 0, 6, 5, 4, 3, 1 }, { 5, 0, 0, 6, 5, 4, 3, 2 }, { 6, 0, 6, 5, 4, 3, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 7 }, { 2, 0, 0, 0, 0, 0, 7, 1 }, { 2, 0, 0, 0, 0, 0, 7, 2 }, { 3, 0, 0, 0, 0, 7, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 7, 3 }, { 3, 0, 0, 0, 0, 7, 3, 1 }, { 3, 0, 0, 0, 0, 7, 3, 2 }, { 4, 0, 0, 0, 7, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 7, 4 }, { 3, 0, 0, 0, 0, 7, 4, 1 }, { 3, 0, 0, 0, 0, 7, 4, 2 }, { 4, 0, 0, 0, 7, 4, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 4, 3 }, { 4, 0, 0, 0, 7, 4, 3, 1 }, { 4, 0, 0, 0, 7, 4, 3, 2 }, { 5, 0, 0, 7, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 7, 5 }, { 3, 0, 0, 0, 0, 7, 5, 1 }, { 3, 0, 0, 0, 0, 7, 5, 2 }, { 4, 0, 0, 0, 7, 5, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 5, 3 }, { 4, 0, 0, 0, 7, 5, 3, 1 }, { 4, 0, 0, 0, 7, 5, 3, 2 }, { 5, 0, 0, 7, 5, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 5, 4 }, { 4, 0, 0, 0, 7, 5, 4, 1 }, { 4, 0, 0, 0, 7, 5, 4, 2 }, { 5, 0, 0, 7, 5, 4, 2, 1 },
-    { 4, 0, 0, 0, 7, 5, 4, 3 }, { 5, 0, 0, 7, 5, 4, 3, 1 }, { 5, 0, 0, 7, 5, 4, 3, 2 }, { 6, 0, 7, 5, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 7, 6 }, { 3, 0, 0, 0, 0, 7, 6, 1 }, { 3, 0, 0, 0, 0, 7, 6, 2 }, { 4, 0, 0, 0, 7, 6, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 6, 3 }, { 4, 0, 0, 0, 7, 6, 3, 1 }, { 4, 0, 0, 0, 7, 6, 3, 2 }, { 5, 0, 0, 7, 6, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 6, 4 }, { 4, 0, 0, 0, 7, 6, 4, 1 }, { 4, 0, 0, 0, 7, 6, 4, 2 }, { 5, 0, 0, 7, 6, 4, 2, 1 },
-    { 4, 0, 0, 0, 7, 6, 4, 3 }, { 5, 0, 0, 7, 6, 4, 3, 1 }, { 5, 0, 0, 7, 6, 4, 3, 2 }, { 6, 0, 7, 6, 4, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 7, 6, 5 }, { 4, 0, 0, 0, 7, 6, 5, 1 }, { 4, 0, 0, 0, 7, 6, 5, 2 }, { 5, 0, 0, 7, 6, 5, 2, 1 },
-    { 4, 0, 0, 0, 7, 6, 5, 3 }, { 5, 0, 0, 7, 6, 5, 3, 1 }, { 5, 0, 0, 7, 6, 5, 3, 2 }, { 6, 0, 7, 6, 5, 3, 2, 1 },
-    { 4, 0, 0, 0, 7, 6, 5, 4 }, { 5, 0, 0, 7, 6, 5, 4, 1 }, { 5, 0, 0, 7, 6, 5, 4, 2 }, { 6, 0, 7, 6, 5, 4, 2, 1 },
-    { 5, 0, 0, 7, 6, 5, 4, 3 }, { 6, 0, 7, 6, 5, 4, 3, 1 }, { 6, 0, 7, 6, 5, 4, 3, 2 }, { 7, 7, 6, 5, 4, 3, 2, 1 },
-    { 1, 0, 0, 0, 0, 0, 0, 8 }, { 2, 0, 0, 0, 0, 0, 8, 1 }, { 2, 0, 0, 0, 0, 0, 8, 2 }, { 3, 0, 0, 0, 0, 8, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 8, 3 }, { 3, 0, 0, 0, 0, 8, 3, 1 }, { 3, 0, 0, 0, 0, 8, 3, 2 }, { 4, 0, 0, 0, 8, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 8, 4 }, { 3, 0, 0, 0, 0, 8, 4, 1 }, { 3, 0, 0, 0, 0, 8, 4, 2 }, { 4, 0, 0, 0, 8, 4, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 4, 3 }, { 4, 0, 0, 0, 8, 4, 3, 1 }, { 4, 0, 0, 0, 8, 4, 3, 2 }, { 5, 0, 0, 8, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 8, 5 }, { 3, 0, 0, 0, 0, 8, 5, 1 }, { 3, 0, 0, 0, 0, 8, 5, 2 }, { 4, 0, 0, 0, 8, 5, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 5, 3 }, { 4, 0, 0, 0, 8, 5, 3, 1 }, { 4, 0, 0, 0, 8, 5, 3, 2 }, { 5, 0, 0, 8, 5, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 5, 4 }, { 4, 0, 0, 0, 8, 5, 4, 1 }, { 4, 0, 0, 0, 8, 5, 4, 2 }, { 5, 0, 0, 8, 5, 4, 2, 1 },
-    { 4, 0, 0, 0, 8, 5, 4, 3 }, { 5, 0, 0, 8, 5, 4, 3, 1 }, { 5, 0, 0, 8, 5, 4, 3, 2 }, { 6, 0, 8, 5, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 8, 6 }, { 3, 0, 0, 0, 0, 8, 6, 1 }, { 3, 0, 0, 0, 0, 8, 6, 2 }, { 4, 0, 0, 0, 8, 6, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 6, 3 }, { 4, 0, 0, 0, 8, 6, 3, 1 }, { 4, 0, 0, 0, 8, 6, 3, 2 }, { 5, 0, 0, 8, 6, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 6, 4 }, { 4, 0, 0, 0, 8, 6, 4, 1 }, { 4, 0, 0, 0, 8, 6, 4, 2 }, { 5, 0, 0, 8, 6, 4, 2, 1 },
-    { 4, 0, 0, 0, 8, 6, 4, 3 }, { 5, 0, 0, 8, 6, 4, 3, 1 }, { 5, 0, 0, 8, 6, 4, 3, 2 }, { 6, 0, 8, 6, 4, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 6, 5 }, { 4, 0, 0, 0, 8, 6, 5, 1 }, { 4, 0, 0, 0, 8, 6, 5, 2 }, { 5, 0, 0, 8, 6, 5, 2, 1 },
-    { 4, 0, 0, 0, 8, 6, 5, 3 }, { 5, 0, 0, 8, 6, 5, 3, 1 }, { 5, 0, 0, 8, 6, 5, 3, 2 }, { 6, 0, 8, 6, 5, 3, 2, 1 },
-    { 4, 0, 0, 0, 8, 6, 5, 4 }, { 5, 0, 0, 8, 6, 5, 4, 1 }, { 5, 0, 0, 8, 6, 5, 4, 2 }, { 6, 0, 8, 6, 5, 4, 2, 1 },
-    { 5, 0, 0, 8, 6, 5, 4, 3 }, { 6, 0, 8, 6, 5, 4, 3, 1 }, { 6, 0, 8, 6, 5, 4, 3, 2 }, { 7, 8, 6, 5, 4, 3, 2, 1 },
-    { 2, 0, 0, 0, 0, 0, 8, 7 }, { 3, 0, 0, 0, 0, 8, 7, 1 }, { 3, 0, 0, 0, 0, 8, 7, 2 }, { 4, 0, 0, 0, 8, 7, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 7, 3 }, { 4, 0, 0, 0, 8, 7, 3, 1 }, { 4, 0, 0, 0, 8, 7, 3, 2 }, { 5, 0, 0, 8, 7, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 7, 4 }, { 4, 0, 0, 0, 8, 7, 4, 1 }, { 4, 0, 0, 0, 8, 7, 4, 2 }, { 5, 0, 0, 8, 7, 4, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 4, 3 }, { 5, 0, 0, 8, 7, 4, 3, 1 }, { 5, 0, 0, 8, 7, 4, 3, 2 }, { 6, 0, 8, 7, 4, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 7, 5 }, { 4, 0, 0, 0, 8, 7, 5, 1 }, { 4, 0, 0, 0, 8, 7, 5, 2 }, { 5, 0, 0, 8, 7, 5, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 5, 3 }, { 5, 0, 0, 8, 7, 5, 3, 1 }, { 5, 0, 0, 8, 7, 5, 3, 2 }, { 6, 0, 8, 7, 5, 3, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 5, 4 }, { 5, 0, 0, 8, 7, 5, 4, 1 }, { 5, 0, 0, 8, 7, 5, 4, 2 }, { 6, 0, 8, 7, 5, 4, 2, 1 },
-    { 5, 0, 0, 8, 7, 5, 4, 3 }, { 6, 0, 8, 7, 5, 4, 3, 1 }, { 6, 0, 8, 7, 5, 4, 3, 2 }, { 7, 8, 7, 5, 4, 3, 2, 1 },
-    { 3, 0, 0, 0, 0, 8, 7, 6 }, { 4, 0, 0, 0, 8, 7, 6, 1 }, { 4, 0, 0, 0, 8, 7, 6, 2 }, { 5, 0, 0, 8, 7, 6, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 6, 3 }, { 5, 0, 0, 8, 7, 6, 3, 1 }, { 5, 0, 0, 8, 7, 6, 3, 2 }, { 6, 0, 8, 7, 6, 3, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 6, 4 }, { 5, 0, 0, 8, 7, 6, 4, 1 }, { 5, 0, 0, 8, 7, 6, 4, 2 }, { 6, 0, 8, 7, 6, 4, 2, 1 },
-    { 5, 0, 0, 8, 7, 6, 4, 3 }, { 6, 0, 8, 7, 6, 4, 3, 1 }, { 6, 0, 8, 7, 6, 4, 3, 2 }, { 7, 8, 7, 6, 4, 3, 2, 1 },
-    { 4, 0, 0, 0, 8, 7, 6, 5 }, { 5, 0, 0, 8, 7, 6, 5, 1 }, { 5, 0, 0, 8, 7, 6, 5, 2 }, { 6, 0, 8, 7, 6, 5, 2, 1 },
-    { 5, 0, 0, 8, 7, 6, 5, 3 }, { 6, 0, 8, 7, 6, 5, 3, 1 }, { 6, 0, 8, 7, 6, 5, 3, 2 }, { 7, 8, 7, 6, 5, 3, 2, 1 },
-    { 5, 0, 0, 8, 7, 6, 5, 4 }, { 6, 0, 8, 7, 6, 5, 4, 1 }, { 6, 0, 8, 7, 6, 5, 4, 2 }, { 7, 8, 7, 6, 5, 4, 2, 1 },
-    { 6, 0, 8, 7, 6, 5, 4, 3 }, { 7, 8, 7, 6, 5, 4, 3, 1 }, { 7, 8, 7, 6, 5, 4, 3, 2 }, { 8, 7, 6, 5, 4, 3, 2, 1 }
-};
-
-static fast_sint_t libsais_store_lms_suffixes(sa_sint_t * RESTRICT SA, fast_sint_t m, fast_sint_t i, uint64_t lms)
-{
-    libsais_lms_base_t base = libsais_lms_base(i + 1); fast_sint_t j;
-
-    for (j = 0; j < 64; j += 8, lms >>= 8)
-    {
-        const uint8_t * RESTRICT lanes = libsais_lms_lanes[lms & 0xff]; base = libsais_store_lms_lanes(&SA[m - 7], base, lanes); m -= lanes[0];
-    }
-
-    return m;
-}
-
-static uint64_t libsais_classify_suffixes_8u(const uint8_t * RESTRICT T, fast_sint_t i, fast_uint_t f0, libsais_lanes_t prev, libsais_lanes_t * RESTRICT c)
-{
-    uint64_t greater_or_equal = 0, equal = 0, greater; fast_sint_t j;
-
-    for (j = 0; j < 64 / LIBSAIS_LANES; j += 1)
-    {
-        libsais_lanes_t c0 = libsais_load_reversed(&T[i - LIBSAIS_LANES * j - (LIBSAIS_LANES - 1)]);
-        libsais_lanes_t c1 = libsais_lanes_shift_in(c0, prev);
-
-        greater_or_equal |= libsais_mask_greater_or_equal(c0, c1) << (LIBSAIS_LANES * j);
-        equal            |= libsais_mask_equal(c0, c1) << (LIBSAIS_LANES * j);
-
-        c[j] = c0; prev = c0;
-    }
-
-    greater = greater_or_equal ^ equal;
-
-    return greater_or_equal ^ (equal & (greater_or_equal + greater + f0));
-}
-
-static void libsais_index_buckets_8u(const libsais_lanes_t * RESTRICT c, uint64_t types, libsais_index_t * RESTRICT index)
-{
-    libsais_lanes_t type_lanes[64 / LIBSAIS_LANES]; fast_sint_t j;
-
-    libsais_lanes_from_mask(types, type_lanes);
-
-    for (j = 0; j < 64 / LIBSAIS_LANES - 1; j += 1)
-    {
-        libsais_store_indices(c[j], libsais_lanes_type_pair(type_lanes[j], libsais_lanes_shift_out(type_lanes[j], type_lanes[j + 1])), &index[LIBSAIS_LANES * j]);
-    }
-
-    libsais_store_indices(c[j], libsais_lanes_type_pair(type_lanes[j], libsais_lanes_shift_out(type_lanes[j], type_lanes[j])), &index[LIBSAIS_LANES * j]);
-}
-
-#endif
-
-#if defined(LIBSAIS_LANES_32S)
-
-static uint64_t libsais_classify_suffixes_32s(const sa_sint_t * RESTRICT T, fast_sint_t i, fast_uint_t f0, libsais_lanes_32s_t prev, libsais_lanes_32s_t * RESTRICT c)
-{
-    uint64_t greater_or_equal = 0, equal = 0, greater; fast_sint_t j;
-
-    for (j = 0; j < 64 / LIBSAIS_LANES_32S; j += 1)
-    {
-        libsais_lanes_32s_t c0 = libsais_load_reversed_32s(&T[i - LIBSAIS_LANES_32S * j - (LIBSAIS_LANES_32S - 1)]);
-        libsais_lanes_32s_t c1 = libsais_lanes_shift_in_32s(c0, prev);
-
-        greater_or_equal |= libsais_mask_greater_or_equal_32s(c0, c1) << (LIBSAIS_LANES_32S * j);
-        equal            |= libsais_mask_equal_32s(c0, c1) << (LIBSAIS_LANES_32S * j);
-
-        c[j] = c0; prev = c0;
-    }
-
-    greater = greater_or_equal ^ equal;
-
-    return greater_or_equal ^ (equal & (greater_or_equal + greater + f0));
-}
-
-static uint64_t libsais_negative_suffixes_32s(const libsais_lanes_32s_t * RESTRICT c)
-{
-    uint64_t negative = 0; fast_sint_t j;
-
-    for (j = 0; j < 64 / LIBSAIS_LANES_32S; j += 1) { negative |= libsais_mask_negative_32s(c[j]) << (LIBSAIS_LANES_32S * j); }
-
-    return negative;
-}
-
-#endif
-
-static void libsais_gather_lms_suffixes_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, fast_sint_t m, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 256;
-
-        fast_sint_t i, j = omp_block_start + omp_block_size, c0 = T[omp_block_start + omp_block_size - 1], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-#if defined(LIBSAIS_LANES)
-        fast_sint_t bound = ((fast_sint_t)n + 1) / 2 + LIBSAIS_LMS_MARGIN;
-
-        for (i = omp_block_start + omp_block_size - 2; i >= omp_block_start + 63 && (((ptrdiff_t)(const void *)&T[i - 63]) & 63) != 0; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-        }
-
-        {
-            libsais_lanes_t prev = libsais_lanes_broadcast(c0);
-
-            for (; i >= omp_block_start + 63 && m >= bound; i -= 64)
-            {
-                libsais_prefetchr(&T[i - prefetch_distance]);
-
-                libsais_lanes_t c[64 / LIBSAIS_LANES]; uint64_t types = libsais_classify_suffixes_8u(T, i, f0, prev, c);
-
-                f1 = (fast_uint_t)(types & 1); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-                m = libsais_store_lms_suffixes(SA, m, i, ~types & (types >> 1));
-
-                prev = c[64 / LIBSAIS_LANES - 1]; c0 = T[i - 63]; f0 = (fast_uint_t)(types >> 63);
-            }
-        }
-
-        for (; i >= omp_block_start; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-        }
-#else
-        for (i = omp_block_start + omp_block_size - 2, j = omp_block_start + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - prefetch_distance]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 0); m -= (f0 & ~f1);
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i - 1); m -= (f1 & ~f0);
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 2); m -= (f0 & ~f1);
-        }
-
-        for (j -= 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-        }
-#endif
-
-        SA[m] = (sa_sint_t)(i + 1);
-    }
-}
-
-static sa_sint_t libsais_count_middle_lms_suffixes(const sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m)
-{
-    fast_sint_t c = (fast_sint_t)n - m, count = m; while (count > 0) { fast_sint_t half = count >> 1; if (SA[c + half] < (n >> 1)) { c += half + 1; count -= half + 1; } else { count = half; } }
-
-    return (sa_sint_t)(n - c);
-}
-
-#if !defined(LIBSAIS_LANES)
-
-static void libsais_gather_lms_suffixes_8u_split(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, fast_sint_t middle_lms_suffix, fast_sint_t middle_m)
-{
-    const fast_sint_t prefetch_distance = 256;
-
-    fast_sint_t iA = middle_lms_suffix - 2, mA = (fast_sint_t)n - 1 - middle_m, cA0 = T[middle_lms_suffix - 1], cA1 = -1; fast_uint_t fA0 = 1, fA1 = 0;
-    fast_sint_t iB = (fast_sint_t)n - 2, mB = (fast_sint_t)n - 1, cB0 = T[n - 1], cB1 = -1; fast_uint_t fB0 = 1, fB1 = 0;
-
-    for (; iA >= 1 && iB >= middle_lms_suffix + 1; iA -= 2, iB -= 2)
-    {
-        libsais_prefetchr(&T[iA - prefetch_distance]);
-        libsais_prefetchr(&T[iB - prefetch_distance]);
-
-        cA1 = T[iA - 0]; fA1 = (fast_uint_t)(cA1 > (cA0 - (fast_sint_t)(fA0))); SA[mA] = (sa_sint_t)(iA + 1); mA -= (fA1 & ~fA0);
-        cB1 = T[iB - 0]; fB1 = (fast_uint_t)(cB1 > (cB0 - (fast_sint_t)(fB0))); SA[mB] = (sa_sint_t)(iB + 1); mB -= (fB1 & ~fB0);
-        cA0 = T[iA - 1]; fA0 = (fast_uint_t)(cA0 > (cA1 - (fast_sint_t)(fA1))); SA[mA] = (sa_sint_t)(iA - 0); mA -= (fA0 & ~fA1);
-        cB0 = T[iB - 1]; fB0 = (fast_uint_t)(cB0 > (cB1 - (fast_sint_t)(fB1))); SA[mB] = (sa_sint_t)(iB - 0); mB -= (fB0 & ~fB1);
-    }
-
-    for (; iA >= 0; iA -= 1)
-    {
-        cA1 = cA0; cA0 = T[iA]; fA1 = fA0; fA0 = (fast_uint_t)(cA0 > (cA1 - (fast_sint_t)(fA1))); SA[mA] = (sa_sint_t)(iA + 1); mA -= (fA0 & ~fA1);
-    }
-
-    SA[mA] = (sa_sint_t)(iA + 1);
-
-    for (; iB >= middle_lms_suffix; iB -= 1)
-    {
-        cB1 = cB0; cB0 = T[iB]; fB1 = fB0; fB0 = (fast_uint_t)(cB0 > (cB1 - (fast_sint_t)(fB1))); SA[mB] = (sa_sint_t)(iB + 1); mB -= (fB0 & ~fB1);
-    }
-
-    SA[mB] = (sa_sint_t)(iB + 1);
-}
-
-#endif
-
-static void libsais_gather_lms_suffixes_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t middle_lms_suffix, sa_sint_t middle_m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-#if defined(LIBSAIS_LANES)
-            (void)(middle_lms_suffix); (void)(middle_m);
-
-            libsais_gather_lms_suffixes_8u(T, SA, n, (fast_sint_t)n - 1, omp_block_start, omp_block_size);
-#else
-            if (middle_lms_suffix > 0)
-            {
-                libsais_gather_lms_suffixes_8u_split(T, SA, n, middle_lms_suffix, middle_m);
-            }
-            else
-            {
-                libsais_gather_lms_suffixes_8u(T, SA, n, (fast_sint_t)n - 1, omp_block_start, omp_block_size);
-            }
-#endif
-        }
-    }
-}
-
-static sa_sint_t libsais_gather_lms_suffixes_32s(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t             i   = n - 2;
-    sa_sint_t             m   = n - 1;
-    fast_uint_t           f0  = 1;
-    fast_uint_t           f1  = 0;
-    fast_sint_t           c0  = T[n - 1];
-    fast_sint_t           c1  = 0;
-
-#if defined(LIBSAIS_LANES_32S)
-    fast_sint_t bound = ((fast_sint_t)n + 1) / 2 + LIBSAIS_LMS_MARGIN;
-
-    for (; i >= 63 && (((ptrdiff_t)(const void *)&T[i - 63]) & 63) != 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1);
-    }
-
-    {
-        libsais_lanes_32s_t prev = libsais_lanes_broadcast_32s(c0);
-
-        for (; i >= 63 && m >= bound; i -= 64)
-        {
-            fast_sint_t j; for (j = 0; j < 64; j += 64 / (fast_sint_t)sizeof(sa_sint_t)) { libsais_prefetchr(&T[i - prefetch_distance - j]); }
-
-            libsais_lanes_32s_t c[64 / LIBSAIS_LANES_32S]; uint64_t types = libsais_classify_suffixes_32s(T, i, f0, prev, c);
-
-            f1 = (fast_uint_t)(types & 1); SA[m] = i + 1; m -= (sa_sint_t)(f1 & ~f0);
-            m = (sa_sint_t)libsais_store_lms_suffixes(SA, m, i, ~types & (types >> 1));
-
-            prev = c[64 / LIBSAIS_LANES_32S - 1]; c0 = T[i - 63]; f0 = (fast_uint_t)(types >> 63);
-        }
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1);
-    }
-#else
-    for (; i >= 3; i -= 4)
-    {
-        libsais_prefetchr(&T[i - prefetch_distance]);
-
-        c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = i + 1; m -= (sa_sint_t)(f1 & ~f0);
-        c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i - 0; m -= (sa_sint_t)(f0 & ~f1);
-        c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = i - 1; m -= (sa_sint_t)(f1 & ~f0);
-        c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i - 2; m -= (sa_sint_t)(f0 & ~f1);
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1);
-    }
-#endif
-
-    return n - 1 - m;
-}
-
-static sa_sint_t libsais_gather_compacted_lms_suffixes_32s(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t             i   = n - 2;
-    sa_sint_t             m   = n - 1;
-    fast_uint_t           f0  = 1;
-    fast_uint_t           f1  = 0;
-    fast_sint_t           c0  = T[n - 1];
-    fast_sint_t           c1  = 0;
-
-#if defined(LIBSAIS_LANES_32S)
-    fast_sint_t bound = ((fast_sint_t)n + 1) / 2 + LIBSAIS_LMS_MARGIN;
-
-    for (; i >= 63 && (((ptrdiff_t)(const void *)&T[i - 63]) & 63) != 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1 & (c1 >= 0));
-    }
-
-    {
-        libsais_lanes_32s_t prev = libsais_lanes_broadcast_32s(c0);
-
-        for (; i >= 63 && m >= bound; i -= 64)
-        {
-            fast_sint_t j; for (j = 0; j < 64; j += 64 / (fast_sint_t)sizeof(sa_sint_t)) { libsais_prefetchr(&T[i - prefetch_distance - j]); }
-
-            libsais_lanes_32s_t c[64 / LIBSAIS_LANES_32S]; uint64_t types = libsais_classify_suffixes_32s(T, i, f0, prev, c);
-
-            f1 = (fast_uint_t)(types & 1); SA[m] = i + 1; m -= (sa_sint_t)(f1 & ~f0 & (c0 >= 0));
-            m = (sa_sint_t)libsais_store_lms_suffixes(SA, m, i, ~types & (types >> 1) & ~libsais_negative_suffixes_32s(c));
-
-            prev = c[64 / LIBSAIS_LANES_32S - 1]; c0 = T[i - 63]; f0 = (fast_uint_t)(types >> 63);
-        }
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1 & (c1 >= 0));
-    }
-#else
-    for (; i >= 3; i -= 4)
-    {
-        libsais_prefetchr(&T[i - prefetch_distance]);
-
-        c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = i + 1; m -= (sa_sint_t)(f1 & ~f0 & (c0 >= 0));
-        c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i - 0; m -= (sa_sint_t)(f0 & ~f1 & (c1 >= 0));
-        c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = i - 1; m -= (sa_sint_t)(f1 & ~f0 & (c0 >= 0));
-        c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i - 2; m -= (sa_sint_t)(f0 & ~f1 & (c1 >= 0));
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = i + 1; m -= (sa_sint_t)(f0 & ~f1 & (c1 >= 0));
-    }
-#endif
-
-    return n - 1 - m;
-}
-
-
-static void libsais_count_lms_suffixes_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    memset(buckets, 0, 2 * (size_t)k * sizeof(sa_sint_t));
-
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 64;
-
-        fast_sint_t m = omp_block_start + omp_block_size - 1;
-        fast_sint_t i, j = m + 1, c0 = T[m], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-        for (i = m - 1, j = omp_block_start + prefetch_distance + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - 2 * prefetch_distance]);
-
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 0], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 1], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 2], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 3], 0)]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0)));
-            buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0)));
-            buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        for (j -= prefetch_distance + 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        c1 = (i >= 0) ? T[i] : -1; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0)));
-        buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-    }
-}
-
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    memset(buckets, 0, (size_t)4 * ALPHABET_SIZE * sizeof(sa_sint_t));
-
-    fast_sint_t m = omp_block_start + omp_block_size - 1;
-
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 256;
-
-        fast_sint_t i, j = m + 1, c0 = T[m], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-#if defined(LIBSAIS_LANES)
-        sa_sint_t histograms[LIBSAIS_LMS_HISTOGRAMS]; memset(histograms, 0, sizeof(histograms));
-
-        fast_sint_t bound = omp_block_start + (omp_block_size + 1) / 2 + LIBSAIS_LMS_MARGIN;
-
-        for (i = m - 1; i >= omp_block_start + 63 && (((ptrdiff_t)(const void *)&T[i - 63]) & 63) != 0; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-
-        {
-            libsais_lanes_t prev = libsais_lanes_broadcast(c0); libsais_index_t index0[64], index1[64]; libsais_index_t * RESTRICT pending = index0; libsais_index_t * RESTRICT current = index1; fast_sint_t blocks = 0;
-
-            for (; i >= omp_block_start + 63 && m >= bound; i -= 64, blocks += 1)
-            {
-                libsais_prefetchr(&T[i - prefetch_distance]);
-
-                libsais_lanes_t c[64 / LIBSAIS_LANES]; uint64_t types = libsais_classify_suffixes_8u(T, i, f0, prev, c); libsais_index_t * RESTRICT counted = pending;
-
-                f1 = (fast_uint_t)(types & 1); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-                buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-
-                libsais_index_buckets_8u(c, types, current);
-
-                if (blocks > 0) { libsais_count_indexed_suffixes_8u(pending, histograms); }
-
-                m = libsais_store_lms_suffixes(SA, m, i, ~types & (types >> 1));
-
-                prev = c[64 / LIBSAIS_LANES - 1]; c0 = T[i - 63]; f0 = (fast_uint_t)(types >> 63); pending = current; current = counted;
-            }
-
-            if (blocks > 0) { libsais_count_indexed_suffixes_8u(pending, histograms); }
-        }
-
-        for (; i >= omp_block_start; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-
-        libsais_merge_lms_histograms(buckets, histograms);
-#else
-        for (i = m - 1, j = omp_block_start + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - prefetch_distance]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 0); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i - 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 2); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-
-        for (j -= 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-#endif
-
-        c1 = (i >= 0) ? T[i] : -1; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-        buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-    }
-
-    return (sa_sint_t)(omp_block_start + omp_block_size - 1 - m);
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t * threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (*threads <= 1 || n < 65536 || thread_state == NULL)
-    {
-        *threads = 1;
-        return libsais_count_and_gather_lms_suffixes_8u(T, SA, n, buckets, 0, n);
-    }
-
-    const fast_sint_t omp_num_threads = *threads;
-    const fast_sint_t omp_block_stride = (n / omp_num_threads) & (-16);
-    if (omp_block_stride <= 0)
-    {
-        *threads = 1;
-        return libsais_count_and_gather_lms_suffixes_8u(T, SA, n, buckets, 0, n);
-    }
-
-    std::vector<std::thread> workers;
-    workers.reserve((size_t)omp_num_threads);
-    try
-    {
-        for (fast_sint_t t = 0; t < omp_num_threads; ++t)
-        {
-            const fast_sint_t omp_block_start = t * omp_block_stride;
-            const fast_sint_t omp_block_size = t < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
-            workers.emplace_back([=]() {
-                thread_state[t].state.position = omp_block_start + omp_block_size;
-                thread_state[t].state.m = libsais_count_and_gather_lms_suffixes_8u(T, SA, n, thread_state[t].state.buckets, omp_block_start, omp_block_size);
-            });
-        }
-    }
-    catch (...)
-    {
-        for (auto &worker : workers) if (worker.joinable()) worker.join();
-        throw;
-    }
-    for (auto &worker : workers) worker.join();
-
-    memset(buckets, 0, (size_t)4 * ALPHABET_SIZE * sizeof(sa_sint_t));
-
-    sa_sint_t m = 0;
-    for (fast_sint_t t = omp_num_threads - 1; t >= 0; --t)
-    {
-        m += (sa_sint_t)thread_state[t].state.m;
-
-        if (t != omp_num_threads - 1 && thread_state[t].state.m > 0)
-        {
-            memcpy(&SA[n - m], &SA[thread_state[t].state.position - thread_state[t].state.m], (size_t)thread_state[t].state.m * sizeof(sa_sint_t));
-        }
-
-        sa_sint_t * RESTRICT temp_bucket = thread_state[t].state.buckets;
-        for (fast_sint_t s = 0; s < 4 * ALPHABET_SIZE; s += 1)
-        {
-            const sa_sint_t A = buckets[s], B = temp_bucket[s];
-            buckets[s] = A + B;
-            temp_bucket[s] = A;
-        }
-    }
-
-    *threads = (sa_sint_t)omp_num_threads;
-    return m;
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_4k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    memset(buckets, 0, 4 * (size_t)k * sizeof(sa_sint_t));
-
-    fast_sint_t m = omp_block_start + omp_block_size - 1;
-
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 64;
-
-        fast_sint_t i, j = m + 1, c0 = T[m], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-        for (i = m - 1, j = omp_block_start + prefetch_distance + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - 2 * prefetch_distance]);
-
-            libsais_prefetchw(&buckets[BUCKETS_INDEX4(T[i - prefetch_distance - 0], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX4(T[i - prefetch_distance - 1], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX4(T[i - prefetch_distance - 2], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX4(T[i - prefetch_distance - 3], 0)]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 0); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i - 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 2); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-
-        for (j -= prefetch_distance + 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]++;
-        }
-
-        c1 = (i >= 0) ? T[i] : -1; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-        buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0 + f1)]++;
-    }
-
-    return (sa_sint_t)(omp_block_start + omp_block_size - 1 - m);
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    memset(buckets, 0, 2 * (size_t)k * sizeof(sa_sint_t));
-
-    fast_sint_t m = omp_block_start + omp_block_size - 1;
-
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 64;
-
-        fast_sint_t i, j = m + 1, c0 = T[m], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-        for (i = m - 1, j = omp_block_start + prefetch_distance + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - 2 * prefetch_distance]);
-
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 0], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 1], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 2], 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 3], 0)]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 0); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i - 1); m -= (f1 & ~f0);
-            buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 2); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        for (j -= prefetch_distance + 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1);
-            buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        c1 = (i >= 0) ? T[i] : -1; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0);
-        buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-    }
-
-    return (sa_sint_t)(omp_block_start + omp_block_size - 1 - m);
-}
-
-static sa_sint_t libsais_count_and_gather_compacted_lms_suffixes_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    memset(buckets, 0, 2 * (size_t)k * sizeof(sa_sint_t));
-
-    fast_sint_t m = omp_block_start + omp_block_size - 1;
-
-    if (omp_block_size > 0)
-    {
-        const fast_sint_t prefetch_distance = 64;
-
-        fast_sint_t i, j = m + 1, c0 = T[m], c1 = -1;
-
-        while (j < n && (c1 = T[j]) == c0) { ++j; }
-
-        fast_uint_t f0 = c0 >= c1, f1 = 0;
-
-        for (i = m - 1, j = omp_block_start + prefetch_distance + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchr(&T[i - 2 * prefetch_distance]);
-
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 0] & SAINT_MAX, 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 1] & SAINT_MAX, 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 2] & SAINT_MAX, 0)]);
-            libsais_prefetchw(&buckets[BUCKETS_INDEX2(T[i - prefetch_distance - 3] & SAINT_MAX, 0)]);
-
-            c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0 & (c0 >= 0));
-            c0 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 0); m -= (f0 & ~f1 & (c1 >= 0));
-            c1 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-
-            c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i - 1); m -= (f1 & ~f0 & (c0 >= 0));
-            c0 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-
-            c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i - 2); m -= (f0 & ~f1 & (c1 >= 0));
-            c1 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        for (j -= prefetch_distance + 3; i >= j; i -= 1)
-        {
-            c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); SA[m] = (sa_sint_t)(i + 1); m -= (f0 & ~f1 & (c1 >= 0));
-            c1 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c1, (f0 & ~f1))]++;
-        }
-
-        c1 = (i >= 0) ? T[i] : -1; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); SA[m] = (sa_sint_t)(i + 1); m -= (f1 & ~f0 & (c0 >= 0));
-        c0 &= SAINT_MAX; buckets[BUCKETS_INDEX2((fast_uint_t)c0, (f1 & ~f0))]++;
-    }
-
-    return (sa_sint_t)(omp_block_start + omp_block_size - 1 - m);
-}
-
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_4k_nofs_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads)
-{
-    sa_sint_t m = 0;
-
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_num_threads   = 1;
-        if (omp_num_threads == 1)
-        {
-            m = libsais_count_and_gather_lms_suffixes_32s_4k(T, SA, n, k, buckets, 0, n);
-        }
-    }
-
-    return m;
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_2k_nofs_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads)
-{
-    sa_sint_t m = 0;
-
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_num_threads   = 1;
-        if (omp_num_threads == 1)
-        {
-            m = libsais_count_and_gather_lms_suffixes_32s_2k(T, SA, n, k, buckets, 0, n);
-        }
-    }
-
-    return m;
-}
-
-static sa_sint_t libsais_count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads)
-{
-    sa_sint_t m = 0;
-
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_num_threads   = 1;
-        if (omp_num_threads == 1)
-        {
-            m = libsais_count_and_gather_compacted_lms_suffixes_32s_2k(T, SA, n, k, buckets, 0, n);
-        }
-    }
-
-    return m;
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_4k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t local_buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t m;
-
-    UNUSED(local_buckets); UNUSED(thread_state);
-    {
-        m = libsais_count_and_gather_lms_suffixes_32s_4k_nofs_omp(T, SA, n, k, buckets, threads);
-    }
-
-    return m;
-}
-
-static sa_sint_t libsais_count_and_gather_lms_suffixes_32s_2k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t local_buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t m;
-
-    UNUSED(local_buckets); UNUSED(thread_state);
-    {
-        m = libsais_count_and_gather_lms_suffixes_32s_2k_nofs_omp(T, SA, n, k, buckets, threads);
-    }
-
-    return m;
-}
-
-static void libsais_count_and_gather_compacted_lms_suffixes_32s_2k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t local_buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    UNUSED(local_buckets); UNUSED(thread_state);
-    {
-        libsais_count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(T, SA, n, k, buckets, threads);
-    }
-}
-
-static void libsais_count_lms_suffixes_32s_2k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t local_buckets, sa_sint_t threads)
-{
-    UNUSED(SA); UNUSED(local_buckets); UNUSED(threads);
-    {
-        libsais_count_lms_suffixes_32s_2k(T, n, k, buckets, 0, n);
-    }
-}
-
-static void libsais_count_suffixes_32s(const sa_sint_t * RESTRICT T, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    memset(buckets, 0, (size_t)k * sizeof(sa_sint_t));
-
-    fast_sint_t i, j;
-    for (i = 0, j = (fast_sint_t)n - 7; i < j; i += 8)
-    {
-        libsais_prefetchr(&T[i + prefetch_distance]);
-
-        buckets[T[i + 0]]++;
-        buckets[T[i + 1]]++;
-        buckets[T[i + 2]]++;
-        buckets[T[i + 3]]++;
-        buckets[T[i + 4]]++;
-        buckets[T[i + 5]]++;
-        buckets[T[i + 6]]++;
-        buckets[T[i + 7]]++;
-    }
-
-    for (j += 7; i < j; i += 1)
-    {
-        buckets[T[i]]++;
-    }
-}
-
-static sa_sint_t libsais_initialize_buckets_start_and_end_8u(sa_sint_t * RESTRICT buckets, sa_sint_t * RESTRICT freq)
-{
-    sa_sint_t * RESTRICT bucket_start = &buckets[6 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT bucket_end   = &buckets[7 * ALPHABET_SIZE];
-
-    fast_sint_t k = -1;
-
-    if (freq != NULL)
-    {
-        fast_sint_t i, j; sa_sint_t sum = 0;
-        for (i = BUCKETS_INDEX4(0, 0), j = 0; i <= BUCKETS_INDEX4(ALPHABET_SIZE - 1, 0); i += BUCKETS_INDEX4(1, 0), j += 1)
-        {
-            sa_sint_t total = buckets[i + BUCKETS_INDEX4(0, 0)] + buckets[i + BUCKETS_INDEX4(0, 1)] + buckets[i + BUCKETS_INDEX4(0, 2)] + buckets[i + BUCKETS_INDEX4(0, 3)];
-
-            bucket_start[j] = sum; sum += total; bucket_end[j] = sum; k = total > 0 ? j : k; freq[j] = total;
-        }
-    }
-    else
-    {
-        fast_sint_t i, j; sa_sint_t sum = 0;
-        for (i = BUCKETS_INDEX4(0, 0), j = 0; i <= BUCKETS_INDEX4(ALPHABET_SIZE - 1, 0); i += BUCKETS_INDEX4(1, 0), j += 1)
-        {
-            sa_sint_t total = buckets[i + BUCKETS_INDEX4(0, 0)] + buckets[i + BUCKETS_INDEX4(0, 1)] + buckets[i + BUCKETS_INDEX4(0, 2)] + buckets[i + BUCKETS_INDEX4(0, 3)];
-
-            bucket_start[j] = sum; sum += total; bucket_end[j] = sum; k = total > 0 ? j : k;
-        }
-    }
-
-    return (sa_sint_t)(k + 1);
-}
-
-static void libsais_initialize_buckets_start_and_end_32s_6k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    sa_sint_t * RESTRICT bucket_start = &buckets[4 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT bucket_end   = &buckets[5 * (fast_sint_t)k];
-
-    fast_sint_t i, j; sa_sint_t sum = 0;
-    for (i = BUCKETS_INDEX4(0, 0), j = 0; i <= BUCKETS_INDEX4((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX4(1, 0), j += 1)
-    {
-        bucket_start[j] = sum;
-        sum += buckets[i + BUCKETS_INDEX4(0, 0)] + buckets[i + BUCKETS_INDEX4(0, 1)] + buckets[i + BUCKETS_INDEX4(0, 2)] + buckets[i + BUCKETS_INDEX4(0, 3)];
-        bucket_end[j] = sum;
-    }
-}
-
-static void libsais_initialize_buckets_start_and_end_32s_4k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    sa_sint_t * RESTRICT bucket_start = &buckets[2 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT bucket_end   = &buckets[3 * (fast_sint_t)k];
-
-    fast_sint_t i, j; sa_sint_t sum = 0;
-    for (i = BUCKETS_INDEX2(0, 0), j = 0; i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0), j += 1)
-    { 
-        bucket_start[j] = sum;
-        sum += buckets[i + BUCKETS_INDEX2(0, 0)] + buckets[i + BUCKETS_INDEX2(0, 1)];
-        bucket_end[j] = sum;
-    }
-}
-
-static void libsais_initialize_buckets_end_32s_2k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t i; sa_sint_t sum0 = 0;
-    for (i = BUCKETS_INDEX2(0, 0); i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0))
-    { 
-        sum0 += buckets[i + BUCKETS_INDEX2(0, 0)] + buckets[i + BUCKETS_INDEX2(0, 1)]; buckets[i + BUCKETS_INDEX2(0, 0)] = sum0;
-    }
-}
-
-static void libsais_initialize_buckets_start_and_end_32s_2k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t i, j;
-    for (i = BUCKETS_INDEX2(0, 0), j = 0; i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0), j += 1)
-    {
-        buckets[j] = buckets[i];
-    }
-
-    buckets[k] = 0; memcpy(&buckets[k + 1], buckets, ((size_t)k - 1) * sizeof(sa_sint_t));
-}
-
-static void libsais_initialize_buckets_start_32s_1k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t i; sa_sint_t sum = 0;
-    for (i = 0; i <= (fast_sint_t)k - 1; i += 1) { sa_sint_t tmp = buckets[i]; buckets[i] = sum; sum += tmp; }
-}
-
-static void libsais_initialize_buckets_end_32s_1k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t i; sa_sint_t sum = 0;
-    for (i = 0; i <= (fast_sint_t)k - 1; i += 1) { sum += buckets[i]; buckets[i] = sum; }
-}
-
-static sa_sint_t libsais_initialize_buckets_for_lms_suffixes_radix_sort_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix)
-{
-    {
-        fast_uint_t     f0 = 0;
-        fast_uint_t     f1 = 0;
-        fast_sint_t     c0 = T[first_lms_suffix];
-        fast_sint_t     c1 = 0;
-
-        for (; --first_lms_suffix >= 0; )
-        {
-            c1 = c0; c0 = T[first_lms_suffix]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]--;
-        }
-
-        buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0)]--;
-    }
-
-    {
-        sa_sint_t * RESTRICT temp_bucket = &buckets[4 * ALPHABET_SIZE];
-
-        fast_sint_t i, j; sa_sint_t sum = 0;
-        for (i = BUCKETS_INDEX4(0, 0), j = BUCKETS_INDEX2(0, 0); i <= BUCKETS_INDEX4(ALPHABET_SIZE - 1, 0); i += BUCKETS_INDEX4(1, 0), j += BUCKETS_INDEX2(1, 0))
-        { 
-            temp_bucket[j + BUCKETS_INDEX2(0, 1)] = sum; sum += buckets[i + BUCKETS_INDEX4(0, 1)] + buckets[i + BUCKETS_INDEX4(0, 3)]; temp_bucket[j] = sum;
-        }
-
-        return sum;
-    }
-}
-
-static void libsais_initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix)
-{
-    buckets[BUCKETS_INDEX2(T[first_lms_suffix], 0)]++;
-    buckets[BUCKETS_INDEX2(T[first_lms_suffix], 1)]--;
-
-    fast_sint_t i; sa_sint_t sum0 = 0, sum1 = 0;
-    for (i = BUCKETS_INDEX2(0, 0); i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0))
-    { 
-        sum0 += buckets[i + BUCKETS_INDEX2(0, 0)] + buckets[i + BUCKETS_INDEX2(0, 1)];
-        sum1 += buckets[i + BUCKETS_INDEX2(0, 1)];
-        
-        buckets[i + BUCKETS_INDEX2(0, 0)] = sum0;
-        buckets[i + BUCKETS_INDEX2(0, 1)] = sum1;
-    }
-}
-
-static sa_sint_t libsais_initialize_buckets_for_lms_suffixes_radix_sort_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix)
-{
-    {
-        fast_uint_t     f0 = 0;
-        fast_uint_t     f1 = 0;
-        fast_sint_t     c0 = T[first_lms_suffix];
-        fast_sint_t     c1 = 0;
-
-        for (; --first_lms_suffix >= 0; )
-        {
-            c1 = c0; c0 = T[first_lms_suffix]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-            buckets[BUCKETS_INDEX4((fast_uint_t)c1, f1 + f1 + f0)]--;
-        }
-
-        buckets[BUCKETS_INDEX4((fast_uint_t)c0, f0 + f0)]--;
-    }
-
-    {
-        sa_sint_t * RESTRICT temp_bucket = &buckets[4 * (fast_sint_t)k];
-
-        fast_sint_t i, j; sa_sint_t sum = 0;
-        for (i = BUCKETS_INDEX4(0, 0), j = 0; i <= BUCKETS_INDEX4((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX4(1, 0), j += 1)
-        { 
-            sum += buckets[i + BUCKETS_INDEX4(0, 1)] + buckets[i + BUCKETS_INDEX4(0, 3)]; temp_bucket[j] = sum;
-        }
-
-        return sum;
-    }
-}
-
-static void libsais_initialize_buckets_for_radix_and_partial_sorting_32s_4k(const sa_sint_t * RESTRICT T, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix)
-{
-    sa_sint_t * RESTRICT bucket_start = &buckets[2 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT bucket_end   = &buckets[3 * (fast_sint_t)k];
-
-    buckets[BUCKETS_INDEX2(T[first_lms_suffix], 0)]++;
-    buckets[BUCKETS_INDEX2(T[first_lms_suffix], 1)]--;
-
-    fast_sint_t i, j; sa_sint_t sum0 = 0, sum1 = 0;
-    for (i = BUCKETS_INDEX2(0, 0), j = 0; i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0), j += 1)
-    { 
-        bucket_start[j] = sum1;
-
-        sum0 += buckets[i + BUCKETS_INDEX2(0, 1)];
-        sum1 += buckets[i + BUCKETS_INDEX2(0, 0)] + buckets[i + BUCKETS_INDEX2(0, 1)];
-        buckets[i + BUCKETS_INDEX2(0, 1)] = sum0;
-
-        bucket_end[j] = sum1;
-    }
-}
-
-static void libsais_radix_sort_lms_suffixes_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 3; i >= j; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - 2 * prefetch_distance]);
-
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 2]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 3]]);
-
-        sa_sint_t p0 = SA[i - 0]; SA[--induction_bucket[BUCKETS_INDEX2(T[p0], 0)]] = p0;
-        sa_sint_t p1 = SA[i - 1]; SA[--induction_bucket[BUCKETS_INDEX2(T[p1], 0)]] = p1;
-        sa_sint_t p2 = SA[i - 2]; SA[--induction_bucket[BUCKETS_INDEX2(T[p2], 0)]] = p2;
-        sa_sint_t p3 = SA[i - 3]; SA[--induction_bucket[BUCKETS_INDEX2(T[p3], 0)]] = p3;
-    }
-
-    for (j -= prefetch_distance + 3; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; SA[--induction_bucket[BUCKETS_INDEX2(T[p], 0)]] = p;
-    }
-}
-
-static void libsais_radix_sort_lms_suffixes_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t flags, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (flags & LIBSAIS_FLAGS_GSA) { buckets[4 * ALPHABET_SIZE]--; }
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_num_threads   = 1;
-        if (omp_num_threads == 1)
-        {
-            libsais_radix_sort_lms_suffixes_8u(T, SA, &buckets[4 * ALPHABET_SIZE], (fast_sint_t)n - (fast_sint_t)m + 1, (fast_sint_t)m - 1);
-        }
-    }
-}
-
-static void libsais_radix_sort_lms_suffixes_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 3; i >= j; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - 3 * prefetch_distance]);
-        
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 0]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 1]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 2]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 3]]);
-
-        libsais_prefetchw(&induction_bucket[T[SA[i - prefetch_distance - 0]]]);
-        libsais_prefetchw(&induction_bucket[T[SA[i - prefetch_distance - 1]]]);
-        libsais_prefetchw(&induction_bucket[T[SA[i - prefetch_distance - 2]]]);
-        libsais_prefetchw(&induction_bucket[T[SA[i - prefetch_distance - 3]]]);
-
-        sa_sint_t p0 = SA[i - 0]; SA[--induction_bucket[T[p0]]] = p0;
-        sa_sint_t p1 = SA[i - 1]; SA[--induction_bucket[T[p1]]] = p1;
-        sa_sint_t p2 = SA[i - 2]; SA[--induction_bucket[T[p2]]] = p2;
-        sa_sint_t p3 = SA[i - 3]; SA[--induction_bucket[T[p3]]] = p3;
-    }
-
-    for (j -= 2 * prefetch_distance + 3; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; SA[--induction_bucket[T[p]]] = p;
-    }
-}
-
-static void libsais_radix_sort_lms_suffixes_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 3; i >= j; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - 3 * prefetch_distance]);
-        
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 0]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 1]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 2]]);
-        libsais_prefetchr(&T[SA[i - 2 * prefetch_distance - 3]]);
-
-        libsais_prefetchw(&induction_bucket[BUCKETS_INDEX2(T[SA[i - prefetch_distance - 0]], 0)]);
-        libsais_prefetchw(&induction_bucket[BUCKETS_INDEX2(T[SA[i - prefetch_distance - 1]], 0)]);
-        libsais_prefetchw(&induction_bucket[BUCKETS_INDEX2(T[SA[i - prefetch_distance - 2]], 0)]);
-        libsais_prefetchw(&induction_bucket[BUCKETS_INDEX2(T[SA[i - prefetch_distance - 3]], 0)]);
-
-        sa_sint_t p0 = SA[i - 0]; SA[--induction_bucket[BUCKETS_INDEX2(T[p0], 0)]] = p0;
-        sa_sint_t p1 = SA[i - 1]; SA[--induction_bucket[BUCKETS_INDEX2(T[p1], 0)]] = p1;
-        sa_sint_t p2 = SA[i - 2]; SA[--induction_bucket[BUCKETS_INDEX2(T[p2], 0)]] = p2;
-        sa_sint_t p3 = SA[i - 3]; SA[--induction_bucket[BUCKETS_INDEX2(T[p3], 0)]] = p3;
-    }
-
-    for (j -= 2 * prefetch_distance + 3; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; SA[--induction_bucket[BUCKETS_INDEX2(T[p], 0)]] = p;
-    }
-}
-
-
-static void libsais_radix_sort_lms_suffixes_32s_6k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || m < 65536)
-    {
-        libsais_radix_sort_lms_suffixes_32s_6k(T, SA, induction_bucket, (fast_sint_t)n - (fast_sint_t)m + 1, (fast_sint_t)m - 1);
-    }
-    UNUSED(thread_state);
-}
-
-static void libsais_radix_sort_lms_suffixes_32s_2k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || m < 65536)
-    {
-        libsais_radix_sort_lms_suffixes_32s_2k(T, SA, induction_bucket, (fast_sint_t)n - (fast_sint_t)m + 1, (fast_sint_t)m - 1);
-    }
-    UNUSED(thread_state);
-}
-
-static sa_sint_t libsais_radix_sort_lms_suffixes_32s_1k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t             i = n - 2;
-    sa_sint_t             m = 0;
-    fast_uint_t           f0 = 1;
-    fast_uint_t           f1 = 0;
-    fast_sint_t           c0 = T[n - 1];
-    fast_sint_t           c1 = 0;
-    fast_sint_t           c2 = 0;
-
-#if defined(LIBSAIS_LANES_32S)
-    for (; i >= prefetch_distance + 63 && (((ptrdiff_t)(const void *)&T[i - 63]) & 63) != 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-        if (f0 & ~f1) { SA[--buckets[c2 = c1]] = i + 1; m++; }
-    }
-
-    {
-        libsais_lanes_32s_t prev = libsais_lanes_broadcast_32s(c0); sa_sint_t suffixes[64];
-
-        for (; i >= prefetch_distance + 63; i -= 64)
-        {
-            fast_sint_t b; for (b = 0; b < 64; b += 64 / (fast_sint_t)sizeof(sa_sint_t)) { libsais_prefetchr(&T[i - 2 * prefetch_distance - b]); }
-
-            libsais_lanes_32s_t c[64 / LIBSAIS_LANES_32S]; uint64_t types = libsais_classify_suffixes_32s(T, i, f0, prev, c); fast_sint_t s = 63;
-
-            f1 = (fast_uint_t)(types & 1);
-            if (f1 & ~f0) { SA[--buckets[c2 = c0]] = i + 1; m++; }
-
-            for (b = 0; b < 64; b += 1) { libsais_prefetchw(&buckets[T[i - prefetch_distance - b]]); }
-
-            for (b = libsais_store_lms_suffixes(suffixes, s, i, ~types & (types >> 1)); s > b; s -= 1)
-            {
-                sa_sint_t p = suffixes[s]; SA[--buckets[c2 = T[p]]] = p; m++;
-            }
-
-            prev = c[64 / LIBSAIS_LANES_32S - 1]; c0 = T[i - 63]; f0 = (fast_uint_t)(types >> 63);
-        }
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-        if (f0 & ~f1) { SA[--buckets[c2 = c1]] = i + 1; m++; }
-    }
-#else
-    for (; i >= prefetch_distance + 3; i -= 4)
-    {
-        libsais_prefetchr(&T[i - 2 * prefetch_distance]);
-
-        libsais_prefetchw(&buckets[T[i - prefetch_distance - 0]]);
-        libsais_prefetchw(&buckets[T[i - prefetch_distance - 1]]);
-        libsais_prefetchw(&buckets[T[i - prefetch_distance - 2]]);
-        libsais_prefetchw(&buckets[T[i - prefetch_distance - 3]]);
-
-        c1 = T[i - 0]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); 
-        if (f1 & ~f0) { SA[--buckets[c2 = c0]] = i + 1; m++; }
-        
-        c0 = T[i - 1]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); 
-        if (f0 & ~f1) { SA[--buckets[c2 = c1]] = i - 0; m++; }
-
-        c1 = T[i - 2]; f1 = (fast_uint_t)(c1 > (c0 - (fast_sint_t)(f0))); 
-        if (f1 & ~f0) { SA[--buckets[c2 = c0]] = i - 1; m++; }
-
-        c0 = T[i - 3]; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1))); 
-        if (f0 & ~f1) { SA[--buckets[c2 = c1]] = i - 2; m++; }
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        c1 = c0; c0 = T[i]; f1 = f0; f0 = (fast_uint_t)(c0 > (c1 - (fast_sint_t)(f1)));
-        if (f0 & ~f1) { SA[--buckets[c2 = c1]] = i + 1; m++; }
-    }
-#endif
-
-    if (m > 1)
-    {
-        SA[buckets[c2]] = 0;
-    }
-
-    return m;
-}
-
-static void libsais_radix_sort_set_markers_32s_6k(sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchr(&induction_bucket[i + 2 * prefetch_distance]);
-
-        libsais_prefetchw(&SA[induction_bucket[i + prefetch_distance + 0]]);
-        libsais_prefetchw(&SA[induction_bucket[i + prefetch_distance + 1]]);
-        libsais_prefetchw(&SA[induction_bucket[i + prefetch_distance + 2]]);
-        libsais_prefetchw(&SA[induction_bucket[i + prefetch_distance + 3]]);
-
-        SA[induction_bucket[i + 0]] |= SAINT_MIN;
-        SA[induction_bucket[i + 1]] |= SAINT_MIN;
-        SA[induction_bucket[i + 2]] |= SAINT_MIN;
-        SA[induction_bucket[i + 3]] |= SAINT_MIN;
-    }
-
-    for (j += prefetch_distance + 3; i < j; i += 1)
-    {
-        SA[induction_bucket[i]] |= SAINT_MIN;
-    }
-}
-
-static void libsais_radix_sort_set_markers_32s_4k(sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchr(&induction_bucket[BUCKETS_INDEX2(i + 2 * prefetch_distance, 0)]);
-
-        libsais_prefetchw(&SA[induction_bucket[BUCKETS_INDEX2(i + prefetch_distance + 0, 0)]]);
-        libsais_prefetchw(&SA[induction_bucket[BUCKETS_INDEX2(i + prefetch_distance + 1, 0)]]);
-        libsais_prefetchw(&SA[induction_bucket[BUCKETS_INDEX2(i + prefetch_distance + 2, 0)]]);
-        libsais_prefetchw(&SA[induction_bucket[BUCKETS_INDEX2(i + prefetch_distance + 3, 0)]]);
-
-        SA[induction_bucket[BUCKETS_INDEX2(i + 0, 0)]] |= SUFFIX_GROUP_MARKER;
-        SA[induction_bucket[BUCKETS_INDEX2(i + 1, 0)]] |= SUFFIX_GROUP_MARKER;
-        SA[induction_bucket[BUCKETS_INDEX2(i + 2, 0)]] |= SUFFIX_GROUP_MARKER;
-        SA[induction_bucket[BUCKETS_INDEX2(i + 3, 0)]] |= SUFFIX_GROUP_MARKER;
-    }
-
-    for (j += prefetch_distance + 3; i < j; i += 1)
-    {
-        SA[induction_bucket[BUCKETS_INDEX2(i, 0)]] |= SUFFIX_GROUP_MARKER;
-    }
-}
-
-static void libsais_radix_sort_set_markers_32s_6k_omp(sa_sint_t * RESTRICT SA, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = (fast_sint_t)k - 1;
-
-        libsais_radix_sort_set_markers_32s_6k(SA, induction_bucket, omp_block_start, omp_block_size);
-    }
-}
-
-static void libsais_radix_sort_set_markers_32s_4k_omp(sa_sint_t * RESTRICT SA, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = (fast_sint_t)k - 1;
-
-        libsais_radix_sort_set_markers_32s_4k(SA, induction_bucket, omp_block_start, omp_block_size);
-    }
-}
-
-static void libsais_initialize_buckets_for_partial_sorting_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count)
-{
-    sa_sint_t * RESTRICT temp_bucket = &buckets[4 * ALPHABET_SIZE];
-
-    buckets[BUCKETS_INDEX4((fast_uint_t)T[first_lms_suffix], 1)]++;
-
-    fast_sint_t i, j; sa_sint_t sum0 = left_suffixes_count + 1, sum1 = 0;
-    for (i = BUCKETS_INDEX4(0, 0), j = BUCKETS_INDEX2(0, 0); i <= BUCKETS_INDEX4(ALPHABET_SIZE - 1, 0); i += BUCKETS_INDEX4(1, 0), j += BUCKETS_INDEX2(1, 0))
-    { 
-        temp_bucket[j + BUCKETS_INDEX2(0, 0)] = sum0;
-
-        sum0 += buckets[i + BUCKETS_INDEX4(0, 0)] + buckets[i + BUCKETS_INDEX4(0, 2)];
-        sum1 += buckets[i + BUCKETS_INDEX4(0, 1)];
-
-        buckets[j + BUCKETS_INDEX2(0, 0)] = sum0;
-        buckets[j + BUCKETS_INDEX2(0, 1)] = sum1;
-    }
-}
-
-static void libsais_initialize_buckets_for_partial_sorting_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count)
-{
-    sa_sint_t * RESTRICT temp_bucket = &buckets[4 * (fast_sint_t)k];
-
-    fast_sint_t i, j; sa_sint_t sum0 = left_suffixes_count + 1, sum1 = 0, sum2 = 0;
-    for (first_lms_suffix = T[first_lms_suffix], i = BUCKETS_INDEX4(0, 0), j = BUCKETS_INDEX2(0, 0); i != BUCKETS_INDEX4((fast_sint_t)first_lms_suffix, 0); i += BUCKETS_INDEX4(1, 0), j += BUCKETS_INDEX2(1, 0))
-    {
-        sa_sint_t SS = buckets[i + BUCKETS_INDEX4(0, 0)];
-        sa_sint_t LS = buckets[i + BUCKETS_INDEX4(0, 1)];
-        sa_sint_t SL = buckets[i + BUCKETS_INDEX4(0, 2)];
-        sa_sint_t LL = buckets[i + BUCKETS_INDEX4(0, 3)];
-
-        buckets[i + BUCKETS_INDEX4(0, 0)] = sum0;
-        buckets[i + BUCKETS_INDEX4(0, 1)] = sum2;
-        buckets[i + BUCKETS_INDEX4(0, 2)] = 0;
-        buckets[i + BUCKETS_INDEX4(0, 3)] = 0;
-
-        sum0 += SS + SL; sum1 += LS; sum2 += LS + LL;
-
-        temp_bucket[j + BUCKETS_INDEX2(0, 0)] = sum0;
-        temp_bucket[j + BUCKETS_INDEX2(0, 1)] = sum1;
-    }
-
-    for (sum1 += 1; i <= BUCKETS_INDEX4((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX4(1, 0), j += BUCKETS_INDEX2(1, 0))
-    { 
-        sa_sint_t SS = buckets[i + BUCKETS_INDEX4(0, 0)];
-        sa_sint_t LS = buckets[i + BUCKETS_INDEX4(0, 1)];
-        sa_sint_t SL = buckets[i + BUCKETS_INDEX4(0, 2)];
-        sa_sint_t LL = buckets[i + BUCKETS_INDEX4(0, 3)];
-
-        buckets[i + BUCKETS_INDEX4(0, 0)] = sum0;
-        buckets[i + BUCKETS_INDEX4(0, 1)] = sum2;
-        buckets[i + BUCKETS_INDEX4(0, 2)] = 0;
-        buckets[i + BUCKETS_INDEX4(0, 3)] = 0;
-
-        sum0 += SS + SL; sum1 += LS; sum2 += LS + LL;
-
-        temp_bucket[j + BUCKETS_INDEX2(0, 0)] = sum0;
-        temp_bucket[j + BUCKETS_INDEX2(0, 1)] = sum1;
-    }
-}
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT induction_bucket = &buckets[4 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[2 * ALPHABET_SIZE];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchr(&SA[i + 2 * prefetch_distance]);
-
-        libsais_prefetchr(&T[SA[i + prefetch_distance + 0] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i + prefetch_distance + 0] & SAINT_MAX] - 2);
-        libsais_prefetchr(&T[SA[i + prefetch_distance + 1] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i + prefetch_distance + 1] & SAINT_MAX] - 2);
-
-        sa_sint_t p0 = SA[i + 0]; d += (p0 < 0); p0 &= SAINT_MAX; sa_sint_t v0 = BUCKETS_INDEX2(T[p0 - 1], T[p0 - 2] >= T[p0 - 1]);
-        SA[induction_bucket[v0]++] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v0] != d) << (SAINT_BIT - 1)); distinct_names[v0] = d;
-
-        sa_sint_t p1 = SA[i + 1]; d += (p1 < 0); p1 &= SAINT_MAX; sa_sint_t v1 = BUCKETS_INDEX2(T[p1 - 1], T[p1 - 2] >= T[p1 - 1]);
-        SA[induction_bucket[v1]++] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v1] != d) << (SAINT_BIT - 1)); distinct_names[v1] = d;
-    }
-
-    for (j += prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; d += (p < 0); p &= SAINT_MAX; sa_sint_t v = BUCKETS_INDEX2(T[p - 1], T[p - 2] >= T[p - 1]);
-        SA[induction_bucket[v]++] = (p - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v] != d) << (SAINT_BIT - 1)); distinct_names[v] = d;
-    }
-
-    return d;
-}
-
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t left_suffixes_count, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t * RESTRICT induction_bucket = &buckets[4 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[2 * ALPHABET_SIZE];
-
-    SA[induction_bucket[BUCKETS_INDEX2(T[n - 1], T[n - 2] >= T[n - 1])]++] = (n - 1) | SAINT_MIN;
-    distinct_names[BUCKETS_INDEX2(T[n - 1], T[n - 2] >= T[n - 1])] = ++d;
-
-    if (threads == 1 || left_suffixes_count < 65536)
-    {
-        d = libsais_partial_sorting_scan_left_to_right_8u(T, SA, buckets, d, 0, left_suffixes_count);
-    }
-    UNUSED(k); UNUSED(thread_state);
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 2 * prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchr(&SA[i + 3 * prefetch_distance]);
-
-        const sa_sint_t * Ts0 = &T[SA[i + 2 * prefetch_distance + 0] & SAINT_MAX]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        const sa_sint_t * Ts1 = &T[SA[i + 2 * prefetch_distance + 1] & SAINT_MAX]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i + prefetch_distance + 0] & SAINT_MAX; libsais_prefetchw(&buckets[BUCKETS_INDEX4((fast_sint_t)T[(sa_uint_t)(p0 - (p0 > 0))], 0)]);
-        sa_sint_t p1 = SA[i + prefetch_distance + 1] & SAINT_MAX; libsais_prefetchw(&buckets[BUCKETS_INDEX4((fast_sint_t)T[(sa_uint_t)(p1 - (p1 > 0))], 0)]);
-
-        sa_sint_t p2 = SA[i + 0]; d += (p2 < 0); p2 &= SAINT_MAX; sa_sint_t v2 = BUCKETS_INDEX4(T[p2 - 1], T[p2 - 2] >= T[p2 - 1]);
-        sa_sint_t * bucket_v2 = &buckets[v2]; SA[bucket_v2[0]++] = (p2 - 1) | (sa_sint_t)((sa_uint_t)(bucket_v2[2] != d) << (SAINT_BIT - 1)); bucket_v2[2] = d;
-
-        sa_sint_t p3 = SA[i + 1]; d += (p3 < 0); p3 &= SAINT_MAX; sa_sint_t v3 = BUCKETS_INDEX4(T[p3 - 1], T[p3 - 2] >= T[p3 - 1]);
-        sa_sint_t * bucket_v3 = &buckets[v3]; SA[bucket_v3[0]++] = (p3 - 1) | (sa_sint_t)((sa_uint_t)(bucket_v3[2] != d) << (SAINT_BIT - 1)); bucket_v3[2] = d;
-    }
-
-    for (j += 2 * prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; d += (p < 0); p &= SAINT_MAX; sa_sint_t v = BUCKETS_INDEX4(T[p - 1], T[p - 2] >= T[p - 1]);
-        sa_sint_t * bucket_v = &buckets[v]; SA[bucket_v[0]++] = (p - 1) | (sa_sint_t)((sa_uint_t)(bucket_v[2] != d) << (SAINT_BIT - 1)); bucket_v[2] = d;
-    }
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_32s_4k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT induction_bucket = &buckets[2 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[0 * (fast_sint_t)k];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 2 * prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + 2 * prefetch_distance + 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 & ~SUFFIX_GROUP_MARKER : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i + 2 * prefetch_distance + 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 & ~SUFFIX_GROUP_MARKER : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-        sa_sint_t s2 = SA[i + 1 * prefetch_distance + 0]; if (s2 > 0) { const fast_sint_t Ts2 = T[(s2 & ~SUFFIX_GROUP_MARKER) - 1]; libsais_prefetchw(&induction_bucket[Ts2]); libsais_prefetchw(&distinct_names[BUCKETS_INDEX2(Ts2, 0)]); }
-        sa_sint_t s3 = SA[i + 1 * prefetch_distance + 1]; if (s3 > 0) { const fast_sint_t Ts3 = T[(s3 & ~SUFFIX_GROUP_MARKER) - 1]; libsais_prefetchw(&induction_bucket[Ts3]); libsais_prefetchw(&distinct_names[BUCKETS_INDEX2(Ts3, 0)]); }
-
-        sa_sint_t p0 = SA[i + 0]; SA[i + 0] = p0 & SAINT_MAX;
-        if (p0 > 0)
-        {
-            SA[i + 0] = 0; d += (p0 >> (SUFFIX_GROUP_BIT - 1)); p0 &= ~SUFFIX_GROUP_MARKER; sa_sint_t v0 = BUCKETS_INDEX2(T[p0 - 1], T[p0 - 2] < T[p0 - 1]);
-            SA[induction_bucket[T[p0 - 1]]++] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(T[p0 - 2] < T[p0 - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v0] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v0] = d;
-        }
-
-        sa_sint_t p1 = SA[i + 1]; SA[i + 1] = p1 & SAINT_MAX;
-        if (p1 > 0)
-        {
-            SA[i + 1] = 0; d += (p1 >> (SUFFIX_GROUP_BIT - 1)); p1 &= ~SUFFIX_GROUP_MARKER; sa_sint_t v1 = BUCKETS_INDEX2(T[p1 - 1], T[p1 - 2] < T[p1 - 1]);
-            SA[induction_bucket[T[p1 - 1]]++] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(T[p1 - 2] < T[p1 - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v1] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v1] = d;
-        }
-    }
-
-    for (j += 2 * prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; SA[i] = p & SAINT_MAX;
-        if (p > 0)
-        {
-            SA[i] = 0; d += (p >> (SUFFIX_GROUP_BIT - 1)); p &= ~SUFFIX_GROUP_MARKER; sa_sint_t v = BUCKETS_INDEX2(T[p - 1], T[p - 2] < T[p - 1]);
-            SA[induction_bucket[T[p - 1]]++] = (p - 1) | (sa_sint_t)((sa_uint_t)(T[p - 2] < T[p - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v] = d;
-        }
-    }
-
-    return d;
-}
-
-static void libsais_partial_sorting_scan_left_to_right_32s_1k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 2 * prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + 2 * prefetch_distance + 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 1)]; libsais_prefetchr(Ts0 - 1);
-        sa_sint_t s1 = SA[i + 2 * prefetch_distance + 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 1)]; libsais_prefetchr(Ts1 - 1);
-        sa_sint_t s2 = SA[i + 1 * prefetch_distance + 0]; const sa_sint_t * Ts2 = &T[(sa_uint_t)(s2 > 0 ? s2 : 2)]; libsais_prefetchw(&induction_bucket[Ts2[-1]]); libsais_prefetchr(Ts2 - 2);
-        sa_sint_t s3 = SA[i + 1 * prefetch_distance + 1]; const sa_sint_t * Ts3 = &T[(sa_uint_t)(s3 > 0 ? s3 : 2)]; libsais_prefetchw(&induction_bucket[Ts3[-1]]); libsais_prefetchr(Ts3 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; if (p0 > 0) { SA[i + 0] = 0; SA[induction_bucket[T[p0 - 1]]++] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(T[p0 - 2] < T[p0 - 1]) << (SAINT_BIT - 1)); } else { SA[i + 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i + 1]; if (p1 > 0) { SA[i + 1] = 0; SA[induction_bucket[T[p1 - 1]]++] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(T[p1 - 2] < T[p1 - 1]) << (SAINT_BIT - 1)); } else { SA[i + 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j += 2 * prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { SA[i] = 0; SA[induction_bucket[T[p - 1]]++] = (p - 1) | (sa_sint_t)((sa_uint_t)(T[p - 2] < T[p - 1]) << (SAINT_BIT - 1)); } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_32s_6k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t left_suffixes_count, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[buckets[BUCKETS_INDEX4(T[n - 1], T[n - 2] >= T[n - 1])]++] = (n - 1) | SAINT_MIN;
-    buckets[2 + BUCKETS_INDEX4(T[n - 1], T[n - 2] >= T[n - 1])] = ++d;
-
-    if (threads == 1 || left_suffixes_count < 65536)
-    {
-        d = libsais_partial_sorting_scan_left_to_right_32s_6k(T, SA, buckets, d, 0, left_suffixes_count);
-    }
-    UNUSED(thread_state);
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_sorting_scan_left_to_right_32s_4k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t * RESTRICT induction_bucket = &buckets[2 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[0 * (fast_sint_t)k];
-
-    SA[induction_bucket[T[n - 1]]++] = (n - 1) | (sa_sint_t)((sa_uint_t)(T[n - 2] < T[n - 1]) << (SAINT_BIT - 1)) | SUFFIX_GROUP_MARKER;
-    distinct_names[BUCKETS_INDEX2(T[n - 1], T[n - 2] < T[n - 1])] = ++d;
-
-    if (threads == 1 || n < 65536)
-    {
-        d = libsais_partial_sorting_scan_left_to_right_32s_4k(T, SA, k, buckets, d, 0, n);
-    }
-    UNUSED(thread_state);
-
-    return d;
-}
-
-static void libsais_partial_sorting_scan_left_to_right_32s_1k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[buckets[T[n - 1]]++] = (n - 1) | (sa_sint_t)((sa_uint_t)(T[n - 2] < T[n - 1]) << (SAINT_BIT - 1));
-
-    if (threads == 1 || n < 65536)
-    {
-       libsais_partial_sorting_scan_left_to_right_32s_1k(T, SA, buckets, 0, n);
-    }
-    UNUSED(thread_state);
-}
-
-static void libsais_partial_sorting_shift_markers_8u_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, const sa_sint_t * RESTRICT buckets, sa_sint_t threads)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT temp_bucket = &buckets[4 * ALPHABET_SIZE];
-
-    fast_sint_t c;
-
-    UNUSED(threads); UNUSED(n);
-    for (c = BUCKETS_INDEX2(ALPHABET_SIZE - 1, 0); c >= BUCKETS_INDEX2(1, 0); c -= BUCKETS_INDEX2(1, 0))
-    {
-        fast_sint_t i, j; sa_sint_t s = SAINT_MIN;
-        for (i = (fast_sint_t)temp_bucket[c] - 1, j = (fast_sint_t)buckets[c - BUCKETS_INDEX2(1, 0)] + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchw(&SA[i - prefetch_distance]);
-
-            sa_sint_t p0 = SA[i - 0]; SA[i - 0] = (p0 & SAINT_MAX) | s; s = p0 & SAINT_MIN;
-            sa_sint_t p1 = SA[i - 1]; SA[i - 1] = (p1 & SAINT_MAX) | s; s = p1 & SAINT_MIN;
-            sa_sint_t p2 = SA[i - 2]; SA[i - 2] = (p2 & SAINT_MAX) | s; s = p2 & SAINT_MIN;
-            sa_sint_t p3 = SA[i - 3]; SA[i - 3] = (p3 & SAINT_MAX) | s; s = p3 & SAINT_MIN;
-        }
-
-        for (j -= 3; i >= j; i -= 1)
-        {
-            sa_sint_t p = SA[i]; SA[i] = (p & SAINT_MAX) | s; s = p & SAINT_MIN;
-        }
-    }
-}
-
-static void libsais_partial_sorting_shift_markers_32s_6k_omp(sa_sint_t * RESTRICT SA, sa_sint_t k, const sa_sint_t * RESTRICT buckets, sa_sint_t threads)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT temp_bucket = &buckets[4 * (fast_sint_t)k];
-    
-    fast_sint_t c;
-
-    UNUSED(threads);
-    for (c = (fast_sint_t)k - 1; c >= 1; c -= 1)
-    {
-        fast_sint_t i, j; sa_sint_t s = SAINT_MIN;
-        for (i = (fast_sint_t)buckets[BUCKETS_INDEX4(c, 0)] - 1, j = (fast_sint_t)temp_bucket[BUCKETS_INDEX2(c - 1, 0)] + 3; i >= j; i -= 4)
-        {
-            libsais_prefetchw(&SA[i - prefetch_distance]);
-
-            sa_sint_t p0 = SA[i - 0]; SA[i - 0] = (p0 & SAINT_MAX) | s; s = p0 & SAINT_MIN;
-            sa_sint_t p1 = SA[i - 1]; SA[i - 1] = (p1 & SAINT_MAX) | s; s = p1 & SAINT_MIN;
-            sa_sint_t p2 = SA[i - 2]; SA[i - 2] = (p2 & SAINT_MAX) | s; s = p2 & SAINT_MIN;
-            sa_sint_t p3 = SA[i - 3]; SA[i - 3] = (p3 & SAINT_MAX) | s; s = p3 & SAINT_MIN;
-        }
-
-        for (j -= 3; i >= j; i -= 1)
-        {
-            sa_sint_t p = SA[i]; SA[i] = (p & SAINT_MAX) | s; s = p & SAINT_MIN;
-        }
-    }
-}
-
-static void libsais_partial_sorting_shift_markers_32s_4k(sa_sint_t * RESTRICT SA, sa_sint_t n)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i; sa_sint_t s = SUFFIX_GROUP_MARKER;
-    for (i = (fast_sint_t)n - 1; i >= 3; i -= 4)
-    {
-        libsais_prefetchw(&SA[i - prefetch_distance]);
-
-        sa_sint_t p0 = SA[i - 0], q0 = ((p0 & SUFFIX_GROUP_MARKER) ^ s) & ((sa_sint_t)(p0 > 0) << ((SUFFIX_GROUP_BIT - 1))); s = s ^ q0; SA[i - 0] = p0 ^ q0;
-        sa_sint_t p1 = SA[i - 1], q1 = ((p1 & SUFFIX_GROUP_MARKER) ^ s) & ((sa_sint_t)(p1 > 0) << ((SUFFIX_GROUP_BIT - 1))); s = s ^ q1; SA[i - 1] = p1 ^ q1;
-        sa_sint_t p2 = SA[i - 2], q2 = ((p2 & SUFFIX_GROUP_MARKER) ^ s) & ((sa_sint_t)(p2 > 0) << ((SUFFIX_GROUP_BIT - 1))); s = s ^ q2; SA[i - 2] = p2 ^ q2;
-        sa_sint_t p3 = SA[i - 3], q3 = ((p3 & SUFFIX_GROUP_MARKER) ^ s) & ((sa_sint_t)(p3 > 0) << ((SUFFIX_GROUP_BIT - 1))); s = s ^ q3; SA[i - 3] = p3 ^ q3;
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        sa_sint_t p = SA[i], q = ((p & SUFFIX_GROUP_MARKER) ^ s) & ((sa_sint_t)(p > 0) << ((SUFFIX_GROUP_BIT - 1))); s = s ^ q; SA[i] = p ^ q;
-    }
-}
-
-static void libsais_partial_sorting_shift_buckets_32s_6k(sa_sint_t k, sa_sint_t * RESTRICT buckets)
-{
-    sa_sint_t * RESTRICT temp_bucket = &buckets[4 * (fast_sint_t)k];
-
-    fast_sint_t i;
-    for (i = BUCKETS_INDEX2(0, 0); i <= BUCKETS_INDEX2((fast_sint_t)k - 1, 0); i += BUCKETS_INDEX2(1, 0))
-    {
-        buckets[2 * i + BUCKETS_INDEX4(0, 0)] = temp_bucket[i + BUCKETS_INDEX2(0, 0)];
-        buckets[2 * i + BUCKETS_INDEX4(0, 1)] = temp_bucket[i + BUCKETS_INDEX2(0, 1)];
-    }
-}
-
-static sa_sint_t libsais_partial_sorting_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT induction_bucket = &buckets[0 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[2 * ALPHABET_SIZE];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchr(&SA[i - 2 * prefetch_distance]);
-
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0] & SAINT_MAX] - 2);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1] & SAINT_MAX] - 2);
-
-        sa_sint_t p0 = SA[i - 0]; d += (p0 < 0); p0 &= SAINT_MAX; sa_sint_t v0 = BUCKETS_INDEX2(T[p0 - 1], T[p0 - 2] > T[p0 - 1]);
-        SA[--induction_bucket[v0]] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v0] != d) << (SAINT_BIT - 1)); distinct_names[v0] = d;
-
-        sa_sint_t p1 = SA[i - 1]; d += (p1 < 0); p1 &= SAINT_MAX; sa_sint_t v1 = BUCKETS_INDEX2(T[p1 - 1], T[p1 - 2] > T[p1 - 1]);
-        SA[--induction_bucket[v1]] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v1] != d) << (SAINT_BIT - 1)); distinct_names[v1] = d;
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; d += (p < 0); p &= SAINT_MAX; sa_sint_t v = BUCKETS_INDEX2(T[p - 1], T[p - 2] > T[p - 1]);
-        SA[--induction_bucket[v]] = (p - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v] != d) << (SAINT_BIT - 1)); distinct_names[v] = d;
-    }
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_gsa_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT induction_bucket = &buckets[0 * ALPHABET_SIZE];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[2 * ALPHABET_SIZE];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchr(&SA[i - 2 * prefetch_distance]);
-
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0] & SAINT_MAX] - 2);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1] & SAINT_MAX] - 1);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1] & SAINT_MAX] - 2);
-
-        sa_sint_t p0 = SA[i - 0]; d += (p0 < 0); p0 &= SAINT_MAX; sa_sint_t v0 = BUCKETS_INDEX2(T[p0 - 1], T[p0 - 2] > T[p0 - 1]);
-        if (v0 != 1) { SA[--induction_bucket[v0]] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v0] != d) << (SAINT_BIT - 1)); distinct_names[v0] = d; }
-
-        sa_sint_t p1 = SA[i - 1]; d += (p1 < 0); p1 &= SAINT_MAX; sa_sint_t v1 = BUCKETS_INDEX2(T[p1 - 1], T[p1 - 2] > T[p1 - 1]);
-        if (v1 != 1) { SA[--induction_bucket[v1]] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v1] != d) << (SAINT_BIT - 1)); distinct_names[v1] = d; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; d += (p < 0); p &= SAINT_MAX; sa_sint_t v = BUCKETS_INDEX2(T[p - 1], T[p - 2] > T[p - 1]);
-        if (v != 1) { SA[--induction_bucket[v]] = (p - 1) | (sa_sint_t)((sa_uint_t)(distinct_names[v] != d) << (SAINT_BIT - 1)); distinct_names[v] = d; }
-    }
-
-    return d;
-}
-
-
-
-static void libsais_partial_sorting_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t scan_start    = (fast_sint_t)left_suffixes_count + 1;
-    fast_sint_t scan_end      = (fast_sint_t)n - (fast_sint_t)first_lms_suffix;
-
-    if (threads == 1 || (scan_end - scan_start) < 65536)
-    {
-        libsais_partial_sorting_scan_right_to_left_8u(T, SA, buckets, d, scan_start, scan_end - scan_start);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static void libsais_partial_gsa_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t scan_start    = (fast_sint_t)left_suffixes_count + 1;
-    fast_sint_t scan_end      = (fast_sint_t)n - (fast_sint_t)first_lms_suffix;
-
-    if (threads == 1 || (scan_end - scan_start) < 65536)
-    {
-        libsais_partial_gsa_scan_right_to_left_8u(T, SA, buckets, d, scan_start, scan_end - scan_start);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static sa_sint_t libsais_partial_sorting_scan_right_to_left_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchr(&SA[i - 3 * prefetch_distance]);
-
-        const sa_sint_t * Ts0 = &T[SA[i - 2 * prefetch_distance - 0] & SAINT_MAX]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        const sa_sint_t * Ts1 = &T[SA[i - 2 * prefetch_distance - 1] & SAINT_MAX]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - prefetch_distance - 0] & SAINT_MAX; libsais_prefetchw(&buckets[BUCKETS_INDEX4((fast_sint_t)T[(sa_uint_t)(p0 - (p0 > 0))], 0)]);
-        sa_sint_t p1 = SA[i - prefetch_distance - 1] & SAINT_MAX; libsais_prefetchw(&buckets[BUCKETS_INDEX4((fast_sint_t)T[(sa_uint_t)(p1 - (p1 > 0))], 0)]);
-
-        sa_sint_t p2 = SA[i - 0]; d += (p2 < 0); p2 &= SAINT_MAX; sa_sint_t v2 = BUCKETS_INDEX4(T[p2 - 1], T[p2 - 2] > T[p2 - 1]);
-        sa_sint_t * bucket_v2 = &buckets[v2]; SA[--bucket_v2[0]] = (p2 - 1) | (sa_sint_t)((sa_uint_t)(bucket_v2[2] != d) << (SAINT_BIT - 1)); bucket_v2[2] = d;
-
-        sa_sint_t p3 = SA[i - 1]; d += (p3 < 0); p3 &= SAINT_MAX; sa_sint_t v3 = BUCKETS_INDEX4(T[p3 - 1], T[p3 - 2] > T[p3 - 1]);
-        sa_sint_t * bucket_v3 = &buckets[v3]; SA[--bucket_v3[0]] = (p3 - 1) | (sa_sint_t)((sa_uint_t)(bucket_v3[2] != d) << (SAINT_BIT - 1)); bucket_v3[2] = d;
-    }
-
-    for (j -= 2 * prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; d += (p < 0); p &= SAINT_MAX; sa_sint_t v = BUCKETS_INDEX4(T[p - 1], T[p - 2] > T[p - 1]);
-        sa_sint_t * bucket_v = &buckets[v]; SA[--bucket_v[0]] = (p - 1) | (sa_sint_t)((sa_uint_t)(bucket_v[2] != d) << (SAINT_BIT - 1)); bucket_v[2] = d;
-    }
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_sorting_scan_right_to_left_32s_4k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t d, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT induction_bucket = &buckets[3 * (fast_sint_t)k];
-    sa_sint_t * RESTRICT distinct_names   = &buckets[0 * (fast_sint_t)k];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - 2 * prefetch_distance - 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 & ~SUFFIX_GROUP_MARKER : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - 2 * prefetch_distance - 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 & ~SUFFIX_GROUP_MARKER : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-        sa_sint_t s2 = SA[i - 1 * prefetch_distance - 0]; if (s2 > 0) { const fast_sint_t Ts2 = T[(s2 & ~SUFFIX_GROUP_MARKER) - 1]; libsais_prefetchw(&induction_bucket[Ts2]); libsais_prefetchw(&distinct_names[BUCKETS_INDEX2(Ts2, 0)]); }
-        sa_sint_t s3 = SA[i - 1 * prefetch_distance - 1]; if (s3 > 0) { const fast_sint_t Ts3 = T[(s3 & ~SUFFIX_GROUP_MARKER) - 1]; libsais_prefetchw(&induction_bucket[Ts3]); libsais_prefetchw(&distinct_names[BUCKETS_INDEX2(Ts3, 0)]); }
-
-        sa_sint_t p0 = SA[i - 0];
-        if (p0 > 0)
-        {
-            SA[i - 0] = 0; d += (p0 >> (SUFFIX_GROUP_BIT - 1)); p0 &= ~SUFFIX_GROUP_MARKER; sa_sint_t v0 = BUCKETS_INDEX2(T[p0 - 1], T[p0 - 2] > T[p0 - 1]);
-            SA[--induction_bucket[T[p0 - 1]]] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(T[p0 - 2] > T[p0 - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v0] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v0] = d;
-        }
-
-        sa_sint_t p1 = SA[i - 1];
-        if (p1 > 0)
-        {
-            SA[i - 1] = 0; d += (p1 >> (SUFFIX_GROUP_BIT - 1)); p1 &= ~SUFFIX_GROUP_MARKER; sa_sint_t v1 = BUCKETS_INDEX2(T[p1 - 1], T[p1 - 2] > T[p1 - 1]);
-            SA[--induction_bucket[T[p1 - 1]]] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(T[p1 - 2] > T[p1 - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v1] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v1] = d;
-        }
-    }
-
-    for (j -= 2 * prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i];
-        if (p > 0)
-        {
-            SA[i] = 0; d += (p >> (SUFFIX_GROUP_BIT - 1)); p &= ~SUFFIX_GROUP_MARKER; sa_sint_t v = BUCKETS_INDEX2(T[p - 1], T[p - 2] > T[p - 1]);
-            SA[--induction_bucket[T[p - 1]]] = (p - 1) | (sa_sint_t)((sa_uint_t)(T[p - 2] > T[p - 1]) << (SAINT_BIT - 1)) | ((sa_sint_t)(distinct_names[v] != d) << (SUFFIX_GROUP_BIT - 1)); distinct_names[v] = d;
-        }
-    }
-
-    return d;
-}
-
-static void libsais_partial_sorting_scan_right_to_left_32s_1k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - 2 * prefetch_distance - 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 1)]; libsais_prefetchr(Ts0 - 1);
-        sa_sint_t s1 = SA[i - 2 * prefetch_distance - 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 1)]; libsais_prefetchr(Ts1 - 1);
-        sa_sint_t s2 = SA[i - 1 * prefetch_distance - 0]; const sa_sint_t * Ts2 = &T[(sa_uint_t)(s2 > 0 ? s2 : 2)]; libsais_prefetchw(&induction_bucket[Ts2[-1]]); libsais_prefetchr(Ts2 - 2);
-        sa_sint_t s3 = SA[i - 1 * prefetch_distance - 1]; const sa_sint_t * Ts3 = &T[(sa_uint_t)(s3 > 0 ? s3 : 2)]; libsais_prefetchw(&induction_bucket[Ts3[-1]]); libsais_prefetchr(Ts3 - 2);
-
-        sa_sint_t p0 = SA[i - 0]; if (p0 > 0) { SA[i - 0] = 0; SA[--induction_bucket[T[p0 - 1]]] = (p0 - 1) | (sa_sint_t)((sa_uint_t)(T[p0 - 2] > T[p0 - 1]) << (SAINT_BIT - 1)); }
-        sa_sint_t p1 = SA[i - 1]; if (p1 > 0) { SA[i - 1] = 0; SA[--induction_bucket[T[p1 - 1]]] = (p1 - 1) | (sa_sint_t)((sa_uint_t)(T[p1 - 2] > T[p1 - 1]) << (SAINT_BIT - 1)); }
-    }
-
-    for (j -= 2 * prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { SA[i] = 0; SA[--induction_bucket[T[p - 1]]] = (p - 1) | (sa_sint_t)((sa_uint_t)(T[p - 2] > T[p - 1]) << (SAINT_BIT - 1)); }
-    }
-}
-
-
-static sa_sint_t libsais_partial_sorting_scan_right_to_left_32s_6k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t scan_start    = (fast_sint_t)left_suffixes_count + 1;
-    fast_sint_t scan_end      = (fast_sint_t)n - (fast_sint_t)first_lms_suffix;
-
-    if (threads == 1 || (scan_end - scan_start) < 65536)
-    {
-        d = libsais_partial_sorting_scan_right_to_left_32s_6k(T, SA, buckets, d, scan_start, scan_end - scan_start);
-    }
-    UNUSED(thread_state);
-
-    return d;
-}
-
-static sa_sint_t libsais_partial_sorting_scan_right_to_left_32s_4k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t d, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || n < 65536)
-    {
-        d = libsais_partial_sorting_scan_right_to_left_32s_4k(T, SA, k, buckets, d, 0, n);
-    }
-    UNUSED(thread_state);
-
-    return d;
-}
-
-static void libsais_partial_sorting_scan_right_to_left_32s_1k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || n < 65536)
-    {
-        libsais_partial_sorting_scan_right_to_left_32s_1k(T, SA, buckets, 0, n);
-    }
-    UNUSED(thread_state);
-}
-
-static fast_sint_t libsais_partial_sorting_gather_lms_suffixes_32s_4k(sa_sint_t * RESTRICT SA, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j, l;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3, l = omp_block_start; i < j; i += 4)
-    {
-        libsais_prefetchr(&SA[i + prefetch_distance]);
-
-        sa_uint_t s0 = (sa_uint_t)SA[i + 0]; SA[l] = (sa_sint_t)((s0 - (sa_uint_t)SUFFIX_GROUP_MARKER) & (sa_uint_t)(~SUFFIX_GROUP_MARKER)); l += ((sa_sint_t)s0 < 0);
-        sa_uint_t s1 = (sa_uint_t)SA[i + 1]; SA[l] = (sa_sint_t)((s1 - (sa_uint_t)SUFFIX_GROUP_MARKER) & (sa_uint_t)(~SUFFIX_GROUP_MARKER)); l += ((sa_sint_t)s1 < 0);
-        sa_uint_t s2 = (sa_uint_t)SA[i + 2]; SA[l] = (sa_sint_t)((s2 - (sa_uint_t)SUFFIX_GROUP_MARKER) & (sa_uint_t)(~SUFFIX_GROUP_MARKER)); l += ((sa_sint_t)s2 < 0);
-        sa_uint_t s3 = (sa_uint_t)SA[i + 3]; SA[l] = (sa_sint_t)((s3 - (sa_uint_t)SUFFIX_GROUP_MARKER) & (sa_uint_t)(~SUFFIX_GROUP_MARKER)); l += ((sa_sint_t)s3 < 0);
-    }
-
-    for (j += 3; i < j; i += 1)
-    {
-        sa_uint_t s = (sa_uint_t)SA[i]; SA[l] = (sa_sint_t)((s - (sa_uint_t)SUFFIX_GROUP_MARKER) & (sa_uint_t)(~SUFFIX_GROUP_MARKER)); l += ((sa_sint_t)s < 0);
-    }
-
-    return l;
-}
-
-static fast_sint_t libsais_partial_sorting_gather_lms_suffixes_32s_1k(sa_sint_t * RESTRICT SA, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j, l;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3, l = omp_block_start; i < j; i += 4)
-    {
-        libsais_prefetchr(&SA[i + prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + 0]; SA[l] = s0 & SAINT_MAX; l += (s0 < 0);
-        sa_sint_t s1 = SA[i + 1]; SA[l] = s1 & SAINT_MAX; l += (s1 < 0);
-        sa_sint_t s2 = SA[i + 2]; SA[l] = s2 & SAINT_MAX; l += (s2 < 0);
-        sa_sint_t s3 = SA[i + 3]; SA[l] = s3 & SAINT_MAX; l += (s3 < 0);
-    }
-
-    for (j += 3; i < j; i += 1)
-    {
-        sa_sint_t s = SA[i]; SA[l] = s & SAINT_MAX; l += (s < 0);
-    }
-
-    return l;
-}
-
-static void libsais_partial_sorting_gather_lms_suffixes_32s_4k_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            libsais_partial_sorting_gather_lms_suffixes_32s_4k(SA, omp_block_start, omp_block_size);
-        }
-    }
-}
-
-static void libsais_partial_sorting_gather_lms_suffixes_32s_1k_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            libsais_partial_sorting_gather_lms_suffixes_32s_1k(SA, omp_block_start, omp_block_size);
-        }
-    }
-}
-
-static void libsais_induce_partial_order_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t flags, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    memset(&buckets[2 * ALPHABET_SIZE], 0, (size_t)2 * ALPHABET_SIZE * sizeof(sa_sint_t));
-
-    if (flags & LIBSAIS_FLAGS_GSA)
-    {
-        buckets[4 * ALPHABET_SIZE + BUCKETS_INDEX2(0, 1)] = buckets[4 * ALPHABET_SIZE + BUCKETS_INDEX2(1, 1)] - 1;
-        libsais_flip_suffix_markers_omp(SA, buckets[4 * ALPHABET_SIZE + BUCKETS_INDEX2(0, 1)], threads);
-    }
-
-    sa_sint_t d = libsais_partial_sorting_scan_left_to_right_8u_omp(T, SA, n, k, buckets, left_suffixes_count, 0, threads, thread_state);
-    libsais_partial_sorting_shift_markers_8u_omp(SA, n, buckets, threads);
-
-    if (flags & LIBSAIS_FLAGS_GSA)
-    {
-        libsais_partial_gsa_scan_right_to_left_8u_omp(T, SA, n, k, buckets, first_lms_suffix, left_suffixes_count, d, threads, thread_state);
-
-        if (T[first_lms_suffix] == 0)
-        {
-            memmove(&SA[1], &SA[0], (size_t)(buckets[BUCKETS_INDEX2(1, 1)] - 1) * sizeof(sa_sint_t));
-            SA[0] = first_lms_suffix | SAINT_MIN;
-        }
-
-        buckets[BUCKETS_INDEX2(0, 1)] = 0;
-    }
-    else
-    {
-        libsais_partial_sorting_scan_right_to_left_8u_omp(T, SA, n, k, buckets, first_lms_suffix, left_suffixes_count, d, threads, thread_state);
-    }
-}
-
-static void libsais_induce_partial_order_32s_6k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t first_lms_suffix, sa_sint_t left_suffixes_count, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t d = libsais_partial_sorting_scan_left_to_right_32s_6k_omp(T, SA, n, buckets, left_suffixes_count, 0, threads, thread_state);
-    libsais_partial_sorting_shift_markers_32s_6k_omp(SA, k, buckets, threads);
-    libsais_partial_sorting_shift_buckets_32s_6k(k, buckets);
-    libsais_partial_sorting_scan_right_to_left_32s_6k_omp(T, SA, n, buckets, first_lms_suffix, left_suffixes_count, d, threads, thread_state);
-}
-
-static void libsais_induce_partial_order_32s_4k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    memset(buckets, 0, 2 * (size_t)k * sizeof(sa_sint_t));
-
-    sa_sint_t d = libsais_partial_sorting_scan_left_to_right_32s_4k_omp(T, SA, n, k, buckets, 0, threads, thread_state);
-    libsais_partial_sorting_shift_markers_32s_4k(SA, n);
-    libsais_partial_sorting_scan_right_to_left_32s_4k_omp(T, SA, n, k, buckets, d, threads, thread_state);
-    libsais_partial_sorting_gather_lms_suffixes_32s_4k_omp(SA, n, threads, thread_state);
-}
-
-static void libsais_induce_partial_order_32s_2k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_partial_sorting_scan_left_to_right_32s_1k_omp(T, SA, n, &buckets[1 * (fast_sint_t)k], threads, thread_state);
-    libsais_partial_sorting_scan_right_to_left_32s_1k_omp(T, SA, n, &buckets[0 * (fast_sint_t)k], threads, thread_state);
-    libsais_partial_sorting_gather_lms_suffixes_32s_1k_omp(SA, n, threads, thread_state);
-}
-
-static void libsais_induce_partial_order_32s_1k_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_count_suffixes_32s(T, n, k, buckets);
-    libsais_initialize_buckets_start_32s_1k(k, buckets);
-    libsais_partial_sorting_scan_left_to_right_32s_1k_omp(T, SA, n, buckets, threads, thread_state);
-
-    libsais_count_suffixes_32s(T, n, k, buckets);
-    libsais_initialize_buckets_end_32s_1k(k, buckets);
-    libsais_partial_sorting_scan_right_to_left_32s_1k_omp(T, SA, n, buckets, threads, thread_state);
-
-    libsais_partial_sorting_gather_lms_suffixes_32s_1k_omp(SA, n, threads, thread_state);
-}
-
-static sa_sint_t libsais_renumber_lms_suffixes_8u(sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t name, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchr(&SA[i + 2 * prefetch_distance]);
-
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 0] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 1] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 2] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 3] & SAINT_MAX) >> 1]);
-
-        sa_sint_t p0 = SA[i + 0]; SAm[(p0 & SAINT_MAX) >> 1] = name | SAINT_MIN; name += p0 < 0;
-        sa_sint_t p1 = SA[i + 1]; SAm[(p1 & SAINT_MAX) >> 1] = name | SAINT_MIN; name += p1 < 0;
-        sa_sint_t p2 = SA[i + 2]; SAm[(p2 & SAINT_MAX) >> 1] = name | SAINT_MIN; name += p2 < 0;
-        sa_sint_t p3 = SA[i + 3]; SAm[(p3 & SAINT_MAX) >> 1] = name | SAINT_MIN; name += p3 < 0;
-    }
-
-    for (j += prefetch_distance + 3; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; SAm[(p & SAINT_MAX) >> 1] = name | SAINT_MIN; name += p < 0;
-    }
-
-    return name;
-}
-
-static fast_sint_t libsais_gather_marked_lms_suffixes(sa_sint_t * RESTRICT SA, sa_sint_t m, fast_sint_t l, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    l -= 1;
-
-    fast_sint_t i, j;
-    for (i = (fast_sint_t)m + omp_block_start + omp_block_size - 1, j = (fast_sint_t)m + omp_block_start + 3; i >= j; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - 0]; SA[l] = s0 & SAINT_MAX; l -= s0 < 0;
-        sa_sint_t s1 = SA[i - 1]; SA[l] = s1 & SAINT_MAX; l -= s1 < 0;
-        sa_sint_t s2 = SA[i - 2]; SA[l] = s2 & SAINT_MAX; l -= s2 < 0;
-        sa_sint_t s3 = SA[i - 3]; SA[l] = s3 & SAINT_MAX; l -= s3 < 0;
-    }
-
-    for (j -= 3; i >= j; i -= 1)
-    {
-        sa_sint_t s = SA[i]; SA[l] = s & SAINT_MAX; l -= s < 0;
-    }
-
-    l += 1;
-
-    return l;
-}
-
-static sa_sint_t libsais_renumber_lms_suffixes_8u_omp(sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t name = 0;
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (m / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : m - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            name = libsais_renumber_lms_suffixes_8u(SA, m, 0, omp_block_start, omp_block_size);
-        }
-    }
-
-    return name;
-}
-
-static void libsais_gather_marked_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t fs, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (((fast_sint_t)n >> 1) / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : ((fast_sint_t)n >> 1) - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            libsais_gather_marked_lms_suffixes(SA, m, (fast_sint_t)n + (fast_sint_t)fs, omp_block_start, omp_block_size);
-        }
-    }
-}
-
-static fast_sint_t libsais_advance_nonunique_lms_suffixes(const sa_sint_t * RESTRICT SAm, fast_sint_t slots, LIBSAIS_NONUNIQUE_SUFFIX * RESTRICT suffixes, fast_sint_t count, fast_sint_t budget)
-{
-    fast_sint_t i;
-    for (i = 0; i < count; i += 1)
-    {
-        fast_sint_t c = suffixes[i].cursor, s = c + 1; while (SAm[s] == 0) { s += 1; }
-
-        suffixes[i].name = s < slots ? SAm[s] & SAINT_MAX : -1; suffixes[i].cursor = (sa_sint_t)s; budget -= 1 + ((s - c) >> 4);
-    }
-
-    return budget;
-}
-
-static fast_sint_t libsais_advance_equal_nonunique_lms_suffixes(const sa_sint_t * RESTRICT SAm, fast_sint_t slots, LIBSAIS_NONUNIQUE_SUFFIX * RESTRICT suffixes, fast_sint_t count, fast_sint_t budget, fast_sint_t limit)
-{
-    fast_sint_t i = count;
-    while (i == count && budget >= limit)
-    {
-        budget = libsais_advance_nonunique_lms_suffixes(SAm, slots, suffixes, count, budget);
-        for (i = 1; i < count && suffixes[i].name == suffixes[0].name; i += 1) {}
-    }
-
-    return budget;
-}
-
-static fast_sint_t libsais_sort_nonunique_lms_suffixes_pair(sa_sint_t * RESTRICT SA, const sa_sint_t * RESTRICT SAm, fast_sint_t slots, fast_sint_t group_start, fast_sint_t budget, fast_sint_t limit)
-{
-    sa_sint_t p0 = SA[group_start + 0] & SAINT_MAX, p1 = SA[group_start + 1] & SAINT_MAX, n0, n1;
-    fast_sint_t c0 = (fast_sint_t)(p0 >> 1), c1 = (fast_sint_t)(p1 >> 1);
-
-    do
-    {
-        fast_sint_t s0 = c0 + 1; while (SAm[s0] == 0) { s0 += 1; }
-        fast_sint_t s1 = c1 + 1; while (SAm[s1] == 0) { s1 += 1; }
-
-        n0 = s0 < slots ? SAm[s0] & SAINT_MAX : -1; n1 = s1 < slots ? SAm[s1] & SAINT_MAX : -1; budget -= 2 + ((s0 - c0) >> 4) + ((s1 - c1) >> 4);
-
-        c0 = s0; c1 = s1;
-    } while (n0 == n1 && budget >= limit);
-
-    if (budget >= limit)
-    {
-        SA[group_start + 0] = n0 < n1 ? p0 : p1;
-        SA[group_start + 1] = n0 < n1 ? p1 : p0;
-    }
-
-    return budget;
-}
-
-static fast_sint_t libsais_sort_nonunique_lms_suffixes_group(sa_sint_t * RESTRICT SA, const sa_sint_t * RESTRICT SAm, fast_sint_t slots, LIBSAIS_NONUNIQUE_SUFFIX * RESTRICT suffixes, fast_sint_t group_start, fast_sint_t group_size, fast_sint_t budget, fast_sint_t limit)
-{
-    if (group_size == 2) { return libsais_sort_nonunique_lms_suffixes_pair(SA, SAm, slots, group_start, budget, limit); }
-
-    sa_sint_t * RESTRICT stack = (sa_sint_t *)(void *)&suffixes[group_size];
-
-    fast_sint_t i, j, top = 0;
-    for (i = 0; i < group_size; i += 1) { sa_sint_t p = SA[group_start + i] & SAINT_MAX; suffixes[i].cursor = p >> 1; suffixes[i].index = p; }
-
-    budget = libsais_advance_equal_nonunique_lms_suffixes(SAm, slots, suffixes, group_size, budget, limit);
-
-    stack[top++] = 0; stack[top++] = (sa_sint_t)group_size;
-    while (top > 0 && budget >= limit)
-    {
-        fast_sint_t hi = stack[--top], lo = stack[--top];
-
-        if (hi - lo == 2)
-        {
-            while (suffixes[lo].name == suffixes[lo + 1].name && budget >= limit) { budget = libsais_advance_nonunique_lms_suffixes(SAm, slots, &suffixes[lo], 2, budget); }
-            if (suffixes[lo].name > suffixes[lo + 1].name) { LIBSAIS_NONUNIQUE_SUFFIX s = suffixes[lo]; suffixes[lo] = suffixes[lo + 1]; suffixes[lo + 1] = s; }
-        }
-        else if (hi - lo <= LIBSAIS_NONUNIQUE_INSERTION_SORT_SIZE)
-        {
-            for (i = lo + 1; i < hi; i += 1)
-            {
-                for (j = i; j > lo && suffixes[j - 1].name > suffixes[j].name; j -= 1) { LIBSAIS_NONUNIQUE_SUFFIX s = suffixes[j - 1]; suffixes[j - 1] = suffixes[j]; suffixes[j] = s; }
-            }
-
-            for (i = lo; i < hi; i = j)
-            {
-                for (j = i + 1; j < hi && suffixes[j].name == suffixes[i].name; j += 1) {}
-                if (j - i > 1) { budget = libsais_advance_equal_nonunique_lms_suffixes(SAm, slots, &suffixes[i], j - i, budget, limit); stack[top++] = (sa_sint_t)i; stack[top++] = (sa_sint_t)j; }
-            }
-        }
-        else
-        {
-            sa_sint_t a = suffixes[lo].name, b = suffixes[lo + ((hi - lo) >> 1)].name, c = suffixes[hi - 1].name;
-            sa_sint_t x = a < b ? a : b, y = a < b ? b : a, v = c < x ? x : (c > y ? y : c);
-
-            fast_sint_t lt = lo, gt = hi;
-            for (i = lo; i < gt; )
-            {
-                LIBSAIS_NONUNIQUE_SUFFIX s = suffixes[i];
-                if (s.name < v) { suffixes[i] = suffixes[lt]; suffixes[lt] = s; lt += 1; i += 1; }
-                else if (s.name > v) { gt -= 1; suffixes[i] = suffixes[gt]; suffixes[gt] = s; }
-                else { i += 1; }
-            }
-
-            if (lt - lo > 1) { budget -= lt - lo; stack[top++] = (sa_sint_t)lo; stack[top++] = (sa_sint_t)lt; }
-            if (hi - gt > 1) { budget -= hi - gt; stack[top++] = (sa_sint_t)gt; stack[top++] = (sa_sint_t)hi; }
-            if (gt - lt > 1) { budget = libsais_advance_equal_nonunique_lms_suffixes(SAm, slots, &suffixes[lt], gt - lt, budget, limit); stack[top++] = (sa_sint_t)lt; stack[top++] = (sa_sint_t)gt; }
-        }
-    }
-
-    if (budget >= limit)
-    {
-        for (i = 0; i < group_size; i += 1) { SA[group_start + i] = suffixes[i].index; }
-    }
-
-    return budget;
-}
-
-static fast_sint_t libsais_sort_nonunique_lms_suffixes(sa_sint_t * RESTRICT SA, const sa_sint_t * RESTRICT SAm, fast_sint_t slots, sa_sint_t * RESTRICT records, LIBSAIS_NONUNIQUE_SUFFIX * RESTRICT suffixes, fast_sint_t capacity, fast_sint_t budget, fast_sint_t * RESTRICT deferred, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    fast_sint_t g, j, count = 0;
-    for (g = omp_block_start, j = omp_block_start + omp_block_size; g < j && budget >= 0; g += 1)
-    {
-        if (g + LIBSAIS_NONUNIQUE_PREFETCH_GROUPS < j)
-        {
-            fast_sint_t p = records[2 * (g + LIBSAIS_NONUNIQUE_PREFETCH_GROUPS) + 0], q = p + records[2 * (g + LIBSAIS_NONUNIQUE_PREFETCH_GROUPS) + 1];
-            for (q = q < p + LIBSAIS_NONUNIQUE_PREFETCH_MEMBERS ? q : p + LIBSAIS_NONUNIQUE_PREFETCH_MEMBERS; p < q; p += 1) { libsais_prefetchr(&SAm[((SA[p] & SAINT_MAX) >> 1) + 1]); }
-        }
-
-        fast_sint_t group_start = records[2 * g + 0], group_size = records[2 * g + 1];
-        fast_sint_t limit = group_size < budget / LIBSAIS_NONUNIQUE_DEFERRED_STEPS ? budget - LIBSAIS_NONUNIQUE_DEFERRED_STEPS * group_size : 0;
-
-        if (4 * group_size <= capacity) { budget = libsais_sort_nonunique_lms_suffixes_group(SA, SAm, slots, suffixes, group_start, group_size, budget, limit); }
-        if (4 * group_size > capacity || (budget >= 0 && budget < limit)) { records[2 * g + 1] = (sa_sint_t)(-group_size); count += 1; }
-    }
-
-    *deferred = count;
-    return budget;
-}
-
-static fast_sint_t libsais_gather_nonunique_lms_suffixes_8u(const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT records, fast_sint_t capacity, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i = omp_block_start, j = omp_block_start + omp_block_size, l = 0;
-    if (i > 0) { while (i < j && SA[i - 1] >= 0) { i += 1; } }
-
-    fast_sint_t group_start = i;
-    for (j -= 7; i < j && l + 10 <= capacity; i += 8)
-    {
-        libsais_prefetchr(&SA[i + prefetch_distance]);
-
-        if (group_start < i || (SA[i + 0] & SA[i + 1] & SA[i + 2] & SA[i + 3] & SA[i + 4] & SA[i + 5] & SA[i + 6] & SA[i + 7]) >= 0)
-        {
-            sa_sint_t s0 = SA[i + 0]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 1); l += (fast_sint_t)((s0 < 0) & (i + 0 > group_start)) << 1; group_start = s0 < 0 ? i + 1 : group_start;
-            sa_sint_t s1 = SA[i + 1]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 2); l += (fast_sint_t)((s1 < 0) & (i + 1 > group_start)) << 1; group_start = s1 < 0 ? i + 2 : group_start;
-            sa_sint_t s2 = SA[i + 2]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 3); l += (fast_sint_t)((s2 < 0) & (i + 2 > group_start)) << 1; group_start = s2 < 0 ? i + 3 : group_start;
-            sa_sint_t s3 = SA[i + 3]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 4); l += (fast_sint_t)((s3 < 0) & (i + 3 > group_start)) << 1; group_start = s3 < 0 ? i + 4 : group_start;
-            sa_sint_t s4 = SA[i + 4]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 5); l += (fast_sint_t)((s4 < 0) & (i + 4 > group_start)) << 1; group_start = s4 < 0 ? i + 5 : group_start;
-            sa_sint_t s5 = SA[i + 5]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 6); l += (fast_sint_t)((s5 < 0) & (i + 5 > group_start)) << 1; group_start = s5 < 0 ? i + 6 : group_start;
-            sa_sint_t s6 = SA[i + 6]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 7); l += (fast_sint_t)((s6 < 0) & (i + 6 > group_start)) << 1; group_start = s6 < 0 ? i + 7 : group_start;
-            sa_sint_t s7 = SA[i + 7]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 8); l += (fast_sint_t)((s7 < 0) & (i + 7 > group_start)) << 1; group_start = s7 < 0 ? i + 8 : group_start;
-        }
-        else
-        {
-            group_start = i + 8;
-        }
-    }
-
-    for (j += 7; i < j && l + 2 <= capacity; i += 1)
-    {
-        sa_sint_t s = SA[i]; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 1); l += (fast_sint_t)((s < 0) & (i > group_start)) << 1; group_start = s < 0 ? i + 1 : group_start;
-    }
-
-    if (i < j) { return -1; }
-
-    if (group_start < i)
-    {
-        while (SA[i] >= 0) { i += 1; }
-
-        if (l + 2 > capacity) { return -1; }
-        records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start + 1); l += 2;
-    }
-
-    return l >> 1;
-}
-
-static fast_sint_t libsais_gather_nonunique_lms_suffixes_32s(const sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t * RESTRICT records, fast_sint_t capacity, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t i = omp_block_start, j = omp_block_start + omp_block_size, l = 0;
-    sa_sint_t p = i > 0 ? SAm[SA[i - 1] >> 1] & SAINT_MAX : -1;
-    if (i > 0) { while (i < j && (SAm[SA[i] >> 1] & SAINT_MAX) == p) { i += 1; } }
-
-    fast_sint_t group_start = i;
-    for (j -= prefetch_distance + 3; i < j && l + 6 <= capacity; i += 4)
-    {
-        libsais_prefetchr(&SA[i + 2 * prefetch_distance]);
-
-        libsais_prefetchr(&SAm[SA[i + prefetch_distance + 0] >> 1]);
-        libsais_prefetchr(&SAm[SA[i + prefetch_distance + 1] >> 1]);
-        libsais_prefetchr(&SAm[SA[i + prefetch_distance + 2] >> 1]);
-        libsais_prefetchr(&SAm[SA[i + prefetch_distance + 3] >> 1]);
-
-        sa_sint_t q0 = SAm[SA[i + 0] >> 1] & SAINT_MAX; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i + 0 - group_start); l += (fast_sint_t)((q0 != p) & (i + 0 - group_start > 1)) << 1; group_start = q0 != p ? i + 0 : group_start; p = q0;
-        sa_sint_t q1 = SAm[SA[i + 1] >> 1] & SAINT_MAX; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i + 1 - group_start); l += (fast_sint_t)((q1 != p) & (i + 1 - group_start > 1)) << 1; group_start = q1 != p ? i + 1 : group_start; p = q1;
-        sa_sint_t q2 = SAm[SA[i + 2] >> 1] & SAINT_MAX; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i + 2 - group_start); l += (fast_sint_t)((q2 != p) & (i + 2 - group_start > 1)) << 1; group_start = q2 != p ? i + 2 : group_start; p = q2;
-        sa_sint_t q3 = SAm[SA[i + 3] >> 1] & SAINT_MAX; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i + 3 - group_start); l += (fast_sint_t)((q3 != p) & (i + 3 - group_start > 1)) << 1; group_start = q3 != p ? i + 3 : group_start; p = q3;
-    }
-
-    for (j += prefetch_distance + 3; i < j && l + 2 <= capacity; i += 1)
-    {
-        sa_sint_t q = SAm[SA[i] >> 1] & SAINT_MAX; records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start); l += (fast_sint_t)((q != p) & (i - group_start > 1)) << 1; group_start = q != p ? i : group_start; p = q;
-    }
-
-    if (i < j) { return -1; }
-
-    if (group_start < j)
-    {
-        while (i < m && (SAm[SA[i] >> 1] & SAINT_MAX) == p) { i += 1; }
-
-        if (i - group_start > 1)
-        {
-            if (l + 2 > capacity) { return -1; }
-            records[l + 0] = (sa_sint_t)group_start; records[l + 1] = (sa_sint_t)(i - group_start); l += 2;
-        }
-    }
-
-    return l >> 1;
-}
-
-static fast_sint_t libsais_gather_nonunique_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t * RESTRICT records, fast_sint_t capacity, sa_sint_t marked, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t groups = 0;
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (m / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : m - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            groups = marked
-                ? libsais_gather_nonunique_lms_suffixes_8u(SA, records, capacity, omp_block_start, omp_block_size)
-                : libsais_gather_nonunique_lms_suffixes_32s(SA, m, records, capacity, omp_block_start, omp_block_size);
-        }
-    }
-
-    return groups;
-}
-
-static void libsais_rank_nonunique_lms_suffixes(sa_sint_t * RESTRICT SA, sa_sint_t m, const sa_sint_t * RESTRICT records, fast_sint_t groups, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t lo = 0, hi = groups;
-    while (lo < hi)
-    {
-        fast_sint_t mid = lo + ((hi - lo) >> 1), size = records[2 * mid + 1] > 0 ? records[2 * mid + 1] : -records[2 * mid + 1];
-        if ((fast_sint_t)records[2 * mid + 0] + size <= omp_block_start) { lo = mid + 1; } else { hi = mid; }
-    }
-
-    fast_sint_t g, i = omp_block_start, j = omp_block_start + omp_block_size;
-    for (g = lo; g <= groups && i < j; g += 1)
-    {
-        if (g == groups || records[2 * g + 1] < 0)
-        {
-            fast_sint_t group_start = g < groups ? (fast_sint_t)records[2 * g + 0] : j, group_end = g < groups ? group_start - (fast_sint_t)records[2 * g + 1] : j;
-
-            for (; i < (group_start < j ? group_start : j); i += 1)
-            {
-                if (i + prefetch_distance < j) { libsais_prefetchw(&SAm[(SA[i + prefetch_distance] & SAINT_MAX) >> 1]); }
-                SAm[(SA[i] & SAINT_MAX) >> 1] = (sa_sint_t)(i + 1) | SAINT_MIN;
-            }
-
-            for (; i < (group_end < j ? group_end : j); i += 1) { SAm[(SA[i] & SAINT_MAX) >> 1] = (sa_sint_t)(group_start + 1) | SAINT_MIN; }
-        }
-    }
-}
-
-static void libsais_rank_nonunique_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t m, const sa_sint_t * RESTRICT records, fast_sint_t groups, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = m;
-        libsais_rank_nonunique_lms_suffixes(SA, m, records, groups, omp_block_start, omp_block_size);
-    }
-}
-
-static void libsais_rename_nonunique_lms_suffixes(sa_sint_t * RESTRICT SA, sa_sint_t m, const sa_sint_t * RESTRICT records, fast_sint_t groups, sa_sint_t marked)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t i, g = 0, ties = 0;
-    for (i = 0; i < m; i += 1)
-    {
-        if (i + prefetch_distance < m) { libsais_prefetchw(&SAm[(SA[i + prefetch_distance] & SAINT_MAX) >> 1]); }
-
-        fast_sint_t group_start = g < groups ? (fast_sint_t)records[2 * g + 0] : m, group_size = g < groups ? (fast_sint_t)records[2 * g + 1] : 1;
-        if (i < group_start)
-        {
-            sa_sint_t name = (sa_sint_t)(i - ties); SAm[(SA[i] & SAINT_MAX) >> 1] = marked ? name | SAINT_MIN : (name + 1) | SAINT_MIN;
-        }
-        else
-        {
-            sa_sint_t name = (sa_sint_t)(group_start - ties); SAm[(SA[i] & SAINT_MAX) >> 1] = marked ? name | SAINT_MIN : name + 1;
-            if (i == group_start + group_size - 1) { ties += group_size - 1; g += 1; }
-        }
-    }
-}
-
-static sa_sint_t libsais_sample_nonunique_lms_suffixes(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t marked, fast_sint_t limit)
-{
-    fast_sint_t slots = (fast_sint_t)n >> 1, samples = ((fast_sint_t)m >> 7) < LIBSAIS_NONUNIQUE_SAMPLES ? ((fast_sint_t)m >> 7) : LIBSAIS_NONUNIQUE_SAMPLES;
-    fast_sint_t stride = samples > 0 ? ((fast_sint_t)m - 1) / samples : 0, steps = 0, scanned = 0, i;
-
-    sa_sint_t * RESTRICT SAm = &SA[m]; SAm[slots] = SAINT_MIN;
-
-    for (i = 0; i < samples * stride && scanned <= (fast_sint_t)m && 8 * steps <= limit * samples; i += stride)
-    {
-        sa_sint_t p0 = SA[i] & SAINT_MAX, p1 = SA[i + 1] & SAINT_MAX;
-
-        if (marked ? SA[i] >= 0 : (SAm[p0 >> 1] & SAINT_MAX) == (SAm[p1 >> 1] & SAINT_MAX))
-        {
-            fast_sint_t c0 = (fast_sint_t)(p0 >> 1), c1 = (fast_sint_t)(p1 >> 1), t = 0; sa_sint_t n0, n1;
-
-            do
-            {
-                fast_sint_t s0 = c0 + 1; while (SAm[s0] == 0) { s0 += 1; }
-                fast_sint_t s1 = c1 + 1; while (SAm[s1] == 0) { s1 += 1; }
-
-                n0 = s0 < slots ? SAm[s0] & SAINT_MAX : -1; n1 = s1 < slots ? SAm[s1] & SAINT_MAX : -1;
-                scanned += (s0 - c0) + (s1 - c1); c0 = s0; c1 = s1; t += 1;
-            } while (n0 == n1 && t < LIBSAIS_NONUNIQUE_DEFERRED_STEPS);
-
-            steps += t;
-        }
-    }
-
-    return scanned <= (fast_sint_t)m && 8 * steps <= limit * samples;
-}
-
-static sa_sint_t libsais_sort_nonunique_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t name, sa_sint_t * RESTRICT records, fast_sint_t groups, sa_sint_t marked, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t slots = (fast_sint_t)n >> 1, budget = LIBSAIS_NONUNIQUE_BUDGET_STEPS * (fast_sint_t)m, deferred = 0;
-    fast_sint_t capacity = (fast_sint_t)n - (fast_sint_t)m - slots - 1 - 2 * groups;
-
-    sa_sint_t * RESTRICT SAm = &SA[m]; SAm[slots] = SAINT_MIN;
-    sa_sint_t * RESTRICT scratch = &records[2 * groups];
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (groups / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : groups - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            budget = libsais_sort_nonunique_lms_suffixes(SA, SAm, slots, records, (LIBSAIS_NONUNIQUE_SUFFIX *)(void *)scratch, capacity, budget, &deferred, omp_block_start, omp_block_size);
-        }
-    }
-
-    if (budget < 0) { return name; }
-    if (deferred == 0) { return m; }
-
-    libsais_rank_nonunique_lms_suffixes_omp(SA, m, records, groups, threads);
-
-    fast_sint_t g;
-    for (g = 0; g < groups && budget >= 0; g += 1)
-    {
-        if (records[2 * g + 1] < 0)
-        {
-            fast_sint_t group_start = records[2 * g + 0], group_size = -(fast_sint_t)records[2 * g + 1];
-            records[2 * g + 1] = (sa_sint_t)group_size;
-
-            budget = 4 * group_size <= capacity ? libsais_sort_nonunique_lms_suffixes_group(SA, SAm, slots, (LIBSAIS_NONUNIQUE_SUFFIX *)(void *)scratch, group_start, group_size, budget, 0) : -1;
-
-            if (budget >= 0)
-            {
-                fast_sint_t i; for (i = 0; i < group_size; i += 1) { SAm[(SA[group_start + i] & SAINT_MAX) >> 1] = (sa_sint_t)(group_start + i + 1) | SAINT_MIN; }
-            }
-        }
-    }
-
-    for (; g < groups; g += 1) { if (records[2 * g + 1] < 0) { records[2 * g + 1] = -records[2 * g + 1]; } }
-
-    if (budget >= 0) { return m; }
-
-    libsais_rename_nonunique_lms_suffixes(SA, m, records, groups, marked);
-    return name;
-}
-
-static sa_sint_t libsais_resolve_nonunique_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t name, sa_sint_t marked, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fast_sint_t slots = (fast_sint_t)n >> 1, ties = (fast_sint_t)m - (fast_sint_t)name, limit = threads > 1 ? ((fast_sint_t)m < 262144 ? 6 : 5) : 4;
-
-    if (ties > 0 && (fast_sint_t)m + slots + 1 <= (fast_sint_t)n && (ties <= ((fast_sint_t)m >> 3) + ((fast_sint_t)m >> 4) || (ties <= ((fast_sint_t)m >> 3) * limit && libsais_sample_nonunique_lms_suffixes(SA, n, m, marked, limit))))
-    {
-        sa_sint_t * RESTRICT records = &SA[(fast_sint_t)m + slots + 1];
-
-        fast_sint_t groups = libsais_gather_nonunique_lms_suffixes_omp(SA, m, records, (fast_sint_t)n - (fast_sint_t)m - slots - 1, marked, threads, thread_state);
-        if (groups >= 0) { name = libsais_sort_nonunique_lms_suffixes_omp(SA, n, m, name, records, groups, marked, threads, thread_state); }
-    }
-
-    return name;
-}
-
-static sa_sint_t libsais_renumber_and_gather_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t fs, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    memset(&SA[m], 0, ((size_t)n >> 1) * sizeof(sa_sint_t));
-
-    sa_sint_t name = libsais_renumber_lms_suffixes_8u_omp(SA, m, threads, thread_state);
-    name = libsais_resolve_nonunique_lms_suffixes_omp(SA, n, m, name, 1, threads, thread_state);
-    if (name < m)
-    {
-        libsais_gather_marked_lms_suffixes_omp(SA, n, m, fs, threads, thread_state);
-    }
-    else
-    {
-        fast_sint_t i; for (i = 0; i < m; i += 1) { SA[i] &= SAINT_MAX; }
-    }
-
-    return name;
-}
-
-static sa_sint_t libsais_renumber_distinct_lms_suffixes_32s_4k(sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t name, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t i, j; sa_sint_t p0, p1, p2, p3 = 0;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 0] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 1] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 2] & SAINT_MAX) >> 1]);
-        libsais_prefetchw(&SAm[(SA[i + prefetch_distance + 3] & SAINT_MAX) >> 1]);
-
-        p0 = SA[i + 0]; SAm[(SA[i + 0] = p0 & SAINT_MAX) >> 1] = name | (p0 & p3 & SAINT_MIN); name += p0 < 0;
-        p1 = SA[i + 1]; SAm[(SA[i + 1] = p1 & SAINT_MAX) >> 1] = name | (p1 & p0 & SAINT_MIN); name += p1 < 0;
-        p2 = SA[i + 2]; SAm[(SA[i + 2] = p2 & SAINT_MAX) >> 1] = name | (p2 & p1 & SAINT_MIN); name += p2 < 0;
-        p3 = SA[i + 3]; SAm[(SA[i + 3] = p3 & SAINT_MAX) >> 1] = name | (p3 & p2 & SAINT_MIN); name += p3 < 0;
-    }
-
-    for (j += prefetch_distance + 3; i < j; i += 1)
-    {
-        p2 = p3; p3 = SA[i]; SAm[(SA[i] = p3 & SAINT_MAX) >> 1] = name | (p3 & p2 & SAINT_MIN); name += p3 < 0;
-    }
-
-    return name;
-}
-
-static void libsais_mark_distinct_lms_suffixes_32s(sa_sint_t * RESTRICT SA, sa_sint_t m, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j; sa_sint_t p0, p1, p2, p3, mask = SAINT_MAX;
-    for (i = (fast_sint_t)m + omp_block_start, j = (fast_sint_t)m + omp_block_start + omp_block_size - 3; i < j; i += 4)
-    {
-        libsais_prefetchw(&SA[i + prefetch_distance]);
-
-        p0 = SA[i + 0]; SA[i + 0] = p0 & mask; mask = (p0 != 0) ? (p0 | SAINT_MAX) : mask;
-        p1 = SA[i + 1]; SA[i + 1] = p1 & mask; mask = (p1 != 0) ? (p1 | SAINT_MAX) : mask;
-        p2 = SA[i + 2]; SA[i + 2] = p2 & mask; mask = (p2 != 0) ? (p2 | SAINT_MAX) : mask;
-        p3 = SA[i + 3]; SA[i + 3] = p3 & mask; mask = (p3 != 0) ? (p3 | SAINT_MAX) : mask;
-    }
-
-    for (j += 3; i < j; i += 1)
-    {
-        p3 = SA[i]; SA[i] = p3 & mask; mask = (p3 != 0) ? (p3 | SAINT_MAX) : mask;
-    }
-}
-
-static void libsais_clamp_lms_suffixes_length_32s(sa_sint_t * RESTRICT SA, sa_sint_t m, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3; i < j; i += 4)
-    {
-        libsais_prefetchw(&SAm[i + prefetch_distance]);
-
-        SAm[i + 0] = (SAm[i + 0] < 0 ? SAm[i + 0] : 0) & SAINT_MAX;
-        SAm[i + 1] = (SAm[i + 1] < 0 ? SAm[i + 1] : 0) & SAINT_MAX;
-        SAm[i + 2] = (SAm[i + 2] < 0 ? SAm[i + 2] : 0) & SAINT_MAX;
-        SAm[i + 3] = (SAm[i + 3] < 0 ? SAm[i + 3] : 0) & SAINT_MAX;
-    }
-
-    for (j += 3; i < j; i += 1)
-    {
-        SAm[i] = (SAm[i] < 0 ? SAm[i] : 0) & SAINT_MAX;
-    }
-}
-
-static sa_sint_t libsais_renumber_distinct_lms_suffixes_32s_4k_omp(sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t name = 0;
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (m / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : m - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            name = libsais_renumber_distinct_lms_suffixes_32s_4k(SA, m, 1, omp_block_start, omp_block_size);
-        }
-    }
-
-    return name - 1;
-}
-
-static void libsais_mark_distinct_lms_suffixes_32s_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = (fast_sint_t)n >> 1;
-        libsais_mark_distinct_lms_suffixes_32s(SA, m, omp_block_start, omp_block_size);
-    }
-}
-
-static void libsais_clamp_lms_suffixes_length_32s_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = (fast_sint_t)n >> 1;
-        libsais_clamp_lms_suffixes_length_32s(SA, m, omp_block_start, omp_block_size);
-    }
-}
-
-static sa_sint_t libsais_renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    memset(&SA[m], 0, ((size_t)n >> 1) * sizeof(sa_sint_t));
-
-    sa_sint_t name = libsais_renumber_distinct_lms_suffixes_32s_4k_omp(SA, m, threads, thread_state);
-    name = libsais_resolve_nonunique_lms_suffixes_omp(SA, n, m, name, 0, threads, thread_state);
-    if (name < m)
-    {
-        libsais_mark_distinct_lms_suffixes_32s_omp(SA, n, m, threads);
-    }
-
-    return name;
-}
-
-static sa_sint_t libsais_renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    {
-        libsais_gather_lms_suffixes_32s(T, SA, n);
-
-        memset(&SA[m], 0, ((size_t)n - (size_t)m - (size_t)m) * sizeof(sa_sint_t));
-
-        fast_sint_t i, j;
-        for (i = (fast_sint_t)n - (fast_sint_t)m, j = (fast_sint_t)n - 1 - prefetch_distance - 3; i < j; i += 4)
-        {
-            libsais_prefetchr(&SA[i + 2 * prefetch_distance]);
-
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 0]) >> 1]);
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 1]) >> 1]);
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 2]) >> 1]);
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 3]) >> 1]);
-
-            SAm[((sa_uint_t)SA[i + 0]) >> 1] = SA[i + 1] - SA[i + 0] + 1 + SAINT_MIN;
-            SAm[((sa_uint_t)SA[i + 1]) >> 1] = SA[i + 2] - SA[i + 1] + 1 + SAINT_MIN;
-            SAm[((sa_uint_t)SA[i + 2]) >> 1] = SA[i + 3] - SA[i + 2] + 1 + SAINT_MIN;
-            SAm[((sa_uint_t)SA[i + 3]) >> 1] = SA[i + 4] - SA[i + 3] + 1 + SAINT_MIN;
-        }
-
-        for (j += prefetch_distance + 3; i < j; i += 1)
-        {
-            SAm[((sa_uint_t)SA[i]) >> 1] = SA[i + 1] - SA[i] + 1 + SAINT_MIN;
-        }
-
-        SAm[((sa_uint_t)SA[n - 1]) >> 1] = 1 + SAINT_MIN;
-    }
-
-    {
-        libsais_clamp_lms_suffixes_length_32s_omp(SA, n, m, threads);
-    }
-
-    sa_sint_t name = 1;
-
-    {
-        fast_sint_t i, j, p = SA[0], plen = SAm[p >> 1]; sa_sint_t pdiff = SAINT_MIN;
-        for (i = 1, j = m - prefetch_distance - 1; i < j; i += 2)
-        {
-            libsais_prefetchr(&SA[i + 2 * prefetch_distance]);
-            
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 0]) >> 1]); libsais_prefetchr(&T[((sa_uint_t)SA[i + prefetch_distance + 0])]);
-            libsais_prefetchw(&SAm[((sa_uint_t)SA[i + prefetch_distance + 1]) >> 1]); libsais_prefetchr(&T[((sa_uint_t)SA[i + prefetch_distance + 1])]);
-
-            fast_sint_t q = SA[i + 0], qlen = SAm[q >> 1]; sa_sint_t qdiff = SAINT_MIN;
-            if (plen == qlen) { fast_sint_t l = 0; do { if (T[p + l] != T[q + l]) { break; } } while (++l < qlen); qdiff = (sa_sint_t)(l - qlen) & SAINT_MIN; }
-            SAm[p >> 1] = name | (pdiff & qdiff); name += (qdiff < 0);
-
-            p = SA[i + 1]; plen = SAm[p >> 1]; pdiff = SAINT_MIN;
-            if (qlen == plen) { fast_sint_t l = 0; do { if (T[q + l] != T[p + l]) { break; } } while (++l < plen); pdiff = (sa_sint_t)(l - plen) & SAINT_MIN; }
-            SAm[q >> 1] = name | (qdiff & pdiff); name += (pdiff < 0);
-        }
-
-        for (j += prefetch_distance + 1; i < j; i += 1)
-        {
-            fast_sint_t q = SA[i], qlen = SAm[q >> 1]; sa_sint_t qdiff = SAINT_MIN;
-            if (plen == qlen) { fast_sint_t l = 0; do { if (T[p + l] != T[q + l]) { break; } } while (++l < plen); qdiff = (sa_sint_t)(l - plen) & SAINT_MIN; }
-            SAm[p >> 1] = name | (pdiff & qdiff); name += (qdiff < 0);
-
-            p = q; plen = qlen; pdiff = qdiff;
-        }
-
-        SAm[p >> 1] = name | pdiff; name++;
-    }
-
-    name = libsais_resolve_nonunique_lms_suffixes_omp(SA, n, m, name - 1, 0, threads, thread_state) + 1;
-
-    if (name <= m)
-    {
-        libsais_mark_distinct_lms_suffixes_32s_omp(SA, n, m, threads);
-    }
-
-    return name - 1;
-}
-
-static void libsais_reconstruct_lms_suffixes(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT SAnm = &SA[n - m];
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        libsais_prefetchr(&SAnm[SA[i + prefetch_distance + 0]]);
-        libsais_prefetchr(&SAnm[SA[i + prefetch_distance + 1]]);
-        libsais_prefetchr(&SAnm[SA[i + prefetch_distance + 2]]);
-        libsais_prefetchr(&SAnm[SA[i + prefetch_distance + 3]]);
-
-        SA[i + 0] = SAnm[SA[i + 0]];
-        SA[i + 1] = SAnm[SA[i + 1]];
-        SA[i + 2] = SAnm[SA[i + 2]];
-        SA[i + 3] = SAnm[SA[i + 3]];
-    }
-
-    for (j += prefetch_distance + 3; i < j; i += 1)
-    {
-        SA[i] = SAnm[SA[i]];
-    }
-}
-
-static void libsais_reconstruct_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads)
-{
-    {
-        UNUSED(threads);
-
-        fast_sint_t omp_block_start   = 0;
-        fast_sint_t omp_block_size    = m;
-
-        libsais_reconstruct_lms_suffixes(SA, n, m, omp_block_start, omp_block_size);
-    }
-}
-
-static void libsais_place_lms_suffixes_interval_8u(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t flags, sa_sint_t * RESTRICT buckets)
-{
-    if (flags & LIBSAIS_FLAGS_GSA) { buckets[7 * ALPHABET_SIZE]--; }
-
-    {
-        const sa_sint_t * RESTRICT bucket_end = &buckets[7 * ALPHABET_SIZE];
-
-        fast_sint_t c, j = n;
-        for (c = ALPHABET_SIZE - 2; c >= 0; --c)
-        {
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX2(c, 1) + BUCKETS_INDEX2(1, 0)] - (fast_sint_t)buckets[BUCKETS_INDEX2(c, 1)];
-            if (l > 0)
-            {
-                fast_sint_t i = bucket_end[c];
-                if (j - i > 0)
-                {
-                    memset(&SA[i], 0, (size_t)(j - i) * sizeof(sa_sint_t));
-                }
-
-                memmove(&SA[j = (i - l)], &SA[m -= (sa_sint_t)l], (size_t)l * sizeof(sa_sint_t));
-            }
-        }
-
-        memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-    }
-
-    if (flags & LIBSAIS_FLAGS_GSA) { buckets[7 * ALPHABET_SIZE]++; }
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-    #define libsais_ctz64(x) ((fast_sint_t)__builtin_ctzll((unsigned long long)(x)))
-#elif defined(_M_X64) || defined(_M_ARM64)
-    static fast_sint_t libsais_ctz64(uint64_t x) { unsigned long index; _BitScanForward64(&index, x); return (fast_sint_t)index; }
-#else
-    static fast_sint_t libsais_ctz64(uint64_t x) { unsigned long index; if ((uint32_t)x != 0) { _BitScanForward(&index, (unsigned long)(uint32_t)x); return (fast_sint_t)index; } _BitScanForward(&index, (unsigned long)(uint32_t)(x >> 32)); return (fast_sint_t)index + 32; }
-#endif
-
-#define LIBSAIS_PLACE_CHUNK_SIZE        (16)
-
-static fast_sint_t libsais_place_lms_suffixes_bucket_32s(sa_sint_t * RESTRICT SA, fast_sint_t i, fast_sint_t j, fast_sint_t l, fast_sint_t m)
-{
-    if ((((fast_uint_t)(j - i)) | ((fast_uint_t)l)) < (fast_uint_t)LIBSAIS_PLACE_CHUNK_SIZE && i - m >= LIBSAIS_PLACE_CHUNK_SIZE && m >= LIBSAIS_PLACE_CHUNK_SIZE)
-    {
-        sa_sint_t chunk[LIBSAIS_PLACE_CHUNK_SIZE];
-
-        memcpy(chunk, &SA[m - LIBSAIS_PLACE_CHUNK_SIZE], sizeof(chunk));
-        memset(&SA[j - LIBSAIS_PLACE_CHUNK_SIZE], 0, sizeof(chunk));
-        memcpy(&SA[i - LIBSAIS_PLACE_CHUNK_SIZE], chunk, sizeof(chunk));
-    }
-    else
-    {
-        if (j - i > 0)
-        {
-            memset(&SA[i], 0, (size_t)(j - i) * sizeof(sa_sint_t));
-        }
-
-        memmove(&SA[i - l], &SA[m - l], (size_t)l * sizeof(sa_sint_t));
-    }
-
-    return i - l;
-}
-
-static fast_sint_t libsais_place_lms_suffixes_gap_32s(sa_sint_t * RESTRICT SA, fast_sint_t bucket_end, fast_sint_t l, fast_sint_t i)
-{
-    if (l - bucket_end < LIBSAIS_PLACE_CHUNK_SIZE && l - LIBSAIS_PLACE_CHUNK_SIZE >= i)
-    {
-        memset(&SA[l - LIBSAIS_PLACE_CHUNK_SIZE], 0, LIBSAIS_PLACE_CHUNK_SIZE * sizeof(sa_sint_t));
-    }
-    else
-    {
-        memset(&SA[bucket_end], 0, (size_t)(l - bucket_end) * sizeof(sa_sint_t));
-    }
-
-    return bucket_end;
-}
-
-static void libsais_place_lms_suffixes_interval_32s_4k(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, const sa_sint_t * RESTRICT buckets)
-{
-    const sa_sint_t * RESTRICT bucket_end = &buckets[3 * (fast_sint_t)k];
-
-    fast_sint_t c, j = n;
-    for (c = (fast_sint_t)k - 2; c >= 0; c -= 64)
-    {
-        fast_sint_t s, group_end = c >= 63 ? c - 63 : 0; uint64_t mask = 0;
-        for (s = c; s >= group_end; --s) { mask |= (uint64_t)((fast_sint_t)buckets[BUCKETS_INDEX2(s, 1) + BUCKETS_INDEX2(1, 0)] - (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)] > 0) << (c - s); }
-
-        while (mask != 0)
-        {
-            s = c - libsais_ctz64(mask); mask &= mask - 1;
-
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1) + BUCKETS_INDEX2(1, 0)] - (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)];
-            j = libsais_place_lms_suffixes_bucket_32s(SA, bucket_end[s], j, l, m); m -= (sa_sint_t)l;
-        }
-    }
-
-    memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-}
-
-static void libsais_place_lms_suffixes_interval_32s_2k(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, const sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t c, j = n;
-    for (c = (fast_sint_t)k - 2; c >= 0; c -= 64)
-    {
-        fast_sint_t s, group_end = c >= 63 ? c - 63 : 0; uint64_t mask = 0;
-        for (s = c; s >= group_end; --s) { mask |= (uint64_t)((fast_sint_t)buckets[BUCKETS_INDEX2(s, 1) + BUCKETS_INDEX2(1, 0)] - (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)] > 0) << (c - s); }
-
-        while (mask != 0)
-        {
-            s = c - libsais_ctz64(mask); mask &= mask - 1;
-
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1) + BUCKETS_INDEX2(1, 0)] - (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)];
-            j = libsais_place_lms_suffixes_bucket_32s(SA, buckets[BUCKETS_INDEX2(s, 0)], j, l, m); m -= (sa_sint_t)l;
-        }
-    }
-
-    memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-}
-
-static void libsais_place_lms_suffixes_interval_32s_1k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t k, sa_sint_t m, sa_sint_t * RESTRICT buckets)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t c = k - 1; fast_sint_t i, l = buckets[c];
-    for (i = (fast_sint_t)m - 1; i >= prefetch_distance + 3; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - 2 * prefetch_distance]);
-
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 0]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 1]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 2]]);
-        libsais_prefetchr(&T[SA[i - prefetch_distance - 3]]);
-
-        sa_sint_t p0 = SA[i - 0]; if (T[p0] != c) { c = T[p0]; l = libsais_place_lms_suffixes_gap_32s(SA, buckets[c], l, i - 0); } SA[--l] = p0;
-        sa_sint_t p1 = SA[i - 1]; if (T[p1] != c) { c = T[p1]; l = libsais_place_lms_suffixes_gap_32s(SA, buckets[c], l, i - 1); } SA[--l] = p1;
-        sa_sint_t p2 = SA[i - 2]; if (T[p2] != c) { c = T[p2]; l = libsais_place_lms_suffixes_gap_32s(SA, buckets[c], l, i - 2); } SA[--l] = p2;
-        sa_sint_t p3 = SA[i - 3]; if (T[p3] != c) { c = T[p3]; l = libsais_place_lms_suffixes_gap_32s(SA, buckets[c], l, i - 3); } SA[--l] = p3;
-    }
-
-    for (; i >= 0; i -= 1)
-    {
-        sa_sint_t p = SA[i]; if (T[p] != c) { c = T[p]; l = libsais_place_lms_suffixes_gap_32s(SA, buckets[c], l, i); } SA[--l] = p;
-    }
-
-    memset(&SA[0], 0, (size_t)l * sizeof(sa_sint_t));
-}
-
-static void libsais_place_lms_suffixes_histogram_32s_6k(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, const sa_sint_t * RESTRICT buckets)
-{
-    const sa_sint_t * RESTRICT bucket_end = &buckets[5 * (fast_sint_t)k];
-
-    fast_sint_t c, j = n;
-    for (c = (fast_sint_t)k - 2; c >= 0; c -= 64)
-    {
-        fast_sint_t s, group_end = c >= 63 ? c - 63 : 0; uint64_t mask = 0;
-        for (s = c; s >= group_end; --s) { mask |= (uint64_t)((fast_sint_t)buckets[BUCKETS_INDEX4(s, 1)] > 0) << (c - s); }
-
-        while (mask != 0)
-        {
-            s = c - libsais_ctz64(mask); mask &= mask - 1;
-
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX4(s, 1)];
-            j = libsais_place_lms_suffixes_bucket_32s(SA, bucket_end[s], j, l, m); m -= (sa_sint_t)l;
-        }
-    }
-
-    memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-}
-
-static void libsais_place_lms_suffixes_histogram_32s_4k(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, const sa_sint_t * RESTRICT buckets)
-{
-    const sa_sint_t * RESTRICT bucket_end = &buckets[3 * (fast_sint_t)k];
-
-    fast_sint_t c, j = n;
-    for (c = (fast_sint_t)k - 2; c >= 0; c -= 64)
-    {
-        fast_sint_t s, group_end = c >= 63 ? c - 63 : 0; uint64_t mask = 0;
-        for (s = c; s >= group_end; --s) { mask |= (uint64_t)((fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)] > 0) << (c - s); }
-
-        while (mask != 0)
-        {
-            s = c - libsais_ctz64(mask); mask &= mask - 1;
-
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)];
-            j = libsais_place_lms_suffixes_bucket_32s(SA, bucket_end[s], j, l, m); m -= (sa_sint_t)l;
-        }
-    }
-
-    memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-}
-
-static void libsais_place_lms_suffixes_histogram_32s_2k(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, const sa_sint_t * RESTRICT buckets)
-{
-    fast_sint_t c, j = n;
-    for (c = (fast_sint_t)k - 2; c >= 0; c -= 64)
-    {
-        fast_sint_t s, group_end = c >= 63 ? c - 63 : 0; uint64_t mask = 0;
-        for (s = c; s >= group_end; --s) { mask |= (uint64_t)((fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)] > 0) << (c - s); }
-
-        while (mask != 0)
-        {
-            s = c - libsais_ctz64(mask); mask &= mask - 1;
-
-            fast_sint_t l = (fast_sint_t)buckets[BUCKETS_INDEX2(s, 1)];
-            j = libsais_place_lms_suffixes_bucket_32s(SA, buckets[BUCKETS_INDEX2(s, 0)], j, l, m); m -= (sa_sint_t)l;
-        }
-    }
-
-    memset(&SA[0], 0, (size_t)j * sizeof(sa_sint_t));
-}
-
-static void libsais_final_bwt_scan_left_to_right_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + prefetch_distance + 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i + prefetch_distance + 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; if (p0 > 0) { p0--; SA[i + 0] = T[p0] | SAINT_MIN; SA[induction_bucket[T[p0]]++] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] < T[p0]) << (SAINT_BIT - 1)); } else { SA[i + 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i + 1]; if (p1 > 0) { p1--; SA[i + 1] = T[p1] | SAINT_MIN; SA[induction_bucket[T[p1]]++] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] < T[p1]) << (SAINT_BIT - 1)); } else { SA[i + 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j += prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { p--; SA[i] = T[p] | SAINT_MIN; SA[induction_bucket[T[p]]++] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] < T[p]) << (SAINT_BIT - 1)); } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-static void libsais_final_bwt_aux_scan_left_to_right_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t rm, sa_sint_t * RESTRICT I, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + prefetch_distance + 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i + prefetch_distance + 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; if (p0 > 0) { p0--; SA[i + 0] = T[p0] | SAINT_MIN; SA[induction_bucket[T[p0]]++] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] < T[p0]) << (SAINT_BIT - 1)); if ((p0 & rm) == 0) { I[p0 / (rm + 1)] = induction_bucket[T[p0]]; }} else { SA[i + 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i + 1]; if (p1 > 0) { p1--; SA[i + 1] = T[p1] | SAINT_MIN; SA[induction_bucket[T[p1]]++] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] < T[p1]) << (SAINT_BIT - 1)); if ((p1 & rm) == 0) { I[p1 / (rm + 1)] = induction_bucket[T[p1]]; }} else { SA[i + 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j += prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { p--; SA[i] = T[p] | SAINT_MIN; SA[induction_bucket[T[p]]++] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] < T[p]) << (SAINT_BIT - 1)); if ((p & rm) == 0) { I[p / (rm + 1)] = induction_bucket[T[p]]; } } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-static sa_sint_t libsais_final_bwt_cyclic_scan_left_to_right_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t origin, sa_sint_t index, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + prefetch_distance + 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i + prefetch_distance + 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; if (p0 > 0) { p0--; SA[i + 0] = T[p0] | SAINT_MIN; SA[induction_bucket[T[p0]]++] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] < T[p0]) << (SAINT_BIT - 1)); if (p0 == origin) { index = induction_bucket[T[p0]] - 1; } } else { SA[i + 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i + 1]; if (p1 > 0) { p1--; SA[i + 1] = T[p1] | SAINT_MIN; SA[induction_bucket[T[p1]]++] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] < T[p1]) << (SAINT_BIT - 1)); if (p1 == origin) { index = induction_bucket[T[p1]] - 1; } } else { SA[i + 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j += prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { p--; SA[i] = T[p] | SAINT_MIN; SA[induction_bucket[T[p]]++] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] < T[p]) << (SAINT_BIT - 1)); if (p == origin) { index = induction_bucket[T[p]] - 1; } } else { SA[i] = p & SAINT_MAX; }
-    }
-
-    return index;
-}
-
-static void libsais_final_sorting_scan_left_to_right_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + prefetch_distance + 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i + prefetch_distance + 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; SA[i + 0] = p0 ^ SAINT_MIN; if (p0 > 0) { p0--; SA[induction_bucket[T[p0]]++] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] < T[p0]) << (SAINT_BIT - 1)); }
-        sa_sint_t p1 = SA[i + 1]; SA[i + 1] = p1 ^ SAINT_MIN; if (p1 > 0) { p1--; SA[induction_bucket[T[p1]]++] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] < T[p1]) << (SAINT_BIT - 1)); }
-    }
-
-    for (j += prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; SA[i] = p ^ SAINT_MIN; if (p > 0) { p--; SA[induction_bucket[T[p]]++] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] < T[p]) << (SAINT_BIT - 1)); }
-    }
-}
-
-static void libsais_final_sorting_scan_left_to_right_32s(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 2 * prefetch_distance - 1; i < j; i += 2)
-    {
-        libsais_prefetchw(&SA[i + 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i + 2 * prefetch_distance + 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 1)]; libsais_prefetchr(Ts0 - 1);
-        sa_sint_t s1 = SA[i + 2 * prefetch_distance + 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 1)]; libsais_prefetchr(Ts1 - 1);
-        sa_sint_t s2 = SA[i + 1 * prefetch_distance + 0]; const sa_sint_t * Ts2 = &T[(sa_uint_t)(s2 > 0 ? s2 : 2)]; libsais_prefetchw(&induction_bucket[Ts2[-1]]); libsais_prefetchr(Ts2 - 2);
-        sa_sint_t s3 = SA[i + 1 * prefetch_distance + 1]; const sa_sint_t * Ts3 = &T[(sa_uint_t)(s3 > 0 ? s3 : 2)]; libsais_prefetchw(&induction_bucket[Ts3[-1]]); libsais_prefetchr(Ts3 - 2);
-
-        sa_sint_t p0 = SA[i + 0]; SA[i + 0] = p0 ^ SAINT_MIN; if (p0 > 0) { p0--; SA[induction_bucket[T[p0]]++] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] < T[p0]) << (SAINT_BIT - 1)); }
-        sa_sint_t p1 = SA[i + 1]; SA[i + 1] = p1 ^ SAINT_MIN; if (p1 > 0) { p1--; SA[induction_bucket[T[p1]]++] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] < T[p1]) << (SAINT_BIT - 1)); }
-    }
-
-    for (j += 2 * prefetch_distance + 1; i < j; i += 1)
-    {
-        sa_sint_t p = SA[i]; SA[i] = p ^ SAINT_MIN; if (p > 0) { p--; SA[induction_bucket[T[p]]++] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] < T[p]) << (SAINT_BIT - 1)); }
-    }
-}
-
-
-static void libsais_final_bwt_scan_left_to_right_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[induction_bucket[T[(sa_sint_t)n - 1]]++] = ((sa_sint_t)n - 1) | (sa_sint_t)((sa_uint_t)(T[(sa_sint_t)n - 2] < T[(sa_sint_t)n - 1]) << (SAINT_BIT - 1));
-
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_bwt_scan_left_to_right_8u(T, SA, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static void libsais_final_bwt_aux_scan_left_to_right_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t n, sa_sint_t k, sa_sint_t rm, sa_sint_t * RESTRICT I, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[induction_bucket[T[(sa_sint_t)n - 1]]++] = ((sa_sint_t)n - 1) | (sa_sint_t)((sa_uint_t)(T[(sa_sint_t)n - 2] < T[(sa_sint_t)n - 1]) << (SAINT_BIT - 1));
-
-    if ((((sa_sint_t)n - 1) & rm) == 0) { I[((sa_sint_t)n - 1) / (rm + 1)] = induction_bucket[T[(sa_sint_t)n - 1]]; }
-
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_bwt_aux_scan_left_to_right_8u(T, SA, rm, I, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static sa_sint_t libsais_final_bwt_cyclic_scan_left_to_right_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t n, sa_sint_t k, sa_sint_t origin, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t index = -1;
-
-    SA[induction_bucket[T[(sa_sint_t)n - 1]]++] = ((sa_sint_t)n - 1) | (sa_sint_t)((sa_uint_t)(T[(sa_sint_t)n - 2] < T[(sa_sint_t)n - 1]) << (SAINT_BIT - 1));
-
-    if (((sa_sint_t)n - 1) == origin) { index = induction_bucket[T[(sa_sint_t)n - 1]] - 1; }
-
-    if (threads == 1 || n < 65536)
-    {
-        index = libsais_final_bwt_cyclic_scan_left_to_right_8u(T, SA, origin, index, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-
-    return index;
-}
-
-static void libsais_final_sorting_scan_left_to_right_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[induction_bucket[T[(sa_sint_t)n - 1]]++] = ((sa_sint_t)n - 1) | (sa_sint_t)((sa_uint_t)(T[(sa_sint_t)n - 2] < T[(sa_sint_t)n - 1]) << (SAINT_BIT - 1));
-
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_sorting_scan_left_to_right_8u(T, SA, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static void libsais_final_sorting_scan_left_to_right_32s_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    SA[induction_bucket[T[n - 1]]++] = (n - 1) | (sa_sint_t)((sa_uint_t)(T[n - 2] < T[n - 1]) << (SAINT_BIT - 1));
-
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_sorting_scan_left_to_right_32s(T, SA, induction_bucket, 0, n);
-    }
-    UNUSED(thread_state);
-}
-
-static sa_sint_t libsais_final_bwt_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j, index = -1;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - prefetch_distance - 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - prefetch_distance - 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - 0];
-        if (p0 > 0) { p0--; uint8_t c0 = T[(sa_uint_t)(p0 - (p0 > 0))], c1 = T[p0]; SA[i - 0] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p0 : t; } else { SA[i - 0] = p0 & SAINT_MAX; index = (p0 == 0) ? (i - 0) : index; }
-
-        sa_sint_t p1 = SA[i - 1];
-        if (p1 > 0) { p1--; uint8_t c0 = T[(sa_uint_t)(p1 - (p1 > 0))], c1 = T[p1]; SA[i - 1] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p1 : t; } else { SA[i - 1] = p1 & SAINT_MAX; index = (p1 == 0) ? (i - 1) : index; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i];
-        if (p > 0) { p--; uint8_t c0 = T[(sa_uint_t)(p - (p > 0))], c1 = T[p]; SA[i] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p : t; } else { SA[i] = p & SAINT_MAX; index = (p == 0) ? i : index; }
-    }
-
-    return (sa_sint_t)index;
-}
-
-static void libsais_final_bwt_aux_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t rm, sa_sint_t * RESTRICT I, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - prefetch_distance - 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - prefetch_distance - 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - 0];
-        if (p0 > 0) { p0--; uint8_t c0 = T[(sa_uint_t)(p0 - (p0 > 0))], c1 = T[p0]; SA[i - 0] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p0 : t; if ((p0 & rm) == 0) { I[p0 / (rm + 1)] = induction_bucket[T[p0]] + 1; } } else { SA[i - 0] = p0 & SAINT_MAX; }
-
-        sa_sint_t p1 = SA[i - 1];
-        if (p1 > 0) { p1--; uint8_t c0 = T[(sa_uint_t)(p1 - (p1 > 0))], c1 = T[p1]; SA[i - 1] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p1 : t; if ((p1 & rm) == 0) { I[p1 / (rm + 1)] = induction_bucket[T[p1]] + 1; } } else { SA[i - 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i];
-        if (p > 0) { p--; uint8_t c0 = T[(sa_uint_t)(p - (p > 0))], c1 = T[p]; SA[i] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p : t; if ((p & rm) == 0) { I[p / (rm + 1)] = induction_bucket[T[p]] + 1; } } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-static sa_sint_t libsais_final_bwt_cyclic_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t origin, sa_sint_t index, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - prefetch_distance - 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - prefetch_distance - 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - 0];
-        if (p0 > 0) { p0--; uint8_t c0 = T[(p0 > 0 ? p0 : n) - 1], c1 = T[p0]; SA[i - 0] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p0 : t; if (p0 == origin) { index = induction_bucket[T[p0]]; } } else { SA[i - 0] = p0 & SAINT_MAX; }
-
-        sa_sint_t p1 = SA[i - 1];
-        if (p1 > 0) { p1--; uint8_t c0 = T[(p1 > 0 ? p1 : n) - 1], c1 = T[p1]; SA[i - 1] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p1 : t; if (p1 == origin) { index = induction_bucket[T[p1]]; } } else { SA[i - 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i];
-        if (p > 0) { p--; uint8_t c0 = T[(p > 0 ? p : n) - 1], c1 = T[p]; SA[i] = c1; sa_sint_t t = c0 | SAINT_MIN; SA[--induction_bucket[c1]] = (c0 <= c1) ? p : t; if (p == origin) { index = induction_bucket[T[p]]; } } else { SA[i] = p & SAINT_MAX; }
-    }
-
-    return index;
-}
-
-static void libsais_final_sorting_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - prefetch_distance - 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - prefetch_distance - 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - 0]; if (p0 > 0) { p0--; SA[--induction_bucket[T[p0]]] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] > T[p0]) << (SAINT_BIT - 1)); } else { SA[i - 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i - 1]; if (p1 > 0) { p1--; SA[--induction_bucket[T[p1]]] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] > T[p1]) << (SAINT_BIT - 1)); } else { SA[i - 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { p--; SA[--induction_bucket[T[p]]] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] > T[p]) << (SAINT_BIT - 1)); } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-static void libsais_final_gsa_scan_right_to_left_8u(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 2 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - prefetch_distance - 0]; const uint8_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 2)]; libsais_prefetchr(Ts0 - 1); libsais_prefetchr(Ts0 - 2);
-        sa_sint_t s1 = SA[i - prefetch_distance - 1]; const uint8_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 2)]; libsais_prefetchr(Ts1 - 1); libsais_prefetchr(Ts1 - 2);
-
-        sa_sint_t p0 = SA[i - 0]; if (p0 > 0 && T[p0 - 1] > 0) { p0--; SA[--induction_bucket[T[p0]]] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] > T[p0]) << (SAINT_BIT - 1)); } else { SA[i - 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i - 1]; if (p1 > 0 && T[p1 - 1] > 0) { p1--; SA[--induction_bucket[T[p1]]] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] > T[p1]) << (SAINT_BIT - 1)); } else { SA[i - 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j -= prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0 && T[p - 1] > 0) { p--; SA[--induction_bucket[T[p]]] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] > T[p]) << (SAINT_BIT - 1)); } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-static void libsais_final_sorting_scan_right_to_left_32s(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT induction_bucket, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    fast_sint_t i, j;
-    for (i = omp_block_start + omp_block_size - 1, j = omp_block_start + 2 * prefetch_distance + 1; i >= j; i -= 2)
-    {
-        libsais_prefetchw(&SA[i - 3 * prefetch_distance]);
-
-        sa_sint_t s0 = SA[i - 2 * prefetch_distance - 0]; const sa_sint_t * Ts0 = &T[(sa_uint_t)(s0 > 0 ? s0 : 1)]; libsais_prefetchr(Ts0 - 1);
-        sa_sint_t s1 = SA[i - 2 * prefetch_distance - 1]; const sa_sint_t * Ts1 = &T[(sa_uint_t)(s1 > 0 ? s1 : 1)]; libsais_prefetchr(Ts1 - 1);
-        sa_sint_t s2 = SA[i - 1 * prefetch_distance - 0]; const sa_sint_t * Ts2 = &T[(sa_uint_t)(s2 > 0 ? s2 : 2)]; libsais_prefetchw(&induction_bucket[Ts2[-1]]); libsais_prefetchr(Ts2 - 2);
-        sa_sint_t s3 = SA[i - 1 * prefetch_distance - 1]; const sa_sint_t * Ts3 = &T[(sa_uint_t)(s3 > 0 ? s3 : 2)]; libsais_prefetchw(&induction_bucket[Ts3[-1]]); libsais_prefetchr(Ts3 - 2);
-
-        sa_sint_t p0 = SA[i - 0]; if (p0 > 0) { p0--; SA[--induction_bucket[T[p0]]] = p0 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p0 - (p0 > 0))] > T[p0]) << (SAINT_BIT - 1)); } else { SA[i - 0] = p0 & SAINT_MAX; }
-        sa_sint_t p1 = SA[i - 1]; if (p1 > 0) { p1--; SA[--induction_bucket[T[p1]]] = p1 | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p1 - (p1 > 0))] > T[p1]) << (SAINT_BIT - 1)); } else { SA[i - 1] = p1 & SAINT_MAX; }
-    }
-
-    for (j -= 2 * prefetch_distance + 1; i >= j; i -= 1)
-    {
-        sa_sint_t p = SA[i]; if (p > 0) { p--; SA[--induction_bucket[T[p]]] = p | (sa_sint_t)((sa_uint_t)(T[(sa_uint_t)(p - (p > 0))] > T[p]) << (SAINT_BIT - 1)); } else { SA[i] = p & SAINT_MAX; }
-    }
-}
-
-
-static sa_sint_t libsais_final_bwt_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t index = -1;
-
-    if (threads == 1 || n < 65536)
-    {
-        index = libsais_final_bwt_scan_right_to_left_8u(T, SA, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-
-    return index;
-}
-
-static void libsais_final_bwt_aux_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t rm, sa_sint_t * RESTRICT I, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_bwt_aux_scan_right_to_left_8u(T, SA, rm, I, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static sa_sint_t libsais_final_bwt_cyclic_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t origin, sa_sint_t index, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || n < 65536)
-    {
-        index = libsais_final_bwt_cyclic_scan_right_to_left_8u(T, SA, n, origin, index, induction_bucket, 0, n);
-    }
-    UNUSED(k); UNUSED(thread_state);
-
-    return index;
-}
-
-static void libsais_final_sorting_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t omp_block_start, fast_sint_t omp_block_size, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || omp_block_size < 65536)
-    {
-        libsais_final_sorting_scan_right_to_left_8u(T, SA, induction_bucket, omp_block_start, omp_block_size);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static void libsais_final_gsa_scan_right_to_left_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, fast_sint_t omp_block_start, fast_sint_t omp_block_size, sa_sint_t k, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || omp_block_size < 65536)
-    {
-        libsais_final_gsa_scan_right_to_left_8u(T, SA, induction_bucket, omp_block_start, omp_block_size);
-    }
-    UNUSED(k); UNUSED(thread_state);
-}
-
-static void libsais_final_sorting_scan_right_to_left_32s_omp(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t * RESTRICT induction_bucket, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (threads == 1 || n < 65536)
-    {
-        libsais_final_sorting_scan_right_to_left_32s(T, SA, induction_bucket, 0, n);
-    }
-    UNUSED(thread_state);
-}
-
-static void libsais_clear_lms_suffixes_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT bucket_start, sa_sint_t * RESTRICT bucket_end, sa_sint_t threads)
-{
-    fast_sint_t c;
-
-    UNUSED(threads); UNUSED(n);
-    for (c = 0; c < k; ++c)
-    {
-        if (bucket_end[c] > bucket_start[c])
-        {
-            memset(&SA[bucket_start[c]], 0, ((size_t)bucket_end[c] - (size_t)bucket_start[c]) * sizeof(sa_sint_t));
-        }
-    }
-}
-
-static sa_sint_t libsais_induce_final_order_8u_omp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t flags, sa_sint_t r, sa_sint_t * RESTRICT I, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if ((flags & LIBSAIS_FLAGS_BWT) == 0)
-    {
-        if (flags & LIBSAIS_FLAGS_GSA) { buckets[6 * ALPHABET_SIZE] = buckets[7 * ALPHABET_SIZE] - 1; }
-
-        libsais_final_sorting_scan_left_to_right_8u_omp(T, SA, n, k, &buckets[6 * ALPHABET_SIZE], threads, thread_state);
-        if (threads > 1 && n >= 65536) { libsais_clear_lms_suffixes_omp(SA, n, ALPHABET_SIZE, &buckets[6 * ALPHABET_SIZE], &buckets[7 * ALPHABET_SIZE], threads); }
-
-        if (flags & LIBSAIS_FLAGS_GSA)
-        {
-            libsais_flip_suffix_markers_omp(SA, buckets[7 * ALPHABET_SIZE], threads);
-            libsais_final_gsa_scan_right_to_left_8u_omp(T, SA, buckets[7 * ALPHABET_SIZE], (fast_sint_t)n - buckets[7 * ALPHABET_SIZE], k, &buckets[7 * ALPHABET_SIZE], threads, thread_state);
-        }
-        else
-        {
-            libsais_final_sorting_scan_right_to_left_8u_omp(T, SA, 0, n, k, &buckets[7 * ALPHABET_SIZE], threads, thread_state);
-        }
-
-        return 0;
-    }
-    else if (I != NULL)
-    {
-        libsais_final_bwt_aux_scan_left_to_right_8u_omp(T, SA, n, k, r - 1, I, &buckets[6 * ALPHABET_SIZE], threads, thread_state);
-        if (threads > 1 && n >= 65536) { libsais_clear_lms_suffixes_omp(SA, n, ALPHABET_SIZE, &buckets[6 * ALPHABET_SIZE], &buckets[7 * ALPHABET_SIZE], threads); }
-        libsais_final_bwt_aux_scan_right_to_left_8u_omp(T, SA, n, k, r - 1, I, &buckets[7 * ALPHABET_SIZE], threads, thread_state);
-        return 0;
-    }
-    else if (flags & LIBSAIS_FLAGS_CYCLIC)
-    {
-        sa_sint_t index = libsais_final_bwt_cyclic_scan_left_to_right_8u_omp(T, SA, n, k, r, &buckets[6 * ALPHABET_SIZE], threads, thread_state);
-        if (threads > 1 && n >= 65536) { libsais_clear_lms_suffixes_omp(SA, n, ALPHABET_SIZE, &buckets[6 * ALPHABET_SIZE], &buckets[7 * ALPHABET_SIZE], threads); }
-        return libsais_final_bwt_cyclic_scan_right_to_left_8u_omp(T, SA, n, k, r, index, &buckets[7 * ALPHABET_SIZE], threads, thread_state);
-    }
-    else
-    {
-        libsais_final_bwt_scan_left_to_right_8u_omp(T, SA, n, k, &buckets[6 * ALPHABET_SIZE], threads, thread_state);
-        if (threads > 1 && n >= 65536) { libsais_clear_lms_suffixes_omp(SA, n, ALPHABET_SIZE, &buckets[6 * ALPHABET_SIZE], &buckets[7 * ALPHABET_SIZE], threads); }
-        return libsais_final_bwt_scan_right_to_left_8u_omp(T, SA, n, k, &buckets[7 * ALPHABET_SIZE], threads, thread_state);
-    }
-}
-
-static void libsais_induce_final_order_32s_6k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_final_sorting_scan_left_to_right_32s_omp(T, SA, n, &buckets[4 * (fast_sint_t)k], threads, thread_state);
-    libsais_final_sorting_scan_right_to_left_32s_omp(T, SA, n, &buckets[5 * (fast_sint_t)k], threads, thread_state);
-}
-
-static void libsais_induce_final_order_32s_4k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_final_sorting_scan_left_to_right_32s_omp(T, SA, n, &buckets[2 * (fast_sint_t)k], threads, thread_state);
-    libsais_final_sorting_scan_right_to_left_32s_omp(T, SA, n, &buckets[3 * (fast_sint_t)k], threads, thread_state);
-}
-
-static void libsais_induce_final_order_32s_2k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_final_sorting_scan_left_to_right_32s_omp(T, SA, n, &buckets[1 * (fast_sint_t)k], threads, thread_state);
-    libsais_final_sorting_scan_right_to_left_32s_omp(T, SA, n, &buckets[0 * (fast_sint_t)k], threads, thread_state);
-}
-
-static void libsais_induce_final_order_32s_1k(const sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t * RESTRICT buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_count_suffixes_32s(T, n, k, buckets);
-    libsais_initialize_buckets_start_32s_1k(k, buckets);
-    libsais_final_sorting_scan_left_to_right_32s_omp(T, SA, n, buckets, threads, thread_state);
-
-    libsais_count_suffixes_32s(T, n, k, buckets);
-    libsais_initialize_buckets_end_32s_1k(k, buckets);
-    libsais_final_sorting_scan_right_to_left_32s_omp(T, SA, n, buckets, threads, thread_state);
-}
-
-static sa_sint_t libsais_renumber_unique_and_nonunique_lms_suffixes_32s(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t f, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_sint_t * RESTRICT SAm = &SA[m];
-
-    sa_sint_t i, j;
-    for (i = (sa_sint_t)omp_block_start, j = (sa_sint_t)omp_block_start + (sa_sint_t)omp_block_size - 2 * (sa_sint_t)prefetch_distance - 3; i < j; i += 4)
-    {
-        libsais_prefetchr(&SA[i + 3 * prefetch_distance]);
-
-        libsais_prefetchw(&SAm[((sa_uint_t)SA[i + 2 * prefetch_distance + 0]) >> 1]);
-        libsais_prefetchw(&SAm[((sa_uint_t)SA[i + 2 * prefetch_distance + 1]) >> 1]);
-        libsais_prefetchw(&SAm[((sa_uint_t)SA[i + 2 * prefetch_distance + 2]) >> 1]);
-        libsais_prefetchw(&SAm[((sa_uint_t)SA[i + 2 * prefetch_distance + 3]) >> 1]);
-
-        sa_uint_t q0 = (sa_uint_t)SA[i + prefetch_distance + 0]; sa_sint_t * RESTRICT Tq0 = &T[q0]; libsais_prefetchw(SAm[q0 >> 1] < 0 ? Tq0 : &SAm[q0 >> 1]);
-        sa_uint_t q1 = (sa_uint_t)SA[i + prefetch_distance + 1]; sa_sint_t * RESTRICT Tq1 = &T[q1]; libsais_prefetchw(SAm[q1 >> 1] < 0 ? Tq1 : &SAm[q1 >> 1]);
-        sa_uint_t q2 = (sa_uint_t)SA[i + prefetch_distance + 2]; sa_sint_t * RESTRICT Tq2 = &T[q2]; libsais_prefetchw(SAm[q2 >> 1] < 0 ? Tq2 : &SAm[q2 >> 1]);
-        sa_uint_t q3 = (sa_uint_t)SA[i + prefetch_distance + 3]; sa_sint_t * RESTRICT Tq3 = &T[q3]; libsais_prefetchw(SAm[q3 >> 1] < 0 ? Tq3 : &SAm[q3 >> 1]);
-
-        sa_uint_t p0 = (sa_uint_t)SA[i + 0]; sa_sint_t s0 = SAm[p0 >> 1]; if (s0 < 0) { T[p0] |= SAINT_MIN; f++; s0 = i + 0 + SAINT_MIN + f; } SAm[p0 >> 1] = s0 - f;
-        sa_uint_t p1 = (sa_uint_t)SA[i + 1]; sa_sint_t s1 = SAm[p1 >> 1]; if (s1 < 0) { T[p1] |= SAINT_MIN; f++; s1 = i + 1 + SAINT_MIN + f; } SAm[p1 >> 1] = s1 - f;
-        sa_uint_t p2 = (sa_uint_t)SA[i + 2]; sa_sint_t s2 = SAm[p2 >> 1]; if (s2 < 0) { T[p2] |= SAINT_MIN; f++; s2 = i + 2 + SAINT_MIN + f; } SAm[p2 >> 1] = s2 - f;
-        sa_uint_t p3 = (sa_uint_t)SA[i + 3]; sa_sint_t s3 = SAm[p3 >> 1]; if (s3 < 0) { T[p3] |= SAINT_MIN; f++; s3 = i + 3 + SAINT_MIN + f; } SAm[p3 >> 1] = s3 - f;
-    }
-
-    for (j += 2 * (sa_sint_t)prefetch_distance + 3; i < j; i += 1)
-    {
-        sa_uint_t p = (sa_uint_t)SA[i]; sa_sint_t s = SAm[p >> 1]; if (s < 0) { T[p] |= SAINT_MIN; f++; s = i + SAINT_MIN + f; } SAm[p >> 1] = s - f;
-    }
-
-    return f;
-}
-
-static void libsais_compact_unique_and_nonunique_lms_suffixes_32s(sa_sint_t * RESTRICT SA, sa_sint_t m, fast_sint_t * pl, fast_sint_t * pr, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    sa_uint_t * RESTRICT SAl = (sa_uint_t *)&SA[0];
-    sa_uint_t * RESTRICT SAr = (sa_uint_t *)&SA[0];
-
-    fast_sint_t i, j, l = *pl - 1, r = *pr - 1;
-    for (i = (fast_sint_t)m + omp_block_start + omp_block_size - 1, j = (fast_sint_t)m + omp_block_start + 3; i >= j; i -= 4)
-    {
-        libsais_prefetchr(&SA[i - prefetch_distance]);
-
-        sa_uint_t p0 = (sa_uint_t)SA[i - 0]; SAl[l] = p0 & SAINT_MAX; l -= (sa_sint_t)p0 < 0; SAr[r] = p0 - 1; r -= (sa_sint_t)p0 > 0;
-        sa_uint_t p1 = (sa_uint_t)SA[i - 1]; SAl[l] = p1 & SAINT_MAX; l -= (sa_sint_t)p1 < 0; SAr[r] = p1 - 1; r -= (sa_sint_t)p1 > 0;
-        sa_uint_t p2 = (sa_uint_t)SA[i - 2]; SAl[l] = p2 & SAINT_MAX; l -= (sa_sint_t)p2 < 0; SAr[r] = p2 - 1; r -= (sa_sint_t)p2 > 0;
-        sa_uint_t p3 = (sa_uint_t)SA[i - 3]; SAl[l] = p3 & SAINT_MAX; l -= (sa_sint_t)p3 < 0; SAr[r] = p3 - 1; r -= (sa_sint_t)p3 > 0;
-    }
-
-    for (j -= 3; i >= j; i -= 1)
-    {
-        sa_uint_t p = (sa_uint_t)SA[i]; SAl[l] = p & SAINT_MAX; l -= (sa_sint_t)p < 0; SAr[r] = p - 1; r -= (sa_sint_t)p > 0;
-    }
-    
-    *pl = l + 1; *pr = r + 1;
-}
-
-
-static sa_sint_t libsais_renumber_unique_and_nonunique_lms_suffixes_32s_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t f = 0;
-
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (m / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : m - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            f = libsais_renumber_unique_and_nonunique_lms_suffixes_32s(T, SA, m, 0, omp_block_start, omp_block_size);
-        }
-    }
-
-    return f;
-}
-
-static void libsais_compact_unique_and_nonunique_lms_suffixes_32s_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t fs, sa_sint_t f, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (((fast_sint_t)n >> 1) / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : ((fast_sint_t)n >> 1) - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            fast_sint_t l = m, r = (fast_sint_t)n + (fast_sint_t)fs;
-            libsais_compact_unique_and_nonunique_lms_suffixes_32s(SA, m, &l, &r, omp_block_start, omp_block_size);
-        }
-    }
-
-    memcpy(&SA[(fast_sint_t)n + (fast_sint_t)fs - (fast_sint_t)m], &SA[(fast_sint_t)m - (fast_sint_t)f], (size_t)f * sizeof(sa_sint_t));
-}
-
-static sa_sint_t libsais_compact_lms_suffixes_32s_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t fs, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t f = libsais_renumber_unique_and_nonunique_lms_suffixes_32s_omp(T, SA, m, threads, thread_state);
-    libsais_compact_unique_and_nonunique_lms_suffixes_32s_omp(SA, n, m, fs, f, threads, thread_state);
-
-    return f;
-}
-
-#if (LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_AVX2) && (SAINT_BIT == 32)
-
-static fast_uint_t libsais_negative_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return (fast_uint_t)(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(const void *)p)));
-}
-
-static fast_uint_t libsais_zero_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return (fast_uint_t)(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(const void *)p), _mm256_setzero_si256())));
-}
-
-static void libsais_clear_marks_8x32s(sa_sint_t * RESTRICT p)
-{
-    _mm256_storeu_si256((__m256i *)(void *)p, _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)p), _mm256_set1_epi32(SAINT_MAX)));
-}
-
-#elif (LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_SSE2) && (SAINT_BIT == 32)
-
-static fast_uint_t libsais_negative_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return (fast_uint_t)(uint32_t)(_mm_movemask_ps(_mm_castsi128_ps(_mm_loadu_si128((const __m128i *)(const void *)&p[0]))) | (_mm_movemask_ps(_mm_castsi128_ps(_mm_loadu_si128((const __m128i *)(const void *)&p[4]))) << 4));
-}
-
-static fast_uint_t libsais_zero_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    const __m128i zero = _mm_setzero_si128();
-
-    return (fast_uint_t)(uint32_t)(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(const void *)&p[0]), zero))) | (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(const void *)&p[4]), zero))) << 4));
-}
-
-static void libsais_clear_marks_8x32s(sa_sint_t * RESTRICT p)
-{
-    const __m128i max = _mm_set1_epi32(SAINT_MAX);
-
-    _mm_storeu_si128((__m128i *)(void *)&p[0], _mm_and_si128(_mm_loadu_si128((const __m128i *)(const void *)&p[0]), max));
-    _mm_storeu_si128((__m128i *)(void *)&p[4], _mm_and_si128(_mm_loadu_si128((const __m128i *)(const void *)&p[4]), max));
-}
-
-#elif (LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64) && (SAINT_BIT == 32)
-
-static fast_uint_t libsais_lane_mask_8x32s(uint32x4_t lo, uint32x4_t hi)
-{
-    static const int32_t lanes[4] = { 0, 1, 2, 3 };
-
-    int32x4_t shift = vld1q_s32(lanes);
-
-    return (fast_uint_t)(vaddvq_u32(vshlq_u32(vshrq_n_u32(lo, 31), shift)) | (vaddvq_u32(vshlq_u32(vshrq_n_u32(hi, 31), shift)) << 4));
-}
-
-static fast_uint_t libsais_negative_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return libsais_lane_mask_8x32s(vreinterpretq_u32_s32(vld1q_s32(&p[0])), vreinterpretq_u32_s32(vld1q_s32(&p[4])));
-}
-
-static fast_uint_t libsais_zero_mask_8x32s(const sa_sint_t * RESTRICT p)
-{
-    return libsais_lane_mask_8x32s(vceqzq_s32(vld1q_s32(&p[0])), vceqzq_s32(vld1q_s32(&p[4])));
-}
-
-static void libsais_clear_marks_8x32s(sa_sint_t * RESTRICT p)
-{
-    const int32x4_t max = vdupq_n_s32(SAINT_MAX);
-
-    vst1q_s32(&p[0], vandq_s32(vld1q_s32(&p[0]), max));
-    vst1q_s32(&p[4], vandq_s32(vld1q_s32(&p[4]), max));
-}
-
-#endif
-
-static void libsais_merge_unique_lms_suffixes_32s(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, fast_sint_t l, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT SAnm = &SA[(fast_sint_t)n - (fast_sint_t)m - 1 + l];
-
-#if (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_NONE) && (SAINT_BIT == 32)
-    {
-        const sa_sint_t * RESTRICT SAnm8 = SAnm; fast_sint_t g, h;
-        for (g = omp_block_start, h = omp_block_start + omp_block_size - 7; g < h; g += 8)
-        {
-            libsais_prefetchr(&T[g + prefetch_distance]);
-
-            fast_uint_t mask = libsais_negative_mask_8x32s(&T[g]);
-            if (mask != 0)
-            {
-                libsais_clear_marks_8x32s(&T[g]);
-                do { SA[*SAnm8++] = (sa_sint_t)(g + libsais_ctz64(mask)); mask &= mask - 1; } while (mask != 0);
-            }
-        }
-
-        SAnm = SAnm8; omp_block_size -= g - omp_block_start; omp_block_start = g;
-    }
-#endif
-
-    sa_sint_t i, j; fast_sint_t tmp = *SAnm++;
-    for (i = (sa_sint_t)omp_block_start, j = (sa_sint_t)omp_block_start + (sa_sint_t)omp_block_size - 6; i < j; i += 4)
-    {
-        libsais_prefetchr(&T[i + prefetch_distance]);
-
-        sa_sint_t c0 = T[i + 0]; if (c0 < 0) { T[i + 0] = c0 & SAINT_MAX; SA[tmp] = i + 0; i++; tmp = *SAnm++; }
-        sa_sint_t c1 = T[i + 1]; if (c1 < 0) { T[i + 1] = c1 & SAINT_MAX; SA[tmp] = i + 1; i++; tmp = *SAnm++; }
-        sa_sint_t c2 = T[i + 2]; if (c2 < 0) { T[i + 2] = c2 & SAINT_MAX; SA[tmp] = i + 2; i++; tmp = *SAnm++; }
-        sa_sint_t c3 = T[i + 3]; if (c3 < 0) { T[i + 3] = c3 & SAINT_MAX; SA[tmp] = i + 3; i++; tmp = *SAnm++; }
-    }
-
-    for (j += 6; i < j; i += 1)
-    {
-        sa_sint_t c = T[i]; if (c < 0) { T[i] = c & SAINT_MAX; SA[tmp] = i; i++; tmp = *SAnm++; }
-    }
-}
-
-static void libsais_merge_nonunique_lms_suffixes_32s(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, fast_sint_t l, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
-{
-    const fast_sint_t prefetch_distance = 64;
-
-    const sa_sint_t * RESTRICT SAnm = &SA[(fast_sint_t)n - (fast_sint_t)m - 1 + l];
-
-#if (LIBSAIS_CPU_FEATURE != LIBSAIS_CPU_FEATURE_NONE) && (SAINT_BIT == 32)
-    {
-        const sa_sint_t * RESTRICT SAnm8 = SAnm; fast_sint_t g, h;
-        for (g = omp_block_start, h = omp_block_start + omp_block_size - 7; g < h; g += 8)
-        {
-            libsais_prefetchr(&SA[g + prefetch_distance]);
-
-            fast_uint_t mask = libsais_zero_mask_8x32s(&SA[g]);
-            while (mask != 0) { SA[g + libsais_ctz64(mask)] = *SAnm8++; mask &= mask - 1; }
-        }
-
-        SAnm = SAnm8; omp_block_size -= g - omp_block_start; omp_block_start = g;
-    }
-#endif
-
-    fast_sint_t i, j; sa_sint_t tmp = *SAnm++;
-    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3; i < j; i += 4)
-    {
-        libsais_prefetchr(&SA[i + prefetch_distance]);
-
-        if (SA[i + 0] == 0) { SA[i + 0] = tmp; tmp = *SAnm++; }
-        if (SA[i + 1] == 0) { SA[i + 1] = tmp; tmp = *SAnm++; }
-        if (SA[i + 2] == 0) { SA[i + 2] = tmp; tmp = *SAnm++; }
-        if (SA[i + 3] == 0) { SA[i + 3] = tmp; tmp = *SAnm++; }
-    }
-
-    for (j += 3; i < j; i += 1)
-    {
-        if (SA[i] == 0) { SA[i] = tmp; tmp = *SAnm++; }
-    }
-}
-
-static void libsais_merge_unique_lms_suffixes_32s_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            libsais_merge_unique_lms_suffixes_32s(T, SA, n, m, 0, omp_block_start, omp_block_size);
-        }
-    }
-}
-
-static void libsais_merge_nonunique_lms_suffixes_32s_omp(sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t f, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    {
-        UNUSED(threads); UNUSED(thread_state);
-
-        fast_sint_t omp_thread_num    = 0;
-        fast_sint_t omp_num_threads   = 1;
-        fast_sint_t omp_block_stride  = (m / omp_num_threads) & (-16);
-        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
-        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : m - omp_block_start;
-
-        if (omp_num_threads == 1)
-        {
-            libsais_merge_nonunique_lms_suffixes_32s(SA, n, m, f, omp_block_start, omp_block_size);
-        }
-    }
-}
-
-static void libsais_merge_compacted_lms_suffixes_32s_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t f, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    libsais_merge_unique_lms_suffixes_32s_omp(T, SA, n, m, threads, thread_state);
-    libsais_merge_nonunique_lms_suffixes_32s_omp(SA, n, m, f, threads, thread_state);
-}
-
-static void libsais_reconstruct_compacted_lms_suffixes_32s_2k_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t m, sa_sint_t fs, sa_sint_t f, sa_sint_t * RESTRICT buckets, sa_sint_t local_buckets, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (f > 0)
-    {
-#if defined(LIBSAIS_LANES_32S)
-        memmove(&SA[m - f], &SA[n + fs - m], (size_t)f * sizeof(sa_sint_t));
-
-        libsais_count_and_gather_compacted_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, local_buckets, threads, thread_state);
-        memmove(&SA[n - m - 1], &SA[m - f], (size_t)f * sizeof(sa_sint_t));
-#else
-        memmove(&SA[n - m - 1], &SA[n + fs - m], (size_t)f * sizeof(sa_sint_t));
-
-        libsais_count_and_gather_compacted_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, local_buckets, threads, thread_state);
-#endif
-        libsais_reconstruct_lms_suffixes_omp(SA, n, m - f, threads);
-
-        memcpy(&SA[n - m - 1 + f], &SA[0], ((size_t)m - (size_t)f) * sizeof(sa_sint_t));
-        memset(&SA[0], 0, (size_t)m * sizeof(sa_sint_t));
-
-        libsais_merge_compacted_lms_suffixes_32s_omp(T, SA, n, m, f, threads, thread_state);
-    }
-    else
-    {
-        libsais_count_and_gather_lms_suffixes_32s_2k(T, SA, n, k, buckets, 0, n);
-        libsais_reconstruct_lms_suffixes_omp(SA, n, m, threads);
-    }
-}
-
-static void libsais_reconstruct_compacted_lms_suffixes_32s_1k_omp(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t m, sa_sint_t fs, sa_sint_t f, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    if (f > 0)
-    {
-#if defined(LIBSAIS_LANES_32S)
-        memmove(&SA[m - f], &SA[n + fs - m], (size_t)f * sizeof(sa_sint_t));
-
-        libsais_gather_compacted_lms_suffixes_32s(T, SA, n);
-        memmove(&SA[n - m - 1], &SA[m - f], (size_t)f * sizeof(sa_sint_t));
-#else
-        memmove(&SA[n - m - 1], &SA[n + fs - m], (size_t)f * sizeof(sa_sint_t));
-
-        libsais_gather_compacted_lms_suffixes_32s(T, SA, n);
-#endif
-        libsais_reconstruct_lms_suffixes_omp(SA, n, m - f, threads);
-
-        memcpy(&SA[n - m - 1 + f], &SA[0], ((size_t)m - (size_t)f) * sizeof(sa_sint_t));
-        memset(&SA[0], 0, (size_t)m * sizeof(sa_sint_t));
-
-        libsais_merge_compacted_lms_suffixes_32s_omp(T, SA, n, m, f, threads, thread_state);
-    }
-    else
-    {
-        libsais_gather_lms_suffixes_32s(T, SA, n);
-        libsais_reconstruct_lms_suffixes_omp(SA, n, m, threads);
-    }
-}
-
-static sa_sint_t libsais_main_32s_recursion(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t fs, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state, sa_sint_t * RESTRICT local_buffer)
-{
-    fs = fs < (SAINT_MAX - n) ? fs : (SAINT_MAX - n);
-
-    if (k > 0 && ((fs / k >= 6) || (LIBSAIS_LOCAL_BUFFER_SIZE / k >= 6)))
-    {
-        sa_sint_t alignment = (fs - 1024) / k >= 6 ? (sa_sint_t)1024 : (sa_sint_t)16;
-        sa_sint_t * RESTRICT buckets = (fs - alignment) / k >= 6 ? (sa_sint_t *)libsais_align_up(&SA[n + fs - 6 * (fast_sint_t)k - alignment], (size_t)alignment * sizeof(sa_sint_t)) : &SA[n + fs - 6 * (fast_sint_t)k];
-        buckets = (LIBSAIS_LOCAL_BUFFER_SIZE > fs) ? local_buffer : buckets;
-
-        sa_sint_t m = libsais_count_and_gather_lms_suffixes_32s_4k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads, thread_state);
-        if (m > 1)
-        {
-            memset(SA, 0, ((size_t)n - (size_t)m) * sizeof(sa_sint_t));
-
-            sa_sint_t first_lms_suffix    = SA[n - m];
-            sa_sint_t left_suffixes_count = libsais_initialize_buckets_for_lms_suffixes_radix_sort_32s_6k(T, k, buckets, first_lms_suffix);
-
-            libsais_radix_sort_lms_suffixes_32s_6k_omp(T, SA, n, m, &buckets[4 * (fast_sint_t)k], threads, thread_state);
-
-            if ((n / 8192) < k) { libsais_radix_sort_set_markers_32s_6k_omp(SA, k, &buckets[4 * (fast_sint_t)k], threads); }
-            if (threads > 1 && n >= 65536) { memset(&SA[(fast_sint_t)n - (fast_sint_t)m], 0, (size_t)m * sizeof(sa_sint_t)); }
-
-            libsais_initialize_buckets_for_partial_sorting_32s_6k(T, k, buckets, first_lms_suffix, left_suffixes_count);
-            libsais_induce_partial_order_32s_6k_omp(T, SA, n, k, buckets, first_lms_suffix, left_suffixes_count, threads, thread_state);
-
-            sa_sint_t names = (n / 8192) < k
-                ? libsais_renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(SA, n, m, threads, thread_state)
-                : libsais_renumber_and_gather_lms_suffixes_omp(SA, n, m, fs, threads, thread_state);
-
-            if (names < m)
-            {
-                sa_sint_t f = (n / 8192) < k
-                    ? libsais_compact_lms_suffixes_32s_omp(T, SA, n, m, fs, threads, thread_state)
-                    : 0;
-
-                if (libsais_main_32s_recursion(SA + n + fs - m + f, SA, m - f, names - f, fs + n - 2 * m + f, threads, thread_state, local_buffer) != 0)
-                {
-                    return -2;
-                }
-
-                libsais_reconstruct_compacted_lms_suffixes_32s_2k_omp(T, SA, n, k, m, fs, f, buckets, buckets == local_buffer, threads, thread_state);
-            }
-            else
-            {
-                libsais_count_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads);
-            }
-
-            libsais_initialize_buckets_start_and_end_32s_4k(k, buckets);
-            libsais_place_lms_suffixes_histogram_32s_4k(SA, n, k, m, buckets);
-            libsais_induce_final_order_32s_4k(T, SA, n, k, buckets, threads, thread_state);
-        }
-        else
-        {
-            SA[0] = SA[n - 1];
-
-            libsais_initialize_buckets_start_and_end_32s_6k(k, buckets);
-            libsais_place_lms_suffixes_histogram_32s_6k(SA, n, k, m, buckets);
-            libsais_induce_final_order_32s_6k(T, SA, n, k, buckets, threads, thread_state);
-        }
-
-        return 0;
-    }
-    else if (k > 0 && (n <= SAINT_MAX / 2) && ((fs / k >= 4) || (LIBSAIS_LOCAL_BUFFER_SIZE / k >= 4)))
-    {
-        sa_sint_t alignment = (fs - 1024) / k >= 4 ? (sa_sint_t)1024 : (sa_sint_t)16;
-        sa_sint_t * RESTRICT buckets = (fs - alignment) / k >= 4 ? (sa_sint_t *)libsais_align_up(&SA[n + fs - 4 * (fast_sint_t)k - alignment], (size_t)alignment * sizeof(sa_sint_t)) : &SA[n + fs - 4 * (fast_sint_t)k];
-        buckets = (LIBSAIS_LOCAL_BUFFER_SIZE > fs) ? local_buffer : buckets;
-
-        sa_sint_t m = libsais_count_and_gather_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads, thread_state);
-        if (m > 1)
-        {
-            libsais_initialize_buckets_for_radix_and_partial_sorting_32s_4k(T, k, buckets, SA[n - m]);
-
-            libsais_radix_sort_lms_suffixes_32s_2k_omp(T, SA, n, m, &buckets[1], threads, thread_state);
-            libsais_radix_sort_set_markers_32s_4k_omp(SA, k, &buckets[1], threads);
-            
-            libsais_place_lms_suffixes_interval_32s_4k(SA, n, k, m - 1, buckets);
-            libsais_induce_partial_order_32s_4k_omp(T, SA, n, k, buckets, threads, thread_state);
-
-            sa_sint_t names = libsais_renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(SA, n, m, threads, thread_state);
-            if (names < m)
-            {
-                sa_sint_t f = libsais_compact_lms_suffixes_32s_omp(T, SA, n, m, fs, threads, thread_state);
-
-                if (libsais_main_32s_recursion(SA + n + fs - m + f, SA, m - f, names - f, fs + n - 2 * m + f, threads, thread_state, local_buffer) != 0)
-                {
-                    return -2;
-                }
-
-                libsais_reconstruct_compacted_lms_suffixes_32s_2k_omp(T, SA, n, k, m, fs, f, buckets, buckets == local_buffer, threads, thread_state);
-            }
-            else
-            {
-                libsais_count_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads);
-            }
-        }
-        else
-        {
-            SA[0] = SA[n - 1];
-        }
-
-        libsais_initialize_buckets_start_and_end_32s_4k(k, buckets);
-        libsais_place_lms_suffixes_histogram_32s_4k(SA, n, k, m, buckets);
-        libsais_induce_final_order_32s_4k(T, SA, n, k, buckets, threads, thread_state);
-
-        return 0;
-    }
-    else if (k > 0 && ((fs / k >= 2) || (LIBSAIS_LOCAL_BUFFER_SIZE / k >= 2)))
-    {
-        sa_sint_t alignment = (fs - 1024) / k >= 2 ? (sa_sint_t)1024 : (sa_sint_t)16;
-        sa_sint_t * RESTRICT buckets = (fs - alignment) / k >= 2 ? (sa_sint_t *)libsais_align_up(&SA[n + fs - 2 * (fast_sint_t)k - alignment], (size_t)alignment * sizeof(sa_sint_t)) : &SA[n + fs - 2 * (fast_sint_t)k];
-        buckets = (LIBSAIS_LOCAL_BUFFER_SIZE > fs) ? local_buffer : buckets;
-
-        sa_sint_t m = libsais_count_and_gather_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads, thread_state);
-        if (m > 1)
-        {
-            libsais_initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(T, k, buckets, SA[n - m]);
-
-            libsais_radix_sort_lms_suffixes_32s_2k_omp(T, SA, n, m, &buckets[1], threads, thread_state);
-            libsais_place_lms_suffixes_interval_32s_2k(SA, n, k, m - 1, buckets);
-
-            libsais_initialize_buckets_start_and_end_32s_2k(k, buckets);
-            libsais_induce_partial_order_32s_2k_omp(T, SA, n, k, buckets, threads, thread_state);
-
-            sa_sint_t names = libsais_renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(T, SA, n, m, threads, thread_state);
-            if (names < m)
-            {
-                sa_sint_t f = libsais_compact_lms_suffixes_32s_omp(T, SA, n, m, fs, threads, thread_state);
-
-                if (libsais_main_32s_recursion(SA + n + fs - m + f, SA, m - f, names - f, fs + n - 2 * m + f, threads, thread_state, local_buffer) != 0)
-                {
-                    return -2;
-                }
-
-                libsais_reconstruct_compacted_lms_suffixes_32s_2k_omp(T, SA, n, k, m, fs, f, buckets, buckets == local_buffer, threads, thread_state);
-            }
-            else
-            {
-                libsais_count_lms_suffixes_32s_2k_omp(T, SA, n, k, buckets, buckets == local_buffer, threads);
-            }
-        }
-        else
-        {
-            SA[0] = SA[n - 1];
-        }
-
-        libsais_initialize_buckets_end_32s_2k(k, buckets);
-        libsais_place_lms_suffixes_histogram_32s_2k(SA, n, k, m, buckets);
-
-        libsais_initialize_buckets_start_and_end_32s_2k(k, buckets);
-        libsais_induce_final_order_32s_2k(T, SA, n, k, buckets, threads, thread_state);
-
-        return 0;
-    }
-    else
-    {
-        sa_sint_t * buffer = fs < k ? (sa_sint_t *)libsais_alloc_aligned((size_t)k * sizeof(sa_sint_t), 4096) : (sa_sint_t *)NULL;
-
-        sa_sint_t alignment = fs - 1024 >= k ? (sa_sint_t)1024 : (sa_sint_t)16;
-        sa_sint_t * RESTRICT buckets = fs - alignment >= k ? (sa_sint_t *)libsais_align_up(&SA[n + fs - k - alignment], (size_t)alignment * sizeof(sa_sint_t)) : fs >= k ? &SA[n + fs - k] : buffer;
-
-        if (buckets == NULL) { return -2; }
-
-        memset(SA, 0, (size_t)n * sizeof(sa_sint_t));
-
-        libsais_count_suffixes_32s(T, n, k, buckets); 
-        libsais_initialize_buckets_end_32s_1k(k, buckets);
-
-        sa_sint_t m = libsais_radix_sort_lms_suffixes_32s_1k(T, SA, n, buckets);
-        if (m > 1)
-        {
-            libsais_induce_partial_order_32s_1k_omp(T, SA, n, k, buckets, threads, thread_state);
-
-            sa_sint_t names = libsais_renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(T, SA, n, m, threads, thread_state);
-            if (names < m)
-            {
-                if (buffer != NULL) { libsais_free_aligned(buffer); buckets = NULL; }
-
-                sa_sint_t f = libsais_compact_lms_suffixes_32s_omp(T, SA, n, m, fs, threads, thread_state);
-
-                if (libsais_main_32s_recursion(SA + n + fs - m + f, SA, m - f, names - f, fs + n - 2 * m + f, threads, thread_state, local_buffer) != 0)
-                {
-                    return -2;
-                }
-
-                libsais_reconstruct_compacted_lms_suffixes_32s_1k_omp(T, SA, n, m, fs, f, threads, thread_state);
-
-                if (buckets == NULL) { buckets = buffer = (sa_sint_t *)libsais_alloc_aligned((size_t)k * sizeof(sa_sint_t), 4096); }
-                if (buckets == NULL) { return -2; }
-            }
-            
-            libsais_count_suffixes_32s(T, n, k, buckets);
-            libsais_initialize_buckets_end_32s_1k(k, buckets);
-            libsais_place_lms_suffixes_interval_32s_1k(T, SA, k, m, buckets);
-        }
-
-        libsais_induce_final_order_32s_1k(T, SA, n, k, buckets, threads, thread_state);
-        libsais_free_aligned(buffer);
-
-        return 0;
-    }
-}
-
-static sa_sint_t libsais_main_32s_entry(sa_sint_t * RESTRICT T, sa_sint_t * RESTRICT SA, sa_sint_t n, sa_sint_t k, sa_sint_t fs, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    sa_sint_t local_buffer[2 * LIBSAIS_LOCAL_BUFFER_SIZE];
-
-    return libsais_main_32s_recursion(T, SA, n, k, fs, threads, thread_state, local_buffer + LIBSAIS_LOCAL_BUFFER_SIZE);
-}
-
-static sa_sint_t libsais_main_8u(const uint8_t * T, sa_sint_t * SA, sa_sint_t n, sa_sint_t * RESTRICT buckets, sa_sint_t flags, sa_sint_t r, sa_sint_t * RESTRICT I, sa_sint_t fs, sa_sint_t * freq, sa_sint_t threads, LIBSAIS_THREAD_STATE * RESTRICT thread_state)
-{
-    fs = fs < (SAINT_MAX - n) ? fs : (SAINT_MAX - n);
-
-    sa_sint_t lms_threads = threads;
-    sa_sint_t m = libsais_count_and_gather_lms_suffixes_8u_omp(T, SA, n, buckets, &lms_threads, thread_state);
-    sa_sint_t k = libsais_initialize_buckets_start_and_end_8u(buckets, freq);
-
-    if ((flags & LIBSAIS_FLAGS_GSA) && (buckets[0] != 0 || buckets[2] != 0 || buckets[3] != 1))
-    {
-        return -1;
-    }
-
-    if (m > 0)
-    {
-        sa_sint_t first_lms_suffix    = SA[n - m];
-        sa_sint_t left_suffixes_count = libsais_initialize_buckets_for_lms_suffixes_radix_sort_8u(T, buckets, first_lms_suffix);
-        sa_sint_t middle_m            = n >= 65536 ? libsais_count_middle_lms_suffixes(SA, n, m) : 0;
-        sa_sint_t middle_lms_suffix   = middle_m > 0 ? SA[n - middle_m] : 0;
-
-        if (threads > 1 && n >= 65536) { memset(SA, 0, ((size_t)n - (size_t)m) * sizeof(sa_sint_t)); }
-        libsais_radix_sort_lms_suffixes_8u_omp(T, SA, n, m, flags, buckets, lms_threads, thread_state);
-        if (threads > 1 && n >= 65536) { memset(&SA[(fast_sint_t)n - (fast_sint_t)m], 0, (size_t)m * sizeof(sa_sint_t)); }
-
-        libsais_initialize_buckets_for_partial_sorting_8u(T, buckets, first_lms_suffix, left_suffixes_count);
-        libsais_induce_partial_order_8u_omp(T, SA, n, k, flags, buckets, first_lms_suffix, left_suffixes_count, threads, thread_state);
-
-        sa_sint_t names = libsais_renumber_and_gather_lms_suffixes_omp(SA, n, m, fs, threads, thread_state);
-        if (names < m)
-        {
-            if (libsais_main_32s_entry(SA + n + fs - m, SA, m, names, fs + n - 2 * m, threads, thread_state) != 0)
-            {
-                return -2;
-            }
-
-            libsais_gather_lms_suffixes_8u_omp(T, SA, n, middle_lms_suffix, middle_m, lms_threads, thread_state);
-            libsais_reconstruct_lms_suffixes_omp(SA, n, m, threads);
-        }
-
-        libsais_place_lms_suffixes_interval_8u(SA, n, m, flags, buckets);
-    }
-    else
-    {
-        memset(SA, 0, (size_t)n * sizeof(sa_sint_t));
-    }
-
-    return libsais_induce_final_order_8u_omp(T, SA, n, k, flags, r, I, buckets, threads, thread_state);
-}
-
-static sa_sint_t libsais_main(const uint8_t * T, sa_sint_t * SA, sa_sint_t n, sa_sint_t flags, sa_sint_t r, sa_sint_t * I, sa_sint_t fs, sa_sint_t * freq, sa_sint_t threads)
-{
-    threads = n >= 65536 ? threads : 1;
-
-    LIBSAIS_THREAD_STATE *  RESTRICT thread_state   = threads > 1 ? libsais_alloc_thread_state(threads) : NULL;
-    sa_sint_t *             RESTRICT buckets        = (sa_sint_t *)libsais_alloc_aligned((size_t)8 * ALPHABET_SIZE * sizeof(sa_sint_t), 4096);
-
-    sa_sint_t index = buckets != NULL && (thread_state != NULL || threads == 1)
-        ? libsais_main_8u(T, SA, n, buckets, flags, r, I, fs, freq, threads, thread_state)
-        : -2;
-
-    libsais_free_aligned(buckets);
-    libsais_free_thread_state(thread_state);
-
-    return index;
-}
-
-
 
 // ===========================================================================
 // pipr std::thread parallel container format, hardened LZP, inverse BWT,
@@ -5212,18 +77,61 @@ namespace pipr_bwt_detail {
 #ifndef ALIGNED
 #define ALIGNED(x)
 #endif
-#define LIBBSC_CPU_FEATURE 0
+// Feature levels follow libbsc's ordering (A64 below SSE2) so that the
+// ">= SSE2" x86 paths stay off on AArch64 while the NEON paths turn on.
+#define LIBBSC_CPU_FEATURE_NONE 0
+#define LIBBSC_CPU_FEATURE_A64 1
 #define LIBBSC_CPU_FEATURE_SSE2 2
 #define LIBBSC_CPU_FEATURE_SSE41 4
 #define LIBBSC_CPU_FEATURE_AVX 5
 #define LIBBSC_CPU_FEATURE_AVX2 6
-#define LIBBSC_CPU_FEATURE_A64 7
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+#define LIBBSC_CPU_FEATURE LIBBSC_CPU_FEATURE_A64
+#else
+#define LIBBSC_CPU_FEATURE LIBBSC_CPU_FEATURE_NONE
+#endif
 #define LIBBSC_NOT_COMPRESSIBLE (-1)
 static inline int bsc_bit_scan_reverse(uint32_t x) { return x == 0 ? 0 : 31 - __builtin_clz(x); }
+static inline int bsc_bit_scan_forward(uint32_t x) { return __builtin_ctz(x); }
+static inline int bsc_bit_scan_forward64(unsigned long long x) { return __builtin_ctzll(x); }
+template <class T> static inline T bsc_unaligned_load(const void *p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    return v;
+}
 
+// Row r moves lanes 1..r down by one and puts lane 0 at lane r (MTF move of
+// the front symbol to rank r inside one 16-byte vector).
+alignas(64) static const unsigned char rank16_shuffle[16][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 0, 8, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 10, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 12, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 13, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 14, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 15},
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0},
+};
+
+// stretch_ext covers counter values p in [-2048, 6143] with the clamp to
+// [0, 4096] folded into the table, so the hot lookup is add+mask+load instead
+// of two compare/selects.  Counters only ever move toward their thresholds
+// (all in [-370, 1670] here, i.e. p stays in [-370, 4466]), so the mask never
+// wraps; it only keeps the access in bounds.  Output is bit-identical.
+constexpr int kStretchExtBias = 2048;
+constexpr int kStretchExtSize = 8192;
 struct BscLut {
     std::array<int16_t, 4097> stretch{};
     std::array<int16_t, 4097> squash{};
+    std::array<int16_t, kStretchExtSize> stretch_ext{};
     BscLut() {
         for (int i = 0; i <= 4096; ++i) {
             double p = std::clamp((double)i / 4096.0, 1.0 / 8192.0, 1.0 - 1.0 / 8192.0);
@@ -5233,11 +141,15 @@ struct BscLut {
             double p = 1.0 / (1.0 + std::exp(-(double)d / 256.0));
             squash[d + 2048] = (int16_t)std::clamp((int)std::llround(p * 4096.0), 0, 4096);
         }
+        for (int i = 0; i < kStretchExtSize; ++i) stretch_ext[i] = stretch[std::clamp(i - kStretchExtBias, 0, 4096)];
     }
 };
 static const BscLut G_BSC_LUT;
-static inline int bsc_stretch(const int p) { return G_BSC_LUT.stretch[std::clamp(p, 0, 4096)]; }
-static inline int bsc_squash(const int s) { return G_BSC_LUT.squash[std::clamp(s + 2048, 0, 4096)]; }
+static inline int bsc_stretch(const int p) {
+    return G_BSC_LUT.stretch_ext[(unsigned)(p + kStretchExtBias) & (unsigned)(kStretchExtSize - 1)];
+}
+// Every caller passes s in [-2048, 2048] (the mixer clamps to +-2047 first).
+static inline int bsc_squash(const int s) { return G_BSC_LUT.squash[s + 2048]; }
 
 // Binary range coder whose probability argument is P(bit0) in Q12, matching the
 // QLFC model. It is byte-aligned, deterministic, and symmetric.
@@ -6648,11 +1560,8 @@ inline void parallel_for_jobs(size_t job_count, int threads, const std::function
         }
     };
 
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count - 1);
-    for (size_t t = 1; t < worker_count; ++t) workers.emplace_back(worker);
-    worker();
-    for (std::thread &t : workers) t.join();
+    // Parked pool workers instead of fresh std::threads per call.
+    pipr_omp::parallel((int)worker_count, worker);
     if (first_error) std::rethrow_exception(first_error);
 }
 
@@ -6737,80 +1646,182 @@ struct LzpResult {
     uint8_t min_len = 64;
     uint8_t ht_bits = 20;
     std::vector<uint8_t> data;
+    std::vector<uint32_t> chunk_comp;  // encoded length of each independent chunk
 };
 
-inline LzpResult lzp_encode(const uint8_t *in, size_t n, int min_len, int ht_bits) {
+// LZP pre-pass.  The hash table is the hot cost (one random 4-byte access per
+// position into a 4 MiB table), so hashes are computed kLzpAhead positions in
+// advance and their table slots prefetched; output goes to a pre-sized buffer.
+//
+// Large inputs are cut into independent chunks (own hash table, shared escape
+// byte) so encode and decode both run one chunk per thread.  The chunk layout
+// depends only on the input length.  The table keeps only the latest position
+// per context, so on multi-MiB inputs few matches reach across a chunk edge.
+constexpr size_t kLzpAhead = 16;
+constexpr size_t kLzpMaxChunks = 16;
+
+// NEGATIVE (measured): 4 MiB chunks lost 1.2 MB of LZP matches on ns_corpus
+// (+1.6% archive) and 8.7 KB on enwik10m, so chunking only starts at 256 MiB,
+// i.e. never for the <= 64 MiB fast-mode BWT blocks; the chunk table stays in
+// the format for very large single blocks.
+inline size_t lzp_chunk_count(size_t n) noexcept {
+    if (n < (size_t{256} << 20)) return 1;
+    return std::clamp<size_t>(n / (size_t{64} << 20), 1, kLzpMaxChunks);
+}
+
+inline size_t lzp_chunk_begin(size_t n, size_t count, size_t i) noexcept {
+    return (size_t)(((unsigned __int128)n * i) / count);
+}
+
+inline uint32_t lzp_hash_at(const uint8_t *p, uint32_t mask) noexcept {
+    uint32_t w4;
+    std::memcpy(&w4, p - 4, 4);
+    return hash32(w4) & mask;
+}
+
+// Encode one chunk.  Returns false when the chunk would not shrink below
+// n - 64 (the caller then leaves the whole input un-LZP'd).
+inline bool lzp_encode_chunk(const uint8_t *in, size_t n, uint8_t esc, int min_len, int ht_bits,
+                             std::vector<uint8_t> &out) {
+    if (n < 1024) return false;
+    const uint32_t mask = (1u << ht_bits) - 1u;
+    std::vector<uint32_t> ht((size_t)1u << ht_bits, 0);
+    uint32_t *const H = ht.data();
+    out.resize(n + n / 254 + 16);
+    uint8_t *const ob = out.data();
+    uint8_t *op = ob;
+    const uint8_t *const bail = ob + (n - 64);
+    for (size_t i = 0; i < 4; ++i) *op++ = in[i];
+
+    uint32_t ring[32];
+    auto refill = [&](size_t from) {
+        const size_t to = std::min(n, from + kLzpAhead);
+        for (size_t p = from; p < to; ++p) {
+            const uint32_t h = lzp_hash_at(in + p, mask);
+            ring[p & 31] = h;
+            __builtin_prefetch(H + h, 1, 3);
+        }
+    };
+    const size_t ml_min = (size_t)min_len;
+    size_t pos = 4;
+    refill(pos);
+    while (pos < n) {
+        const size_t ahead = pos + kLzpAhead;
+        if (ahead < n) {
+            const uint32_t h2 = lzp_hash_at(in + ahead, mask);
+            ring[ahead & 31] = h2;
+            __builtin_prefetch(H + h2, 1, 3);
+        }
+        const uint32_t h = ring[pos & 31];
+        const uint32_t ref = H[h];
+        H[h] = (uint32_t)pos;
+
+        if (ref >= 4 && pos + ml_min <= n) {
+            uint32_t w4, rw4;
+            std::memcpy(&w4, in + pos - 4, 4);
+            std::memcpy(&rw4, in + ref - 4, 4);
+            uint64_t a8, b8;
+            std::memcpy(&a8, in + pos, 8);
+            std::memcpy(&b8, in + ref, 8);
+            if (rw4 == w4 && a8 == b8) {
+                size_t ml = 8;
+                const size_t max_ml = n - pos;
+                while (ml + 8 <= max_ml) {
+                    std::memcpy(&a8, in + pos + ml, 8);
+                    std::memcpy(&b8, in + ref + ml, 8);
+                    const uint64_t x = a8 ^ b8;
+                    if (x != 0) {
+                        ml += (size_t)(__builtin_ctzll(x) >> 3);
+                        goto counted;
+                    }
+                    ml += 8;
+                }
+                while (ml < max_ml && in[pos + ml] == in[ref + ml]) ++ml;
+            counted:
+                if (ml >= ml_min) {
+                    *op++ = esc;
+                    size_t rem = ml - ml_min;
+                    while (rem >= 254) {
+                        *op++ = 255;
+                        rem -= 254;
+                    }
+                    *op++ = (uint8_t)(rem + 1);
+                    pos += ml;
+                    if (op >= bail) return false;
+                    refill(pos);
+                    continue;
+                }
+            }
+        }
+        const uint8_t b = in[pos++];
+        *op++ = b;
+        if (b == esc) *op++ = 0;
+        if (op >= bail) return false;
+    }
+    out.resize((size_t)(op - ob));
+    return true;
+}
+
+inline LzpResult lzp_encode(const uint8_t *in, size_t n, int min_len, int ht_bits, int threads = 1) {
     LzpResult res;
     if (n < 1024) return res;
     min_len = std::clamp(min_len, 8, 255);
     ht_bits = std::clamp(ht_bits, 12, 22);
+    const size_t chunks = lzp_chunk_count(n);
 
-    uint32_t freq[256] = {0};
-    for (size_t i = 0; i < n; ++i) ++freq[in[i]];
+    // Escape = globally rarest byte (per-chunk histograms, summed).
+    std::vector<std::array<uint32_t, 256>> hist(chunks);
+    parallel_for_jobs(chunks, threads, [&](size_t ci) {
+        const size_t b = lzp_chunk_begin(n, chunks, ci), e = lzp_chunk_begin(n, chunks, ci + 1);
+        uint32_t f4[4][256] = {};
+        size_t i = b;
+        for (; i + 4 <= e; i += 4) {
+            ++f4[0][in[i]];
+            ++f4[1][in[i + 1]];
+            ++f4[2][in[i + 2]];
+            ++f4[3][in[i + 3]];
+        }
+        for (; i < e; ++i) ++f4[0][in[i]];
+        for (int c = 0; c < 256; ++c) hist[ci][c] = f4[0][c] + f4[1][c] + f4[2][c] + f4[3][c];
+    });
+    uint64_t freq[256] = {};
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        for (int c = 0; c < 256; ++c) freq[c] += hist[ci][c];
+    }
     uint8_t esc = 0;
     for (int c = 1; c < 256; ++c) if (freq[c] < freq[esc]) esc = (uint8_t)c;
 
-    const uint32_t mask = (1u << ht_bits) - 1u;
-    std::vector<uint32_t> ht((size_t)1u << ht_bits, 0);
-    std::vector<uint8_t> out;
-    out.reserve(n);
-    for (size_t i = 0; i < 4; ++i) out.push_back(in[i]);
+    std::vector<std::vector<uint8_t>> parts(chunks);
+    std::atomic<bool> ok{true};
+    parallel_for_jobs(chunks, threads, [&](size_t ci) {
+        const size_t b = lzp_chunk_begin(n, chunks, ci), e = lzp_chunk_begin(n, chunks, ci + 1);
+        if (!ok.load(std::memory_order_relaxed)) return;
+        if (!lzp_encode_chunk(in + b, e - b, esc, min_len, ht_bits, parts[ci])) ok.store(false);
+    });
+    if (!ok.load()) return res;
+    size_t total = 0;
+    for (const auto &p : parts) total += p.size();
+    if (total >= n - (n >> 6)) return res;
 
-    size_t pos = 4;
-    while (pos < n) {
-        uint32_t w4;
-        std::memcpy(&w4, in + pos - 4, 4);
-        const uint32_t h = hash32(w4) & mask;
-        const uint32_t ref = ht[h];
-        ht[h] = (uint32_t)pos;
-
-        bool matched = false;
-        if (ref >= 4 && (size_t)ref < pos && pos + (size_t)min_len <= n) {
-            uint32_t rw4;
-            std::memcpy(&rw4, in + ref - 4, 4);
-            if (rw4 == w4) {
-                uint64_t a8, b8;
-                std::memcpy(&a8, in + pos, 8);
-                std::memcpy(&b8, in + ref, 8);
-                if (a8 == b8) {
-                    size_t ml = 8;
-                    const size_t max_ml = n - pos;
-                    while (ml + 8 <= max_ml) {
-                        std::memcpy(&a8, in + pos + ml, 8);
-                        std::memcpy(&b8, in + ref + ml, 8);
-                        if (a8 != b8) break;
-                        ml += 8;
-                    }
-                    while (ml < max_ml && in[pos + ml] == in[ref + ml]) ++ml;
-                    if (ml >= (size_t)min_len) {
-                        out.push_back(esc);
-                        size_t rem = ml - (size_t)min_len;
-                        while (rem >= 254) {
-                            out.push_back(255);
-                            rem -= 254;
-                        }
-                        out.push_back((uint8_t)(rem + 1));
-                        pos += ml;
-                        matched = true;
-                    }
-                }
-            }
-        }
-        if (!matched) {
-            const uint8_t b = in[pos++];
-            out.push_back(b);
-            if (b == esc) out.push_back(0);
-        }
-        if (out.size() >= n - 64) return res;
+    res.applied = true;
+    res.esc = esc;
+    res.min_len = (uint8_t)min_len;
+    res.ht_bits = (uint8_t)ht_bits;
+    res.chunk_comp.resize(chunks);
+    if (chunks == 1) {
+        res.chunk_comp[0] = (uint32_t)parts[0].size();
+        res.data = std::move(parts[0]);
+        return res;
     }
-
-    if (out.size() < n - (n >> 6)) {
-        res.applied = true;
-        res.esc = esc;
-        res.min_len = (uint8_t)min_len;
-        res.ht_bits = (uint8_t)ht_bits;
-        res.data = std::move(out);
+    res.data.resize(total);
+    std::vector<size_t> offs(chunks + 1, 0);
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        res.chunk_comp[ci] = (uint32_t)parts[ci].size();
+        offs[ci + 1] = offs[ci] + parts[ci].size();
     }
+    parallel_for_jobs(chunks, threads, [&](size_t ci) {
+        std::memcpy(res.data.data() + offs[ci], parts[ci].data(), parts[ci].size());
+    });
     return res;
 }
 
@@ -6819,53 +1830,87 @@ inline bool lzp_decode(const uint8_t *in, size_t in_len, uint8_t esc,
     if (in_len < 4 || raw_len < 4 || min_len < 8 || ht_bits < 12 || ht_bits > 22) return false;
     const uint32_t mask = (1u << ht_bits) - 1u;
     std::vector<uint32_t> ht((size_t)1u << ht_bits, 0);
+    uint32_t *const H = ht.data();
 
     for (size_t i = 0; i < 4; ++i) out[i] = in[i];
     size_t ip = 4;
     size_t pos = 4;
     while (pos < raw_len) {
         if (ip >= in_len) return false;
-        uint32_t w4;
-        std::memcpy(&w4, out + pos - 4, 4);
-        const uint32_t h = hash32(w4) & mask;
-        const uint32_t ref = ht[h];
-        ht[h] = (uint32_t)pos;
+        const uint32_t h = lzp_hash_at(out + pos, mask);
+        const uint32_t ref = H[h];
+        H[h] = (uint32_t)pos;
 
         const uint8_t b = in[ip++];
         if (b != esc) {
             out[pos++] = b;
-        } else {
-            if (ip >= in_len) return false;
-            uint8_t c = in[ip++];
-            if (c == 0) {
-                out[pos++] = esc;
-            } else {
-                size_t ml = min_len;
-                while (c == 255) {
-                    if (ml > raw_len + 1024) return false;
-                    ml += 254;
-                    if (ip >= in_len) return false;
-                    c = in[ip++];
-                }
-                ml += (size_t)(c - 1);
-                if (ref < 4 || (size_t)ref >= pos || ml > raw_len - pos) return false;
-                for (size_t k = 0; k < ml; ++k) out[pos + k] = out[(size_t)ref + k];
-                pos += ml;
-            }
+            continue;
         }
+        if (ip >= in_len) return false;
+        uint8_t c = in[ip++];
+        if (c == 0) {
+            out[pos++] = esc;
+            continue;
+        }
+        size_t ml = min_len;
+        while (c == 255) {
+            if (ml > raw_len + 1024) return false;
+            ml += 254;
+            if (ip >= in_len) return false;
+            c = in[ip++];
+        }
+        ml += (size_t)(c - 1);
+        if (ref < 4 || (size_t)ref >= pos || ml > raw_len - pos) return false;
+        uint8_t *dst = out + pos;
+        const uint8_t *src = out + ref;
+        const size_t dist = pos - (size_t)ref;
+        if (dist >= ml) {
+            std::memcpy(dst, src, ml);
+        } else if (dist >= 8) {
+            // Overlapping forward copy in non-overlapping 8-byte steps.
+            size_t k = 0;
+            for (; k + 8 <= ml; k += 8) std::memcpy(dst + k, src + k, 8);
+            for (; k < ml; ++k) dst[k] = src[k];
+        } else {
+            for (size_t k = 0; k < ml; ++k) dst[k] = src[k];
+        }
+        pos += ml;
     }
     return ip == in_len;
 }
 
+// Decode all chunks (in parallel) of an LZP stream whose per-chunk encoded
+// lengths are `chunk_comp`.
+inline bool lzp_decode_chunks(const uint8_t *in, size_t in_len, const std::vector<uint32_t> &chunk_comp,
+                              uint8_t esc, uint8_t min_len, uint8_t ht_bits, uint8_t *out, size_t raw_len,
+                              int threads) {
+    const size_t chunks = chunk_comp.size();
+    if (chunks == 0 || chunks != lzp_chunk_count(raw_len)) return false;
+    std::vector<size_t> offs(chunks + 1, 0);
+    for (size_t ci = 0; ci < chunks; ++ci) offs[ci + 1] = offs[ci] + chunk_comp[ci];
+    if (offs[chunks] != in_len) return false;
+    if (chunks == 1) return lzp_decode(in, in_len, esc, min_len, ht_bits, out, raw_len);
+    std::atomic<bool> ok{true};
+    parallel_for_jobs(chunks, threads, [&](size_t ci) {
+        const size_t b = lzp_chunk_begin(raw_len, chunks, ci), e = lzp_chunk_begin(raw_len, chunks, ci + 1);
+        if (!lzp_decode(in + offs[ci], chunk_comp[ci], esc, min_len, ht_bits, out + b, e - b)) ok.store(false);
+    });
+    return ok.load();
+}
+
 inline bool qlfc_encode_segment(const uint8_t *p, size_t n, std::vector<uint8_t> &out) {
     if (n == 0 || n > (size_t)std::numeric_limits<int>::max()) return false;
-    std::vector<uint8_t> rankbuf(n);
     if (n > (std::numeric_limits<size_t>::max() - 1024) / 2) return false;
-    out.resize(n * 2 + 1024);
+    // Scratch buffers are left uninitialised: zero-filling 3n bytes per
+    // segment showed up as __bzero in profiles and the coder writes before it
+    // reads.  Only the q coded bytes are copied out.
+    const size_t cap = n * 2 + 1024;
+    std::unique_ptr<uint8_t[]> rankbuf(new uint8_t[n]);
+    std::unique_ptr<uint8_t[]> coded(new uint8_t[cap]);
     auto model = std::make_unique<QlfcStatisticalModel2>();
-    const int q = bsc_qlfc_adaptive_encode(p, out.data(), rankbuf.data(), (int)n, (int)out.size(), model.get());
+    const int q = bsc_qlfc_adaptive_encode(p, coded.get(), rankbuf.get(), (int)n, (int)cap, model.get());
     if (q < 0) return false;
-    out.resize((size_t)q);
+    out.assign(coded.get(), coded.get() + q);
     return true;
 }
 
@@ -6875,238 +1920,115 @@ inline bool qlfc_decode_segment(const uint8_t *p, size_t comp_len, uint8_t *out,
     return bsc_qlfc_adaptive_decode(p, comp_len, out, (int)n, model.get()) == (int)n;
 }
 
-constexpr uint32_t kCheckpointCount = 64;
-constexpr uint32_t kCheckpointGroups = 8;
-constexpr uint32_t kCheckpointWidth = kCheckpointCount / kCheckpointGroups;
-constexpr size_t kCheckpointMinSize = 4096;
+// ---------------------------------------------------------------------------
+// Forward/inverse BWT on top of the embedded parallel libsais (pipr_libsais.hpp).
+//
+// The forward transform is libsais_bwt_aux: suffix sorting and BWT emission in
+// one induced-sorting run (no separate SA->L pass), plus sampled "auxiliary"
+// indexes I[t] = rank of the suffix starting at t*r.  The inverse uses
+// libsais_unbwt_aux, which decodes two symbols per LF step and starts
+// independent decode chains at the sampled indexes so threads (and the cache
+// misses of chains within a thread) overlap.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kMaxAuxIndexes = 256;
+
+// Sampling rate for the auxiliary indexes: a power of two giving at most 64
+// chains (and at least 64 KiB per chain).  Depends only on the block length so
+// the bitstream is identical for every thread count.
+inline uint32_t aux_rate_for(size_t n) noexcept {
+    uint64_t r = 65536;
+    while (r < (uint64_t)n && ((uint64_t)n - 1) / r + 1 > 64) r <<= 1;
+    if (r >= (uint64_t)n) r = (uint64_t)n;  // a single index; libsais accepts r == n
+    return (uint32_t)r;
+}
+
+inline uint32_t aux_count_for(size_t n, uint32_t r) noexcept {
+    return n == 0 ? 0u : (uint32_t)((n - 1) / r + 1);
+}
 
 struct ForwardBwt {
     std::vector<uint8_t> L;
-    uint32_t primary = 0;
-    bool checkpoints = false;
-    std::array<uint32_t, kCheckpointCount - 1> cp{};
+    uint32_t rate = 0;
+    std::vector<uint32_t> aux;  // aux[0] is the primary index
 };
-
-inline int32_t libsais_suffix_array_forward(const uint8_t *T, int32_t *SA, int32_t n, int32_t fs) {
-    if (T == nullptr || SA == nullptr || n < 2 || fs < 0) return -1;
-    return libsais_main(T, SA, n, LIBSAIS_FLAGS_NONE, 0, nullptr, fs, nullptr, 1);
-}
 
 inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, ForwardBwt &res) {
     if (n > (size_t)std::numeric_limits<int32_t>::max() - 1) return false;
     res.L.assign(n, 0);
-    res.primary = 0;
-    res.checkpoints = false;
-    res.cp.fill(0);
+    res.aux.clear();
+    res.rate = 0;
     if (n == 0) return true;
     if (n == 1) {
         res.L[0] = input[0];
-        res.primary = 1;
+        res.rate = 1;
+        res.aux.assign(1, 1);
         return true;
     }
-
+    const uint32_t r = aux_rate_for(n);
+    const uint32_t count = aux_count_for(n, r);
+    if (count == 0 || count > kMaxAuxIndexes) return false;
+    // Free space after the n-entry suffix array lets libsais use larger
+    // bucket tables in the 32-bit recursion; n/4 is a good speed/memory point.
     const size_t fs_cap = (size_t)std::numeric_limits<int32_t>::max() - n - 1;
     const int32_t fs = (int32_t)std::min(n / 4, fs_cap);
-    std::vector<int32_t> sa(n + (size_t)fs);
-    if (libsais_suffix_array_forward(input, sa.data(), (int32_t)n, fs) != 0) return false;
-
-    std::atomic<uint32_t> zero_row{std::numeric_limits<uint32_t>::max()};
-    parallel_for_spans(n, threads, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
-            if (sa[i] == 0) {
-                zero_row.store((uint32_t)i, std::memory_order_relaxed);
-                break;
-            }
-        }
-    });
-    const uint32_t z = zero_row.load(std::memory_order_relaxed);
-    if (z >= n) return false;
-    res.primary = z + 1;
-    res.L[0] = input[n - 1];
-
-    res.checkpoints = n >= kCheckpointMinSize;
-    std::vector<uint8_t> boundary_mark;
-    if (res.checkpoints) {
-        boundary_mark.assign(n, 0);
-        for (uint32_t j = 0; j < kCheckpointCount - 1; ++j) {
-            const size_t boundary = ((size_t)(j + 1) * n) / kCheckpointCount;
-            boundary_mark[boundary] = (uint8_t)(j + 1);
-        }
-    }
-
-    parallel_for_spans(n, threads, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
-            const uint32_t s = (uint32_t)sa[i];
-            if (s == 0) continue;
-            const size_t outpos = i + (i < z ? 1 : 0);
-            res.L[outpos] = input[(size_t)s - 1];
-            if (res.checkpoints) {
-                const uint8_t mj = boundary_mark[s];
-                if (mj != 0) res.cp[(size_t)mj - 1] = (uint32_t)i + 1;
-            }
-        }
-    });
-
-    if (res.checkpoints) {
-        for (uint32_t v : res.cp) if (v == 0 || v > n) return false;
+    std::unique_ptr<int32_t[]> A(new int32_t[n + (size_t)fs]);
+    std::vector<int32_t> I(count, 0);
+    // libsais' in-block parallel induced sorting synchronises every ~200K
+    // suffixes; on a shared, oversubscribed machine it measured 2-6x slower
+    // than one thread (enwik10m 0.26 s at 1T vs 1.41 s at 8T, load ~20), so
+    // the forward transform is single-threaded and parallelism comes from
+    // running independent blocks and entropy segments concurrently instead.
+    (void)threads;
+    const int32_t rc = pipr_sais::libsais_bwt_aux(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
+                                                  (int32_t)r, I.data());
+    if (rc != 0) return false;
+    res.rate = r;
+    res.aux.resize(count);
+    for (uint32_t t = 0; t < count; ++t) {
+        if (I[t] <= 0 || (size_t)I[t] > n) return false;
+        res.aux[t] = (uint32_t)I[t];
     }
     return true;
 }
 
-inline void inverse_bwt_serial(const uint8_t *L, size_t n, uint32_t primary, uint8_t *out) {
-    if (n == 0) return;
-    if (n == 1) {
-        out[0] = L[0];
-        return;
-    }
-    uint32_t cnt[256] = {0};
-    for (size_t i = 0; i < n; ++i) ++cnt[L[i]];
-    uint32_t bkt[256];
-    uint32_t sum = 1;
-    for (int c = 0; c < 256; ++c) {
-        bkt[c] = sum;
-        sum += cnt[c];
-    }
-    std::vector<uint32_t> LF(n + 1);
-    std::vector<uint8_t> ch(n + 1);
-    for (uint32_t i = 0; i < primary; ++i) {
-        const uint8_t c = L[i];
-        LF[i] = bkt[c]++;
-        ch[i] = c;
-    }
-    LF[primary] = 0;
-    ch[primary] = 0;
-    for (uint32_t i = primary; i < n; ++i) {
-        const uint8_t c = L[i];
-        LF[i + 1] = bkt[c]++;
-        ch[i + 1] = c;
-    }
-    uint32_t idx = 0;
-    for (size_t k = n; k > 0; --k) {
-        out[k - 1] = ch[idx];
-        idx = LF[idx];
-    }
-}
-
-inline void inverse_chain_group(const uint32_t *LF, const uint8_t *ch, uint8_t *out, size_t n,
-                                const std::array<uint32_t, kCheckpointCount - 1> &cp, uint32_t group) {
-    constexpr uint32_t R = kCheckpointWidth;
-    uint32_t idx[R];
-    uint8_t *dst[R];
-    uint32_t len[R];
-    for (uint32_t r = 0; r < R; ++r) {
-        const uint32_t j = group * R + r;
-        if (j < kCheckpointCount - 1) {
-            const size_t endpos = ((size_t)(j + 1) * n) / kCheckpointCount;
-            const size_t startpos = j == 0 ? 0 : ((size_t)j * n) / kCheckpointCount;
-            idx[r] = cp[j];
-            dst[r] = out + endpos;
-            len[r] = (uint32_t)(endpos - startpos);
-        } else {
-            const size_t startpos = ((size_t)(kCheckpointCount - 1) * n) / kCheckpointCount;
-            idx[r] = 0;
-            dst[r] = out + n;
-            len[r] = (uint32_t)(n - startpos);
-        }
-    }
-    uint32_t minlen = len[0];
-    for (uint32_t r = 1; r < R; ++r) minlen = std::min(minlen, len[r]);
-    for (uint32_t s = 0; s < minlen; ++s) {
-        for (uint32_t r = 0; r < R; ++r) {
-            const uint32_t p = idx[r];
-            *--dst[r] = ch[p];
-            idx[r] = LF[p];
-        }
-    }
-    for (uint32_t r = 0; r < R; ++r) {
-        for (uint32_t s = minlen; s < len[r]; ++s) {
-            const uint32_t p = idx[r];
-            *--dst[r] = ch[p];
-            idx[r] = LF[p];
-        }
-    }
-}
-
-inline bool inverse_bwt_parallel(const uint8_t *L, size_t n, uint32_t primary,
-                                 bool use_checkpoints,
-                                 const std::array<uint32_t, kCheckpointCount - 1> &cp,
+inline bool inverse_bwt_parallel(const uint8_t *L, size_t n, uint32_t rate, const std::vector<uint32_t> &aux,
                                  uint8_t *out, int threads) {
     if (n == 0) return true;
-    if (primary < 1 || primary > n) return false;
-    if (!use_checkpoints || n < kCheckpointMinSize) {
-        inverse_bwt_serial(L, n, primary, out);
+    if (n > (size_t)std::numeric_limits<int32_t>::max() - 1) return false;
+    if (aux.size() != aux_count_for(n, rate) || aux.empty()) return false;
+    for (uint32_t v : aux) if (v < 1 || v > n) return false;
+    if (n == 1) {
+        out[0] = L[0];
         return true;
     }
-    for (uint32_t v : cp) if (v < 1 || v > n) return false;
-
-    // Stable counting-sort construction of LF is parallelized with per-worker
-    // histograms and exact per-worker symbol bases.  This preserves the same LF
-    // permutation as the serial construction while avoiding a large serial pass.
-    const size_t workers = std::min<size_t>((size_t)normalize_threads(threads), size_t{8});
-    std::vector<std::array<uint32_t, 256>> local_counts(workers);
-    std::vector<std::array<uint32_t, 256>> worker_base(workers);
-    auto span = [&](size_t t) -> std::pair<size_t, size_t> {
-        const size_t base = n / workers;
-        const size_t rem = n % workers;
-        const size_t begin = t * base + std::min(t, rem);
-        return {begin, begin + base + (t < rem ? 1 : 0)};
-    };
-    parallel_for_jobs(workers, (int)workers, [&](size_t t) {
-        local_counts[t].fill(0);
-        const auto [begin, end] = span(t);
-        for (size_t i = begin; i < end; ++i) ++local_counts[t][L[i]];
-    });
-    uint32_t sum = 1;
-    for (size_t c = 0; c < 256; ++c) {
-        uint32_t running = sum;
-        for (size_t t = 0; t < workers; ++t) {
-            worker_base[t][c] = running;
-            running += local_counts[t][c];
-        }
-        sum = running;
-    }
-    std::vector<uint32_t> LF(n + 1);
-    std::vector<uint8_t> ch(n + 1);
-    LF[primary] = 0;
-    ch[primary] = 0;
-    parallel_for_jobs(workers, (int)workers, [&](size_t t) {
-        std::array<uint32_t, 256> bkt = worker_base[t];
-        const auto [begin, end] = span(t);
-        for (size_t ii = begin; ii < end; ++ii) {
-            const uint32_t i = (uint32_t)ii;
-            const uint32_t row = i + (i >= primary ? 1u : 0u);
-            const uint8_t c = L[i];
-            LF[row] = bkt[c]++;
-            ch[row] = c;
-        }
-    });
-
-    parallel_for_jobs(kCheckpointGroups, threads, [&](size_t group) {
-        inverse_chain_group(LF.data(), ch.data(), out, n, cp, (uint32_t)group);
-    });
-    return true;
+    std::unique_ptr<int32_t[]> A(new int32_t[n + 1]);
+    std::vector<int32_t> I(aux.begin(), aux.end());
+    return pipr_sais::libsais_unbwt_aux_omp(L, out, A.get(), (int32_t)n, nullptr, (int32_t)rate, I.data(),
+                                            (int32_t)normalize_threads(threads)) == 0;
 }
 
 constexpr uint32_t kMagic = 0x54574250u;  // "PBWT" little-endian.
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;
 constexpr uint8_t kCoderQlfc = 0;
 constexpr uint8_t kFlagStored = 1u << 0;
 constexpr uint8_t kFlagLzp = 1u << 1;
-constexpr uint8_t kFlagCheckpoints = 1u << 2;
-constexpr uint8_t kKnownFlags = kFlagStored | kFlagLzp | kFlagCheckpoints;
+constexpr uint8_t kKnownFlags = kFlagStored | kFlagLzp;
 constexpr size_t kFixedHeaderSize = 32;
 constexpr size_t kTrailerSize = 4;
 constexpr size_t kStoredOverhead = kFixedHeaderSize + kTrailerSize;
 constexpr size_t kMaxSegments = 16384;
 constexpr size_t kMaxInputSize = (size_t)std::numeric_limits<int32_t>::max() - 1;
 
-inline void append_header(std::vector<uint8_t> &out, uint8_t flags, uint8_t chain_count,
+// Header byte 7 carries log2 of the auxiliary-index sampling rate (0 for stored
+// archives); the rate is also re-derived from the length and must agree.
+inline void append_header(std::vector<uint8_t> &out, uint8_t flags, uint8_t rate_log2,
                           uint64_t raw_len, uint64_t work_len, uint32_t raw_crc) {
     write_u32(out, kMagic);
     out.push_back(kVersion);
     out.push_back(flags);
     out.push_back(kCoderQlfc);
-    out.push_back(chain_count);
+    out.push_back(rate_log2);
     write_u64(out, raw_len);
     write_u64(out, work_len);
     write_u32(out, raw_crc);
@@ -7124,6 +2046,28 @@ inline void make_stored_archive(const uint8_t *input, size_t len, uint32_t raw_c
     append_header(out, kFlagStored, 0, len, len, raw_crc);
     if (len != 0) out.insert(out.end(), input, input + len);
     append_trailer(out);
+}
+
+// Entropy segments are coded independently and in parallel.  The nominal
+// length is 1 MiB; when that gives 8 or more segments the count is rounded
+// DOWN to a multiple of 8 (equal, slightly longer segments), so an 8-thread
+// run has no straggler round (10 x 1 MiB on 8 threads cost two full rounds;
+// 8 x 1.25 MiB costs one) and every segment is at least as long as before,
+// which never costs ratio.  Depends only on the block length.
+inline size_t entropy_segment_length(size_t n, size_t nominal) noexcept {
+    nominal = std::clamp(nominal, size_t{4096}, size_t{64u << 20});
+    size_t count = (n + nominal - 1) / nominal;
+    if (count >= 8) count = count / 8 * 8;
+    if (count == 0) count = 1;
+    size_t len = (n + count - 1) / count;
+    len = (len + 4095) / 4096 * 4096;
+    return std::max<size_t>(len, 4096);
+}
+
+inline uint8_t log2_exact(uint32_t v) noexcept {
+    uint8_t k = 0;
+    while (k < 31 && (1u << k) < v) ++k;
+    return k;
 }
 
 }  // namespace pipr_bwt_detail
@@ -7160,7 +2104,7 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
         const uint8_t *work_input = in;
         size_t work_len = len;
         if (opt.use_lzp) {
-            lzp = lzp_encode(in, len, opt.lzp_min_len, opt.lzp_ht_bits);
+            lzp = lzp_encode(in, len, opt.lzp_min_len, opt.lzp_ht_bits, threads);
             if (lzp.applied) {
                 work_input = lzp.data.data();
                 work_len = lzp.data.size();
@@ -7169,8 +2113,9 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
 
         ForwardBwt fwd;
         if (!forward_bwt_parallel(work_input, work_len, threads, fwd)) return false;
+        if (fwd.rate == 0 || ((fwd.rate & (fwd.rate - 1)) != 0 && fwd.rate != work_len)) return false;
 
-        size_t seg_len = std::clamp(opt.entropy_segment, size_t{4096}, size_t{64u << 20});
+        const size_t seg_len = entropy_segment_length(work_len, opt.entropy_segment);
         const size_t seg_count = (work_len + seg_len - 1) / seg_len;
         if (seg_count == 0 || seg_count > kMaxSegments) return false;
         struct Segment {
@@ -7195,25 +2140,24 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
 
         uint8_t flags = 0;
         if (lzp.applied) flags |= kFlagLzp;
-        if (fwd.checkpoints) flags |= kFlagCheckpoints;
-        const uint8_t chain_count = fwd.checkpoints ? (uint8_t)kCheckpointCount : 0;
+        const uint8_t rate_log2 = fwd.rate == work_len ? 0 : log2_exact(fwd.rate);
         out.clear();
         size_t payload_size = 0;
         for (const Segment &s : segments) payload_size += s.coded.size();
-        out.reserve(kFixedHeaderSize + 4 + 4 + 4 + (fwd.checkpoints ? (kCheckpointCount - 1) * 4 : 0) +
-                    seg_count * 8 + payload_size + kTrailerSize);
-        append_header(out, flags, chain_count, len, work_len, raw_crc);
+        out.reserve(kFixedHeaderSize + 4 + lzp.chunk_comp.size() * 4 + 4 + fwd.aux.size() * 4 + seg_count * 8 +
+                    payload_size + kTrailerSize);
+        append_header(out, flags, rate_log2, len, work_len, raw_crc);
         if (lzp.applied) {
             out.push_back(lzp.esc);
             out.push_back(lzp.min_len);
             out.push_back(lzp.ht_bits);
-            out.push_back(0);
+            out.push_back((uint8_t)lzp.chunk_comp.size());
+            if (lzp.chunk_comp.size() > 1) {
+                for (uint32_t v : lzp.chunk_comp) write_u32(out, v);
+            }
         }
-        write_u32(out, fwd.primary);
+        for (uint32_t v : fwd.aux) write_u32(out, v);
         write_u32(out, (uint32_t)seg_count);
-        if (fwd.checkpoints) {
-            for (uint32_t v : fwd.cp) write_u32(out, v);
-        }
         for (const Segment &s : segments) {
             write_u32(out, s.plain_len);
             write_u32(out, s.comp_len);
@@ -7242,12 +2186,14 @@ namespace pipr_bwt_detail_decode {
     };
 }
 
-inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
-                       int threads, std::string *err,
-                       uint64_t max_output_size = kDefaultMaxOutputSize) {
+// Core decoder.  Output goes to `fixed` when given (it must be exactly the
+// archive's raw length), otherwise into `grow`.
+inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> *grow,
+                            uint8_t *fixed, size_t fixed_len, int threads, std::string *err,
+                            uint64_t max_output_size) {
     using namespace pipr_bwt_detail;
     using pipr_bwt_detail_decode::SegmentWire;
-    out.clear();
+    if (grow) grow->clear();
     auto fail = [&](const char *msg) {
         if (err) *err = msg;
         return false;
@@ -7263,7 +2209,7 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
         if (in[4] != kVersion) return fail("unsupported version");
         const uint8_t flags = in[5];
         const uint8_t coder = in[6];
-        const uint8_t chain_count = in[7];
+        const uint8_t rate_log2 = in[7];
         if ((flags & ~kKnownFlags) != 0) return fail("unknown flags");
         if (coder != kCoderQlfc) return fail("unknown coder");
         if (read_u32(in + 28) != 0) return fail("nonzero reserved header field");
@@ -7279,58 +2225,68 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
 
         if ((flags & kFlagStored) != 0) {
             if (flags != kFlagStored) return fail("invalid stored flags");
-            if (chain_count != 0) return fail("stored archive has checkpoints");
+            if (rate_log2 != 0) return fail("stored archive has aux indexes");
             if (work_len64 != raw_len64) return fail("stored length mismatch");
             if (len != kFixedHeaderSize + raw_len + kTrailerSize) return fail("stored archive length mismatch");
-            out.resize(raw_len);
-            if (raw_len != 0) std::memcpy(out.data(), in + kFixedHeaderSize, raw_len);
-            if (crc32(out.data(), out.size()) != raw_crc) return fail("raw crc mismatch");
+            uint8_t *dst = nullptr;
+            if (fixed) {
+                if (fixed_len != raw_len) return fail("output length mismatch");
+                dst = fixed;
+            } else {
+                grow->resize(raw_len);
+                dst = grow->data();
+            }
+            if (raw_len != 0) std::memcpy(dst, in + kFixedHeaderSize, raw_len);
+            if (crc32(dst, raw_len) != raw_crc) return fail("raw crc mismatch");
             return true;
         }
 
         if (raw_len < 32) return fail("compressed payload too short");
         if (work_len == 0) return fail("empty work payload");
         const bool has_lzp = (flags & kFlagLzp) != 0;
-        const bool has_cps = (flags & kFlagCheckpoints) != 0;
         if (!has_lzp && work_len64 != raw_len64) return fail("untransformed length mismatch");
         if (has_lzp && work_len64 >= raw_len64) return fail("invalid lzp expansion geometry");
-        if (has_cps && chain_count != kCheckpointCount) return fail("checkpoint count mismatch");
-        if (!has_cps && chain_count != 0) return fail("unexpected checkpoint count");
+        const uint32_t rate = aux_rate_for(work_len);
+        if ((rate == work_len ? 0 : log2_exact(rate)) != rate_log2) return fail("aux rate mismatch");
+        const uint32_t aux_count = aux_count_for(work_len, rate);
+        if (aux_count == 0 || aux_count > kMaxAuxIndexes) return fail("aux count out of bounds");
 
         size_t off = kFixedHeaderSize;
         auto need = [&](size_t count) { return off <= len - kTrailerSize && count <= len - kTrailerSize - off; };
         uint8_t lzp_esc = 0, lzp_min = 0, lzp_ht = 0;
+        std::vector<uint32_t> lzp_chunks;
         if (has_lzp) {
             if (!need(4)) return fail("truncated lzp header");
             lzp_esc = in[off++];
             lzp_min = in[off++];
             lzp_ht = in[off++];
-            if (in[off++] != 0) return fail("nonzero lzp reserved field");
+            const size_t chunk_count = in[off++];
             if (lzp_min < 8 || lzp_ht < 12 || lzp_ht > 22) return fail("invalid lzp parameters");
+            if (chunk_count != lzp_chunk_count(raw_len)) return fail("lzp chunk count mismatch");
+            if (chunk_count == 1) {
+                lzp_chunks.assign(1, (uint32_t)work_len);
+            } else {
+                if (!need(chunk_count * 4)) return fail("truncated lzp chunk table");
+                uint64_t sum = 0;
+                lzp_chunks.resize(chunk_count);
+                for (size_t ci = 0; ci < chunk_count; ++ci) {
+                    lzp_chunks[ci] = read_u32(in + off);
+                    off += 4;
+                    sum += lzp_chunks[ci];
+                }
+                if (sum != work_len64) return fail("lzp chunk lengths mismatch");
+            }
         }
-        if (!need(8)) return fail("truncated block header");
-        const uint32_t primary = read_u32(in + off);
-        off += 4;
+        if (!need((size_t)aux_count * 4 + 4)) return fail("truncated block header");
+        std::vector<uint32_t> aux(aux_count);
+        for (uint32_t t = 0; t < aux_count; ++t) {
+            aux[t] = read_u32(in + off);
+            off += 4;
+            if (aux[t] < 1 || aux[t] > work_len) return fail("aux index out of bounds");
+        }
         const uint32_t seg_count = read_u32(in + off);
         off += 4;
-        if (primary < 1 || primary > work_len) return fail("primary index out of bounds");
         if (seg_count == 0 || seg_count > kMaxSegments) return fail("segment count out of bounds");
-
-        std::array<uint32_t, kCheckpointCount - 1> cp{};
-        if (has_cps) {
-            if (!need((kCheckpointCount - 1) * 4)) return fail("truncated checkpoints");
-            for (uint32_t &v : cp) {
-                v = read_u32(in + off);
-                off += 4;
-                if (v < 1 || v > work_len) return fail("checkpoint out of bounds");
-                if (v == primary) return fail("checkpoint collides with primary");
-            }
-            for (size_t i = 0; i < cp.size(); ++i) {
-                for (size_t j = i + 1; j < cp.size(); ++j) {
-                    if (cp[i] == cp[j]) return fail("duplicate checkpoint");
-                }
-            }
-        }
 
         std::vector<SegmentWire> segments(seg_count);
         uint64_t plain_sum = 0;
@@ -7358,37 +2314,66 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
             off += s.comp_len;
         }
 
-        std::vector<uint8_t> L(work_len);
+        // Every byte of L is written by a successful segment decode, and every
+        // byte of `work` by the inverse BWT, so neither is zero-filled first.
+        std::unique_ptr<uint8_t[]> L(new uint8_t[work_len]);
         std::atomic<bool> decode_ok{true};
         parallel_for_jobs(seg_count, worker_count, [&](size_t si) {
             const SegmentWire &s = segments[si];
             if (!qlfc_decode_segment(in + s.archive_offset, s.comp_len,
-                                     L.data() + s.plain_offset, s.plain_len)) {
+                                     L.get() + s.plain_offset, s.plain_len)) {
                 decode_ok.store(false, std::memory_order_relaxed);
             }
         });
         if (!decode_ok.load(std::memory_order_relaxed)) return fail("entropy decode failed");
 
-        out.resize(raw_len);
+        uint8_t *dst = nullptr;
+        if (fixed) {
+            if (fixed_len != raw_len) return fail("output length mismatch");
+            dst = fixed;
+        } else {
+            grow->resize(raw_len);
+            dst = grow->data();
+        }
         if (has_lzp) {
-            std::vector<uint8_t> work(work_len);
-            if (!inverse_bwt_parallel(L.data(), work_len, primary, has_cps, cp, work.data(), worker_count)) {
+            std::unique_ptr<uint8_t[]> work(new uint8_t[work_len]);
+            if (!inverse_bwt_parallel(L.get(), work_len, rate, aux, work.get(), worker_count)) {
                 return fail("inverse bwt failed");
             }
-            if (!lzp_decode(work.data(), work_len, lzp_esc, lzp_min, lzp_ht, out.data(), raw_len)) {
+            if (!lzp_decode_chunks(work.get(), work_len, lzp_chunks, lzp_esc, lzp_min, lzp_ht, dst, raw_len,
+                                   worker_count)) {
                 return fail("lzp decode failed");
             }
         } else {
-            if (!inverse_bwt_parallel(L.data(), work_len, primary, has_cps, cp, out.data(), worker_count)) {
+            if (!inverse_bwt_parallel(L.get(), work_len, rate, aux, dst, worker_count)) {
                 return fail("inverse bwt failed");
             }
         }
-        if (crc32(out.data(), out.size()) != raw_crc) return fail("raw crc mismatch");
+        if (crc32(dst, raw_len) != raw_crc) return fail("raw crc mismatch");
         return true;
     } catch (...) {
-        out.clear();
+        if (grow) grow->clear();
         return fail("exception during decode");
     }
+}
+
+inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
+                       int threads, std::string *err,
+                       uint64_t max_output_size = kDefaultMaxOutputSize) {
+    return decompress_core(in, len, &out, nullptr, 0, threads, err, max_output_size);
+}
+
+// Decode straight into a caller buffer of exactly the raw length.
+inline bool decompress_into(const uint8_t *in, size_t len, uint8_t *out, size_t out_len,
+                            int threads, std::string *err,
+                            uint64_t max_output_size = kDefaultMaxOutputSize) {
+    if (out == nullptr && out_len != 0) {
+        if (err) *err = "null output";
+        return false;
+    }
+    std::vector<uint8_t> unused;
+    return decompress_core(in, len, out_len == 0 ? &unused : nullptr, out_len == 0 ? nullptr : out, out_len,
+                           threads, err, max_output_size);
 }
 
 }  // namespace pipr_bwt
