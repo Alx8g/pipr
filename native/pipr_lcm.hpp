@@ -26,11 +26,11 @@
 //
 // Container "LCM1" (little-endian):
 //   0  4  magic "LCM1"
-//   4  1  version (6)
+//   4  1  version (7)
 //   5  1  lanes L (1..64; 0 = stored, raw bytes follow the header)
 //   6  2  step S bytes per lane per round
 //   8  8  coded length N (the WRT stream length when flag 0 is set)
-//   16 1  table log2 in bits 0..5; bit 7 flags a pipr_wrt payload
+//   16 1  table log2 in bits 0..5; bit 6 flags record ordering, bit 7 flags a pipr_wrt payload
 //   17 64  packed WRT code lengths, 2 bits per byte (only with the WRT flag)
 //   then 8*L stream lengths, then the L range-coder streams, then an
 //   8-byte integrity hash of the original uncompressed bytes.
@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -70,10 +71,10 @@ static inline uint32_t mix32(uint32_t h) {
 static inline uint32_t hcomb(uint32_t a, uint32_t b) { return mix32(a * 0x9E3779B1u + b + 0x7F4A7C15u); }
 
 #ifndef LCM_RATE_K
-#define LCM_RATE_K 0.75
+#define LCM_RATE_K 1.0
 #endif
 #ifndef LCM_RATE_B
-#define LCM_RATE_B 1.1
+#define LCM_RATE_B 1.2
 #endif
 #ifndef LCM_PRATE_K   // counter rate of the private per-lane tables
 #define LCM_PRATE_K 0.35
@@ -185,7 +186,7 @@ static inline int squash(int d) {
 #define LCM_HI 3
 #endif
 #ifndef LCM_XCTX      // extra contexts bitmask: 1 sparse, 2 column, 16 word skip-bigram
-#define LCM_XCTX 19
+#define LCM_XCTX 87
 #endif
 #ifndef LCM_SMSYNC    // replay-sync order-0 and match state maps across lanes
 #define LCM_SMSYNC 0
@@ -260,10 +261,12 @@ struct Decoder {
 
 // ------------------------------------------------------------ model config
 static constexpr int NHI = LCM_HI == 0 ? 0 : 3;
-static constexpr int NXC = ((LCM_XCTX & 1) ? 1 : 0) + ((LCM_XCTX & 2) ? 1 : 0) + ((LCM_XCTX & 16) ? 1 : 0);
+static constexpr int NXC = ((LCM_XCTX & 1) ? 1 : 0) + ((LCM_XCTX & 2) ? 1 : 0) + ((LCM_XCTX & 4) ? 1 : 0) +
+                            ((LCM_XCTX & 8) ? 1 : 0) + ((LCM_XCTX & 16) ? 1 : 0) + ((LCM_XCTX & 32) ? 1 : 0) +
+                            ((LCM_XCTX & 64) ? 1 : 0);
 static constexpr int NIND = ((LCM_IND & 1) ? 1 : 0) + ((LCM_IND & 2) ? 1 : 0);
 static constexpr int NM = 8 + NHI + NXC + NIND;  // shared hashed context models
-static constexpr int NMP = (NM + 3) & ~3;  // NM padded to whole vectors (key arrays)
+static constexpr int NMP = (NM + 7) & ~7;  // NM padded to whole 8-lane vectors (key arrays)
 // Model order: 0..5 orders 1,2,3,4,6,8; 6 word; 7 word bigram; then orders
 // 12,16,24 (LCM_HI); then sparse, column, word skip-bigram (LCM_XCTX).
 #ifndef LCM_PRIV_MASK
@@ -295,7 +298,32 @@ static constexpr int mask_pick(uint32_t mask, int k) {
 }
 static constexpr int pm_of(int k) { return mask_pick(LCM_PRIV_MASK, k); }
 static constexpr int ym_of(int k) { return mask_pick(LCM_YMASK, k); }
-static constexpr int tab_cap(int m) { return m == 0 ? 13 : (m == 1 ? 17 : 24); }
+// Positions of optional extra contexts in model order (sparse, column,
+// bracket-stack, tag, independent-delimiter-depth, word skip, word trigram).
+static constexpr int XC_BASE = 8 + NHI;
+static constexpr int XC_BRK = XC_BASE + ((LCM_XCTX & 1) ? 1 : 0) + ((LCM_XCTX & 2) ? 1 : 0);
+static constexpr int XC_TAG = XC_BRK + ((LCM_XCTX & 4) ? 1 : 0);
+static constexpr int XC_DEP = XC_TAG + ((LCM_XCTX & 8) ? 1 : 0);
+#ifndef LCM_TAB_CAP_HIGH
+#define LCM_TAB_CAP_HIGH 25
+#endif
+#ifndef LCM_TAB_CAP_BRK
+#define LCM_TAB_CAP_BRK 20
+#endif
+#ifndef LCM_TAB_CAP_DEP
+#define LCM_TAB_CAP_DEP 20
+#endif
+#ifndef LCM_TAB25_MASK
+#define LCM_TAB25_MASK 2032u
+#endif
+static constexpr int tab_cap(int m) {
+    if (m == 0) return 13;
+    if (m == 1) return 17;
+    if ((LCM_XCTX & 4) && m == XC_BRK) return LCM_TAB_CAP_BRK;
+    if ((LCM_XCTX & 64) && m == XC_DEP) return LCM_TAB_CAP_DEP;
+    if (LCM_TAB_CAP_HIGH > 24 && !((LCM_TAB25_MASK >> m) & 1u)) return 24;
+    return LCM_TAB_CAP_HIGH;
+}
 // order level of model m for the order-hit mixer selector (0 = not an order model)
 static constexpr int ord_level(int m) {
     return m < 6 ? m + 1 : (m < 8 ? 0 : (m < 8 + NHI ? 7 + (m - 8) : 0));
@@ -359,6 +387,7 @@ struct Table {
 };
 
 struct Shared {
+    bool nest = false;
     Table t[NM];
     alignas(16) int32_t nshift[NMP] = {};  // -t[m].shift, for vector shifts (0 in the padding)
     uint32_t *midx = nullptr;   // match index: hash(last MINLEN bytes) -> pos
@@ -604,6 +633,42 @@ struct Rec {
 };
 
 // ------------------------------------------------------------------- lane
+// General bracket nesting state for round/square/curly delimiters.  Angle
+// brackets are intentionally left to the byte/tag contexts: in markup they do
+// not nest one-per-byte in the same way.  The stack is only a small depth-capped
+// summary, but it is exactly reproducible in encoder and decoder.
+struct Brk {
+    uint32_t depth = 0, top = 0, bad = 0, over = 0;
+    uint64_t stack = 0;
+    uint8_t idepth[4] = {};
+    static inline int open_type(uint8_t c) { return c == '(' ? 1 : c == '[' ? 2 : c == '{' ? 3 : 0; }
+    static inline int close_type(uint8_t c) { return c == ')' ? 1 : c == ']' ? 2 : c == '}' ? 3 : 0; }
+    inline void update(uint8_t c) {
+        if (const int t = open_type(c)) {
+            if (idepth[t] < 15) ++idepth[t];
+            if (depth < 15) {
+                stack |= (uint64_t)t << (4u * depth);
+                ++depth;
+                top = (uint32_t)t;
+            } else over = 1;
+        } else if (const int t = close_type(c)) {
+            if (idepth[t]) --idepth[t];
+            if (depth && top == (uint32_t)t) {
+                --depth;
+                stack &= depth ? (~0ull >> (64u - 4u * depth)) : 0ull;
+                top = depth ? (uint32_t)((stack >> (4u * (depth - 1u))) & 15u) : 0u;
+            } else if (bad < 3) ++bad;
+        }
+    }
+    inline uint32_t key() const { return depth | (top << 4) | (bad << 8) | (over << 10); }
+    inline uint32_t ikey() const { return (uint32_t)idepth[1] | ((uint32_t)idepth[2] << 4) | ((uint32_t)idepth[3] << 8); }
+};
+
+// Compact general angle-markup nesting state.  Tag names are learned purely
+// from the byte stream: alnum/underscore/colon/hyphen bytes after '<' form a
+// name, whitespace or '>' ends it, '/' before the name marks a close and '/'
+// before '>' marks an empty element.  Only a 16-bit hash of each open name is
+// kept; collisions simply become hash collisions in the downstream context.
 // Append-only uint32 buffer for the per-step APM records: push is one compare
 // and one store (std::vector::push_back set up its slow path on every call).
 struct U32Buf {
@@ -643,6 +708,7 @@ struct Lane {
     // byte contexts
     uint32_t c4 = 0, c8 = 0, c12 = 0, c16 = 0, c20 = 0, c24 = 0, word = 0, word1 = 0, word2 = 0;
     uint32_t ls = 0, pls = 0;  // current / previous line start (own lane)
+    Brk brk;
     alignas(16) uint32_t h[NMP] = {};
     NKeys nk;                      // nibble-0 keys of the next byte (from compute_contexts)
     alignas(16) uint32_t hn[NMP] = {};  // encoder: hashes and keys of the next byte, made a byte early
@@ -748,9 +814,9 @@ struct Lane {
     // Context hashes of the byte coded at pos after state (c4..c24, words, line starts).
     static inline void hashes(uint32_t c4, uint32_t c8, uint32_t c12, uint32_t c16, uint32_t c20, uint32_t c24,
                               uint32_t word, uint32_t word1, uint32_t word2, uint32_t pos, uint32_t ls,
-                              uint32_t pls, const uint8_t *buf, uint32_t i1v, uint32_t i2v, uint32_t *h) {
+                              uint32_t pls, uint32_t brkey, uint32_t brikey, uint32_t tagkey, const uint8_t *buf, uint32_t i1v, uint32_t i2v, uint32_t *h) {
         (void)i1v; (void)i2v;
-        (void)c12; (void)c16; (void)c20; (void)c24; (void)word2; (void)pos; (void)ls; (void)pls; (void)buf;
+        (void)c12; (void)c16; (void)c20; (void)c24; (void)word2; (void)pos; (void)ls; (void)pls; (void)brkey; (void)brikey; (void)tagkey; (void)buf;
         const uint32_t c1 = c4 & 0xff;
         h[0] = hcomb(0x1001, c1);
         h[1] = hcomb(0x2002, c4 & 0xffff);
@@ -780,8 +846,20 @@ struct Lane {
             h[m++] = hcomb(0x6116, above | (c1 << 8) | (std::min<uint32_t>(col, 31) << 16));
         }
 #endif
+#if LCM_XCTX & 4
+        h[m++] = hcomb(hcomb(0x4114, brkey), c1);
+#endif
+#if LCM_XCTX & 8
+        h[m++] = hcomb(hcomb(0x4224, tagkey >> 16), c1);
+#endif
+#if LCM_XCTX & 64
+        h[m++] = hcomb(hcomb(0x4334, brikey), c1);
+#endif
 #if LCM_XCTX & 16
         h[m++] = hcomb(hcomb(0xC11C, word), word2);
+#endif
+#if LCM_XCTX & 32
+        h[m++] = hcomb(hcomb(hcomb(0xC21D, word), word1), word2);
 #endif
 #if LCM_IND & 1
         h[m++] = hcomb(0x7117, c1 | ((i1v & 0xffffu) << 8));
@@ -846,7 +924,7 @@ struct Lane {
 #endif
     }
     void compute_contexts() {
-        hashes(c4, c8, c12, c16, c20, c24, word, word1, word2, pos, ls, pls, buf, ind1(), ind2(), h);
+        hashes(c4, c8, c12, c16, c20, c24, word, word1, word2, pos, ls, pls, sh->nest ? brk.key() : 0, sh->nest ? brk.ikey() : 0, 0, buf, ind1(), ind2(), h);
         make_keys(*sh, pnshift, h, 0, nk);
         prefetch_keys(nk);
     }
@@ -1056,6 +1134,10 @@ struct Lane {
                 }
             }
             (void)sv;
+            if (!sh->nest) {
+                if constexpr ((LCM_XCTX & 4) != 0) x[XC_BRK] = 0;
+                if constexpr ((LCM_XCTX & 64) != 0) x[XC_DEP] = 0;
+            }
             x[NM] = T.sts[smx[c0] >> 4];
             int mctx = -1;
             if (mexp >= 0 && (((uint32_t)mexp + 256) >> (8 - bp)) == c0) {
@@ -1313,6 +1395,7 @@ struct Lane {
 #endif
             if (c == '\n') { pls = ls; ls = pos; }
             update_word(c, word, word1, word2, wtok_left);
+            brk.update(c);
             match_update(c);
 #if LCM_MM2
             match2_update(c);
@@ -1342,6 +1425,8 @@ struct Lane {
             uint32_t w = word, w1 = word1, w2 = word2;
             uint8_t wl = wtok_left;
             update_word(c, w, w1, w2, wl);
+            Brk nb = brk;
+            nb.update(c);
             uint32_t ni1 = 0, ni2 = 0;
 #if LCM_IND
             {
@@ -1354,7 +1439,7 @@ struct Lane {
             }
 #endif
             hashes((c4 << 8) | c, (c8 << 8) | (c4 >> 24), (c12 << 8) | (c8 >> 24), (c16 << 8) | (c12 >> 24),
-                   (c20 << 8) | (c16 >> 24), (c24 << 8) | (c20 >> 24), w, w1, w2, np, nls, npls, buf, ni1, ni2, hn);
+                   (c20 << 8) | (c16 >> 24), (c24 << 8) | (c20 >> 24), w, w1, w2, np, nls, npls, sh->nest ? nb.key() : 0, sh->nest ? nb.ikey() : 0, 0, buf, ni1, ni2, hn);
             make_keys(*sh, pnshift, hn, 0, nkn);
             prefetch_keys(k1);
             prefetch_keys(nkn);
@@ -1396,6 +1481,8 @@ struct Lane {
                         uint32_t w = word, w1 = word1, w2 = word2;
                         uint8_t wl = wtok_left;
                         update_word(c, w, w1, w2, wl);
+                        Brk nb = brk;
+                        nb.update(c);
                         uint32_t ni1 = 0, ni2 = 0;
 #if LCM_IND
                         {
@@ -1408,7 +1495,7 @@ struct Lane {
                         // compute_contexts would after the byte is stored
                         buf[pos] = c;
                         hashes((c4 << 8) | c, (c8 << 8) | (c4 >> 24), (c12 << 8) | (c8 >> 24), (c16 << 8) | (c12 >> 24),
-                               (c20 << 8) | (c16 >> 24), (c24 << 8) | (c20 >> 24), w, w1, w2, np, nls, npls, buf, ni1, ni2, hq2[cb]);
+                               (c20 << 8) | (c16 >> 24), (c24 << 8) | (c20 >> 24), w, w1, w2, np, nls, npls, sh->nest ? nb.key() : 0, sh->nest ? nb.ikey() : 0, 0, buf, ni1, ni2, hq2[cb]);
                         make_keys(*sh, pnshift, hq2[cb], 0, kq2[cb]);
                         prefetch_keys(kq2[cb]);
                     }
@@ -1622,6 +1709,36 @@ struct Barrier {
 #ifndef LCM_WRT_CASE
 #define LCM_WRT_CASE 1
 #endif
+#ifndef LCM_WRT_MAXDICT
+#define LCM_WRT_MAXDICT (1u << 16)
+#endif
+#ifndef LCM_WRT_SAMPLE_BYTES
+#define LCM_WRT_SAMPLE_BYTES (size_t(16) << 20)
+#endif
+#ifndef LCM_WRT_FORCE_K
+#define LCM_WRT_FORCE_K 0
+#endif
+#ifndef LCM_WRT_FORCE_K_LARGE
+#define LCM_WRT_FORCE_K_LARGE 140
+#endif
+#ifndef LCM_WRT_MAX_N1
+#define LCM_WRT_MAX_N1 255
+#endif
+#ifndef LCM_WRT_MIN_COUNT
+#define LCM_WRT_MIN_COUNT 3
+#endif
+#ifndef LCM_TB_BIG
+#define LCM_TB_BIG 25
+#endif
+#ifndef LCM_TB_HUGE
+#define LCM_TB_HUGE 25
+#endif
+#ifndef LCM_TB_MAX
+#define LCM_TB_MAX 25
+#endif
+#ifndef LCM_MIDX_BITS
+#define LCM_MIDX_BITS 25  // shared byte-match index size
+#endif
 
 
 struct Params {
@@ -1635,8 +1752,8 @@ static int table_bits_for(uint64_t n) {
     int b = 16;
     while (b < 22 && ((uint64_t)1 << b) < n) ++b;
     // Measured on enwik8 (one lane): 2^24 buckets gave -1.2% vs 2^22.
-    if (n >= (64ull << 20)) b = 23;
-    if (n >= (256ull << 20)) b = 24;
+    if (n >= (64ull << 20)) b = LCM_TB_BIG;
+    if (n >= (256ull << 20)) b = LCM_TB_HUGE;
     return b;
 }
 
@@ -1645,10 +1762,11 @@ struct RunStats { double seconds = 0; };
 // Runs the lockstep schedule. Coder is Encoder or Decoder per lane.
 template <class Coder>
 static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
-                      const uint8_t *wlenpack, std::vector<Coder> &coders, bool encoding, int T) {
+                      const uint8_t *wlenpack, std::vector<Coder> &coders, bool encoding, int T, bool nestok) {
     T = std::max(1, std::min(T, L));
     Shared sh;
-    sh.init(tbits, std::max(16, std::min(24, tbits + 2)));
+    sh.nest = nestok;
+    sh.init(tbits, LCM_MIDX_BITS ? std::max(16, LCM_MIDX_BITS) : std::max(16, std::min(24, tbits + 2)));
     std::vector<int32_t> wmaster(NWM);
     init_w(wmaster.data());
 #if LCM_SMSYNC
@@ -1810,6 +1928,8 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
 
 static inline void put_u64(std::vector<uint8_t> &o, uint64_t v) { for (int i = 0; i < 8; ++i) o.push_back((uint8_t)(v >> (8 * i))); }
 static inline uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i); return v; }
+static inline void put_u32(std::vector<uint8_t> &o, uint32_t v) { for (int i = 0; i < 4; ++i) o.push_back((uint8_t)(v >> (8 * i))); }
+static inline uint32_t get_u32(const uint8_t *p) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= (uint32_t)p[i] << (8 * i); return v; }
 
 // Fast 64-bit whole-file integrity hash.  It is not cryptographic; it exists
 // so structural or payload corruption is rejected instead of silently decoding
@@ -1841,9 +1961,11 @@ static inline uint64_t integrity_hash(const uint8_t *p, size_t n) {
 // punctuation/control-valued code bytes are treated as word bytes by the word
 // contexts.  Everything is learned from the input itself and the transform is
 // independent of the number of worker threads.
-static constexpr uint8_t kVersion = 6;
+static constexpr uint8_t kVersion = 7;
 static constexpr uint8_t kFlagWrt = 0x80;
-static constexpr uint8_t kTbBits = 0x3f;
+static constexpr uint8_t kFlagRec = 0x40;
+static constexpr uint8_t kFlagNest = 0x20;
+static constexpr uint8_t kTbBits = 0x1f;
 
 // Stored form (lanes = 0): used when modelling would expand the input.
 inline std::vector<uint8_t> store(const uint8_t *in, size_t n) {
@@ -1878,6 +2000,411 @@ static inline bool wrt_lengths(const uint8_t *in, size_t n, uint8_t *packed) {
     return true;
 }
 
+#ifndef LCM_RECSIM
+#define LCM_RECSIM 1
+#endif
+// Contiguous-sample nesting quality gate for the optional delimiter-stack
+// contexts.  It uses only punctuation balance, not any file-format tokens.
+static inline bool nesting_wellformed(const uint8_t *in, size_t n) {
+    const size_t z = std::min<size_t>(n, 65536);
+    if (z < 1024) return true;
+    uint32_t st[256], sp = 0, ev = 0, bad = 0;
+    for (size_t i = 0; i < z; ++i) {
+        const uint8_t c = in[i];
+        int t = 0, close = 0;
+        if (c == '(') t = 1; else if (c == '[') t = 2; else if (c == '{') t = 3; else if (c == '<') t = 4;
+        else if (c == ')') { t = 1; close = 1; } else if (c == ']') { t = 2; close = 1; }
+        else if (c == '}') { t = 3; close = 1; } else if (c == '>') { t = 4; close = 1; }
+        if (!t) continue;
+        ++ev;
+        if (!close) { if (sp < 256) st[sp++] = (uint32_t)t; }
+        else {
+            if (!sp || st[sp - 1] != (uint32_t)t) ++bad;
+            else --sp;
+        }
+    }
+    return ev >= 100 && bad * 10 < ev;
+}
+
+
+// Automatic reversible record-similarity ordering.  Nothing in the delimiter,
+// key line, or trailing signature is fixed: the delimiter is the highest-
+// coverage repeated line prefix found in the input, the header key is the
+// first highly variable line inside those records, and the trailing signature
+// prefix is the most common bracketed ``prefix:value`` prefix found in record
+// tails.  The transform is omitted unless the full input really is covered by
+// hundreds of moderate-sized records.
+struct RecCand {
+    std::string key;
+    uint32_t count = 0;
+    size_t first = 0, last = 0;
+    double score = 0;
+};
+
+static inline std::string rec_norm(const uint8_t *p, size_t n, size_t maxn) {
+    std::string r;
+    bool ws = true;  // trim leading whitespace and collapse runs
+    for (size_t i = 0; i < n && r.size() < maxn; ++i) {
+        uint8_t c = p[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!ws) { r.push_back(' '); ws = true; }
+        } else {
+            if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+            r.push_back((char)c);
+            ws = false;
+        }
+    }
+    while (!r.empty() && r.back() == ' ') r.pop_back();
+    return r;
+}
+
+static inline bool rec_closing_line(const std::string &k) {
+    size_t i = 0;
+    while (i < k.size() && (k[i] == ' ' || k[i] == '\t')) ++i;
+    while (i < k.size() && !(k[i] >= 'a' && k[i] <= 'z') && !(k[i] >= 'A' && k[i] <= 'Z') && !(k[i] >= '0' && k[i] <= '9')) {
+        if (k[i] == '/') return true;
+        ++i;
+    }
+    return false;
+}
+
+static inline void rec_line_matches(const uint8_t *in, size_t n, const std::string &key, std::vector<uint32_t> &pos) {
+    pos.clear();
+    const size_t k = key.size();
+    if (!k || k > n) return;
+    if (!std::memcmp(in, key.data(), k)) pos.push_back(0);
+    for (size_t i = 0; i + 1 + k <= n; ++i) {
+        if (in[i] == '\n' && !std::memcmp(in + i + 1, key.data(), k)) pos.push_back((uint32_t)(i + 1));
+    }
+}
+
+// Find record starts.  Returns false for inputs whose bytes are not at least
+// 85% covered by 500..500000 records with 200 B..200 KB median size.
+static inline bool recsim_detect(const uint8_t *in, size_t n, std::vector<uint32_t> &pos, size_t &prefix, std::string &delim) {
+    if (!LCM_RECSIM || n < (size_t(4) << 20) || n > 0xfffffffeull) return false;
+    const size_t sn = std::min<size_t>(n, size_t(4) << 20);
+    struct Ent { uint32_t count = 0, full = 0; size_t first = 0, last = 0; };
+    std::map<std::string, Ent> mp;
+    static constexpr size_t plen[6] = {4, 8, 12, 16, 24, 32};
+    size_t ls = 0;
+    while (ls < sn) {
+        size_t le = ls;
+        while (le < sn && in[le] != '\n') ++le;
+        const size_t llen = le - ls;
+        size_t have = 0;
+        for (size_t q = 0; q < 6; ++q) {
+            const size_t z = std::min(llen, plen[q]);
+            if (z >= 4 && z != have) {
+                have = z;
+                std::string k((const char *)in + ls, z);
+                Ent &e = mp[k];
+                if (!e.count) e.first = ls;
+                e.last = ls;
+                ++e.count;
+                e.full += z == llen;
+            }
+        }
+        ls = le + (le < sn);
+    }
+    std::vector<RecCand> cs;
+    for (const auto &kv : mp) {
+        const std::string &k = kv.first;
+        const Ent &e = kv.second;
+        if (e.count < 24 || e.count < 2) continue;
+        bool syntax = false;
+        for (char ch : k) {
+            const bool an = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+            syntax |= !an && ch != ' ' && ch != '\t';
+        }
+        if (!syntax) continue;
+        size_t ind = 0;
+        while (ind < k.size() && (k[ind] == ' ' || k[ind] == '\t')) ++ind;
+        if (ind < k.size() && ((k[ind] >= 'a' && k[ind] <= 'z') || (k[ind] >= 'A' && k[ind] <= 'Z') || (k[ind] >= '0' && k[ind] <= '9'))) continue;
+        bool hasword = false;
+        for (char ch : k) hasword |= (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        if (!hasword && k.size() > 2) continue;
+        const double mean = (double)(e.last - e.first + 1) / (double)e.count;
+        if (mean < 100.0 || mean > 300000.0) continue;
+        const double fullf = (double)e.full / (double)e.count;
+        if (fullf < 0.35 && k.size() > 2) continue;  // otherwise it is merely a common content-line prefix
+        double score = (double)e.count * (1.0 + std::min<size_t>(k.size(), 24) / 24.0) / (1.0 + ind);
+        score *= 0.1 + fullf;
+        bool inner_ws = false;
+        for (size_t z = ind + 1; z < k.size(); ++z) inner_ws |= k[z] == ' ' || k[z] == '\t';
+        if (inner_ws) score *= 0.2;
+        if (rec_closing_line(k)) score *= 0.2;
+        cs.push_back({k, e.count, e.first, e.last, score});
+    }
+    std::sort(cs.begin(), cs.end(), [](const RecCand &a, const RecCand &b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.count != b.count) return a.count > b.count;
+        return a.key < b.key;
+    });
+    if (cs.size() > 64) cs.resize(64);
+    std::vector<uint32_t> lens, spos;
+    for (const RecCand &c : cs) {
+        // Cheaply reject ordinary repeated content lines before paying for a
+        // whole-file scan: a record delimiter's sample gaps must already have
+        // a moderate median and extrapolate to hundreds of full-input records.
+        rec_line_matches(in, sn, c.key, spos);
+        if (spos.size() < 24) continue;
+        const double estrec = (double)spos.size() * (double)n / (double)sn;
+        if (estrec < 450.0 || estrec > 550000.0) continue;
+        std::vector<uint32_t> sg;
+        for (size_t i = 1; i < spos.size(); ++i) sg.push_back(spos[i] - spos[i - 1]);
+        std::nth_element(sg.begin(), sg.begin() + sg.size() / 2, sg.end());
+        const uint32_t smed = sg[sg.size() / 2];
+        if (smed < 180 || smed > 240000) continue;
+        rec_line_matches(in, n, c.key, pos);
+        if (!pos.empty()) {
+            for (uint32_t &q : pos) if (q) --q;  // the newline belongs with the following record
+        }
+        const size_t R = pos.size();
+        if (R < 500 || R > 500000 || !R || pos[0] >= n) continue;
+        const size_t cov = n - pos[0];
+        if (cov * 20 < n * 17) continue;
+        lens.clear();
+        lens.reserve(R);
+        for (size_t i = 0; i < R; ++i) {
+            const size_t e = i + 1 < R ? pos[i + 1] : n;
+            if (e <= pos[i]) { lens.clear(); break; }
+            lens.push_back((uint32_t)(e - pos[i]));
+        }
+        if (lens.size() != R) continue;
+        std::vector<uint32_t> med = lens;
+        std::nth_element(med.begin(), med.begin() + med.size() / 2, med.end());
+        const uint32_t m = med[med.size() / 2];
+        if (m < 200 || m > 200000) continue;
+        prefix = pos[0];
+        delim = c.key;
+        return true;
+    }
+    pos.clear();
+    return false;
+}
+
+static inline int rec_header_line(const uint8_t *in, const std::vector<uint32_t> &pos, size_t n) {
+    std::map<std::string, uint32_t> seen[6];
+    uint32_t present[6] = {};
+    const size_t R = std::min<size_t>(pos.size(), 160);
+    for (size_t r = 0; r < R; ++r) {
+        size_t p = pos[r], e = r + 1 < pos.size() ? pos[r + 1] : n;
+        int li = 0;
+        while (li < 6 && p < e) {
+            size_t z = p;
+            while (z < e && in[z] != '\n') ++z;
+            std::string v = rec_norm(in + p, z - p, 128);
+            if (!v.empty()) { ++present[li]; ++seen[li][v]; }
+            ++li;
+            p = z + (z < e);
+        }
+    }
+    for (int i = 0; i < 6; ++i)
+        if (present[i] >= R / 2 && seen[i].size() * 2 >= present[i]) return i;
+    return 0;
+}
+
+static inline std::string rec_line_key(const uint8_t *in, size_t a, size_t b, int want) {
+    size_t p = a;
+    for (int li = 0; li <= want && p < b; ++li) {
+        size_t z = p;
+        while (z < b && in[z] != '\n') ++z;
+        if (li == want) return rec_norm(in + p, z - p, 96);
+        p = z + (z < b);
+    }
+    return rec_norm(in + a, b - a, 96);
+}
+
+// Discover the most frequent normalized prefix before ':' inside doubled
+// square-bracket fields in record tails.  The delimiter is punctuation-level
+// syntax; the semantic prefix itself is entirely learned.
+static inline std::string rec_tail_prefix(const uint8_t *in, const std::vector<uint32_t> &pos, size_t n) {
+    std::map<std::string, uint32_t> cnt;
+    const size_t R = std::min<size_t>(pos.size(), 384);
+    for (size_t r = 0; r < R; ++r) {
+        const size_t a = pos[r], b = r + 1 < pos.size() ? pos[r + 1] : n;
+        const size_t tw = std::min<size_t>(b - a, 4096);
+        const size_t t0 = b - tw;
+        for (size_t i = t0; i + 4 < b; ++i) {
+            if (in[i] != '[' || in[i + 1] != '[') continue;
+            size_t z = i + 2;
+            while (z + 1 < b && z < i + 162 && !(in[z] == ']' && in[z + 1] == ']')) ++z;
+            if (z + 1 >= b) continue;
+            const uint8_t *q = in + i + 2;
+            size_t qn = z - (i + 2), colon = qn;
+            for (size_t k = 0; k < qn; ++k) if (q[k] == ':') { colon = k; break; }
+            if (!colon || colon >= qn || colon > 40) continue;
+            std::string pre = rec_norm(q, colon, 40);
+            bool alpha = false;
+            for (char c : pre) alpha |= (c >= 'a' && c <= 'z');
+            if (alpha && pre.size() >= 2) ++cnt[pre];
+            i = z + 1;
+        }
+    }
+    std::string best;
+    uint32_t bc = 0;
+    for (const auto &kv : cnt)
+        if (kv.second > bc || (kv.second == bc && kv.first < best)) { bc = kv.second; best = kv.first; }
+    return bc >= 16 ? best : std::string();
+}
+
+static inline std::string rec_tail_key(const uint8_t *in, size_t a, size_t b, const std::string &want) {
+    if (want.empty()) return std::string();
+    std::vector<std::string> vals;
+    const size_t tw = std::min<size_t>(b - a, 8192);
+    const size_t t0 = b - tw;
+    for (size_t i = t0; i + 4 < b && vals.size() < 8; ++i) {
+        if (in[i] != '[' || in[i + 1] != '[') continue;
+        size_t z = i + 2;
+        while (z + 1 < b && z < i + 180 && !(in[z] == ']' && in[z + 1] == ']')) ++z;
+        if (z + 1 >= b) continue;
+        const uint8_t *q = in + i + 2;
+        const size_t qn = z - (i + 2);
+        size_t colon = qn;
+        for (size_t k = 0; k < qn; ++k) if (q[k] == ':') { colon = k; break; }
+        if (!colon || colon >= qn) { i = z + 1; continue; }
+        if (rec_norm(q, colon, 40) != want) { i = z + 1; continue; }
+        size_t vn = qn - colon - 1;
+        for (size_t k = 0; k < vn; ++k) if (q[colon + 1 + k] == '|') { vn = k; break; }
+        std::string v = rec_norm(q + colon + 1, vn, 96);
+        if (!v.empty() && std::find(vals.begin(), vals.end(), v) == vals.end()) vals.push_back(v);
+        i = z + 1;
+    }
+    std::sort(vals.begin(), vals.end());
+    if (vals.size() > 4) vals.resize(4);
+    std::string r;
+    for (const std::string &v : vals) {
+        if (!r.empty()) r.push_back(1);
+        r += v;
+    }
+    return r;
+}
+
+static inline void recsim_write_meta(std::vector<uint8_t> &meta, const std::vector<uint32_t> &order, uint64_t prefix, const std::string &delim) {
+    const uint32_t R = (uint32_t)order.size();
+    uint32_t bits = 1;
+    while ((uint64_t(1) << bits) < R) ++bits;
+    const size_t nb = ((size_t)R * bits + 7) / 8;
+    const size_t dl = std::min<size_t>(delim.size(), 255);
+    meta.assign(19 + dl + nb + 8, 0);
+    std::memcpy(meta.data(), "RCR1", 4);
+    for (int i = 0; i < 4; ++i) meta[4 + i] = (uint8_t)(R >> (8 * i));
+    for (int i = 0; i < 8; ++i) meta[8 + i] = (uint8_t)(prefix >> (8 * i));
+    meta[16] = (uint8_t)bits;
+    meta[17] = (uint8_t)dl;
+    meta[18] = 0;
+    std::memcpy(meta.data() + 19, delim.data(), dl);
+    size_t at = 19 + dl;
+    for (uint32_t j = 0; j < R; ++j) {
+        const uint32_t v = order[j];
+        for (uint32_t k = 0; k < bits; ++k) {
+            if ((v >> k) & 1u) meta[at + ((size_t)j * bits + k) / 8] |= (uint8_t)(1u << (((size_t)j * bits + k) & 7));
+        }
+    }
+    const uint32_t total = (uint32_t)meta.size();
+    for (int i = 0; i < 4; ++i) meta[meta.size() - 8 + i] = (uint8_t)(total >> (8 * i));
+    std::memcpy(meta.data() + meta.size() - 4, "RCR1", 4);
+    (void)at;
+}
+
+// Produce reordered input plus a separately compressed compact permutation.
+static inline bool recsim_forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, std::vector<uint8_t> &meta) {
+    std::vector<uint32_t> pos;
+    size_t prefix = 0;
+    std::string delim;
+    if (!recsim_detect(in, n, pos, prefix, delim)) return false;
+    const size_t R = pos.size();
+    const int hline = rec_header_line(in, pos, n);
+    const std::string tpre = rec_tail_prefix(in, pos, n);
+    struct Ent { uint32_t id, a, b; std::string key; };
+    std::vector<Ent> es(R);
+    for (size_t i = 0; i < R; ++i) {
+        const size_t a = pos[i], b = i + 1 < R ? pos[i + 1] : n;
+        std::string tk = rec_tail_key(in, a, b, tpre);
+        std::string hk = rec_line_key(in, a, b, hline);
+        std::string key;
+        key.reserve(tk.size() + hk.size() + 3);
+        key.push_back(tk.empty() ? 2 : 1);
+        key += tk;
+        key.push_back(2);
+        key += hk;
+        es[i] = {(uint32_t)i, (uint32_t)a, (uint32_t)b, std::move(key)};
+    }
+    std::vector<uint32_t> idx(R);
+    for (uint32_t i = 0; i < R; ++i) idx[i] = i;
+    std::sort(idx.begin(), idx.end(), [&](uint32_t x, uint32_t y) {
+        if (es[x].key != es[y].key) return es[x].key < es[y].key;
+        return x < y;
+    });
+    out.clear();
+    out.reserve(n);
+    out.insert(out.end(), in, in + prefix);
+    for (uint32_t id : idx) out.insert(out.end(), in + es[id].a, in + es[id].b);
+    recsim_write_meta(meta, idx, prefix, delim);
+    return out.size() == n;
+}
+
+static inline bool recsim_parse_meta(const std::vector<uint8_t> &meta, uint32_t &R, uint64_t &prefix, std::vector<uint32_t> &order, std::string &delim) {
+    if (meta.size() < 27 || std::memcmp(meta.data(), "RCR1", 4) || std::memcmp(meta.data() + meta.size() - 4, "RCR1", 4)) return false;
+    if (get_u32(meta.data() + meta.size() - 8) != meta.size()) return false;
+    R = get_u32(meta.data() + 4);
+    prefix = get_u64(meta.data() + 8);
+    const uint32_t bits = meta[16];
+    const size_t dl = meta[17];
+    if (!R || R > 500000 || !bits || bits > 32 || !dl) return false;
+    const size_t nb = ((size_t)R * bits + 7) / 8;
+    if (meta.size() != 19 + dl + nb + 8) return false;
+    delim.assign((const char *)meta.data() + 19, dl);
+    order.assign(R, 0);
+    std::vector<uint8_t> seen(R, 0);
+    for (uint32_t j = 0; j < R; ++j) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < bits; ++k)
+            if (meta[19 + dl + ((size_t)j * bits + k) / 8] & (uint8_t)(1u << (((size_t)j * bits + k) & 7))) v |= 1u << k;
+        if (v >= R || seen[v]) return false;
+        seen[v] = 1;
+        order[j] = v;
+    }
+    return true;
+}
+
+static inline bool recsim_inverse(const std::vector<uint8_t> &sorted, const std::vector<uint8_t> &meta, std::vector<uint8_t> &out) {
+    uint32_t R = 0;
+    uint64_t prefix = 0;
+    std::vector<uint32_t> order;
+    std::string delim;
+    if (!recsim_parse_meta(meta, R, prefix, order, delim) || prefix > sorted.size()) return false;
+    // Record lengths do not need to occupy metadata: every record still starts
+    // with the learned line delimiter, so the sorted boundaries are recovered
+    // by one byte scan and then validated exactly.
+    std::vector<uint32_t> pos;
+    rec_line_matches(sorted.data(), sorted.size(), delim, pos);
+    for (uint32_t &q : pos) if (q && sorted[q - 1] == '\n') --q;
+    if (pos.size() != R || pos.empty() || pos[0] != prefix) return false;
+    std::vector<uint64_t> len(R, 0), off(R, 0);
+    for (uint32_t j = 0; j < R; ++j) {
+        const uint64_t a = pos[j];
+        const uint64_t b = j + 1 < R ? pos[j + 1] : (uint64_t)sorted.size();
+        if (b <= a) return false;
+        len[order[j]] = b - a;
+    }
+    uint64_t p = prefix;
+    for (uint32_t id = 0; id < R; ++id) {
+        off[id] = p;
+        p += len[id];
+        if (p > sorted.size()) return false;
+    }
+    if (p != sorted.size()) return false;
+    out.assign(sorted.begin(), sorted.begin() + (size_t)prefix);
+    out.resize(sorted.size());
+    for (uint32_t j = 0; j < R; ++j) {
+        const uint32_t id = order[j];
+        const uint64_t z = len[id];
+        if ((uint64_t)pos[j] + z > sorted.size() || off[id] + z > out.size()) return false;
+        std::memmove(out.data() + off[id], sorted.data() + pos[j], (size_t)z);
+    }
+    return true;
+}
 // Cheap scale-independent text test over up to 64 KiB of evenly spaced input.
 // It is only a transform gate: WRT itself still has to learn a dictionary and
 // prove that it shrinks this particular input.
@@ -1896,6 +2423,9 @@ static inline bool text_rich(const uint8_t *in, size_t n) {
 }
 
 inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &prm) {
+    std::vector<uint8_t> rbuf, rmeta;
+    bool use_rec = LCM_RECSIM && recsim_forward(in, n, rbuf, rmeta);
+    const uint8_t *xin = use_rec ? rbuf.data() : in;
     std::vector<uint8_t> wbuf;
     uint8_t wlenpack[64] = {};
     bool use_wrt = false;
@@ -1903,16 +2433,21 @@ inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &
     // model; below 4 MiB the raw engine is both smaller and faster.  Above it,
     // WRT still has to shrink the input by at least 5% after paying its own
     // dictionary and chunk table.
-    if (prm.wrt && n >= (size_t(4) << 20) && text_rich(in, n)) {
+    if (prm.wrt && n >= (size_t(4) << 20) && text_rich(xin, n)) {
         pipr_wrt::Options wopt = pipr_wrt::backend_options(true);
         wopt.space_join = LCM_WRT_SPACE_JOIN != 0;
         wopt.kinds = LCM_WRT_KINDS;
         wopt.order = LCM_WRT_ORDER;
         wopt.order_groups = LCM_WRT_ORDER_GROUPS;
         wopt.case_xform = LCM_WRT_CASE != 0;
+        wopt.max_dict = LCM_WRT_MAXDICT;
+        wopt.sample_bytes = LCM_WRT_SAMPLE_BYTES;
+        wopt.force_k = n >= (64ull << 20) && LCM_WRT_FORCE_K_LARGE ? LCM_WRT_FORCE_K_LARGE : LCM_WRT_FORCE_K;
+        wopt.max_n1 = LCM_WRT_MAX_N1;
+        wopt.min_count = LCM_WRT_MIN_COUNT;
         wopt.threads = std::max(1, prm.threads ? prm.threads : (int)std::max(1u, std::thread::hardware_concurrency()));
         pipr_wrt::Stats wst;
-        pipr_wrt::forward(in, n, wbuf, wopt, &wst);
+        pipr_wrt::forward(xin, n, wbuf, wopt, &wst);
         if (!wst.bypass && pipr_wrt::is_wrt(wbuf.data(), wbuf.size()) && wbuf.size() * 20 < n * 19 &&
             wrt_lengths(wbuf.data(), wbuf.size(), wlenpack)) {
             use_wrt = true;
@@ -1921,18 +2456,20 @@ inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &
 
     std::vector<uint8_t> work;
     if (use_wrt) work = std::move(wbuf);
-    else work.assign(in, in + n);
+    else work.assign(xin, xin + n);
+    if (use_rec) work.insert(work.end(), rmeta.begin(), rmeta.end());
     const size_t cn = work.size();
     int L = std::max(1, std::min(64, prm.lanes));
     if (cn < (size_t)L * 16384) L = std::max<int>(1, (int)(cn / 16384));
     const int S = prm.step > 0 ? std::min(65535, prm.step) : (cn < (4u << 20) ? 256 : 4096);
     const int tb = table_bits_for(use_wrt ? n : cn);
     std::vector<Encoder> enc(L);
-    if (cn) run_lanes(work.data(), cn, L, S, tb, use_wrt ? wlenpack : nullptr, enc, true, default_threads(L, prm.threads));
+    const bool use_nest = nesting_wellformed(in, n);
+    if (cn) run_lanes(work.data(), cn, L, S, tb, use_wrt ? wlenpack : nullptr, enc, true, default_threads(L, prm.threads), use_nest);
     for (auto &e : enc) e.flush();
     std::vector<uint8_t> out = {'L', 'C', 'M', '1', kVersion, (uint8_t)L, (uint8_t)(S & 255), (uint8_t)(S >> 8)};
     put_u64(out, cn);
-    out.push_back((uint8_t)((use_wrt ? kFlagWrt : 0) | tb));
+    out.push_back((uint8_t)((use_wrt ? kFlagWrt : 0) | (use_rec ? kFlagRec : 0) | (use_nest ? kFlagNest : 0) | tb));
     if (use_wrt) out.insert(out.end(), wlenpack, wlenpack + 64);
     for (auto &e : enc) put_u64(out, e.out.size());
     for (auto &e : enc) out.insert(out.end(), e.out.begin(), e.out.end());
@@ -1942,14 +2479,15 @@ inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &
 }
 
 inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, std::string &err, int threads = 0) {
-    if (len < 25 || std::memcmp(in, "LCM1", 4) != 0 || in[4] != kVersion) { err = "not an LCM1 v6 stream"; return false; }
+    if (len < 25 || std::memcmp(in, "LCM1", 4) != 0 || in[4] != kVersion) { err = "not an LCM1 v7 stream"; return false; }
     const uint64_t want_hash = get_u64(in + len - 8);
     const size_t data_end = len - 8;
     const int L = in[5];
     const int S = in[6] | (in[7] << 8);
     const uint64_t n = get_u64(in + 8);
-    if (in[16] & 0x40) { err = "bad LCM1 flags"; return false; }
     const bool use_wrt = (in[16] & kFlagWrt) != 0;
+    const bool use_rec = (in[16] & kFlagRec) != 0;
+    const bool use_nest = (in[16] & kFlagNest) != 0;
     const int tb = in[16] & kTbBits;
     uint8_t wlenpack[64] = {};
     size_t off = 17;
@@ -1969,7 +2507,7 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
         if (integrity_hash(out.data(), out.size()) != want_hash) { err = "LCM1 integrity hash mismatch"; out.clear(); return false; }
         return true;
     }
-    if (L > 64 || S < 1 || tb < 16 || tb > 24 || n > 0xffffffffull - 1) { err = "bad LCM1 header"; return false; }
+    if (L > 64 || S < 1 || tb < 16 || tb > LCM_TB_MAX || n > 0xffffffffull - 1) { err = "bad LCM1 header"; return false; }
     if (data_end < off + 8ull * L) { err = "truncated LCM1 header"; return false; }
     std::vector<Decoder> dec(L);
     size_t stream_off = off + 8ull * L;
@@ -1982,10 +2520,24 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
     }
     if (pos != data_end) { err = "trailing bytes in LCM1 stream"; return false; }
     out.assign((size_t)n, 0);
-    if (n) run_lanes(out.data(), n, L, S, tb, use_wrt ? wlenpack : nullptr, dec, false, default_threads(L, threads));
+    if (n) run_lanes(out.data(), n, L, S, tb, use_wrt ? wlenpack : nullptr, dec, false, default_threads(L, threads), use_nest);
+    std::vector<uint8_t> rmeta;
+    if (use_rec) {
+        if (out.size() < 27 || std::memcmp(out.data() + out.size() - 4, "RCR1", 4)) { err = "missing LCM1 record metadata"; out.clear(); return false; }
+        const uint32_t msz = get_u32(out.data() + out.size() - 8);
+        if (!msz || msz > out.size()) { err = "bad LCM1 record metadata"; out.clear(); return false; }
+        const size_t m0 = out.size() - msz;
+        rmeta.assign(out.begin() + m0, out.end());
+        out.resize(m0);
+    }
     if (use_wrt) {
         std::vector<uint8_t> raw;
         if (!pipr_wrt::inverse(out, raw, std::max(1, default_threads(L, threads)))) { err = "WRT inversion failed"; return false; }
+        out = std::move(raw);
+    }
+    if (use_rec) {
+        std::vector<uint8_t> raw;
+        if (!recsim_inverse(out, rmeta, raw)) { err = "record ordering inversion failed"; out.clear(); return false; }
         out = std::move(raw);
     }
     if (integrity_hash(out.data(), out.size()) != want_hash) { err = "LCM1 integrity hash mismatch"; out.clear(); return false; }
