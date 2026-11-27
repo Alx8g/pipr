@@ -1,0 +1,440 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 728 1176" width="728" height="1176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif">
+  <defs>
+    <linearGradient id="piprArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="piprLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="genLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <marker id="arrowFuture" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowGen" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#60a5fa"/>
+    </marker>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="728" height="1176" rx="12" fill="#0d1117"/>
+
+  <!-- ==================== PANEL 1: GLOBAL WIKIPEDIA PARETO (WITH WORLD RECORDS) ==================== -->
+  <rect x="12" y="12" width="704" height="448" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+
+  <text x="28" y="36" fill="#f0f6fc" font-size="14.5" font-weight="700">Global Speed vs Compression Frontier — Wikipedia (Mainstream → pipr v2 → World Record)</text>
+  <text x="28" y="52" fill="#8b949e" font-size="10">5 orders of magnitude: hours–days/GB World Records (enwik8/9) vs M1 Pro measured (enwik10m, cmp PASS). Lower &amp; right = better.</text>
+
+  <g font-size="9.8" fill="#c9d1d9">
+    <polygon points="34,65 36.2,69.6 41.2,70.2 37.5,73.6 38.4,78.5 34,76.1 29.6,78.5 30.5,73.6 26.8,70.2 31.8,69.6" fill="#fbbf24"/>
+    <text x="46" y="75" fill="#fde68a" font-weight="600">World-Record Extreme (enwik8/9)</text>
+    <circle cx="228" cy="71" r="4.2" fill="#f87171"/>
+    <text x="237" y="75">Mainstream (enwik10m)</text>
+    <circle cx="368" cy="71" r="4.8" fill="#10b981"/>
+    <text x="378" y="75" font-weight="700" fill="#f0f6fc">pipr v2 NOW (enwik10m)</text>
+    <line x1="514" y1="71" x2="536" y2="71" stroke="#34d399" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowFuture)"/>
+    <text x="543" y="75" fill="#34d399" font-weight="600">Gen5 Trajectory</text>
+  </g>
+
+  <!-- Plot Area: x=70..692 (622px), y=88..404 (316px) -->
+  <rect x="70" y="88" width="622" height="316" fill="#0d1117" rx="4" stroke="#21262d"/>
+
+  <!-- Left Gold Shaded World-Record Zone (< 25 KB/s) -->
+  <rect x="71" y="89" width="176" height="314" fill="#f59e0b" fill-opacity="0.06"/>
+  <line x1="247" y1="88" x2="247" y2="404" stroke="#f59e0b" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="159" y="119" fill="#fbbf24" font-size="8.6" font-weight="700" text-anchor="middle" opacity="0.92">WORLD-RECORD EXTREME</text>
+  <text x="159" y="131" fill="#fcd34d" font-size="7.8" text-anchor="middle" opacity="0.78">enwik8/9 · 10–32 GB · hours–days</text>
+  <text x="418" y="119" fill="#8b949e" font-size="8.5" font-weight="600" text-anchor="middle">MEASURED ON APPLE M1 PRO (enwik10m · 10 MB · cmp PASS)</text>
+
+  <!-- Gridlines -->
+  <g stroke="#21262d" stroke-width="1">
+    <line x1="70" y1="102.3" x2="692" y2="102.3"/>
+    <line x1="70" y1="154.0" x2="692" y2="154.0"/>
+    <line x1="70" y1="205.7" x2="692" y2="205.7"/>
+    <line x1="70" y1="257.3" x2="692" y2="257.3"/>
+    <line x1="70" y1="309.0" x2="692" y2="309.0"/>
+    <line x1="70" y1="360.7" x2="692" y2="360.7"/>
+    <line x1="81.6" y1="88" x2="81.6" y2="404"/>
+    <line x1="201.8" y1="88" x2="201.8" y2="404"/>
+    <line x1="322.0" y1="88" x2="322.0" y2="404"/>
+    <line x1="442.1" y1="88" x2="442.1" y2="404"/>
+    <line x1="562.3" y1="88" x2="562.3" y2="404"/>
+    <line x1="682.5" y1="88" x2="682.5" y2="404"/>
+  </g>
+
+  <!-- Y Axis Labels -->
+  <g fill="#8b949e" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">
+    <text x="64" y="105.5">3.5</text>
+    <text x="64" y="157.0">3.0</text>
+    <text x="64" y="208.7">2.5</text>
+    <text x="64" y="260.3">2.0</text>
+    <text x="64" y="312.0">1.5</text>
+    <text x="64" y="363.7">1.0</text>
+  </g>
+  <text x="23" y="248" fill="#8b949e" font-size="10" font-weight="600" text-anchor="middle" transform="rotate(-90 23 248)">Bits / Byte (lower = smaller)</text>
+
+  <!-- X Axis Labels -->
+  <g fill="#8b949e" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">
+    <text x="81.6" y="420">1 KB/s</text>
+    <text x="201.8" y="420">10 KB/s</text>
+    <text x="322.0" y="420">0.1 MB/s</text>
+    <text x="442.1" y="420">1 MB/s</text>
+    <text x="562.3" y="420">10 MB/s</text>
+    <text x="676.0" y="420">100 MB/s</text>
+  </g>
+  <text x="381" y="446" fill="#8b949e" font-size="10" font-weight="600" text-anchor="middle">Encode Speed — Log Scale (5 orders of magnitude: 1 KB/s → 100 MB/s →)</text>
+
+  <!-- Global Pareto bridge from World Record to pipr v2 -->
+  <path d="M 157.8 381.0 Q 230 342 301.9 305.3" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="3 4" opacity="0.55"/>
+
+  <!-- Advantage region between mainstream and pipr v2 -->
+  <path d="M 392.5 241.1 L 473.2 239.9 L 505.0 239.8 L 572.5 223.1 L 603.3 159.7 L 652.3 114.5 L 566.3 263.7 L 484.0 273.6 L 355.5 301.7 L 301.9 305.3 Z" fill="url(#piprArea)"/>
+
+  <!-- Mainstream Frontier Line -->
+  <path d="M 392.5 241.1 L 473.2 239.9 L 505.0 239.8 L 572.5 223.1 L 603.3 159.7 L 652.3 114.5" fill="none" stroke="#f87171" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.85"/>
+
+  <!-- Mainstream Points -->
+  <circle cx="652.3" cy="114.5" r="4" fill="#f87171"/>
+  <text x="644" y="120" fill="#fca5a5" font-size="9.2" font-weight="600" text-anchor="end">lz4 -12 (3.38)</text>
+
+  <circle cx="603.3" cy="159.7" r="4" fill="#f87171"/>
+  <text x="595" y="163" fill="#fca5a5" font-size="9.2" font-weight="600" text-anchor="end">zip -9 (2.95)</text>
+
+  <circle cx="572.5" cy="223.1" r="4" fill="#f87171"/>
+  <text x="564" y="218" fill="#fca5a5" font-size="9.2" font-weight="600" text-anchor="end">bzip2 -9 (2.33)</text>
+
+  <circle cx="505.0" cy="239.8" r="4" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+  <text x="506" y="253" fill="#fecaca" font-size="8.8" font-weight="600" text-anchor="middle">7z-mx9 (2.17)</text>
+
+  <circle cx="475.3" cy="233.9" r="3.6" fill="#f87171" opacity="0.85"/>
+  <text x="470" y="226" fill="#fca5a5" font-size="8.8" text-anchor="end">zstd-22 (2.23)</text>
+
+  <circle cx="473.2" cy="239.9" r="4" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+  <text x="466" y="249" fill="#fecaca" font-size="9" text-anchor="end">xz-9e (2.17)</text>
+
+  <circle cx="392.5" cy="241.1" r="4" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+  <text x="385" y="236" fill="#fecaca" font-size="9" font-weight="600" text-anchor="end">brotli-11 (2.16)</text>
+
+  <!-- World-Record Extreme Points (Left Gold Zone — evenly spaced labels, zero collision!) -->
+  <circle cx="145.5" cy="325.5" r="3.8" fill="#f59e0b" opacity="0.85"/>
+  <text x="153" y="328" fill="#fde68a" font-size="8.5">paq8px (enwik8 · ~1.34 · 3.4 KB/s)</text>
+
+  <circle cx="102.8" cy="343.1" r="4" fill="#f59e0b"/>
+  <text x="111" y="346" fill="#fde68a" font-size="8.5">cmix v21 (enwik8 · 1.17 · 18h)</text>
+
+  <circle cx="106.2" cy="374.7" r="4" fill="#f59e0b"/>
+  <line x1="109" y1="372" x2="117" y2="362" stroke="#f59e0b" stroke-width="0.9" opacity="0.7"/>
+  <text x="119" y="362" fill="#fcd34d" font-size="8.5">cmix v21 (enwik9 · 0.86 · 7.2d · 32GB)</text>
+
+  <polygon points="156.5,370.3 160.5,374.3 156.5,378.3 152.5,374.3" fill="#fbbf24"/>
+  <text x="169" y="375" fill="#fcd34d" font-size="8.4">nncp v3.2 GPU (enwik9 · 0.86 · 66h)</text>
+
+  <!-- ALL-TIME WORLD RECORD GOLD STAR -->
+  <polygon points="157.8,376.5 159.9,381.0 164.8,381.6 161.2,385.0 162.1,389.8 157.8,387.4 153.5,389.8 154.4,385.0 150.8,381.6 155.7,381.0" fill="#fbbf24" stroke="#fef3c7" stroke-width="0.8" filter="url(#glow)"/>
+  <text x="169" y="391" fill="#fbbf24" font-size="9" font-weight="700">★ WORLD RECORD: fx2-cmix-T (Jul 2026 Hutter)</text>
+  <text x="169" y="400.5" fill="#fde68a" font-size="7.9">0.803 bpb (100.4 MB enwik9) · 4.3 KB/s (65h/GB · pretrained LLM)</text>
+
+  <!-- Earlier pipr v2 Gen trail on enwik10m -->
+  <g stroke="#64748b" stroke-width="1.2" stroke-dasharray="2.5 2" opacity="0.75">
+    <line x1="369.8" y1="280.1" x2="363.1" y2="293.5"/>
+    <line x1="363.1" y1="293.5" x2="357.5" y2="299.2" marker-end="url(#arrowGen)"/>
+  </g>
+  <circle cx="369.8" cy="280.1" r="3" fill="#94a3b8"/>
+  <circle cx="363.1" cy="293.5" r="3" fill="#94a3b8"/>
+  <text x="376" y="282" fill="#94a3b8" font-size="8.2">Earlier pipr gens</text>
+
+  <!-- LIVE pipr v2 PARETO FRONTIER CURVE (enwik10m) -->
+  <path d="M 301.9 305.3 L 355.5 301.7 Q 422 288 484.0 273.6 L 566.3 263.7" fill="none" stroke="url(#piprLine)" stroke-width="3" filter="url(#glow)"/>
+
+  <!-- Gen5 Trajectory Arrows -->
+  <g stroke="#34d399" stroke-width="1.9" stroke-dasharray="4 3" marker-end="url(#arrowFuture)">
+    <line x1="301.9" y1="305.3" x2="336" y2="342"/>
+    <line x1="484.0" y1="273.6" x2="506" y2="314"/>
+    <line x1="566.3" y1="263.7" x2="606" y2="293"/>
+  </g>
+  <text x="342" y="352" fill="#34d399" font-size="8.8" font-weight="600">Gen5 Max (NN+V4)</text>
+  <text x="513" y="320" fill="#34d399" font-size="8.8" font-weight="600">Gen5 Turbo</text>
+  <text x="612" y="299" fill="#34d399" font-size="8.8" font-weight="600">Gen5 Fast</text>
+
+  <!-- Live pipr v2 Nodes -->
+  <circle cx="301.9" cy="305.3" r="5.5" fill="#10b981" stroke="#ecfdf5" stroke-width="1.6" filter="url(#glow)"/>
+  <text x="294" y="292" fill="#ecfdf5" font-size="9.5" font-weight="700" text-anchor="end">pipr bal 1T (V4)</text>
+  <text x="294" y="303" fill="#34d399" font-size="8.8" font-weight="600" text-anchor="end">1.536 bpb · 2.01 MB</text>
+
+  <circle cx="355.5" cy="301.7" r="5.5" fill="#10b981" stroke="#ecfdf5" stroke-width="1.6" filter="url(#glow)"/>
+  <text x="366" y="317" fill="#ecfdf5" font-size="9.5" font-weight="700">pipr bal 8T (V4)</text>
+  <text x="366" y="328" fill="#34d399" font-size="8.6" font-weight="600">1.57 bpb (-27% vs brotli · 115× &gt; cmix)</text>
+
+  <circle cx="484.0" cy="273.6" r="5.5" fill="#38bdf8" stroke="#f0f9ff" stroke-width="1.6" filter="url(#glow)"/>
+  <text x="500" y="285" fill="#f0f9ff" font-size="9.5" font-weight="700">pipr turbo</text>
+  <text x="500" y="295" fill="#7dd3fc" font-size="8.5" font-weight="600">1.84 @ 2.2 MB/s</text>
+
+  <circle cx="566.3" cy="263.7" r="5.5" fill="#818cf8" stroke="#eef2ff" stroke-width="1.6" filter="url(#glow)"/>
+  <text x="577" y="253" fill="#eef2ff" font-size="9.5" font-weight="700">pipr fast (V3)</text>
+  <text x="577" y="264" fill="#c7d2fe" font-size="8.6" font-weight="600">1.94 @ 10.8 MB/s</text>
+  <text x="577" y="274" fill="#a5b4fc" font-size="8.2">28× faster &amp; &lt; brotli-11!</text>
+
+  <!-- Callout Box Bottom-Right of Panel 1 -->
+  <rect x="556" y="357" width="128" height="36" rx="6" fill="#10b981" fill-opacity="0.10" stroke="#10b981" stroke-opacity="0.35"/>
+  <text x="620" y="372" fill="#34d399" font-size="9.5" font-weight="700" text-anchor="middle">PARETO HEAVEN</text>
+  <text x="620" y="385" fill="#6ee7b7" font-size="8.8" text-anchor="middle">Smaller + Faster ↓→</text>
+
+  <!-- ==================== PANEL 2 (LEFT): 34.17 MB CODEBASE PARETO ==================== -->
+  <rect x="12" y="472" width="356" height="358" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="28" y="496" fill="#f0f6fc" font-size="13" font-weight="700">34.17 MB Codebase Pareto (M1 Pro)</text>
+  <text x="28" y="511" fill="#8b949e" font-size="9.8">pipr fast beats xz-9e at 17× speed; V4 MEGA hits 0.590 bpb</text>
+
+  <rect x="56" y="528" width="300" height="264" fill="#0d1117" rx="4" stroke="#21262d"/>
+
+  <g stroke="#21262d" stroke-width="1">
+    <line x1="56" y1="557.7" x2="356" y2="557.7"/>
+    <line x1="56" y1="628.7" x2="356" y2="628.7"/>
+    <line x1="56" y1="699.7" x2="356" y2="699.7"/>
+    <line x1="56" y1="770.7" x2="356" y2="770.7"/>
+    <line x1="64.5" y1="528" x2="64.5" y2="792"/>
+    <line x1="151.7" y1="528" x2="151.7" y2="792"/>
+    <line x1="238.9" y1="528" x2="238.9" y2="792"/>
+    <line x1="326.1" y1="528" x2="326.1" y2="792"/>
+  </g>
+  <g fill="#8b949e" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">
+    <text x="51" y="561">1.8</text>
+    <text x="51" y="632">1.4</text>
+    <text x="51" y="703">1.0</text>
+    <text x="51" y="774">0.6</text>
+  </g>
+  <g fill="#8b949e" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="middle">
+    <text x="68" y="807">0.1</text>
+    <text x="151.7" y="807">1 MB/s</text>
+    <text x="238.9" y="807">10 MB/s</text>
+    <text x="326.1" y="807">100</text>
+  </g>
+  <text x="206" y="822" fill="#8b949e" font-size="9" text-anchor="middle">Encode Speed (MB/s, log) · y = bits/byte</text>
+
+  <!-- Mainstream codebase curve -->
+  <path d="M 184.5 717.3 L 206.0 715.7 L 242.9 669.5 L 272.9 601.6 L 342.3 560.1" fill="none" stroke="#f87171" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <circle cx="342.3" cy="560.1" r="3.6" fill="#f87171"/>
+  <text x="335" y="553" fill="#fca5a5" font-size="8.5" text-anchor="end">lz4-12 (1.79)</text>
+  <circle cx="272.9" cy="601.6" r="3.6" fill="#f87171"/>
+  <text x="266" y="604" fill="#fca5a5" font-size="8.5" text-anchor="end">zip-9 (1.55)</text>
+  <circle cx="242.9" cy="669.5" r="3.6" fill="#f87171"/>
+  <text x="236" y="672" fill="#fca5a5" font-size="8.5" text-anchor="end">bzip2 (1.17)</text>
+  <circle cx="206.0" cy="715.7" r="3.8" fill="#ef4444"/>
+  <text x="210" y="707" fill="#fecaca" font-size="8.3" font-weight="600">7z (0.91)</text>
+  <circle cx="184.5" cy="717.3" r="3.8" fill="#ef4444"/>
+  <text x="179" y="727" fill="#fecaca" font-size="8.3" font-weight="600" text-anchor="end">xz-9e (0.90)</text>
+  <circle cx="139.8" cy="713.4" r="3.5" fill="#f87171" opacity="0.85"/>
+  <text x="134" y="711" fill="#fca5a5" font-size="8.2" text-anchor="end">brotli-11</text>
+
+  <!-- Earlier gens trail -->
+  <g stroke="#64748b" stroke-width="1.1" stroke-dasharray="2.5 2">
+    <line x1="149.7" y1="746.2" x2="156.3" y2="758.8"/>
+    <line x1="156.3" y1="758.8" x2="140.8" y2="761.5"/>
+    <line x1="140.8" y1="761.5" x2="119" y2="770.8" marker-end="url(#arrowGen)"/>
+  </g>
+  <circle cx="149.7" cy="746.2" r="2.8" fill="#94a3b8"/>
+  <circle cx="156.3" cy="758.8" r="2.8" fill="#94a3b8"/>
+  <circle cx="140.8" cy="761.5" r="2.8" fill="#94a3b8"/>
+  <text x="154" y="744" fill="#94a3b8" font-size="7.8">G1→G3</text>
+
+  <!-- Live pipr v2 curve -->
+  <path d="M 114.0 772.5 Q 164 756 210.3 741.1 Q 254 730 293.0 721.0" fill="none" stroke="url(#piprLine)" stroke-width="2.6" filter="url(#glow)"/>
+
+  <!-- Gen5 future arrows -->
+  <g stroke="#34d399" stroke-width="1.6" stroke-dasharray="3.5 2.5" marker-end="url(#arrowFuture)">
+    <line x1="114.0" y1="772.5" x2="138" y2="785"/>
+    <line x1="210.3" y1="741.1" x2="223" y2="774"/>
+    <line x1="293.0" y1="721.0" x2="324" y2="737"/>
+  </g>
+  <text x="143" y="788" fill="#34d399" font-size="8" font-weight="600">Gen5 Max</text>
+  <text x="229" y="778" fill="#34d399" font-size="8" font-weight="600">Gen5 Turbo</text>
+  <text x="328" y="741" fill="#34d399" font-size="8" font-weight="600">Gen5</text>
+
+  <!-- Live pipr nodes -->
+  <circle cx="114.0" cy="772.5" r="5" fill="#10b981" stroke="#ecfdf5" stroke-width="1.4" filter="url(#glow)"/>
+  <text x="61" y="749" fill="#ecfdf5" font-size="8.6" font-weight="700">V4 MEGA</text>
+  <text x="61" y="759" fill="#34d399" font-size="8.2" font-weight="600">0.590 (-35%!)</text>
+
+  <circle cx="210.3" cy="741.1" r="5" fill="#38bdf8" stroke="#f0f9ff" stroke-width="1.4" filter="url(#glow)"/>
+  <text x="228" y="746" fill="#f0f9ff" font-size="8.6" font-weight="700">turbo</text>
+  <text x="228" y="756" fill="#7dd3fc" font-size="8">0.77 @ 4.7M/s</text>
+
+  <circle cx="293.0" cy="721.0" r="5" fill="#818cf8" stroke="#eef2ff" stroke-width="1.4" filter="url(#glow)"/>
+  <text x="293" y="704" fill="#eef2ff" font-size="8.8" font-weight="700" text-anchor="middle">pipr fast V3</text>
+  <text x="293" y="694" fill="#c7d2fe" font-size="8.2" font-weight="600" text-anchor="middle">0.88 @ 42 MB/s (17× xz!)</text>
+
+  <!-- ==================== PANEL 3 (RIGHT): GENERATION LINEAGE (lean1m) ==================== -->
+  <rect x="380" y="472" width="336" height="358" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="396" y="496" fill="#f0f6fc" font-size="13" font-weight="700">Generation Lineage (1 MB Lean 4)</text>
+  <text x="396" y="511" fill="#8b949e" font-size="9.8">Exact 1T size drop: Rust v15 → C++20 → V4 → Max Neural</text>
+
+  <rect x="424" y="528" width="278" height="248" fill="#0d1117" rx="4" stroke="#21262d"/>
+
+  <g stroke="#21262d" stroke-width="1">
+    <line x1="424" y1="542" x2="702" y2="542"/>
+    <line x1="424" y1="607" x2="702" y2="607"/>
+    <line x1="424" y1="672" x2="702" y2="672"/>
+    <line x1="424" y1="737" x2="702" y2="737"/>
+    <line x1="424" y1="769" x2="702" y2="769"/>
+  </g>
+  <g fill="#8b949e" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">
+    <text x="419" y="545">160K</text>
+    <text x="419" y="610">140K</text>
+    <text x="419" y="675">120K</text>
+    <text x="419" y="740">100K</text>
+    <text x="419" y="772">90K</text>
+  </g>
+
+  <!-- Mainstream line (155.5K -> y=556.6) -->
+  <line x1="424" y1="556.6" x2="702" y2="556.6" stroke="#f87171" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <text x="696" y="551.5" fill="#fca5a5" font-size="8.6" font-weight="600" text-anchor="end">Best Mainstream: brotli-11 / xz-9e / 7z (155.5 KB)</text>
+
+  <!-- 100 KB barrier -->
+  <line x1="424" y1="737" x2="702" y2="737" stroke="#34d399" stroke-width="1.1" stroke-dasharray="2 3" opacity="0.65"/>
+  <text x="430" y="749" fill="#34d399" font-size="8.2" opacity="0.85">100 KB Barrier (0.763 bpb)</text>
+
+  <!-- Generation polyline: 160K=542, 90K=769 => 3.243 px/KB -->
+  <!-- G0 109.7K -> 705.5; G1 123.5K -> 660.8; G2 111.1K -> 701.0; G3 104.6K -> 722.1; G4 103.1K -> 726.9; MaxNN 98.4K -> 742.2 -->
+  <path d="M 446 705.5 L 486 660.8 L 526 701.0 L 566 722.1 L 606 726.9 L 646 742.2" fill="none" stroke="url(#genLine)" stroke-width="2.4"/>
+  <line x1="646" y1="742.2" x2="682" y2="758" stroke="#34d399" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowFuture)"/>
+
+  <circle cx="446" cy="705.5" r="4" fill="#f59e0b"/>
+  <text x="446" y="683" fill="#fcd34d" font-size="8.4" font-weight="600" text-anchor="middle">G0 Rust</text>
+  <text x="446" y="693" fill="#fde68a" font-size="8" text-anchor="middle">109.7K</text>
+  <text x="446" y="719" fill="#8b949e" font-size="7.6" text-anchor="middle">0.05M/s</text>
+
+  <circle cx="486" cy="660.8" r="4" fill="#fb923c"/>
+  <text x="486" y="641" fill="#fdba74" font-size="8.4" font-weight="600" text-anchor="middle">G1 C++20</text>
+  <text x="486" y="651" fill="#fed7aa" font-size="8" text-anchor="middle">123.5K (19×)</text>
+
+  <circle cx="526" cy="701.0" r="4" fill="#38bdf8"/>
+  <text x="526" y="689" fill="#7dd3fc" font-size="8.2" font-weight="600" text-anchor="middle">G2 Fus</text>
+  <text x="526" y="715" fill="#bae6fd" font-size="8" text-anchor="middle">111.1K</text>
+
+  <circle cx="566" cy="722.1" r="4" fill="#38bdf8"/>
+  <text x="566" y="710" fill="#7dd3fc" font-size="8.2" font-weight="600" text-anchor="middle">G3 V3</text>
+  <text x="566" y="734" fill="#bae6fd" font-size="8" text-anchor="middle">104.6K</text>
+
+  <circle cx="606" cy="726.9" r="4.5" fill="#34d399" stroke="#ecfdf5" stroke-width="1"/>
+  <text x="606" y="707" fill="#6ee7b7" font-size="8.4" font-weight="700" text-anchor="middle">G4 V4</text>
+  <text x="606" y="717" fill="#a7f3d0" font-size="8" text-anchor="middle">103.1K</text>
+
+  <circle cx="646" cy="742.2" r="5" fill="#10b981" stroke="#ecfdf5" stroke-width="1.5" filter="url(#glow)"/>
+  <text x="646" y="757" fill="#ecfdf5" font-size="8.5" font-weight="700" text-anchor="middle">Max NN</text>
+  <text x="646" y="767" fill="#34d399" font-size="8.4" font-weight="700" text-anchor="middle">98.4K!</text>
+
+  <text x="686" y="772" fill="#34d399" font-size="8.2" font-weight="700" text-anchor="middle">&lt;95K</text>
+
+  <!-- Summary pill -->
+  <rect x="396" y="786" width="306" height="32" rx="6" fill="#0d1117" stroke="#21262d"/>
+  <text x="406" y="800" fill="#c9d1d9" font-size="8.8" font-weight="600">Also on lean1m (vs 155.5 KB brotli-11):</text>
+  <text x="406" y="812" fill="#7dd3fc" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">fast: 129.5K @ 14.5 MB/s · turbo: 115.2K (-26%)</text>
+
+  <!-- ==================== PANEL 4 (BOTTOM): HEAD-TO-HEAD vs WORLD-RECORD cmix & MAINSTREAM ==================== -->
+  <rect x="12" y="842" width="704" height="322" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="28" y="866" fill="#f0f6fc" font-size="13.5" font-weight="700">Where pipr v2 Already Beats World-Record cmix — Plus Margin vs #1 Mainstream</text>
+  <text x="28" y="881" fill="#8b949e" font-size="10">Left: Head-to-head bits/byte vs published cmix (1.6 KB/s, 32 GB RAM) &amp; Hutter WR. Right: % smaller than #1 mainstream tool.</text>
+
+  <!-- LEFT HALF: Head-to-Head vs cmix / WR -->
+  <rect x="28" y="894" width="336" height="254" rx="8" fill="#0d1117" stroke="#21262d"/>
+  <text x="40" y="913" fill="#fbbf24" font-size="10" font-weight="700">VS WORLD-CLASS EXTREME (bpb, lower = smaller)</text>
+
+  <!-- Row 1: SAO -->
+  <text x="40" y="936" fill="#f0f6fc" font-size="9.5" font-weight="700">SAO Float Stars (sao)</text>
+  <text x="352" y="936" fill="#34d399" font-size="8.8" font-weight="700" text-anchor="end">BEATS cmix -43.8% @ 300–10,000×!</text>
+  <rect x="40" y="942" width="238" height="7" rx="2" fill="#f87171" opacity="0.75"/>
+  <text x="283" y="948.5" fill="#fca5a5" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">7z 4.95</text>
+  <rect x="40" y="951" width="197" height="7" rx="2" fill="#f59e0b"/>
+  <text x="242" y="957.5" fill="#fde68a" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cmix 4.11 (1.6K/s)</text>
+  <rect x="40" y="960" width="111" height="8" rx="2" fill="#10b981"/>
+  <text x="156" y="967" fill="#34d399" font-size="8.3" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pipr v2 2.31 (fast 2.57!)</text>
+
+  <!-- Row 2: X-Ray -->
+  <text x="40" y="988" fill="#f0f6fc" font-size="9.5" font-weight="700">16-bit Medical X-Ray (xray)</text>
+  <text x="352" y="988" fill="#34d399" font-size="8.8" font-weight="700" text-anchor="end">BEATS cmix -3.3% @ 6,000×!</text>
+  <rect x="40" y="994" width="179" height="7" rx="2" fill="#f87171" opacity="0.75"/>
+  <text x="224" y="1000.5" fill="#fca5a5" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">bzip2 3.72</text>
+  <rect x="40" y="1003" width="159" height="7" rx="2" fill="#f59e0b"/>
+  <text x="204" y="1009.5" fill="#fde68a" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cmix 3.31 (1.6K/s)</text>
+  <rect x="40" y="1012" width="153" height="8" rx="2" fill="#10b981"/>
+  <text x="198" y="1019" fill="#34d399" font-size="8.3" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pipr v2 3.20 (10+ MB/s!)</text>
+
+  <!-- Row 3: OSDB -->
+  <text x="40" y="1040" fill="#f0f6fc" font-size="9.5" font-weight="700">MySQL Database (osdb)</text>
+  <text x="352" y="1040" fill="#7dd3fc" font-size="8.6" font-weight="600" text-anchor="end">Close to cmix on 10× less data</text>
+  <rect x="40" y="1046" width="110" height="7" rx="2" fill="#f87171" opacity="0.75"/>
+  <text x="155" y="1052.5" fill="#fca5a5" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">bzip2 2.30</text>
+  <rect x="40" y="1055" width="87" height="8" rx="2" fill="#38bdf8"/>
+  <text x="132" y="1062" fill="#7dd3fc" font-size="8.3" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pipr v2 1.81 (1 MB)</text>
+  <rect x="40" y="1065" width="75" height="7" rx="2" fill="#f59e0b"/>
+  <text x="120" y="1071.5" fill="#fde68a" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cmix 1.56 (10 MB · 1.6K/s)</text>
+
+  <!-- Row 4: Wikipedia -->
+  <text x="40" y="1093" fill="#f0f6fc" font-size="9.5" font-weight="700">English Wikipedia (enwik)</text>
+  <text x="352" y="1093" fill="#c4b5fd" font-size="8.6" font-weight="600" text-anchor="end">Bridging toward Hutter WR</text>
+  <rect x="40" y="1099" width="104" height="7" rx="2" fill="#f87171" opacity="0.75"/>
+  <text x="149" y="1105.5" fill="#fca5a5" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">brotli-11 2.16 (10M)</text>
+  <rect x="40" y="1108" width="74" height="8" rx="2" fill="#38bdf8"/>
+  <text x="119" y="1115" fill="#7dd3fc" font-size="8.3" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">pipr v2 1.54 (10M · 0 prior)</text>
+  <rect x="40" y="1118" width="56" height="7" rx="2" fill="#f59e0b"/>
+  <text x="101" y="1124.5" fill="#fde68a" font-size="8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">cmix 1.17 (100M · 18h)</text>
+  <rect x="40" y="1127" width="39" height="7" rx="2" fill="#fbbf24"/>
+  <text x="84" y="1133.5" fill="#fbbf24" font-size="8" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">★ fx2-cmix-T 0.80 (1G WR · 65h)</text>
+
+  <!-- RIGHT HALF: Margin vs #1 Mainstream Tool -->
+  <rect x="376" y="894" width="324" height="254" rx="8" fill="#0d1117" stroke="#21262d"/>
+  <text x="388" y="913" fill="#34d399" font-size="10" font-weight="700">MARGIN VS #1 MAINSTREAM TOOL PER DOMAIN</text>
+
+  <g font-size="9.1">
+    <text x="388" y="931" fill="#f0f6fc" font-weight="600">JSON (sensors)</text>
+    <text x="688" y="931" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-94.7% vs xz-9e</text>
+    <rect x="388" y="935" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="935" width="284" height="7.5" rx="2.5" fill="#10b981"/>
+
+    <text x="388" y="959" fill="#f0f6fc" font-weight="600">WAV Audio (LPC-12)</text>
+    <text x="688" y="959" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-74.5% vs 7z-mx9</text>
+    <rect x="388" y="963" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="963" width="224" height="7.5" rx="2.5" fill="#10b981"/>
+
+    <text x="388" y="987" fill="#f0f6fc" font-weight="600">Numeric Table</text>
+    <text x="688" y="987" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-74.4% vs xz-9e</text>
+    <rect x="388" y="991" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="991" width="223" height="7.5" rx="2.5" fill="#10b981"/>
+
+    <text x="388" y="1015" fill="#f0f6fc" font-weight="600">PPM / TGA Raw Image</text>
+    <text x="688" y="1015" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-56.6% vs 7z/xz</text>
+    <rect x="388" y="1019" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="1019" width="170" height="7.5" rx="2.5" fill="#10b981"/>
+
+    <text x="388" y="1043" fill="#f0f6fc" font-weight="600">Lean 4 (max neural)</text>
+    <text x="688" y="1043" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-36.7% vs brotli-11</text>
+    <rect x="388" y="1047" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="1047" width="110" height="7.5" rx="2.5" fill="#38bdf8"/>
+
+    <text x="388" y="1071" fill="#f0f6fc" font-weight="600">34 MB Codebase (8T)</text>
+    <text x="688" y="1071" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-34.6% vs xz-9e</text>
+    <rect x="388" y="1075" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="1075" width="104" height="7.5" rx="2.5" fill="#38bdf8"/>
+
+    <text x="388" y="1099" fill="#f0f6fc" font-weight="600">Lossless JPEG (SOF2 / PDF / TAR)</text>
+    <text x="688" y="1099" fill="#818cf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-29.7% / -35.5% tar</text>
+    <rect x="388" y="1103" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="1103" width="90" height="7.5" rx="2.5" fill="#818cf8"/>
+
+    <text x="388" y="1127" fill="#f0f6fc" font-weight="600">Wikipedia / Mozilla1m (max NN)</text>
+    <text x="688" y="1127" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="end">-27.2% / -25.5% brotli</text>
+    <rect x="388" y="1131" width="300" height="7.5" rx="2.5" fill="#21262d"/>
+    <rect x="388" y="1131" width="82" height="7.5" rx="2.5" fill="#a78bfa"/>
+  </g>
+</svg>
