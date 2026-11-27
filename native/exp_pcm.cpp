@@ -1,7 +1,8 @@
 // exp_pcm.cpp -- standalone driver for pipr_pcm.hpp
-//   exp_pcm c <in> <out> [lanes] [hbits]
+//   exp_pcm c <in> <out> [lanes] [hbits] [wide]
 //   exp_pcm d <in> <out>
-//   exp_pcm t <in> [lanes] [hbits]     round trip in memory, prints sizes and times
+//   exp_pcm t <in> [lanes] [hbits] [wide]   round trip in memory, prints sizes and times
+// wide: 1 = 12-input context set (default), 0 = lean 8-input set.
 #include "pipr_pcm.hpp"
 #include <chrono>
 #include <cstdio>
@@ -33,7 +34,8 @@ int main(int argc, char **argv) {
         auto in = readf(argv[2]);
         int lanes = argc > 4 ? std::atoi(argv[4]) : 8;
         int hb = argc > 5 ? std::atoi(argv[5]) : 0;
-        auto out = pipr_pcm::compress(in.data(), in.size(), lanes, hb);
+        bool wide = argc > 6 ? std::atoi(argv[6]) != 0 : true;
+        auto out = pipr_pcm::compress(in.data(), in.size(), lanes, wide, hb);
         writef(argv[3], out);
         std::fprintf(stderr, "%zu -> %zu\n", in.size(), out.size());
     } else if (m == "d" && argc >= 4) {
@@ -44,8 +46,9 @@ int main(int argc, char **argv) {
         auto in = readf(argv[2]);
         int lanes = argc > 3 ? std::atoi(argv[3]) : 8;
         int hb = argc > 4 ? std::atoi(argv[4]) : 0;
+        bool wide = argc > 5 ? std::atoi(argv[5]) != 0 : true;
         double t0 = now();
-        auto c = pipr_pcm::compress(in.data(), in.size(), lanes, hb);
+        auto c = pipr_pcm::compress(in.data(), in.size(), lanes, wide, hb);
         double t1 = now();
         auto d = pipr_pcm::decompress(c.data(), c.size());
         double t2 = now();

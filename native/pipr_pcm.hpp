@@ -3,22 +3,31 @@
 // The input is cut into L contiguous lanes; each lane is coded by its own
 // lean bit-history context mixer on its own thread (encode and decode are
 // symmetric, so decode is just as parallel).  Per lane model:
-//   order 0 (direct), order 1 and 2 (direct nibble trees), orders 3,4,5,6,8
-//   and two word contexts (hashed, nibble-addressed 16-byte buckets, three
-//   way associative inside one 64-byte line), a match model, bit-history
-//   states mapped by adaptive StateMaps, two mixers (selected by partial byte
-//   and by match/order state) averaged in the logistic domain, two APM stages,
-//   and a 32-bit binary arithmetic coder.
+//   order 1 and 2 (direct nibble trees), orders 3, 4, 6 and a word context
+//   (hashed, nibble-addressed 16-byte buckets, three-way associative inside
+//   one 64-byte line, prefetched a nibble ahead), a match model, bit-history
+//   states mapped by adaptive StateMaps, two NEON mixers (selected by partial
+//   byte x match state and by match state x which orders were seen) averaged
+//   in the logistic domain, one order-1 APM, and a 32-bit binary arithmetic
+//   coder.  The wide variant (default) adds order 0, 5, 8 and a word-bigram
+//   context; the lean variant is about 1.4x faster.
+//
+// Every lane starts from a copy of one model that was trained (while coding)
+// on a short serial warm-up head, so lanes do not start cold; the decoder
+// decodes the head, clones the model and runs the lanes in parallel the same
+// way, so decode is as parallel as encode.  All arithmetic is integer: the
+// bitstream is identical on NEON and scalar builds.
 //
 // Container "PCM1" (little-endian):
 //   0  4  magic "PCM1"
-//   4  1  version (1)
-//   5  1  lanes L (0 = stored)
+//   4  1  version (2)
+//   5  1  lanes L (0 = stored: N raw bytes follow at offset 24)
 //   6  1  hash table log2 (buckets of 16 bytes)
-//   7  1  reserved
+//   7  1  match index log2
 //   8  8  raw length N
-//   16 8*L compressed lane lengths, then the lane streams.
-// Lane i covers bytes [i*N/L, (i+1)*N/L).
+//   16 8  warm-up head length H (coded serially first)
+//   24 8*(L+1) stream lengths (head, lane 0..L-1), then the streams.
+// Lane i covers bytes [H + i*(N-H)/L, H + (i+1)*(N-H)/L).
 
 #pragma once
 
@@ -44,9 +53,6 @@
 #endif
 #ifndef PCM_APMS
 #define PCM_APMS 1
-#endif
-#ifndef PCM_WIDE
-#define PCM_WIDE 0
 #endif
 #ifndef PCM_LR
 #define PCM_LR 3
@@ -162,13 +168,12 @@ struct APM {
                 t[(size_t)i * 33 + j] = (U16)(T.sq[d + 2048] * 16);
             }
     }
-    inline int pp(int pr, int cx, int st) {
+    inline int pp([[maybe_unused]] int pr, int cx, int st) {
         int s = st + 2048;  // 1..4095
         int lo = s >> 7, w = s & 127;
         size_t b = (size_t)cx * 33 + lo;
         idx = (int)(b + (w >> 6));
         return (int)(((U32)t[b] * (128 - w) + (U32)t[b + 1] * w) >> 11);
-        (void)pr;
     }
     inline void update(int y, int rate) {
         int g = (y << 16) + (y << rate) - y - y;
@@ -212,6 +217,8 @@ static inline void trainn(const int *x, int *w, int err) {
 #endif
 }
 
+// W = false: lean set (o1 o2 | o3 o4 o6 word), 8 mixer inputs.
+// W = true : wide set (o0 o1 o2 | o3 o4 o5 o6 o8 word word-bigram), 12 inputs.
 struct ABuf {
     U8 *p = nullptr;
     size_t n = 0;
@@ -221,18 +228,13 @@ struct ABuf {
     ~ABuf() { ::operator delete(p, std::align_val_t(64)); }
 };
 
+template <bool W>
 class Model {
 public:
-#if PCM_WIDE
-    enum { ND = 3 };              // direct contexts: o0 o1 o2
-    enum { NH = 7 };              // hashed contexts: o3 o4 o5 o6 o8 word word-bigram
-    enum { NI = 12 };             // NC + match + bias (+pad)
-#else
-    enum { ND = 2 };              // direct contexts: o1 o2
-    enum { NH = 4 };              // hashed contexts: o3 o4 o6 word
-    enum { NI = 8 };              // NC + match + bias
-#endif
-    static constexpr int NC = (int)ND + (int)NH;  // bit-history contexts
+    static constexpr int ND = W ? 3 : 2;   // direct nibble-tree contexts
+    static constexpr int NH = W ? 7 : 4;   // hashed contexts
+    static constexpr int NI = W ? 12 : 8;  // NC + match + bias (+pad), multiple of 4
+    static constexpr int NC = ND + NH;     // bit-history contexts
     explicit Model(U8 *buf, const Params &prm)
         : T_(&tabs()), buf_(buf), hbits_(prm.hbits), mbits_(prm.mbits),
           ht_(((size_t)16 << prm.hbits) + 64), t2_((size_t)65536 * 17 * 16 + 64),
@@ -364,20 +366,20 @@ private:
         } else if (w0_) {
             w1_ = w0_; w0_ = 0;
         }
-#if PCM_WIDE
-        h_[0] = hc(c4_ & 0xffffff, 3);
-        h_[1] = hc(c4_, 4);
-        h_[2] = hc(c4_, (c8_ & 0xff) | 0x500);
-        h_[3] = hc(c4_, (c8_ & 0xffff) | 0x60000);
-        h_[4] = hc(hc(c4_, c8_), 8);
-        h_[5] = hc(w0_, w0_ ? 9 : (0x100 | c));
-        h_[6] = hc(w0_ ^ hc(w1_, 11), w0_ ? 10 : (0x200 | c));
-#else
-        h_[0] = hc(c4_ & 0xffffff, 3);
-        h_[1] = hc(c4_, 4);
-        h_[2] = hc(c4_, (c8_ & 0xffff) | 0x60000);
-        h_[3] = hc(w0_, w0_ ? 9 : (0x100 | c));
-#endif
+        if constexpr (W) {
+            h_[0] = hc(c4_ & 0xffffff, 3);
+            h_[1] = hc(c4_, 4);
+            h_[2] = hc(c4_, (c8_ & 0xff) | 0x500);
+            h_[3] = hc(c4_, (c8_ & 0xffff) | 0x60000);
+            h_[4] = hc(hc(c4_, c8_), 8);
+            h_[5] = hc(w0_, w0_ ? 9 : (0x100 | c));
+            h_[6] = hc(w0_ ^ hc(w1_, 11), w0_ ? 10 : (0x200 | c));
+        } else {
+            h_[0] = hc(c4_ & 0xffffff, 3);
+            h_[1] = hc(c4_, 4);
+            h_[2] = hc(c4_, (c8_ & 0xffff) | 0x60000);
+            h_[3] = hc(w0_, w0_ ? 9 : (0x100 | c));
+        }
         for (int i = 0; i < NH; ++i) prefetch_h(h_[i]);
         b1_ = t1b_ + (size_t)c * (17 * 16);
         b2_ = t2b_ + (size_t)(c4_ & 0xffff) * (17 * 16);
@@ -401,11 +403,8 @@ private:
     }
 
     void set_slots_nibble0() {
-#if PCM_WIDE
-        slot_[0] = t0b_; slot_[1] = b1_; slot_[2] = b2_;
-#else
-        slot_[0] = b1_; slot_[1] = b2_;
-#endif
+        if constexpr (W) { slot_[0] = t0b_; slot_[1] = b1_; slot_[2] = b2_; }
+        else { slot_[0] = b1_; slot_[1] = b2_; }
         for (int i = 0; i < NH; ++i) slot_[ND + i] = find(h_[i]);
         for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + 1;
     }
@@ -413,11 +412,8 @@ private:
         U32 nib = c0_ & 15;
         U32 hh[NH];
         for (int i = 0; i < NH; ++i) { hh[i] = hc(h_[i], nib + 16); prefetch_h(hh[i]); }
-#if PCM_WIDE
-        slot_[0] = t0b_ + 16 * (1 + nib); slot_[1] = b1_ + 16 * (1 + nib); slot_[2] = b2_ + 16 * (1 + nib);
-#else
-        slot_[0] = b1_ + 16 * (1 + nib); slot_[1] = b2_ + 16 * (1 + nib);
-#endif
+        if constexpr (W) { slot_[0] = t0b_ + 16 * (1 + nib); slot_[1] = b1_ + 16 * (1 + nib); slot_[2] = b2_ + 16 * (1 + nib); }
+        else { slot_[0] = b1_ + 16 * (1 + nib); slot_[1] = b2_ + 16 * (1 + nib); }
         for (int i = 0; i < NH; ++i) slot_[ND + i] = find(hh[i]);
         for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + 1;
     }
@@ -529,7 +525,8 @@ struct Decoder {
     }
 };
 
-inline void encode_span(Model &m, const U8 *in, size_t n, std::vector<U8> &out) {
+template <class M>
+inline void encode_span(M &m, const U8 *in, size_t n, std::vector<U8> &out) {
     Encoder enc(out);
     for (size_t i = 0; i < n; ++i) {
         U32 c = in[i];
@@ -542,7 +539,8 @@ inline void encode_span(Model &m, const U8 *in, size_t n, std::vector<U8> &out) 
     enc.flush();
 }
 // Decodes n bytes; the model writes them into its own history buffer.
-inline void decode_span(Model &m, const U8 *src, size_t slen, size_t n) {
+template <class M>
+inline void decode_span(M &m, const U8 *src, size_t slen, size_t n) {
     Decoder dec(src, src + slen);
     for (size_t i = 0; i < n; ++i)
         for (int j = 0; j < 8; ++j) m.update(dec.code(m.p()));
@@ -559,6 +557,12 @@ inline int auto_hbits(size_t lane_bytes) {
 
 #ifndef PCM_HEAD
 #define PCM_HEAD (1u << 20)
+#endif
+#ifndef PCM_HEAD_WIDE
+#define PCM_HEAD_WIDE (2u << 20)
+#endif
+#ifndef PCM_DEFAULT_WIDE
+#define PCM_DEFAULT_WIDE true
 #endif
 
 // Lane layout shared by encoder and decoder.
@@ -580,7 +584,9 @@ inline void run_lanes(int lanes, F &&fn) {
 
 // threads: number of lanes (one thread each).  head_bytes: serial warm-up span
 // whose trained model seeds every lane.
-inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, int hbits = 0, size_t head_bytes = PCM_HEAD) {
+template <bool W>
+inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, size_t head_bytes) {
+    using Model = pipr_pcm::Model<W>;
     std::vector<U8> out;
     out.insert(out.end(), {'P', 'C', 'M', '1', 2});
     if (lanes < 1) lanes = 1;
@@ -596,7 +602,7 @@ inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, int hbits = 0
     prm.mbits = std::min(22, std::max(16, hbits));
     out.push_back((U8)lanes);
     out.push_back((U8)prm.hbits);
-    out.push_back((U8)prm.mbits);
+    out.push_back((U8)(prm.mbits | (W ? 0x80 : 0)));
     put64(out, n);
     put64(out, L.head);
     if (lanes == 0) return out;
@@ -629,18 +635,43 @@ inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, int hbits = 0
     return out;
 }
 
-inline std::vector<U8> decompress(const U8 *src, size_t slen) {
-    if (slen < 24 || std::memcmp(src, "PCM1", 4) != 0 || src[4] != 2) throw std::runtime_error("pcm: bad header");
+// wide: 12-input context set (best bytes); lean: 8 inputs (about 1.4x faster).
+inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, bool wide = PCM_DEFAULT_WIDE, int hbits = 0,
+                                size_t head_bytes = 0) {
+    if (head_bytes == 0) head_bytes = wide ? PCM_HEAD_WIDE : PCM_HEAD;
+    return wide ? compress_t<true>(in, n, lanes, hbits, head_bytes) : compress_t<false>(in, n, lanes, hbits, head_bytes);
+}
+
+inline bool is_pcm(const U8 *src, size_t slen) {
+    return slen >= 24 && std::memcmp(src, "PCM1", 4) == 0 && src[4] == 2;
+}
+
+// Stored container (lanes = 0): the raw bytes follow the header.
+inline std::vector<U8> compress_stored(const U8 *in, size_t n) {
+    std::vector<U8> out;
+    out.insert(out.end(), {'P', 'C', 'M', '1', 2, 0, 18, 18});
+    put64(out, n);
+    put64(out, 0);
+    out.insert(out.end(), in, in + n);
+    return out;
+}
+
+template <bool W>
+inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
+    using Model = pipr_pcm::Model<W>;
     Layout L;
     L.lanes = src[5];
     Params prm;
     prm.hbits = src[6];
-    prm.mbits = src[7];
+    prm.mbits = src[7] & 0x7f;
     if (prm.hbits < 10 || prm.hbits > 28 || prm.mbits < 10 || prm.mbits > 28) throw std::runtime_error("pcm: bad params");
     L.n = get64(src + 8);
     L.head = get64(src + 16);
+    if (L.lanes == 0) {
+        if (L.n > slen - 24) throw std::runtime_error("pcm: truncated stored block");
+        return std::vector<U8>(src + 24, src + 24 + (size_t)L.n);
+    }
     std::vector<U8> out((size_t)L.n);
-    if (L.lanes == 0) return out;
     if (L.head > L.n) throw std::runtime_error("pcm: bad head");
     const int lanes = L.lanes;
     size_t hdr = 24 + 8 * (size_t)(lanes + 1);
@@ -671,6 +702,11 @@ inline std::vector<U8> decompress(const U8 *src, size_t slen) {
         ms[i].reset();
     });
     return out;
+}
+
+inline std::vector<U8> decompress(const U8 *src, size_t slen) {
+    if (!is_pcm(src, slen)) throw std::runtime_error("pcm: bad header");
+    return (src[7] & 0x80) ? decompress_t<true>(src, slen) : decompress_t<false>(src, slen);
 }
 
 }  // namespace pipr_pcm
