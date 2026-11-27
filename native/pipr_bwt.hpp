@@ -47,6 +47,9 @@
 
 
 #include "pipr_libsais.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #ifndef ALPHABET_SIZE
 #define ALPHABET_SIZE 256
@@ -1976,12 +1979,21 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
     std::vector<int32_t> I(count, 0);
     // libsais' in-block parallel induced sorting synchronises every ~200K
     // suffixes; on a shared, oversubscribed machine it measured 2-6x slower
-    // than one thread (enwik10m 0.26 s at 1T vs 1.41 s at 8T, load ~20), so
-    // the forward transform is single-threaded and parallelism comes from
-    // running independent blocks and entropy segments concurrently instead.
-    (void)threads;
-    const int32_t rc = pipr_sais::libsais_bwt_aux(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
-                                                  (int32_t)r, I.data());
+    // than one thread (enwik10m 0.26 s at 1T vs 1.41 s at 8T, load ~20).  On a
+    // quiet machine it is about 2x faster at 8 threads (x86 WSL: enwik8 one
+    // 100 MB block 3.19 s -> 1.64 s), which matters now that one block can
+    // be the whole input, so the block's thread budget is used by default.
+    // PIPR_BWT_FWD_T=1 restores the single-threaded sort (same bytes).
+    static const int fwd_cfg = [] {
+        const char *e = std::getenv("PIPR_BWT_FWD_T");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    const int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
+    const int32_t rc = fwd_t > 1
+        ? pipr_sais::libsais_bwt_aux_omp(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
+                                         (int32_t)r, I.data(), (int32_t)fwd_t)
+        : pipr_sais::libsais_bwt_aux(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
+                                     (int32_t)r, I.data());
     if (rc != 0) return false;
     res.rate = r;
     res.aux.resize(count);
@@ -2100,6 +2112,14 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
             return true;
         }
 
+        static const bool timing = std::getenv("PIPR_BWT_TIMING") != nullptr;
+        auto tt0 = std::chrono::steady_clock::now();
+        auto tsec = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            double d = std::chrono::duration<double>(now - tt0).count();
+            tt0 = now;
+            return d;
+        };
         LzpResult lzp;
         const uint8_t *work_input = in;
         size_t work_len = len;
@@ -2111,8 +2131,10 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
             }
         }
 
+        const double t_lzp = tsec();
         ForwardBwt fwd;
         if (!forward_bwt_parallel(work_input, work_len, threads, fwd)) return false;
+        const double t_bwt = tsec();
         if (fwd.rate == 0 || ((fwd.rate & (fwd.rate - 1)) != 0 && fwd.rate != work_len)) return false;
 
         const size_t seg_len = entropy_segment_length(work_len, opt.entropy_segment);
@@ -2137,6 +2159,12 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
             seg.comp_len = (uint32_t)seg.coded.size();
         });
         if (!entropy_ok.load(std::memory_order_relaxed)) return false;
+        if (timing) {
+            size_t cs = 0;
+            for (const Segment &sg : segments) cs += sg.coded.size();
+            std::fprintf(stderr, "[bwt] len=%zu work=%zu T=%d lzp=%.3fs bwt=%.3fs ent=%.3fs segs=%zu seglen=%zu coded=%zu\n",
+                         len, work_len, threads, t_lzp, t_bwt, tsec(), seg_count, seg_len, cs);
+        }
 
         uint8_t flags = 0;
         if (lzp.applied) flags |= kFlagLzp;
