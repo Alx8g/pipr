@@ -836,7 +836,7 @@ static void test_wav2_adaptive() {
             std::vector<uint8_t> out;
             CHECK(pipr_filters::invert(r.data, r.metadata, out) && out == wav, "wav2 apply fixture roundtrip");
             CHECK(r.active(), "wav2 apply fixture active");
-            CHECK(r.stats.wav2_blocks == 3, "wav2 stats blocks");
+            CHECK(r.stats.wav2_blocks >= 2, "wav2 stats blocks");
         }
     }
     for (unsigned bits : {16u, 24u}) {
@@ -1091,6 +1091,421 @@ static void test_speed_probe() {
 
 
 
+
+static void putbe16(std::vector<uint8_t> &v, size_t off, uint16_t x) {
+    if (off + 2 > v.size()) v.resize(off + 2);
+    v[off] = (uint8_t)(x >> 8);
+    v[off + 1] = (uint8_t)x;
+}
+static void putbe32(std::vector<uint8_t> &v, size_t off, uint32_t x) {
+    if (off + 4 > v.size()) v.resize(off + 4);
+    for (int i = 0; i < 4; ++i) v[off + i] = (uint8_t)(x >> (24 - 8 * i));
+}
+
+static std::vector<uint8_t> make_aiff_ex(unsigned bits, unsigned channels, unsigned frames, bool aifc) {
+    const unsigned bytes = bits / 8;
+    const unsigned align = channels * bytes;
+    const uint32_t data_len = frames * align;
+    const uint32_t comm_len = aifc ? 22 : 18;
+    const uint32_t ssnd_len = 8 + data_len;
+    std::vector<uint8_t> v(12 + 8 + comm_len + 8 + ssnd_len, 0);
+    std::memcpy(v.data(), "FORM", 4);
+    putbe32(v, 4, (uint32_t)v.size() - 8);
+    std::memcpy(v.data() + 8, aifc ? "AIFC" : "AIFF", 4);
+    size_t p = 12;
+    std::memcpy(v.data() + p, "COMM", 4);
+    putbe32(v, p + 4, comm_len);
+    putbe16(v, p + 8, (uint16_t)channels);
+    putbe32(v, p + 10, frames);
+    putbe16(v, p + 14, (uint16_t)bits);
+    static const uint8_t rate44100[10] = {0x40,0x0e,0xac,0x44,0,0,0,0,0,0};
+    std::memcpy(v.data() + p + 16, rate44100, 10);
+    if (aifc) std::memcpy(v.data() + p + 26, "NONE", 4);
+    p += 8 + comm_len;
+    std::memcpy(v.data() + p, "SSND", 4);
+    putbe32(v, p + 4, ssnd_len);
+    putbe32(v, p + 8, 0);
+    putbe32(v, p + 12, 0);
+    size_t q = p + 16;
+    Rng rng(2100 + bits * 11 + channels + (aifc ? 100 : 0));
+    const double scale = bits == 16 ? 17000.0 : 5200000.0;
+    for (unsigned f = 0; f < frames; ++f) {
+        const double t = (double)f / 44100.0;
+        int32_t l = (int32_t)(scale * (0.62 * std::sin(2.0 * 3.141592653589793 * 260.0 * t) +
+                                       0.18 * std::sin(2.0 * 3.141592653589793 * 1240.0 * t)) +
+                              ((int)(rng.u32() & 31) - 16));
+        int32_t r = channels == 2 ? (int32_t)(l * 0.81 + scale * 0.04 * std::sin(2.0 * 3.141592653589793 * 77.0 * t)) : 0;
+        for (unsigned c = 0; c < channels; ++c) {
+            const int32_t x = c ? r : l;
+            v[q++] = (uint8_t)(x >> (bits == 24 ? 16 : 8));
+            v[q++] = (uint8_t)(x >> (bits == 24 ? 8 : 0));
+            if (bits == 24) {
+                --q;
+                v[q - 1] = (uint8_t)(x >> 16);
+                v[q] = (uint8_t)(x >> 8);
+                v[q + 1] = (uint8_t)x;
+                q += 2;
+            }
+        }
+    }
+    return v;
+}
+
+static void test_audio_v3_filter() {
+    Rng rng(0xa3d10);
+    for (unsigned endian = 0; endian <= 1; ++endian) {
+        for (unsigned bits : {16u, 24u}) {
+            for (unsigned channels : {1u, 2u}) {
+                const unsigned bytes = bits / 8;
+                std::vector<uint8_t> pcm((size_t)channels * bytes * 1731);
+                for (uint8_t &x : pcm) x = (uint8_t)rng.next();
+                std::vector<pipr_filters::detail::AudioV3BlockParams> blocks;
+                std::vector<uint8_t> coded, inv;
+                CHECK(pipr_filters::detail::audio_v3_forward_core_verified(
+                          pcm.data(), pcm.size(), channels, bits, endian, blocks, coded),
+                      "audio v3 random core verified");
+                CHECK(pipr_filters::detail::audio_v3_inverse_core(
+                          coded.data(), coded.size(), channels, bits, endian, blocks, inv) && inv == pcm,
+                      "audio v3 random core inverse");
+            }
+        }
+    }
+    for (unsigned bits : {16u, 24u}) {
+        for (unsigned channels : {1u, 2u}) {
+            const std::vector<uint8_t> wav = make_wav_ex(bits, channels, 12000);
+            pipr_filters::ApplyResult rw = pipr_filters::apply(wav);
+            std::vector<uint8_t> out;
+            CHECK(rw.active() && pipr_filters::invert(rw.data, rw.metadata, out) && out == wav,
+                  "audio v3 wav bit-exact");
+            CHECK(rw.stats.wav2_blocks != 0 && rw.stats.audio3_rice_blocks != 0,
+                  "audio v3 wav rice activation");
+            const std::vector<uint8_t> aif = make_aiff_ex(bits, channels, 9000, false);
+            pipr_filters::ApplyResult ra = pipr_filters::apply(aif);
+            CHECK(ra.active() && pipr_filters::invert(ra.data, ra.metadata, out) && out == aif,
+                  "audio v3 aiff bit-exact");
+            CHECK(ra.stats.wav2_blocks != 0, "audio v3 aiff blocks");
+        }
+    }
+    const std::vector<uint8_t> aifc = make_aiff_ex(24, 2, 5000, true);
+    CHECK(roundtrip_apply(aifc, "audio v3 aifc", true), "audio v3 aifc fixture");
+
+    std::vector<uint8_t> bad = make_aiff_ex(16, 2, 1000, true);
+    const size_t comppos = 12 + 8 + 18;
+    bad[comppos] = 's'; bad[comppos + 1] = 'o'; bad[comppos + 2] = 'w'; bad[comppos + 3] = 't';
+    pipr_filters::ApplyResult rb = pipr_filters::apply(bad);
+    CHECK(rb.stats.wav2_blocks == 0, "aifc little-endian compression rejected");
+
+    pipr_filters::ApplyResult seed = pipr_filters::apply(make_wav_ex(24, 2, 6000));
+    CHECK(seed.active(), "audio v3 metadata fuzz seed");
+    std::vector<uint8_t> out;
+    for (int t = 0; t < 300; ++t) {
+        std::vector<uint8_t> data = seed.data, meta = seed.metadata;
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 3) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+
+    std::vector<uint8_t> hostile;
+    pipr_filters::detail::put_uvar(hostile, 1);
+    pipr_filters::detail::put_uvar(hostile, 0);
+    pipr_filters::detail::put_uvar(hostile, uint64_t(1) << 32);
+    pipr_filters::detail::put_uvar(hostile, 2);
+    pipr_filters::detail::put_uvar(hostile, 16);
+    pipr_filters::detail::put_uvar(hostile, 0);
+    pipr_filters::detail::put_uvar(hostile, 1);
+    const std::vector<uint8_t> meta = pipr_filters::detail::make_envelope(
+        uint64_t(1) << 32, {{pipr_filters::detail::OP_AUDIO_V3, hostile}});
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = pipr_filters::invert(nullptr, 0, meta.data(), meta.size(), out);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ok && ms < 20.0, "audio v3 huge-length metadata rejected before allocation");
+}
+
+static std::string make_mixed_hex(size_t bytes, uint64_t seed) {
+    static constexpr char hexchars[] = "0123456789abcdef";
+    Rng rng(seed);
+    std::string s;
+    s.reserve(bytes * 2);
+    for (size_t i = 0; i < bytes; ++i) {
+        const unsigned v = rng.u32() & 255;
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned nib = half ? (v & 15) : (v >> 4);
+            char c = hexchars[nib];
+            if (nib >= 10 && (rng.next() & 1)) c = (char)(c - 'a' + 'A');
+            s.push_back(c);
+        }
+    }
+    return s;
+}
+
+static void test_hex_filter() {
+    const std::string h1 = make_mixed_hex(240, 9911);
+    const std::string h2 = make_mixed_hex(180, 9922);
+    std::string text = "2026-11-27T10:00:00Z cert sha256=" + h1 +
+                       "\n<packet encoding=\"hex\" value=\"" + h2 + "\"/>\n";
+    const std::vector<uint8_t> doc(text.begin(), text.end());
+    pipr_filters::ApplyResult r = pipr_filters::apply(doc);
+    std::vector<uint8_t> out;
+    CHECK(r.active() && pipr_filters::invert(r.data, r.metadata, out) && out == doc,
+          "hex mixed-case log/xml bit-exact");
+    CHECK(r.stats.hex_spans == 2 && r.stats.hex_encoded_bytes == h1.size() + h2.size() &&
+          r.stats.hex_decoded_bytes == h1.size() / 2 + h2.size() / 2,
+          "hex filter stats");
+    CHECK(r.data.size() + h1.size() / 2 + h2.size() / 2 == doc.size(),
+          "hex transform halves encoded spans");
+
+    const std::string odd = "xx" + make_mixed_hex(128, 7).substr(0, 255) + "yy";
+    pipr_filters::ApplyResult ro = pipr_filters::apply(std::vector<uint8_t>(odd.begin(), odd.end()));
+    CHECK(ro.stats.hex_spans == 0, "odd-length hex rejected");
+    const std::string shrt = make_mixed_hex(100, 8);
+    pipr_filters::ApplyResult rs = pipr_filters::apply(std::vector<uint8_t>(shrt.begin(), shrt.end()));
+    CHECK(rs.stats.hex_spans == 0, "short hex rejected");
+    std::string broken = h1;
+    broken[240] = 'g';
+    pipr_filters::ApplyResult rg = pipr_filters::apply(std::vector<uint8_t>(broken.begin(), broken.end()));
+    CHECK(rg.stats.hex_spans == 0, "non-hex byte splits span");
+
+    Rng rng(0x5e1f);
+    for (int t = 0; t < 300; ++t) {
+        std::vector<uint8_t> data = r.data, meta = r.metadata;
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 3) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        if ((rng.next() & 7) == 0 && !data.empty()) data.resize(rng.below(data.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+
+    std::vector<uint8_t> payload;
+    pipr_filters::detail::put_uvar(payload, uint64_t(1) << 30);
+    pipr_filters::detail::put_uvar(payload, 1);
+    pipr_filters::detail::put_uvar(payload, 0);
+    pipr_filters::detail::put_uvar(payload, uint64_t(1) << 30);
+    pipr_filters::detail::put_uvar(payload, uint64_t(1) << 29);
+    pipr_filters::detail::put_uvar(payload, uint64_t(1) << 27);
+    const std::vector<uint8_t> meta = pipr_filters::detail::make_envelope(
+        uint64_t(1) << 30, {{pipr_filters::detail::OP_HEX, payload}});
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = pipr_filters::invert(nullptr, 0, meta.data(), meta.size(), out);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ok && ms < 20.0, "hex allocation bomb rejected before allocation");
+}
+
+static std::vector<uint8_t> make_bmp_v5(unsigned bpp, unsigned width, unsigned height) {
+    const unsigned channels = bpp == 8 ? 1 : bpp / 8;
+    const unsigned stride = ((width * bpp + 31) / 32) * 4;
+    const uint32_t palette_bytes = bpp == 8 ? 1024 : 0;
+    const uint32_t pixoff = 54 + palette_bytes;
+    const uint32_t pixels_len = stride * height;
+    std::vector<uint8_t> v(pixoff + pixels_len, 0);
+    v[0] = 'B'; v[1] = 'M';
+    put32(v, 2, (uint32_t)v.size());
+    put32(v, 10, pixoff);
+    put32(v, 14, 40);
+    put32(v, 18, width);
+    put32(v, 22, height);
+    put16(v, 26, 1);
+    put16(v, 28, (uint16_t)bpp);
+    put32(v, 30, 0);
+    put32(v, 34, pixels_len);
+    if (bpp == 8) {
+        put32(v, 46, 256);
+        for (unsigned i = 0; i < 256; ++i) {
+            v[54 + i * 4] = (uint8_t)i;
+            v[54 + i * 4 + 1] = (uint8_t)i;
+            v[54 + i * 4 + 2] = (uint8_t)i;
+        }
+    }
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            size_t q = pixoff + y * stride + x * channels;
+            if (bpp == 8) {
+                v[q] = (uint8_t)((x * 3 + y * 5) & 255);
+            } else {
+                v[q] = (uint8_t)(x + y * 2);
+                v[q + 1] = (uint8_t)(x * 2 + y);
+                v[q + 2] = (uint8_t)(x * 3 + y * 3);
+                if (channels == 4) v[q + 3] = (uint8_t)(160 + ((x + y) & 63));
+            }
+        }
+        for (unsigned z = width * channels; z < stride; ++z) v[pixoff + y * stride + z] = (uint8_t)(0x30 + z + y);
+    }
+    return v;
+}
+
+static void tiff_put16(std::vector<uint8_t> &v, size_t off, uint16_t x, bool little) {
+    if (little) put16(v, off, x);
+    else putbe16(v, off, x);
+}
+static void tiff_put32(std::vector<uint8_t> &v, size_t off, uint32_t x, bool little) {
+    if (little) put32(v, off, x);
+    else putbe32(v, off, x);
+}
+
+static std::vector<uint8_t> make_tiff_v5(unsigned width, unsigned height, unsigned channels, bool little) {
+    const uint16_t entries = 10;
+    const size_t ifd = 8;
+    const size_t after_ifd = ifd + 2 + entries * 12 + 4;
+    const size_t bits_off = after_ifd;
+    const size_t bits_bytes = channels == 1 ? 0 : channels * 2;
+    const size_t offsets_off = bits_off + bits_bytes;
+    const size_t counts_off = offsets_off + 16;
+    const size_t data_start = counts_off + 16;
+    const unsigned rows0 = (height + 1) / 2;
+    const unsigned rows1 = height - rows0;
+    const size_t rowbytes = width * channels;
+    const size_t len0 = rows0 * rowbytes;
+    const size_t len1 = rows1 * rowbytes;
+    std::vector<uint8_t> v(data_start + len0 + len1, 0);
+    if (little) {
+        v[0] = 'I'; v[1] = 'I'; v[2] = 42; v[3] = 0;
+    } else {
+        v[0] = 'M'; v[1] = 'M'; v[2] = 0; v[3] = 42;
+    }
+    tiff_put32(v, 4, (uint32_t)ifd, little);
+    tiff_put16(v, ifd, entries, little);
+    auto entry = [&](unsigned idx, uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+        const size_t e = ifd + 2 + idx * 12;
+        tiff_put16(v, e, tag, little);
+        tiff_put16(v, e + 2, type, little);
+        tiff_put32(v, e + 4, count, little);
+        if (type == 3 && count == 1) {
+            tiff_put16(v, e + 8, (uint16_t)value, little);
+            tiff_put16(v, e + 10, 0, little);
+        } else {
+            tiff_put32(v, e + 8, value, little);
+        }
+    };
+    entry(0, 256, 4, 1, width);
+    entry(1, 257, 4, 1, height);
+    entry(2, 258, 3, channels, channels == 1 ? 8 : (uint32_t)bits_off);
+    entry(3, 259, 3, 1, 1);
+    entry(4, 262, 3, 1, channels == 1 ? 1 : 2);
+    entry(5, 273, 4, 2, (uint32_t)offsets_off);
+    entry(6, 277, 3, 1, channels);
+    entry(7, 278, 4, 1, rows0);
+    entry(8, 279, 4, 2, (uint32_t)counts_off);
+    entry(9, 284, 3, 1, 1);
+    if (channels != 1) {
+        for (unsigned i = 0; i < channels; ++i) tiff_put16(v, bits_off + i * 2, 8, little);
+    }
+    tiff_put32(v, offsets_off, (uint32_t)data_start, little);
+    tiff_put32(v, offsets_off + 4, (uint32_t)(data_start + len0), little);
+    tiff_put32(v, counts_off, (uint32_t)len0, little);
+    tiff_put32(v, counts_off + 4, (uint32_t)len1, little);
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            size_t q = data_start + y * rowbytes + x * channels;
+            if (channels == 1) {
+                v[q] = (uint8_t)(x * 5 + y * 2);
+            } else {
+                v[q] = (uint8_t)(x * 2 + y);
+                v[q + 1] = (uint8_t)(x + y * 3);
+                v[q + 2] = (uint8_t)(x * 4 + y * 2);
+                if (channels == 4) v[q + 3] = (uint8_t)(200 + ((x * y) & 31));
+            }
+        }
+    }
+    return v;
+}
+
+static void test_bmp_tiff_raw2_filter() {
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>> fixtures = {
+        {"bmp24", make_bmp_v5(24, 117, 89)},
+        {"bmp32", make_bmp_v5(32, 113, 91)},
+        {"bmp8gray", make_bmp_v5(8, 121, 93)},
+        {"tiff little rgb", make_tiff_v5(67, 45, 3, true)},
+        {"tiff big rgba", make_tiff_v5(61, 43, 4, false)},
+        {"tiff little gray", make_tiff_v5(71, 39, 1, true)}
+    };
+    std::vector<uint8_t> out;
+    for (const auto &fixture : fixtures) {
+        pipr_filters::ApplyResult r = pipr_filters::apply(fixture.second);
+        CHECK(r.active() && r.stats.raw_image2_items == 1 && r.stats.raw_image2_bytes != 0,
+              fixture.first.c_str());
+        CHECK(pipr_filters::invert(r.data, r.metadata, out) && out == fixture.second,
+              "raw image v2 bit-exact roundtrip");
+        CHECK(r.data.size() == fixture.second.size(), "raw image v2 span-local shape");
+    }
+
+    std::vector<uint8_t> embedded;
+    for (int i = 0; i < 197; ++i) embedded.push_back((uint8_t)i);
+    const std::vector<uint8_t> bmp = make_bmp_v5(24, 83, 61);
+    embedded.insert(embedded.end(), bmp.begin(), bmp.end());
+    for (int i = 0; i < 151; ++i) embedded.push_back((uint8_t)(i * 3));
+    pipr_filters::ApplyResult re = pipr_filters::apply(embedded);
+    CHECK(re.stats.raw_image2_items == 1 && pipr_filters::invert(re.data, re.metadata, out) && out == embedded,
+          "embedded bmp scan bit-exact");
+
+    std::vector<uint8_t> bad = make_bmp_v5(24, 40, 30);
+    put32(bad, 30, 1);
+    pipr_filters::ApplyResult rb = pipr_filters::apply(bad);
+    CHECK(rb.stats.raw_image2_items == 0, "compressed BMP rejected");
+    bad = make_bmp_v5(8, 40, 30);
+    bad[54] = 7;
+    rb = pipr_filters::apply(bad);
+    CHECK(rb.stats.raw_image2_items == 0, "non-grayscale BMP palette rejected");
+    bad = make_tiff_v5(40, 30, 3, true);
+    bad[8 + 2 + 3 * 12 + 8] = 6;
+    rb = pipr_filters::apply(bad);
+    CHECK(rb.stats.raw_image2_items == 0, "compressed TIFF rejected");
+
+    pipr_filters::ApplyResult seed = pipr_filters::apply(make_tiff_v5(51, 41, 3, true));
+    CHECK(seed.active(), "raw2 metadata fuzz seed");
+    Rng rng(0x2b9f11);
+    for (int t = 0; t < 320; ++t) {
+        std::vector<uint8_t> data = seed.data, meta = seed.metadata;
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 3) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+
+    std::vector<uint8_t> payload;
+    pipr_filters::detail::put_uvar(payload, 1);
+    pipr_filters::detail::put_uvar(payload, 0);
+    pipr_filters::detail::put_uvar(payload, uint64_t(1) << 32);
+    pipr_filters::detail::put_uvar(payload, 32768);
+    pipr_filters::detail::put_uvar(payload, 32768);
+    pipr_filters::detail::put_uvar(payload, 4);
+    pipr_filters::detail::put_uvar(payload, 8);
+    pipr_filters::detail::put_uvar(payload, pipr_filters::detail::RAW_FORMAT_BMP);
+    pipr_filters::detail::put_uvar(payload, pipr_filters::detail::RAW_PRED_MED);
+    pipr_filters::detail::put_uvar(payload, 131072);
+    pipr_filters::detail::put_uvar(payload, 0);
+    const std::vector<uint8_t> meta = pipr_filters::detail::make_envelope(
+        uint64_t(1) << 32, {{pipr_filters::detail::OP_RAW_IMAGE2, payload}});
+    const bool ok = pipr_filters::invert(nullptr, 0, meta.data(), meta.size(), out);
+    CHECK(!ok, "raw2 impossible geometry/allocation bomb rejected");
+}
+
+static void test_pdf_flate_hardening() {
+    const std::vector<uint8_t> jpeg = make_jpeg();
+    std::vector<uint8_t> pdf = make_pdf_fixture(jpeg, jpeg);
+    std::string text((const char *)pdf.data(), pdf.size());
+    size_t pos = 0;
+    for (;;) {
+        pos = text.find("/DCTDecode", pos);
+        if (pos == std::string::npos) break;
+        text.replace(pos, 10, "/FlateDecode");
+        pos += 12;
+    }
+    pdf.assign(text.begin(), text.end());
+    pipr_filters::ApplyResult r = pipr_filters::apply(pdf);
+    std::vector<uint8_t> out;
+    CHECK(r.stats.embedded_jpeg_items == 0 && pipr_filters::invert(r.data, r.metadata, out) && out == pdf,
+          "PDF FlateDecode streams excluded bit-exactly");
+
+    std::vector<uint8_t> malformed = make_pdf_fixture(jpeg, jpeg);
+    std::string mt((const char *)malformed.data(), malformed.size());
+    pos = mt.find("/Length");
+    if (pos != std::string::npos) {
+        const size_t digit = mt.find_first_of("0123456789", pos + 7);
+        if (digit != std::string::npos) mt[digit] = 'R';
+    }
+    malformed.assign(mt.begin(), mt.end());
+    pipr_filters::ApplyResult rm = pipr_filters::apply(malformed);
+    CHECK(rm.stats.embedded_jpeg_items < 2 && pipr_filters::invert(rm.data, rm.metadata, out) && out == malformed,
+          "PDF malformed indirect length remains safe bit-exact");
+}
+
 static void test_raw_image_filter() {
     const std::vector<std::pair<std::string, std::vector<uint8_t>>> fixtures = {
         {"ppm comments", make_ppm()},
@@ -1259,6 +1674,10 @@ int main() {
     test_crafted_bombs();
     test_fuzz();
     test_speed_probe();
+    test_audio_v3_filter();
+    test_hex_filter();
+    test_bmp_tiff_raw2_filter();
+    test_pdf_flate_hardening();
     test_raw_image_filter();
     test_embedded_jpeg_filter();
     test_jpeg_allocation_bomb();

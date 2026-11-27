@@ -25,6 +25,7 @@ struct Options {
     bool enable_executable = true;
     bool enable_media = true;
     bool enable_json = true;
+    bool enable_hex = true;
     bool arm64_adrp = PIPR_FILTERS_ARM_ADRP_DEFAULT != 0;
     bool self_verify = true;
     size_t min_base64_chars = 256;
@@ -51,6 +52,13 @@ struct Stats {
     size_t csv_columns = 0;
     size_t wav2_blocks = 0;
     size_t wav2_lpc12_blocks = 0;
+    size_t audio3_rice_blocks = 0;
+    size_t hex_spans = 0;
+    size_t hex_encoded_bytes = 0;
+    size_t hex_decoded_bytes = 0;
+    size_t raw_image2_items = 0;
+    size_t raw_image2_bytes = 0;
+    size_t pdf_flate_streams_excluded = 0;
     size_t json_items = 0;
     size_t json_regular_items = 0;
     size_t json_value_columns = 0;
@@ -78,6 +86,9 @@ static constexpr uint64_t OP_B64V2 = 8;
 static constexpr uint64_t OP_WAV2 = 9;
 static constexpr uint64_t OP_RAW_IMAGE = 10;
 static constexpr uint64_t OP_EMBED_JPEG = 11;
+static constexpr uint64_t OP_AUDIO_V3 = 12;
+static constexpr uint64_t OP_HEX = 13;
+static constexpr uint64_t OP_RAW_IMAGE2 = 14;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -949,6 +960,225 @@ inline bool expand_base64_inverse_v2(const std::vector<uint8_t> &cur, const uint
     if ((uint64_t)(cur.size() - ip) != pre_size - op) return false;
     std::memcpy(out.data() + op, cur.data() + ip, cur.size() - ip);
     return true;
+}
+
+
+struct HexSpanRec {
+    uint64_t start = 0;
+    uint64_t encoded_len = 0;
+    uint64_t decoded_len = 0;
+    uint64_t mask_len = 0;
+};
+
+inline int hex_nibble_value(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline bool hex_shape_valid(uint64_t encoded_len, uint64_t min_chars) {
+    return encoded_len >= min_chars && !(encoded_len & 1) && encoded_len <= (uint64_t)std::numeric_limits<size_t>::max();
+}
+
+inline std::vector<HexSpanRec> find_hex_spans(const uint8_t *d, size_t n, size_t min_chars) {
+    std::vector<HexSpanRec> spans;
+    if (!d || n < min_chars) return spans;
+    size_t i = 0;
+    while (i < n) {
+        if (hex_nibble_value(d[i]) < 0) {
+            ++i;
+            continue;
+        }
+        const size_t start = i;
+        while (i < n && hex_nibble_value(d[i]) >= 0) ++i;
+        const size_t len = i - start;
+        if (!hex_shape_valid(len, min_chars)) continue;
+        const uint64_t encoded = len;
+        const uint64_t decoded = encoded / 2;
+        const uint64_t mask = (encoded + 7) / 8;
+        if (decoded + mask + 16 >= encoded) continue;
+        HexSpanRec r;
+        r.start = start;
+        r.encoded_len = encoded;
+        r.decoded_len = decoded;
+        r.mask_len = mask;
+        spans.push_back(r);
+    }
+    return spans;
+}
+
+inline bool hex_mask_bit(const uint8_t *mask, uint64_t bit) {
+    return (mask[bit >> 3] >> (bit & 7)) & 1u;
+}
+
+inline void hex_rle_encode_mask(const uint8_t *raw, size_t len, std::vector<uint8_t> &out) {
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b = raw[i];
+        if (b == 0 || b == 0xff) {
+            size_t run = 1;
+            while (i + run < len && raw[i + run] == b && run < 255) ++run;
+            out.push_back(b);
+            out.push_back((uint8_t)run);
+            i += run;
+        } else {
+            out.push_back(b);
+            ++i;
+        }
+    }
+}
+
+inline bool hex_rle_decode_mask(const uint8_t *enc, size_t enc_len, size_t expected_len,
+                                std::vector<uint8_t> &out) {
+    if (!enc && enc_len) return false;
+    out.assign(expected_len, 0);
+    size_t ip = 0, op = 0;
+    while (ip < enc_len) {
+        const uint8_t b = enc[ip++];
+        if (b == 0 || b == 0xff) {
+            if (ip >= enc_len) return false;
+            const unsigned run = enc[ip++];
+            if (!run || run > expected_len - op) return false;
+            if (b == 0xff) std::memset(out.data() + op, 0xff, run);
+            op += run;
+        } else {
+            if (op >= expected_len) return false;
+            out[op++] = b;
+        }
+    }
+    return ip == enc_len && op == expected_len;
+}
+
+inline bool hex_encode_exact_into(const uint8_t *raw, size_t decoded_len, const uint8_t *mask,
+                                  size_t mask_len, size_t encoded_len, uint8_t *dst) {
+    if (!raw || (!mask && mask_len) || !dst || encoded_len != decoded_len * 2) return false;
+    static constexpr char lower[] = "0123456789abcdef";
+    static constexpr char upper[] = "0123456789ABCDEF";
+    size_t alpha_count = 0;
+    for (size_t i = 0; i < decoded_len; ++i) {
+        alpha_count += (raw[i] >> 4) >= 10;
+        alpha_count += (raw[i] & 15u) >= 10;
+    }
+    if (mask_len != (alpha_count + 7) / 8) return false;
+    size_t case_index = 0;
+    for (size_t i = 0; i < decoded_len; ++i) {
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned nib = half ? (raw[i] & 15u) : (raw[i] >> 4);
+            bool up = false;
+            if (nib >= 10) up = hex_mask_bit(mask, case_index++) != 0;
+            dst[i * 2 + half] = (uint8_t)(up ? upper[nib] : lower[nib]);
+        }
+    }
+    for (size_t bit = alpha_count; bit < mask_len * 8; ++bit) {
+        if (hex_mask_bit(mask, bit)) return false;
+    }
+    return case_index == alpha_count;
+}
+
+inline bool transform_hex_forward(std::vector<uint8_t> &cur, std::vector<HexSpanRec> &spans,
+                                  std::vector<uint8_t> &case_masks, size_t min_chars) {
+    spans = find_hex_spans(cur.data(), cur.size(), min_chars);
+    case_masks.clear();
+    if (spans.empty()) return false;
+    std::vector<uint8_t> out;
+    out.reserve(cur.size());
+    size_t src = 0;
+    for (HexSpanRec &s : spans) {
+        if (s.start < src || s.start + s.encoded_len > cur.size()) return false;
+        const size_t start = (size_t)s.start;
+        const size_t elen = (size_t)s.encoded_len;
+        const size_t dlen = (size_t)s.decoded_len;
+        out.insert(out.end(), cur.begin() + (ptrdiff_t)src, cur.begin() + (ptrdiff_t)start);
+        std::vector<uint8_t> local_mask((elen + 7) / 8, 0);
+        size_t alpha_count = 0;
+        for (size_t j = 0; j < elen; ++j) {
+            const uint8_t c = cur[start + j];
+            const int nib = hex_nibble_value(c);
+            if (nib < 0) return false;
+            if (nib >= 10) {
+                if (c >= 'A' && c <= 'F') local_mask[alpha_count >> 3] |= (uint8_t)(1u << (alpha_count & 7));
+                ++alpha_count;
+            }
+        }
+        const size_t packed_mask_len = (alpha_count + 7) / 8;
+        const size_t mask_pos = case_masks.size();
+        hex_rle_encode_mask(local_mask.data(), packed_mask_len, case_masks);
+        s.mask_len = case_masks.size() - mask_pos;
+        uint8_t *mask = local_mask.data();
+        for (size_t j = 0; j < elen; j += 2) {
+            const int hi = hex_nibble_value(cur[start + j]);
+            const int lo = hex_nibble_value(cur[start + j + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out.push_back((uint8_t)((hi << 4) | lo));
+        }
+        std::vector<uint8_t> verify(elen, 0);
+        if (out.size() < dlen ||
+            !hex_encode_exact_into(out.data() + out.size() - dlen, dlen, mask, packed_mask_len, elen, verify.data()) ||
+            std::memcmp(verify.data(), cur.data() + start, elen) != 0) return false;
+        src = start + elen;
+    }
+    out.insert(out.end(), cur.begin() + (ptrdiff_t)src, cur.end());
+    cur.swap(out);
+    return true;
+}
+
+inline bool expand_hex_inverse(const std::vector<uint8_t> &cur, const uint8_t *payload,
+                               size_t payload_len, std::vector<uint8_t> &out) {
+    if (!payload || !payload_len) return false;
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_len;
+    uint64_t pre_size = 0, count = 0;
+    if (!get_uvar(p, end, pre_size) || !get_uvar(p, end, count) || !count || count > 100000 ||
+        pre_size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    std::vector<HexSpanRec> spans((size_t)count);
+    uint64_t prev_end = 0;
+    uint64_t decoded_sum = 0;
+    uint64_t mask_sum = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        HexSpanRec &s = spans[(size_t)i];
+        if (!get_uvar(p, end, s.start) || !get_uvar(p, end, s.encoded_len) ||
+            !get_uvar(p, end, s.decoded_len) || !get_uvar(p, end, s.mask_len)) return false;
+        if (!hex_shape_valid(s.encoded_len, 256) || s.decoded_len != s.encoded_len / 2 ||
+            s.mask_len > (s.encoded_len + 7) / 4 + 8 ||
+            s.decoded_len + s.mask_len + 16 >= s.encoded_len) return false;
+        if (s.start < prev_end || !add_leq(s.start, s.encoded_len, pre_size)) return false;
+        if (s.decoded_len > (uint64_t)cur.size() - decoded_sum) return false;
+        if (s.mask_len > std::numeric_limits<uint64_t>::max() - mask_sum) return false;
+        decoded_sum += s.decoded_len;
+        mask_sum += s.mask_len;
+        prev_end = s.start + s.encoded_len;
+    }
+    if ((uint64_t)(end - p) != mask_sum) return false;
+    if (pre_size < decoded_sum || pre_size - decoded_sum != cur.size()) return false;
+    out.clear();
+    out.resize((size_t)pre_size);
+    size_t ip = 0;
+    uint64_t op = 0;
+    const uint8_t *masks = p;
+    for (const HexSpanRec &s : spans) {
+        if (s.start < op || s.start - op > cur.size() - ip) return false;
+        const size_t gap = (size_t)(s.start - op);
+        std::memcpy(out.data() + op, cur.data() + ip, gap);
+        ip += gap;
+        op += gap;
+        if (s.decoded_len > cur.size() - ip || s.encoded_len > pre_size - op) return false;
+        size_t alpha_count = 0;
+        for (size_t z = 0; z < (size_t)s.decoded_len; ++z) {
+            alpha_count += (cur[ip + z] >> 4) >= 10;
+            alpha_count += (cur[ip + z] & 15u) >= 10;
+        }
+        std::vector<uint8_t> packed_mask;
+        if (!hex_rle_decode_mask(masks, (size_t)s.mask_len, (alpha_count + 7) / 8, packed_mask)) return false;
+        if (!hex_encode_exact_into(cur.data() + ip, (size_t)s.decoded_len, packed_mask.data(),
+                                   packed_mask.size(), (size_t)s.encoded_len, out.data() + op)) return false;
+        ip += (size_t)s.decoded_len;
+        op += s.encoded_len;
+        masks += s.mask_len;
+    }
+    if ((uint64_t)(cur.size() - ip) != pre_size - op) return false;
+    std::memcpy(out.data() + op, cur.data() + ip, cur.size() - ip);
+    return masks == end;
 }
 
 struct X86BcjlCounts {
@@ -2114,6 +2344,733 @@ inline bool wav2_parse_record(const uint8_t *&p, const uint8_t *end, Wav2Rec &r)
     return true;
 }
 
+
+static constexpr size_t AUDIO_V3_MAX_BLOCK_FRAMES = 8192;
+static constexpr size_t AUDIO_V3_PROBE_FRAMES = 512;
+
+struct AudioV3ChannelParams {
+    uint8_t order = 0;
+    uint8_t shift = 0;
+    uint8_t rice = 0;
+    std::array<int16_t, 16> coef{};
+};
+
+struct AudioV3BlockParams {
+    uint32_t frames = 0;
+    uint8_t stereo_mode = 0;
+    uint8_t coding_mode = 0;
+    std::array<AudioV3ChannelParams, 2> ch{};
+};
+
+struct AudioV3Rec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t channels = 0;
+    uint64_t bits = 0;
+    uint64_t endian = 0;
+    std::vector<AudioV3BlockParams> blocks;
+};
+
+struct AudioV3Choice {
+    uint64_t cost_bits = std::numeric_limits<uint64_t>::max();
+    uint64_t payload_bits = 0;
+    uint64_t packed_bytes = 0;
+    AudioV3ChannelParams params;
+};
+
+inline bool audio_v3_shape_valid(unsigned channels, unsigned bits, unsigned endian) {
+    return (channels == 1 || channels == 2) && (bits == 16 || bits == 24) && endian <= 1;
+}
+
+inline bool audio_v3_load_samples(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                                  unsigned endian, std::vector<int32_t> &v, size_t &frames) {
+    if (!src || !audio_v3_shape_valid(channels, bits, endian)) return false;
+    const unsigned bytes = bits / 8;
+    const size_t frame_bytes = (size_t)channels * bytes;
+    if (!frame_bytes || len % frame_bytes != 0) return false;
+    frames = len / frame_bytes;
+    if (!frames || frames > std::numeric_limits<size_t>::max() / channels) return false;
+    v.resize(frames * channels);
+    for (size_t f = 0; f < frames; ++f) {
+        for (unsigned c = 0; c < channels; ++c) {
+            const uint8_t *p = src + f * frame_bytes + c * bytes;
+            uint32_t x = 0;
+            if (!endian) {
+                for (unsigned b = 0; b < bytes; ++b) x |= (uint32_t)p[b] << (8 * b);
+            } else {
+                for (unsigned b = 0; b < bytes; ++b) x = (x << 8) | p[b];
+            }
+            v[f * channels + c] = sign_extend_bits(x, bits);
+        }
+    }
+    return true;
+}
+
+inline void audio_v3_store_sample(uint8_t *dst, int32_t x, unsigned bits, unsigned endian) {
+    const unsigned bytes = bits / 8;
+    const uint32_t u = (uint32_t)x;
+    if (!endian) {
+        for (unsigned b = 0; b < bytes; ++b) dst[b] = (uint8_t)(u >> (8 * b));
+    } else {
+        for (unsigned b = 0; b < bytes; ++b) dst[b] = (uint8_t)(u >> (8 * (bytes - 1 - b)));
+    }
+}
+
+inline void audio_v3_choose_partition(const std::vector<int32_t> &samples, size_t frames,
+                                      unsigned channels, std::vector<size_t> &partition) {
+    partition.clear();
+    if (!frames) return;
+    const size_t units = (frames + AUDIO_V3_PROBE_FRAMES - 1) / AUDIO_V3_PROBE_FRAMES;
+    std::vector<double> energy(units, 0.0), rho(units, 0.0), flux(units, 0.0);
+    for (size_t u = 0; u < units; ++u) {
+        const size_t begin = u * AUDIO_V3_PROBE_FRAMES;
+        const size_t end = std::min(frames, begin + AUDIO_V3_PROBE_FRAMES);
+        double ss = 0.0, sp = 0.0;
+        size_t count = 0;
+        for (size_t f = begin; f < end; ++f) {
+            for (unsigned c = 0; c < channels; ++c) {
+                const double x = (double)samples[f * channels + c];
+                ss += x * x;
+                if (f != begin) sp += x * (double)samples[(f - 1) * channels + c];
+                ++count;
+            }
+        }
+        energy[u] = ss / (double)std::max<size_t>(count, 1) + 1.0;
+        rho[u] = ss > 0.0 ? sp / ss : 0.0;
+    }
+    for (size_t i = 1; i < units; ++i) {
+        flux[i] = std::fabs(std::log(energy[i] / energy[i - 1])) + 1.5 * std::fabs(rho[i] - rho[i - 1]);
+    }
+
+    size_t pos = 0;
+    while (pos < frames) {
+        const size_t remaining = frames - pos;
+        if (remaining < 1536) {
+            partition.push_back(remaining);
+            break;
+        }
+        size_t maxcand = std::min<size_t>(AUDIO_V3_MAX_BLOCK_FRAMES, remaining);
+        size_t pow = 1024;
+        while (pow * 2 <= maxcand) pow *= 2;
+        size_t chosen = 1024;
+        for (size_t cand = pow;; cand >>= 1) {
+            if (cand <= 1024) {
+                chosen = std::min<size_t>(1024, remaining);
+                break;
+            }
+            const size_t first_unit = pos / AUDIO_V3_PROBE_FRAMES;
+            const size_t internal = cand / AUDIO_V3_PROBE_FRAMES;
+            double sum = 0.0, peak = 0.0;
+            size_t terms = 0;
+            for (size_t j = 1; j + 1 < internal; ++j) {
+                const size_t fi = first_unit + j;
+                if (fi < units) {
+                    sum += flux[fi];
+                    peak = std::max(peak, flux[fi]);
+                    ++terms;
+                }
+            }
+            const double avg = terms ? sum / (double)terms : 0.0;
+            const double scale = std::log2((double)cand / 1024.0);
+            const double limit = 0.42 + 0.09 * scale;
+            if (avg <= limit && peak <= limit * 2.2) {
+                chosen = cand;
+                break;
+            }
+            if (cand == 1024) break;
+        }
+        if (!chosen || chosen > remaining) chosen = remaining;
+        partition.push_back(chosen);
+        pos += chosen;
+    }
+}
+
+inline void audio_v3_levinson(const std::array<double, 17> &r,
+                              std::array<std::array<double, 16>, 17> &lpc) {
+    for (auto &row : lpc) row.fill(0.0);
+    if (!(r[0] > 0.0) || !std::isfinite(r[0])) return;
+    lpc[1][0] = r[1] / r[0];
+    double err = r[0] - r[1] * lpc[1][0];
+    for (unsigned m = 1; m < 16; ++m) {
+        if (!(err > r[0] * 1e-14) || !std::isfinite(err)) break;
+        double num = r[m + 1];
+        for (unsigned j = 0; j < m; ++j) num -= lpc[m][j] * r[m - j];
+        const double alpha = num / err;
+        if (!std::isfinite(alpha) || std::fabs(alpha) >= 1.0) break;
+        lpc[m + 1][m] = alpha;
+        for (unsigned j = 0; j < m; ++j) lpc[m + 1][j] = lpc[m][j] - alpha * lpc[m][m - 1 - j];
+        err *= 1.0 - alpha * alpha;
+    }
+}
+
+inline bool audio_v3_quantize_order(const std::array<std::array<double, 16>, 17> &lpc,
+                                    unsigned order, AudioV3ChannelParams &p) {
+    if (order > 16) return false;
+    p.order = (uint8_t)order;
+    p.shift = 0;
+    p.rice = 0;
+    p.coef.fill(0);
+    if (!order) return true;
+    double maxabs = 0.0;
+    for (unsigned j = 0; j < order; ++j) maxabs = std::max(maxabs, std::fabs(lpc[order][j]));
+    if (!(maxabs > 0.0) || !std::isfinite(maxabs)) {
+        p.order = 0;
+        return true;
+    }
+    unsigned shift = 0;
+    while (shift < 15 && maxabs * std::ldexp(1.0, (int)shift + 1) <= 8191.0) ++shift;
+    bool nonzero = false;
+    for (unsigned j = 0; j < order; ++j) {
+        const double scaled = std::ldexp(lpc[order][j], (int)shift);
+        int64_t q = (int64_t)std::llround(scaled);
+        q = std::max<int64_t>(-8191, std::min<int64_t>(8191, q));
+        p.coef[j] = (int16_t)q;
+        nonzero |= q != 0;
+    }
+    if (!nonzero) {
+        p.order = 0;
+        p.shift = 0;
+        p.coef.fill(0);
+    } else {
+        p.shift = (uint8_t)shift;
+    }
+    return true;
+}
+
+inline int64_t audio_v3_predict(const int32_t *x, size_t i, const AudioV3ChannelParams &p) {
+    int64_t acc = 0;
+    for (unsigned j = 0; j < p.order; ++j) acc += (int64_t)p.coef[j] * x[i - j - 1];
+    return wav2_floor_shift(acc, p.shift);
+}
+
+template<unsigned ORDER>
+inline AudioV3Choice audio_v3_evaluate_order_impl(const int32_t *x, size_t n, unsigned bits,
+                                                  AudioV3ChannelParams p) {
+    AudioV3Choice choice;
+    choice.params = p;
+    if (ORDER >= n && ORDER != 0) return choice;
+    std::array<uint32_t, AUDIO_V3_MAX_BLOCK_FRAMES> zvals{};
+    std::array<uint64_t, 25> qsum{};
+    const size_t m = n - ORDER;
+    const uint64_t warm_bits = (uint64_t)ORDER * bits;
+    for (size_t i = ORDER; i < n; ++i) {
+        int64_t acc = 0;
+        for (unsigned j = 0; j < ORDER; ++j) acc += (int64_t)p.coef[j] * x[i - j - 1];
+        const int64_t pred = wav2_floor_shift(acc, p.shift);
+        const int32_t residual = wav2_wrap_sub(x[i], pred, bits);
+        const uint32_t z = wav_zigzag_encode(residual);
+        zvals[i - ORDER] = z;
+        uint32_t q = z;
+        for (unsigned k = 0; k <= bits && q; ++k) {
+            qsum[k] += q;
+            q >>= 1;
+        }
+    }
+    uint64_t best_payload = std::numeric_limits<uint64_t>::max();
+    unsigned best_rice = 0;
+    for (unsigned k = 0; k <= bits; ++k) {
+        const uint64_t cost = warm_bits + qsum[k] + (uint64_t)m * (1u + k);
+        if (cost < best_payload) {
+            best_payload = cost;
+            best_rice = k;
+        }
+    }
+    choice.params.rice = (uint8_t)best_rice;
+    choice.payload_bits = best_payload;
+    choice.packed_bytes = (best_payload + 7) / 8;
+    choice.cost_bits = best_payload + 56 + (ORDER ? 20 + 15ull * ORDER : 0);
+    return choice;
+}
+
+inline AudioV3Choice audio_v3_evaluate_order(const int32_t *x, size_t n, unsigned bits,
+                                             AudioV3ChannelParams p) {
+    switch (p.order) {
+        case 0: return audio_v3_evaluate_order_impl<0>(x, n, bits, p);
+        case 1: return audio_v3_evaluate_order_impl<1>(x, n, bits, p);
+        case 2: return audio_v3_evaluate_order_impl<2>(x, n, bits, p);
+        case 3: return audio_v3_evaluate_order_impl<3>(x, n, bits, p);
+        case 4: return audio_v3_evaluate_order_impl<4>(x, n, bits, p);
+        case 5: return audio_v3_evaluate_order_impl<5>(x, n, bits, p);
+        case 6: return audio_v3_evaluate_order_impl<6>(x, n, bits, p);
+        case 7: return audio_v3_evaluate_order_impl<7>(x, n, bits, p);
+        case 8: return audio_v3_evaluate_order_impl<8>(x, n, bits, p);
+        case 9: return audio_v3_evaluate_order_impl<9>(x, n, bits, p);
+        case 10: return audio_v3_evaluate_order_impl<10>(x, n, bits, p);
+        case 11: return audio_v3_evaluate_order_impl<11>(x, n, bits, p);
+        case 12: return audio_v3_evaluate_order_impl<12>(x, n, bits, p);
+        case 13: return audio_v3_evaluate_order_impl<13>(x, n, bits, p);
+        case 14: return audio_v3_evaluate_order_impl<14>(x, n, bits, p);
+        case 15: return audio_v3_evaluate_order_impl<15>(x, n, bits, p);
+        default: return audio_v3_evaluate_order_impl<16>(x, n, bits, p);
+    }
+}
+
+inline AudioV3Choice audio_v3_analyze_channel(const int32_t *x, size_t n, unsigned bits) {
+    AudioV3ChannelParams raw;
+    AudioV3Choice best = audio_v3_evaluate_order(x, n, bits, raw);
+    if (n < 8 || n > AUDIO_V3_MAX_BLOCK_FRAMES) return best;
+
+    std::array<double, AUDIO_V3_MAX_BLOCK_FRAMES> windowed{};
+    const double pi2 = 6.283185307179586476925287;
+    const double denom = n > 1 ? (double)(n - 1) : 1.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(pi2 * (double)i / denom);
+        windowed[i] = (double)x[i] * w;
+    }
+    std::array<double, 17> r{};
+    for (unsigned lag = 0; lag <= 16; ++lag) {
+        double sum = 0.0;
+        for (size_t i = lag; i < n; ++i) sum += windowed[i] * windowed[i - lag];
+        r[lag] = sum;
+    }
+    std::array<std::array<double, 16>, 17> lpc;
+    audio_v3_levinson(r, lpc);
+    const unsigned maxorder = (unsigned)std::min<size_t>(16, n - 1);
+    for (unsigned order = 1; order <= maxorder; ++order) {
+        AudioV3ChannelParams p;
+        if (!audio_v3_quantize_order(lpc, order, p)) continue;
+        AudioV3Choice candidate = audio_v3_evaluate_order(x, n, bits, p);
+        if (candidate.cost_bits < best.cost_bits) best = candidate;
+    }
+    return best;
+}
+
+struct AudioV3BitWriter {
+    uint8_t *dst = nullptr;
+    size_t cap_bits = 0;
+    size_t bitpos = 0;
+
+    inline bool write_bit(unsigned bit) {
+        if (bitpos >= cap_bits) return false;
+        if (bit) dst[bitpos >> 3] |= (uint8_t)(1u << (bitpos & 7));
+        ++bitpos;
+        return true;
+    }
+    inline bool write_bits(uint32_t v, unsigned count) {
+        if (count > 32) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!write_bit((v >> i) & 1u)) return false;
+        }
+        return true;
+    }
+    inline bool write_rice(uint32_t z, unsigned rice) {
+        const uint32_t q = z >> rice;
+        for (uint32_t i = 0; i < q; ++i) {
+            if (!write_bit(0)) return false;
+        }
+        return write_bit(1) && write_bits(z & ((uint32_t(1) << rice) - 1u), rice);
+    }
+    inline bool align_zero() {
+        while (bitpos & 7) {
+            if (!write_bit(0)) return false;
+        }
+        return true;
+    }
+};
+
+struct AudioV3BitReader {
+    const uint8_t *src = nullptr;
+    size_t cap_bits = 0;
+    size_t bitpos = 0;
+
+    inline bool read_bit(unsigned &bit) {
+        if (bitpos >= cap_bits) return false;
+        bit = (src[bitpos >> 3] >> (bitpos & 7)) & 1u;
+        ++bitpos;
+        return true;
+    }
+    inline bool read_bits(unsigned count, uint32_t &v) {
+        if (count > 32) return false;
+        v = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned bit = 0;
+            if (!read_bit(bit)) return false;
+            v |= (uint32_t)bit << i;
+        }
+        return true;
+    }
+    inline bool read_rice(unsigned rice, uint32_t mask, uint32_t &z) {
+        uint32_t q = 0;
+        const uint32_t maxq = mask >> rice;
+        for (;;) {
+            unsigned bit = 0;
+            if (!read_bit(bit)) return false;
+            if (bit) break;
+            if (q >= maxq) return false;
+            ++q;
+        }
+        uint32_t low = 0;
+        if (!read_bits(rice, low)) return false;
+        const uint64_t v = ((uint64_t)q << rice) | low;
+        if (v > mask) return false;
+        z = (uint32_t)v;
+        return true;
+    }
+    inline bool align_zero() {
+        while (bitpos & 7) {
+            unsigned bit = 0;
+            if (!read_bit(bit) || bit) return false;
+        }
+        return true;
+    }
+};
+
+inline bool audio_v3_forward_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                                  unsigned endian, std::vector<AudioV3BlockParams> &blocks,
+                                  std::vector<uint8_t> &out) {
+    if (!audio_v3_shape_valid(channels, bits, endian)) return false;
+    const unsigned bytes = bits / 8;
+    const size_t frame_bytes = (size_t)channels * bytes;
+    size_t frames = 0;
+    std::vector<int32_t> samples;
+    if (!audio_v3_load_samples(src, len, channels, bits, endian, samples, frames)) return false;
+    std::vector<size_t> partition;
+    audio_v3_choose_partition(samples, frames, channels, partition);
+    if (partition.empty()) return false;
+    blocks.clear();
+    blocks.reserve(partition.size());
+    out.assign(len, 0);
+
+    size_t begin = 0;
+    for (size_t n : partition) {
+        if (!n || n > AUDIO_V3_MAX_BLOCK_FRAMES || n > frames - begin) return false;
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> left{};
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> right{};
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> mid{};
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> side{};
+        for (size_t i = 0; i < n; ++i) {
+            left[i] = samples[(begin + i) * channels];
+            if (channels == 2) {
+                right[i] = samples[(begin + i) * channels + 1];
+                wav2_stereo_forward_pair(1, left[i], right[i], bits, mid[i], side[i]);
+            }
+        }
+        AudioV3Choice cl = audio_v3_analyze_channel(left.data(), n, bits);
+        AudioV3Choice cr, cm, cs;
+        if (channels == 2) {
+            cr = audio_v3_analyze_channel(right.data(), n, bits);
+            cm = audio_v3_analyze_channel(mid.data(), n, bits);
+            cs = audio_v3_analyze_channel(side.data(), n, bits);
+        }
+
+        AudioV3BlockParams bp;
+        bp.frames = (uint32_t)n;
+        uint64_t packed_total = cl.packed_bytes;
+        if (channels == 1) {
+            bp.stereo_mode = 0;
+            bp.ch[0] = cl.params;
+        } else {
+            const uint64_t costs[4] = {
+                cl.cost_bits + cr.cost_bits,
+                cm.cost_bits + cs.cost_bits,
+                cl.cost_bits + cs.cost_bits,
+                cr.cost_bits + cs.cost_bits
+            };
+            unsigned best_mode = 0;
+            for (unsigned mode = 1; mode < 4; ++mode) {
+                if (costs[mode] < costs[best_mode]) best_mode = mode;
+            }
+            bp.stereo_mode = (uint8_t)best_mode;
+            switch (best_mode) {
+                case 1:
+                    bp.ch[0] = cm.params;
+                    bp.ch[1] = cs.params;
+                    packed_total = cm.packed_bytes + cs.packed_bytes;
+                    break;
+                case 2:
+                    bp.ch[0] = cl.params;
+                    bp.ch[1] = cs.params;
+                    packed_total = cl.packed_bytes + cs.packed_bytes;
+                    break;
+                case 3:
+                    bp.ch[0] = cs.params;
+                    bp.ch[1] = cr.params;
+                    packed_total = cs.packed_bytes + cr.packed_bytes;
+                    break;
+                default:
+                    bp.ch[0] = cl.params;
+                    bp.ch[1] = cr.params;
+                    packed_total = cl.packed_bytes + cr.packed_bytes;
+                    break;
+            }
+        }
+        const size_t region_len = n * frame_bytes;
+        bp.coding_mode = packed_total + 16 < region_len ? 1 : 0;
+        blocks.push_back(bp);
+
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> ta{};
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> tb{};
+        for (size_t i = 0; i < n; ++i) {
+            if (channels == 2) wav2_stereo_forward_pair(bp.stereo_mode, left[i], right[i], bits, ta[i], tb[i]);
+            else ta[i] = left[i];
+        }
+        uint8_t *region = out.data() + begin * frame_bytes;
+        if (bp.coding_mode) {
+            AudioV3BitWriter bw{region, region_len * 8, 0};
+            for (unsigned c = 0; c < channels; ++c) {
+                const AudioV3ChannelParams &p = bp.ch[c];
+                const int32_t *x = c ? tb.data() : ta.data();
+                for (size_t i = 0; i < n; ++i) {
+                    if (i < p.order) {
+                        const uint32_t raw = (uint32_t)x[i] & (bits == 16 ? 0xffffu : 0xffffffu);
+                        if (!bw.write_bits(raw, bits)) return false;
+                    } else {
+                        const int32_t residual = wav2_wrap_sub(x[i], audio_v3_predict(x, i, p), bits);
+                        if (!bw.write_rice(wav_zigzag_encode(residual), p.rice)) return false;
+                    }
+                }
+                if (!bw.align_zero()) return false;
+            }
+        } else {
+            for (unsigned c = 0; c < channels; ++c) {
+                const AudioV3ChannelParams &p = bp.ch[c];
+                const int32_t *x = c ? tb.data() : ta.data();
+                for (size_t i = 0; i < n; ++i) {
+                    int32_t residual;
+                    if (i < p.order) residual = x[i];
+                    else residual = wav2_wrap_sub(x[i], audio_v3_predict(x, i, p), bits);
+                    const uint32_t z = wav_zigzag_encode(residual);
+                    for (unsigned b = 0; b < bytes; ++b) {
+                        region[((size_t)c * bytes + b) * n + i] = (uint8_t)(z >> (8 * b));
+                    }
+                }
+            }
+        }
+        begin += n;
+    }
+    if (begin != frames) return false;
+    return true;
+}
+
+inline bool audio_v3_inverse_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                                  unsigned endian, const std::vector<AudioV3BlockParams> &blocks,
+                                  std::vector<uint8_t> &out) {
+    if (!src || !audio_v3_shape_valid(channels, bits, endian)) return false;
+    const unsigned bytes = bits / 8;
+    const size_t frame_bytes = (size_t)channels * bytes;
+    if (!frame_bytes || len % frame_bytes != 0) return false;
+    const size_t frames = len / frame_bytes;
+    if (!frames) return false;
+    uint64_t total_frames = 0;
+    for (const AudioV3BlockParams &b : blocks) {
+        if (!b.frames || b.frames > AUDIO_V3_MAX_BLOCK_FRAMES || b.stereo_mode > 3 ||
+            b.coding_mode > 1 || (channels == 1 && b.stereo_mode != 0)) return false;
+        total_frames += b.frames;
+        if (total_frames > frames) return false;
+        for (unsigned c = 0; c < channels; ++c) {
+            if (b.ch[c].order > 16 || b.ch[c].shift > 15 || b.ch[c].rice > bits) return false;
+        }
+    }
+    if (total_frames != frames) return false;
+    out.assign(len, 0);
+
+    size_t begin = 0;
+    for (const AudioV3BlockParams &bp : blocks) {
+        const size_t n = bp.frames;
+        const uint8_t *region = src + begin * frame_bytes;
+        const size_t region_len = n * frame_bytes;
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> ta{};
+        std::array<int32_t, AUDIO_V3_MAX_BLOCK_FRAMES> tb{};
+        if (bp.coding_mode) {
+            AudioV3BitReader br{region, region_len * 8, 0};
+            for (unsigned c = 0; c < channels; ++c) {
+                const AudioV3ChannelParams &p = bp.ch[c];
+                int32_t *x = c ? tb.data() : ta.data();
+                const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+                for (size_t i = 0; i < n; ++i) {
+                    if (i < p.order) {
+                        uint32_t raw = 0;
+                        if (!br.read_bits(bits, raw)) return false;
+                        x[i] = sign_extend_bits(raw, bits);
+                    } else {
+                        uint32_t z = 0;
+                        if (!br.read_rice(p.rice, mask, z)) return false;
+                        const int32_t residual = wav_zigzag_decode(z);
+                        x[i] = wav2_wrap_add(residual, audio_v3_predict(x, i, p), bits);
+                    }
+                }
+                if (!br.align_zero()) return false;
+            }
+            if ((br.bitpos & 7) != 0) return false;
+            const size_t used = br.bitpos / 8;
+            for (size_t i = used; i < region_len; ++i) {
+                if (region[i]) return false;
+            }
+        } else {
+            for (unsigned c = 0; c < channels; ++c) {
+                const AudioV3ChannelParams &p = bp.ch[c];
+                int32_t *x = c ? tb.data() : ta.data();
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t z = 0;
+                    for (unsigned b = 0; b < bytes; ++b) {
+                        z |= (uint32_t)region[((size_t)c * bytes + b) * n + i] << (8 * b);
+                    }
+                    const int32_t residual = wav_zigzag_decode(z);
+                    if (i < p.order) x[i] = wav2_wrap_u32((uint32_t)residual, bits);
+                    else x[i] = wav2_wrap_add(residual, audio_v3_predict(x, i, p), bits);
+                }
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            int32_t vals[2] = {ta[i], 0};
+            if (channels == 2) {
+                int32_t l = 0, r = 0;
+                wav2_stereo_inverse_pair(bp.stereo_mode, ta[i], tb[i], bits, l, r);
+                vals[0] = l;
+                vals[1] = r;
+            }
+            for (unsigned c = 0; c < channels; ++c) {
+                audio_v3_store_sample(out.data() + (begin + i) * frame_bytes + c * bytes, vals[c], bits, endian);
+            }
+        }
+        begin += n;
+    }
+    return begin == frames;
+}
+
+inline bool audio_v3_forward_core_verified(const uint8_t *src, size_t len, unsigned channels,
+                                           unsigned bits, unsigned endian,
+                                           std::vector<AudioV3BlockParams> &blocks,
+                                           std::vector<uint8_t> &out) {
+    if (!audio_v3_forward_core(src, len, channels, bits, endian, blocks, out)) return false;
+    std::vector<uint8_t> verify;
+    if (!audio_v3_inverse_core(out.data(), out.size(), channels, bits, endian, blocks, verify) ||
+        verify.size() != len || (len && std::memcmp(verify.data(), src, len) != 0)) return false;
+    return true;
+}
+
+inline bool parse_audio_v3_wav_at(const uint8_t *d, size_t n, size_t pos, AudioV3Rec &rec) {
+    WavRec w;
+    if (!parse_wav_at(d, n, pos, w)) return false;
+    rec.start = w.start;
+    rec.len = w.len;
+    rec.channels = w.channels;
+    rec.bits = w.bits;
+    rec.endian = 0;
+    rec.blocks.clear();
+    return true;
+}
+
+inline bool parse_audio_v3_aiff_at(const uint8_t *d, size_t n, size_t pos, AudioV3Rec &rec) {
+    if (pos > n || n - pos < 12 || std::memcmp(d + pos, "FORM", 4) != 0) return false;
+    const bool aifc = std::memcmp(d + pos + 8, "AIFC", 4) == 0;
+    if (!aifc && std::memcmp(d + pos + 8, "AIFF", 4) != 0) return false;
+    const uint32_t form_size = be32(d + pos + 4);
+    if (form_size < 4 || !add_leq((uint64_t)pos + 8, form_size, n)) return false;
+    const uint64_t end = (uint64_t)pos + 8 + form_size;
+    uint64_t cp = (uint64_t)pos + 12;
+    bool have_comm = false, have_ssnd = false;
+    uint64_t channels = 0, bits = 0, frames = 0;
+    uint64_t data_start = 0, data_len = 0;
+    while (cp + 8 <= end) {
+        const uint32_t csz = be32(d + cp + 4);
+        const uint64_t payload = cp + 8;
+        if (csz > end - payload) return false;
+        if (std::memcmp(d + cp, "COMM", 4) == 0) {
+            if (have_comm || csz < 18 || (aifc && csz < 22)) return false;
+            channels = rd16(d + payload, false);
+            frames = rd32(d + payload + 2, false);
+            bits = rd16(d + payload + 6, false);
+            bool nonzero_rate = false;
+            for (unsigned i = 0; i < 10; ++i) nonzero_rate |= d[payload + 8 + i] != 0;
+            if (!nonzero_rate) return false;
+            if (aifc && std::memcmp(d + payload + 18, "NONE", 4) != 0 &&
+                std::memcmp(d + payload + 18, "twos", 4) != 0) return false;
+            have_comm = true;
+        } else if (std::memcmp(d + cp, "SSND", 4) == 0) {
+            if (have_ssnd || csz < 8) return false;
+            const uint32_t offset = be32(d + payload);
+            const uint32_t blocksize = be32(d + payload + 4);
+            if (blocksize != 0 || offset > csz - 8) return false;
+            data_start = payload + 8 + offset;
+            data_len = csz - 8 - offset;
+            have_ssnd = true;
+        }
+        cp = payload + csz + (csz & 1u);
+    }
+    if (cp != end || !have_comm || !have_ssnd || (channels != 1 && channels != 2) ||
+        (bits != 16 && bits != 24) || !frames) return false;
+    const uint64_t bytes = bits / 8;
+    const uint64_t align = channels * bytes;
+    if (!align || frames > std::numeric_limits<uint64_t>::max() / align) return false;
+    const uint64_t expected = frames * align;
+    if (expected < 8 * align || expected != data_len) return false;
+    rec.start = data_start;
+    rec.len = data_len;
+    rec.channels = channels;
+    rec.bits = bits;
+    rec.endian = 1;
+    rec.blocks.clear();
+    return true;
+}
+
+inline void audio_v3_append_record(std::vector<uint8_t> &payload, const AudioV3Rec &r) {
+    put_uvar(payload, r.start);
+    put_uvar(payload, r.len);
+    put_uvar(payload, r.channels);
+    put_uvar(payload, r.bits);
+    put_uvar(payload, r.endian);
+    put_uvar(payload, r.blocks.size());
+    for (const AudioV3BlockParams &b : r.blocks) {
+        put_uvar(payload, b.frames);
+        put_uvar(payload, b.stereo_mode);
+        put_uvar(payload, b.coding_mode);
+        for (unsigned c = 0; c < r.channels; ++c) {
+            const AudioV3ChannelParams &p = b.ch[c];
+            put_uvar(payload, p.order);
+            put_uvar(payload, p.shift);
+            put_uvar(payload, p.rice);
+            for (unsigned j = 0; j < p.order; ++j) {
+                put_uvar(payload, wav_zigzag_encode((int32_t)p.coef[j]));
+            }
+        }
+    }
+}
+
+inline bool audio_v3_parse_record(const uint8_t *&p, const uint8_t *end, AudioV3Rec &r, uint64_t max_len) {
+    uint64_t block_count = 0;
+    if (!get_uvar(p, end, r.start) || !get_uvar(p, end, r.len) ||
+        !get_uvar(p, end, r.channels) || !get_uvar(p, end, r.bits) ||
+        !get_uvar(p, end, r.endian) || !get_uvar(p, end, block_count)) return false;
+    if ((r.channels != 1 && r.channels != 2) || (r.bits != 16 && r.bits != 24) || r.endian > 1 ||
+        !r.len || r.len > max_len || r.len > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    const uint64_t frame_bytes = r.channels * (r.bits / 8);
+    if (!frame_bytes || r.len % frame_bytes != 0) return false;
+    const uint64_t frames_total = r.len / frame_bytes;
+    if (!frames_total || !block_count || block_count > frames_total ||
+        block_count > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    r.blocks.clear();
+    r.blocks.resize((size_t)block_count);
+    uint64_t total = 0;
+    for (AudioV3BlockParams &b : r.blocks) {
+        uint64_t frames, stereo, mode;
+        if (!get_uvar(p, end, frames) || !get_uvar(p, end, stereo) || !get_uvar(p, end, mode) ||
+            !frames || frames > AUDIO_V3_MAX_BLOCK_FRAMES || stereo > 3 || mode > 1 ||
+            (r.channels == 1 && stereo != 0) || frames > frames_total - total) return false;
+        b.frames = (uint32_t)frames;
+        b.stereo_mode = (uint8_t)stereo;
+        b.coding_mode = (uint8_t)mode;
+        total += frames;
+        for (unsigned c = 0; c < r.channels; ++c) {
+            uint64_t order, shift, rice;
+            if (!get_uvar(p, end, order) || !get_uvar(p, end, shift) || !get_uvar(p, end, rice) ||
+                order > 16 || shift > 15 || rice > r.bits) return false;
+            b.ch[c].order = (uint8_t)order;
+            b.ch[c].shift = (uint8_t)shift;
+            b.ch[c].rice = (uint8_t)rice;
+            b.ch[c].coef.fill(0);
+            for (unsigned j = 0; j < order; ++j) {
+                uint64_t z;
+                if (!get_uvar(p, end, z) || z > 16382) return false;
+                const int32_t coef = wav_zigzag_decode((uint32_t)z);
+                if (coef < -8191 || coef > 8191) return false;
+                b.ch[c].coef[j] = (int16_t)coef;
+            }
+        }
+    }
+    return total == frames_total;
+}
+
 struct RgbRec {
     uint64_t start = 0;
     uint64_t len = 0;
@@ -2359,6 +3316,8 @@ struct RawImageRec {
 static constexpr uint64_t RAW_FORMAT_PPM = 1;
 static constexpr uint64_t RAW_FORMAT_PGM = 2;
 static constexpr uint64_t RAW_FORMAT_TGA = 3;
+static constexpr uint64_t RAW_FORMAT_BMP = 10;
+static constexpr uint64_t RAW_FORMAT_TIFF = 11;
 static constexpr uint64_t RAW_PRED_MED = 4;
 
 inline bool raw_ascii_ws(uint8_t c) {
@@ -2503,19 +3462,27 @@ inline uint16_t med16(uint16_t a, uint16_t b, uint16_t c) {
     return (uint16_t)((uint32_t)a + (uint32_t)b - (uint32_t)c);
 }
 
-inline bool raw_image_geometry_valid(uint64_t width, uint64_t height, uint64_t channels,
-                                     uint64_t bits, uint64_t format, uint64_t len) {
+inline bool raw_image_geometry_valid_ex(uint64_t width, uint64_t height, uint64_t channels,
+                                        uint64_t bits, uint64_t format, uint64_t len, bool allow_v2) {
     if (!raw_image_len_exact(width, height, channels, bits, len)) return false;
     if (format == RAW_FORMAT_PPM) return channels == 3 && bits == 8;
     if (format == RAW_FORMAT_PGM) return channels == 1 && (bits == 8 || bits == 16);
     if (format == RAW_FORMAT_TGA) return bits == 8 && (channels == 1 || channels == 3 || channels == 4);
+    if (allow_v2 && (format == RAW_FORMAT_BMP || format == RAW_FORMAT_TIFF)) {
+        return bits == 8 && (channels == 1 || channels == 3 || channels == 4);
+    }
     return false;
 }
 
-inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width, size_t height,
-                                   size_t channels, unsigned bits, uint64_t format, uint64_t mode,
-                                   std::vector<uint8_t> &out) {
-    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid(width, height, channels, bits, format, len)) return false;
+inline bool raw_image_geometry_valid(uint64_t width, uint64_t height, uint64_t channels,
+                                     uint64_t bits, uint64_t format, uint64_t len) {
+    return raw_image_geometry_valid_ex(width, height, channels, bits, format, len, false);
+}
+
+inline bool raw_image_forward_core_ex(const uint8_t *src, size_t len, size_t width, size_t height,
+                                      size_t channels, unsigned bits, uint64_t format, uint64_t mode,
+                                      std::vector<uint8_t> &out, bool allow_v2) {
+    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
     const size_t pixels = width * height;
     out.assign(len, 0);
     if (bits == 16) {
@@ -2544,7 +3511,7 @@ inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width,
         for (size_t i = 0; i < pixels; ++i) {
             const uint8_t *px = src + i * channels;
             uint8_t r = 0, g = 0, b = 0, a = 0;
-            if (format == RAW_FORMAT_PPM) {
+            if (format == RAW_FORMAT_PPM || format == RAW_FORMAT_TIFF) {
                 r = px[0];
                 g = px[1];
                 b = px[2];
@@ -2552,8 +3519,8 @@ inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width,
                 b = px[0];
                 g = px[1];
                 r = px[2];
-                if (channels == 4) a = px[3];
             }
+            if (channels == 4) a = px[3];
             planes[i] = g;
             planes[pixels + i] = (uint8_t)(r - g);
             planes[pixels * 2 + i] = (uint8_t)(b - g);
@@ -2579,10 +3546,16 @@ inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width,
     return true;
 }
 
-inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width, size_t height,
+inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width, size_t height,
                                    size_t channels, unsigned bits, uint64_t format, uint64_t mode,
                                    std::vector<uint8_t> &out) {
-    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid(width, height, channels, bits, format, len)) return false;
+    return raw_image_forward_core_ex(src, len, width, height, channels, bits, format, mode, out, false);
+}
+
+inline bool raw_image_inverse_core_ex(const uint8_t *src, size_t len, size_t width, size_t height,
+                                      size_t channels, unsigned bits, uint64_t format, uint64_t mode,
+                                      std::vector<uint8_t> &out, bool allow_v2) {
+    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
     const size_t pixels = width * height;
     out.assign(len, 0);
     if (bits == 16) {
@@ -2629,7 +3602,7 @@ inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width,
             const uint8_t r = (uint8_t)(planes[pixels + i] + g);
             const uint8_t b = (uint8_t)(planes[pixels * 2 + i] + g);
             uint8_t *px = out.data() + i * channels;
-            if (format == RAW_FORMAT_PPM) {
+            if (format == RAW_FORMAT_PPM || format == RAW_FORMAT_TIFF) {
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;
@@ -2637,13 +3610,19 @@ inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width,
                 px[0] = b;
                 px[1] = g;
                 px[2] = r;
-                if (channels == 4) px[3] = planes[pixels * 3 + i];
             }
+            if (channels == 4) px[3] = planes[pixels * 3 + i];
         }
     } else {
         std::memcpy(out.data(), planes.data(), pixels);
     }
     return true;
+}
+
+inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width, size_t height,
+                                   size_t channels, unsigned bits, uint64_t format, uint64_t mode,
+                                   std::vector<uint8_t> &out) {
+    return raw_image_inverse_core_ex(src, len, width, height, channels, bits, format, mode, out, false);
 }
 
 inline bool raw_image_forward_file(std::vector<uint8_t> &data, RawImageRec &rec) {
@@ -2660,6 +3639,293 @@ inline bool raw_image_forward_file(std::vector<uint8_t> &data, RawImageRec &rec)
         std::memcmp(verify.data(), data.data() + rec.start, (size_t)rec.len) != 0) return false;
     std::memcpy(data.data() + rec.start, transformed.data(), transformed.size());
     return true;
+}
+
+
+struct RawImage2Rec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t width = 0;
+    uint64_t height = 0;
+    uint64_t channels = 0;
+    uint64_t bits = 0;
+    uint64_t format = 0;
+    uint64_t mode = 0;
+    uint64_t stride = 0;
+    uint64_t flags = 0;
+};
+
+inline bool raw_image2_layout_valid(uint64_t width, uint64_t height, uint64_t channels,
+                                    uint64_t bits, uint64_t format, uint64_t mode,
+                                    uint64_t stride, uint64_t len) {
+    if (mode != RAW_PRED_MED || bits != 8 ||
+        (format != RAW_FORMAT_BMP && format != RAW_FORMAT_TIFF) ||
+        (channels != 1 && channels != 3 && channels != 4) ||
+        !raw_dimensions_valid(width, height, channels, bits)) return false;
+    const uint64_t rowbytes = width * channels;
+    if (!rowbytes || stride < rowbytes) return false;
+    const uint64_t padding = stride - rowbytes;
+    if (format == RAW_FORMAT_BMP) {
+        if (padding > 3) return false;
+    } else if (padding != 0) {
+        return false;
+    }
+    if (height != 0 && stride > std::numeric_limits<uint64_t>::max() / height) return false;
+    if (len != stride * height) return false;
+    const uint64_t canonical = rowbytes * height;
+    return canonical <= len && raw_image_len_exact(width, height, channels, bits, canonical);
+}
+
+inline bool raw_image2_forward_core(const uint8_t *src, size_t len, const RawImage2Rec &r,
+                                    std::vector<uint8_t> &out) {
+    if (!src || !raw_image2_layout_valid(r.width, r.height, r.channels, r.bits, r.format,
+                                         r.mode, r.stride, len) || r.len != len) return false;
+    const size_t width = (size_t)r.width;
+    const size_t height = (size_t)r.height;
+    const size_t channels = (size_t)r.channels;
+    const size_t stride = (size_t)r.stride;
+    const size_t rowbytes = width * channels;
+    const size_t pxlen = rowbytes * height;
+    std::vector<uint8_t> canonical(pxlen);
+    for (size_t y = 0; y < height; ++y) {
+        std::memcpy(canonical.data() + y * rowbytes, src + y * stride, rowbytes);
+    }
+    std::vector<uint8_t> transformed;
+    if (!raw_image_forward_core_ex(canonical.data(), canonical.size(), width, height, channels,
+                                   (unsigned)r.bits, r.format, r.mode, transformed, true) ||
+        transformed.size() != pxlen) return false;
+    out.assign(len, 0);
+    std::memcpy(out.data(), transformed.data(), pxlen);
+    size_t padout = pxlen;
+    for (size_t y = 0; y < height; ++y) {
+        const size_t pad = stride - rowbytes;
+        if (pad) {
+            std::memcpy(out.data() + padout, src + y * stride + rowbytes, pad);
+            padout += pad;
+        }
+    }
+    return padout == len;
+}
+
+inline bool raw_image2_inverse_core(const uint8_t *src, size_t len, const RawImage2Rec &r,
+                                    std::vector<uint8_t> &out) {
+    if (!src || !raw_image2_layout_valid(r.width, r.height, r.channels, r.bits, r.format,
+                                         r.mode, r.stride, len) || r.len != len) return false;
+    const size_t width = (size_t)r.width;
+    const size_t height = (size_t)r.height;
+    const size_t channels = (size_t)r.channels;
+    const size_t stride = (size_t)r.stride;
+    const size_t rowbytes = width * channels;
+    const size_t pxlen = rowbytes * height;
+    std::vector<uint8_t> canonical;
+    if (!raw_image_inverse_core_ex(src, pxlen, width, height, channels, (unsigned)r.bits,
+                                   r.format, r.mode, canonical, true) || canonical.size() != pxlen) return false;
+    out.assign(len, 0);
+    for (size_t y = 0; y < height; ++y) {
+        std::memcpy(out.data() + y * stride, canonical.data() + y * rowbytes, rowbytes);
+    }
+    size_t padin = pxlen;
+    for (size_t y = 0; y < height; ++y) {
+        const size_t pad = stride - rowbytes;
+        if (pad) {
+            if (padin + pad > len) return false;
+            std::memcpy(out.data() + y * stride + rowbytes, src + padin, pad);
+            padin += pad;
+        }
+    }
+    return padin == len;
+}
+
+inline bool raw_image2_forward_verified(const uint8_t *src, size_t len, const RawImage2Rec &r,
+                                        std::vector<uint8_t> &out) {
+    if (!raw_image2_forward_core(src, len, r, out)) return false;
+    std::vector<uint8_t> verify;
+    if (!raw_image2_inverse_core(out.data(), out.size(), r, verify) ||
+        verify.size() != len || (len && std::memcmp(verify.data(), src, len) != 0)) return false;
+    return true;
+}
+
+inline bool parse_bmp_image2_at(const uint8_t *d, size_t n, size_t pos, RawImage2Rec &rec) {
+    if (pos > n || n - pos < 54 || d[pos] != 'B' || d[pos + 1] != 'M') return false;
+    const uint32_t filesize = le32(d + pos + 2);
+    const uint32_t pixoff = le32(d + pos + 10);
+    const uint32_t dibsize = le32(d + pos + 14);
+    if (filesize < 54 || dibsize < 40 || !add_leq((uint64_t)pos, filesize, n) ||
+        pixoff < 14u + dibsize || pixoff > filesize) return false;
+    const int32_t swidth = (int32_t)le32(d + pos + 18);
+    const int32_t sheight = (int32_t)le32(d + pos + 22);
+    const uint16_t planes = le16(d + pos + 26);
+    const uint16_t bpp = le16(d + pos + 28);
+    const uint32_t compression = le32(d + pos + 30);
+    if (swidth <= 0 || sheight == 0 || sheight == std::numeric_limits<int32_t>::min() ||
+        planes != 1 || compression != 0 || (bpp != 8 && bpp != 24 && bpp != 32)) return false;
+    const uint64_t channels = bpp == 8 ? 1 : (bpp == 24 ? 3 : 4);
+    const uint64_t width = (uint32_t)swidth;
+    const uint64_t height = sheight < 0 ? (uint64_t)(-(int64_t)sheight) : (uint32_t)sheight;
+    if (!raw_dimensions_valid(width, height, channels, 8)) return false;
+    const uint64_t stride = ((width * bpp + 31) / 32) * 4;
+    const uint64_t len = stride * height;
+    if (!add_leq((uint64_t)pos + pixoff, len, (uint64_t)pos + filesize)) return false;
+    const uint32_t imagesize = le32(d + pos + 34);
+    if (imagesize && imagesize < len) return false;
+
+    if (bpp == 8) {
+        const uint32_t colorsused = le32(d + pos + 46);
+        if (colorsused > 256) return false;
+        const uint64_t colors = colorsused ? colorsused : 256;
+        const uint64_t palette = (uint64_t)pos + 14 + dibsize;
+        if (palette > (uint64_t)pos + pixoff || colors * 4 > (uint64_t)pos + pixoff - palette) return false;
+        uint8_t maxidx = 0;
+        const uint64_t rowbytes = width;
+        const uint64_t base = (uint64_t)pos + pixoff;
+        for (uint64_t y = 0; y < height; ++y) {
+            for (uint64_t x = 0; x < rowbytes; ++x) maxidx = std::max(maxidx, d[base + y * stride + x]);
+        }
+        if ((uint64_t)maxidx >= colors) return false;
+        for (uint64_t i = 0; i <= maxidx; ++i) {
+            const uint8_t *pal = d + palette + i * 4;
+            if (!(pal[0] == pal[1] && pal[1] == pal[2])) return false;
+        }
+    }
+
+    rec.start = (uint64_t)pos + pixoff;
+    rec.len = len;
+    rec.width = width;
+    rec.height = height;
+    rec.channels = channels;
+    rec.bits = 8;
+    rec.format = RAW_FORMAT_BMP;
+    rec.mode = RAW_PRED_MED;
+    rec.stride = stride;
+    rec.flags = sheight < 0 ? 1 : 0;
+    return raw_image2_layout_valid(rec.width, rec.height, rec.channels, rec.bits, rec.format,
+                                   rec.mode, rec.stride, rec.len);
+}
+
+struct TiffIfdEntry {
+    uint16_t tag = 0;
+    uint16_t type = 0;
+    uint32_t count = 0;
+    const uint8_t *ptr = nullptr;
+};
+
+inline const TiffIfdEntry *tiff_find_entry(const std::vector<TiffIfdEntry> &entries, uint16_t tag) {
+    for (const TiffIfdEntry &e : entries) {
+        if (e.tag == tag) return &e;
+    }
+    return nullptr;
+}
+
+inline bool tiff_entry_values(const uint8_t *d, size_t n, uint64_t base, bool little,
+                              const TiffIfdEntry &e, std::vector<uint64_t> &values) {
+    values.clear();
+    if (!e.ptr || (e.type != 3 && e.type != 4) || !e.count || e.count > 4096) return false;
+    const uint64_t type_size = e.type == 3 ? 2 : 4;
+    const uint64_t total = type_size * e.count;
+    const uint8_t *field = nullptr;
+    if (total <= 4) {
+        field = e.ptr + 8;
+    } else {
+        const uint32_t off = rd32(e.ptr + 8, little);
+        if (!add_leq(base + off, total, n)) return false;
+        field = d + base + off;
+    }
+    values.reserve(e.count);
+    for (uint32_t i = 0; i < e.count; ++i) {
+        values.push_back(e.type == 3 ? rd16(field + i * 2, little) : rd32(field + i * 4, little));
+    }
+    return true;
+}
+
+inline bool parse_tiff_image2_at(const uint8_t *d, size_t n, size_t pos, RawImage2Rec &rec) {
+    if (pos > n || n - pos < 8) return false;
+    bool little = false;
+    if (std::memcmp(d + pos, "II*\0", 4) == 0) little = true;
+    else if (std::memcmp(d + pos, "MM\0*", 4) == 0) little = false;
+    else return false;
+    const uint64_t base = pos;
+    const uint32_t ifd_off = rd32(d + pos + 4, little);
+    if (ifd_off < 8 || !add_leq(base + ifd_off, 2, n)) return false;
+    const uint8_t *ifp = d + base + ifd_off;
+    const uint16_t count = rd16(ifp, little);
+    if (!count || count > 256) return false;
+    const uint64_t ifd_bytes = 2ull + (uint64_t)count * 12 + 4;
+    if (!add_leq(base + ifd_off, ifd_bytes, n)) return false;
+    if (rd32(ifp + 2 + (size_t)count * 12, little) != 0) return false;
+
+    std::vector<TiffIfdEntry> entries;
+    entries.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint8_t *ep = ifp + 2 + (size_t)i * 12;
+        TiffIfdEntry e;
+        e.tag = rd16(ep, little);
+        e.type = rd16(ep + 2, little);
+        e.count = rd32(ep + 4, little);
+        e.ptr = ep;
+        for (const TiffIfdEntry &old : entries) {
+            if (old.tag == e.tag) return false;
+        }
+        entries.push_back(e);
+    }
+
+    auto values_for = [&](uint16_t tag, std::vector<uint64_t> &values) {
+        const TiffIfdEntry *e = tiff_find_entry(entries, tag);
+        return e && tiff_entry_values(d, n, base, little, *e, values);
+    };
+    auto single = [&](uint16_t tag, uint64_t &v) {
+        std::vector<uint64_t> values;
+        if (!values_for(tag, values) || values.size() != 1) return false;
+        v = values[0];
+        return true;
+    };
+
+    uint64_t width = 0, height = 0, compression = 0, photometric = 0, samples = 0, rowsperstrip = 0;
+    if (!single(256, width) || !single(257, height) || !single(259, compression) ||
+        !single(262, photometric) || !single(277, samples) || !single(278, rowsperstrip)) return false;
+    if (compression != 1 || !rowsperstrip) return false;
+    if ((samples == 1 && photometric > 1) || ((samples == 3 || samples == 4) && photometric != 2) ||
+        (samples != 1 && samples != 3 && samples != 4)) return false;
+    if (!raw_dimensions_valid(width, height, samples, 8)) return false;
+
+    std::vector<uint64_t> bits;
+    if (!values_for(258, bits) || (bits.size() != 1 && bits.size() != samples)) return false;
+    for (uint64_t b : bits) {
+        if (b != 8) return false;
+    }
+    uint64_t planar = 1;
+    if (tiff_find_entry(entries, 284) && (!single(284, planar) || planar != 1)) return false;
+
+    const uint64_t strips = (height + rowsperstrip - 1) / rowsperstrip;
+    if (!strips || strips > 4096) return false;
+    std::vector<uint64_t> offsets, bytecounts;
+    if (!values_for(273, offsets) || !values_for(279, bytecounts) ||
+        offsets.size() != strips || bytecounts.size() != strips) return false;
+    const uint64_t rowbytes = width * samples;
+    const uint64_t total = rowbytes * height;
+    uint64_t rows_done = 0;
+    uint64_t contiguous_end = offsets[0];
+    for (uint64_t i = 0; i < strips; ++i) {
+        const uint64_t rows = std::min(rowsperstrip, height - rows_done);
+        const uint64_t want = rows * rowbytes;
+        if (!rows || offsets[(size_t)i] != contiguous_end || bytecounts[(size_t)i] != want) return false;
+        contiguous_end += want;
+        rows_done += rows;
+    }
+    if (rows_done != height || contiguous_end - offsets[0] != total ||
+        !add_leq(base + offsets[0], total, n)) return false;
+
+    rec.start = base + offsets[0];
+    rec.len = total;
+    rec.width = width;
+    rec.height = height;
+    rec.channels = samples;
+    rec.bits = 8;
+    rec.format = RAW_FORMAT_TIFF;
+    rec.mode = RAW_PRED_MED;
+    rec.stride = rowbytes;
+    rec.flags = little ? 0 : 2;
+    return raw_image2_layout_valid(rec.width, rec.height, rec.channels, rec.bits, rec.format,
+                                   rec.mode, rec.stride, rec.len);
 }
 
 struct CsvRowInfo {
@@ -3713,40 +4979,80 @@ struct MediaItem {
     uint64_t kind = 0;
     WavRec wav;
     RgbRec rgb;
+    AudioV3Rec audio;
+    RawImage2Rec raw2;
 };
+
+inline void media_item_range(const MediaItem &it, uint64_t &start, uint64_t &len) {
+    if (it.kind == 1) {
+        start = it.audio.start;
+        len = it.audio.len;
+    } else if (it.kind == 2) {
+        start = it.raw2.start;
+        len = it.raw2.len;
+    } else if (it.kind == 3) {
+        start = it.wav.start;
+        len = it.wav.len;
+    } else {
+        start = it.rgb.start;
+        len = it.rgb.len;
+    }
+}
 
 inline std::vector<MediaItem> scan_media_items(const uint8_t *d, size_t n) {
     std::vector<MediaItem> items;
     for (size_t pos = 0; pos + 12 <= n; ++pos) {
         if (d[pos] == 'R' && d[pos + 1] == 'I' && d[pos + 2] == 'F' && d[pos + 3] == 'F') {
-            WavRec w;
-            if (parse_wav_at(d, n, pos, w)) {
+            AudioV3Rec a;
+            if (parse_audio_v3_wav_at(d, n, pos, a)) {
                 MediaItem it;
                 it.kind = 1;
-                it.wav = w;
+                it.audio = a;
+                items.push_back(it);
+            }
+        }
+        if (d[pos] == 'F' && d[pos + 1] == 'O' && d[pos + 2] == 'R' && d[pos + 3] == 'M') {
+            AudioV3Rec a;
+            if (parse_audio_v3_aiff_at(d, n, pos, a)) {
+                MediaItem it;
+                it.kind = 1;
+                it.audio = a;
                 items.push_back(it);
             }
         }
         if (d[pos] == 'B' && d[pos + 1] == 'M') {
-            RgbRec r;
-            if (parse_bmp_at(d, n, pos, r)) {
+            RawImage2Rec r;
+            if (parse_bmp_image2_at(d, n, pos, r)) {
                 MediaItem it;
                 it.kind = 2;
-                it.rgb = r;
+                it.raw2 = r;
+                items.push_back(it);
+            }
+        }
+        if ((d[pos] == 'I' && d[pos + 1] == 'I' && d[pos + 2] == 42 && d[pos + 3] == 0) ||
+            (d[pos] == 'M' && d[pos + 1] == 'M' && d[pos + 2] == 0 && d[pos + 3] == 42)) {
+            RawImage2Rec r;
+            if (parse_tiff_image2_at(d, n, pos, r)) {
+                MediaItem it;
+                it.kind = 2;
+                it.raw2 = r;
                 items.push_back(it);
             }
         }
     }
     std::sort(items.begin(), items.end(), [](const MediaItem &a, const MediaItem &b) {
-        const uint64_t as = a.kind == 1 ? a.wav.start : a.rgb.start;
-        const uint64_t bs = b.kind == 1 ? b.wav.start : b.rgb.start;
+        uint64_t as = 0, al = 0, bs = 0, bl = 0;
+        media_item_range(a, as, al);
+        media_item_range(b, bs, bl);
+        (void)al;
+        (void)bl;
         return as < bs;
     });
     std::vector<MediaItem> clean;
     uint64_t end = 0;
     for (const MediaItem &it : items) {
-        const uint64_t s = it.kind == 1 ? it.wav.start : it.rgb.start;
-        const uint64_t l = it.kind == 1 ? it.wav.len : it.rgb.len;
+        uint64_t s = 0, l = 0;
+        media_item_range(it, s, l);
         if (s >= end && add_leq(s, l, n)) {
             clean.push_back(it);
             end = s + l;
@@ -3769,6 +5075,121 @@ inline bool valid_pdf_container(const uint8_t *d, size_t n) {
         if (std::memcmp(d + i, "%%EOF", 5) == 0) return true;
     }
     return false;
+}
+
+
+inline bool pdf_word_byte(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+inline bool pdf_range_has_token(const uint8_t *d, size_t begin, size_t end, const char *token, size_t token_len) {
+    if (begin > end || end - begin < token_len) return false;
+    for (size_t i = begin; i + token_len <= end; ++i) {
+        if (std::memcmp(d + i, token, token_len) == 0) return true;
+    }
+    return false;
+}
+
+inline bool pdf_parse_direct_length(const uint8_t *d, size_t begin, size_t end, uint64_t &length) {
+    static constexpr char token[] = "/Length";
+    const size_t token_len = 7;
+    if (end - begin < token_len) return false;
+    size_t pos = end;
+    for (size_t i = begin; i + token_len <= end; ++i) {
+        if (std::memcmp(d + i, token, token_len) == 0 &&
+            (i + token_len == end || !pdf_word_byte(d[i + token_len]))) {
+            pos = i + token_len;
+            break;
+        }
+    }
+    if (pos == end) return false;
+    while (pos < end && (d[pos] == ' ' || d[pos] == '\t' || d[pos] == '\r' || d[pos] == '\n' || d[pos] == '\f' || d[pos] == 0)) ++pos;
+    if (pos >= end || d[pos] < '0' || d[pos] > '9') return false;
+    uint64_t v = 0;
+    while (pos < end && d[pos] >= '0' && d[pos] <= '9') {
+        const unsigned digit = (unsigned)(d[pos] - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - digit) / 10) return false;
+        v = v * 10 + digit;
+        ++pos;
+    }
+    length = v;
+    return true;
+}
+
+inline bool pdf_collect_embed_scan_regions(const uint8_t *d, size_t n,
+                                           std::vector<ContainerByteRange> &regions,
+                                           size_t &flate_excluded) {
+    regions.clear();
+    flate_excluded = 0;
+    size_t pos = 0;
+    size_t candidates = 0;
+    static constexpr char stream_token[] = "stream";
+    while (pos + 6 <= n) {
+        size_t sp = n;
+        for (size_t i = pos; i + 6 <= n; ++i) {
+            if (std::memcmp(d + i, stream_token, 6) == 0 &&
+                (i == 0 || !pdf_word_byte(d[i - 1]))) {
+                sp = i;
+                break;
+            }
+        }
+        if (sp == n) break;
+        pos = sp + 6;
+        if (++candidates > 1024) {
+            regions.clear();
+            return false;
+        }
+        size_t data_start = pos;
+        if (data_start < n && d[data_start] == '\r') {
+            ++data_start;
+            if (data_start < n && d[data_start] == '\n') ++data_start;
+        } else if (data_start < n && d[data_start] == '\n') {
+            ++data_start;
+        } else {
+            continue;
+        }
+
+        size_t objpos = sp;
+        bool have_obj = false;
+        const size_t back = sp > 8192 ? sp - 8192 : 0;
+        for (size_t i = sp; i-- > back;) {
+            if (i + 3 <= sp && std::memcmp(d + i, "obj", 3) == 0 &&
+                (i == 0 || !pdf_word_byte(d[i - 1])) &&
+                (i + 3 >= n || !pdf_word_byte(d[i + 3]))) {
+                objpos = i + 3;
+                have_obj = true;
+                break;
+            }
+        }
+        if (!have_obj) continue;
+        uint64_t stream_len = 0;
+        if (!pdf_parse_direct_length(d, objpos, sp, stream_len) ||
+            stream_len > (uint64_t)(n - data_start)) continue;
+        size_t after = data_start + (size_t)stream_len;
+        size_t endpos = after;
+        if (endpos + 9 <= n && std::memcmp(d + endpos, "endstream", 9) == 0) {
+        } else {
+            if (endpos < n && d[endpos] == '\r') {
+                ++endpos;
+                if (endpos < n && d[endpos] == '\n') ++endpos;
+            } else if (endpos < n && d[endpos] == '\n') {
+                ++endpos;
+            }
+            if (endpos + 9 > n || std::memcmp(d + endpos, "endstream", 9) != 0) continue;
+        }
+        const bool flate = pdf_range_has_token(d, objpos, sp, "/FlateDecode", 12);
+        if (flate) {
+            ++flate_excluded;
+        } else if (stream_len) {
+            regions.push_back({(uint64_t)data_start, stream_len});
+            if (regions.size() > 1024) {
+                regions.clear();
+                return false;
+            }
+        }
+        pos = endpos + 9;
+    }
+    return true;
 }
 
 inline bool tar_octal_field(const uint8_t *p, size_t len, uint64_t &v) {
@@ -3849,7 +5270,8 @@ inline bool validated_embed_container(const uint8_t *d, size_t n, uint8_t &kind,
     regions.clear();
     if (valid_pdf_container(d, n)) {
         kind = 1;
-        regions.push_back({0, (uint64_t)n});
+        size_t flate_excluded = 0;
+        if (!pdf_collect_embed_scan_regions(d, n, regions, flate_excluded)) regions.clear();
         return true;
     }
     if (valid_tar_container(d, n, regions)) {
@@ -4157,6 +5579,25 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
             if (q != qe) return false;
+        } else if (op.type == OP_AUDIO_V3) {
+            uint64_t count;
+            if (!get_uvar(q, qe, count) || !count || count > 4096) return false;
+            std::vector<AudioV3Rec> recs((size_t)count);
+            uint64_t prev_end = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                AudioV3Rec &r = recs[(size_t)i];
+                if (!audio_v3_parse_record(q, qe, r, cur.size()) ||
+                    r.start < prev_end || !add_leq(r.start, r.len, cur.size())) return false;
+                prev_end = r.start + r.len;
+            }
+            if (q != qe) return false;
+            for (const AudioV3Rec &r : recs) {
+                std::vector<uint8_t> tmp;
+                if (!audio_v3_inverse_core(cur.data() + r.start, (size_t)r.len, (unsigned)r.channels,
+                                           (unsigned)r.bits, (unsigned)r.endian, r.blocks, tmp) ||
+                    tmp.size() != r.len) return false;
+                std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
+            }
         } else if (op.type == OP_RGB) {
             uint64_t count;
             if (!get_uvar(q, qe, count) || count > 100000) return false;
@@ -4216,6 +5657,34 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                                             r.format, r.mode, tmp) || tmp.size() != r.len) return false;
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
+        } else if (op.type == OP_RAW_IMAGE2) {
+            uint64_t count;
+            if (!get_uvar(q, qe, count) || !count || count > 256) return false;
+            std::vector<RawImage2Rec> recs((size_t)count);
+            uint64_t prev_end = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                RawImage2Rec &r = recs[(size_t)i];
+                if (!get_uvar(q, qe, r.start) || !get_uvar(q, qe, r.len) ||
+                    !get_uvar(q, qe, r.width) || !get_uvar(q, qe, r.height) ||
+                    !get_uvar(q, qe, r.channels) || !get_uvar(q, qe, r.bits) ||
+                    !get_uvar(q, qe, r.format) || !get_uvar(q, qe, r.mode) ||
+                    !get_uvar(q, qe, r.stride) || !get_uvar(q, qe, r.flags) || r.flags > 3 ||
+                    !raw_image2_layout_valid(r.width, r.height, r.channels, r.bits, r.format,
+                                             r.mode, r.stride, r.len) ||
+                    r.start < prev_end || !add_leq(r.start, r.len, cur.size())) return false;
+                prev_end = r.start + r.len;
+            }
+            if (q != qe) return false;
+            for (const RawImage2Rec &r : recs) {
+                std::vector<uint8_t> tmp;
+                if (!raw_image2_inverse_core(cur.data() + r.start, (size_t)r.len, r, tmp) ||
+                    tmp.size() != r.len) return false;
+                std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
+            }
+        } else if (op.type == OP_HEX) {
+            std::vector<uint8_t> expanded;
+            if (!expand_hex_inverse(cur, op.payload, op.len, expanded)) return false;
+            cur.swap(expanded);
         } else if (op.type == OP_B64V2) {
             std::vector<uint8_t> expanded;
             if (!expand_base64_inverse_v2(cur, op.payload, op.len, expanded)) return false;
@@ -4292,6 +5761,31 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
+    if (options.enable_hex && result.data.size() >= 256) {
+        std::vector<HexSpanRec> spans;
+        std::vector<uint8_t> masks;
+        const uint64_t pre_size = result.data.size();
+        if (transform_hex_forward(result.data, spans, masks, 256)) {
+            std::vector<uint8_t> payload;
+            put_uvar(payload, pre_size);
+            put_uvar(payload, spans.size());
+            uint64_t mask_sum = 0;
+            for (const HexSpanRec &sp : spans) {
+                put_uvar(payload, sp.start);
+                put_uvar(payload, sp.encoded_len);
+                put_uvar(payload, sp.decoded_len);
+                put_uvar(payload, sp.mask_len);
+                mask_sum += sp.mask_len;
+                ++result.stats.hex_spans;
+                result.stats.hex_encoded_bytes += sp.encoded_len;
+                result.stats.hex_decoded_bytes += sp.decoded_len;
+            }
+            (void)mask_sum;
+            payload.insert(payload.end(), masks.begin(), masks.end());
+            ops.push_back({OP_HEX, std::move(payload)});
+        }
+    }
+
     if (options.enable_base64 && result.data.size() >= options.min_base64_chars) {
         std::vector<B64V2SpanRec> spans;
         const uint64_t pre_size = result.data.size();
@@ -4357,58 +5851,63 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
 
     if (options.enable_media && result.data.size() >= 32) {
         const std::vector<MediaItem> items = scan_media_items(result.data.data(), result.data.size());
-        std::vector<Wav2Rec> wavs;
-        std::vector<RgbRec> rgbs;
+        std::vector<AudioV3Rec> audios;
+        std::vector<RawImage2Rec> raw2s;
         for (const MediaItem &it : items) {
             if (it.kind == 1) {
-                Wav2Rec r;
-                r.start = it.wav.start;
-                r.len = it.wav.len;
-                r.channels = it.wav.channels;
-                r.bits = it.wav.bits;
+                AudioV3Rec r = it.audio;
                 std::vector<uint8_t> tmp;
-                if (wav2_forward_core(result.data.data() + r.start, (size_t)r.len, (unsigned)r.channels,
-                                      (unsigned)r.bits, r.blocks, tmp) && tmp.size() == r.len) {
+                if (audio_v3_forward_core_verified(result.data.data() + r.start, (size_t)r.len,
+                                                   (unsigned)r.channels, (unsigned)r.bits,
+                                                   (unsigned)r.endian, r.blocks, tmp) && tmp.size() == r.len) {
                     std::memcpy(result.data.data() + r.start, tmp.data(), tmp.size());
                     result.stats.wav2_blocks += r.blocks.size();
-                    for (const Wav2BlockParams &b : r.blocks) {
-                        if (b.ch[0].order == 12 || b.ch[1].order == 12) ++result.stats.wav2_lpc12_blocks;
+                    for (const AudioV3BlockParams &b : r.blocks) {
+                        if (b.coding_mode) ++result.stats.audio3_rice_blocks;
+                        if (b.ch[0].order >= 12 || b.ch[1].order >= 12) ++result.stats.wav2_lpc12_blocks;
                     }
-                    wavs.push_back(std::move(r));
+                    audios.push_back(std::move(r));
                     ++result.stats.media_items;
-                    result.stats.media_bytes += r.len;
+                    result.stats.media_bytes += it.audio.len;
                 }
             } else if (it.kind == 2) {
-                const RgbRec &r = it.rgb;
+                const RawImage2Rec r = it.raw2;
                 std::vector<uint8_t> tmp;
-                if (rgb_forward_core(result.data.data() + r.start, (size_t)r.len, (size_t)r.width,
-                                     (size_t)r.height, (size_t)r.stride, (unsigned)r.mode, tmp) &&
+                if (raw_image2_forward_verified(result.data.data() + r.start, (size_t)r.len, r, tmp) &&
                     tmp.size() == r.len) {
                     std::memcpy(result.data.data() + r.start, tmp.data(), tmp.size());
-                    rgbs.push_back(r);
+                    raw2s.push_back(r);
                     ++result.stats.media_items;
                     result.stats.media_bytes += r.len;
+                    ++result.stats.raw_image_items;
+                    result.stats.raw_image_bytes += (size_t)r.len;
+                    ++result.stats.raw_image2_items;
+                    result.stats.raw_image2_bytes += (size_t)r.len;
                 }
             }
         }
-        if (!wavs.empty()) {
+        if (!audios.empty()) {
             std::vector<uint8_t> payload;
-            put_uvar(payload, wavs.size());
-            for (const Wav2Rec &r : wavs) wav2_append_record(payload, r);
-            ops.push_back({OP_WAV2, std::move(payload)});
+            put_uvar(payload, audios.size());
+            for (const AudioV3Rec &r : audios) audio_v3_append_record(payload, r);
+            ops.push_back({OP_AUDIO_V3, std::move(payload)});
         }
-        if (!rgbs.empty()) {
+        if (!raw2s.empty()) {
             std::vector<uint8_t> payload;
-            put_uvar(payload, rgbs.size());
-            for (const RgbRec &r : rgbs) {
+            put_uvar(payload, raw2s.size());
+            for (const RawImage2Rec &r : raw2s) {
                 put_uvar(payload, r.start);
                 put_uvar(payload, r.len);
                 put_uvar(payload, r.width);
                 put_uvar(payload, r.height);
-                put_uvar(payload, r.stride);
+                put_uvar(payload, r.channels);
+                put_uvar(payload, r.bits);
+                put_uvar(payload, r.format);
                 put_uvar(payload, r.mode);
+                put_uvar(payload, r.stride);
+                put_uvar(payload, r.flags);
             }
-            ops.push_back({OP_RGB, std::move(payload)});
+            ops.push_back({OP_RAW_IMAGE2, std::move(payload)});
         }
     }
 
