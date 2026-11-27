@@ -5873,7 +5873,6 @@ static bool read_uleb128_u32(const uint8_t *&p, const uint8_t *end, uint32_t &v)
 
 
 static std::atomic<int> g_runtime_threads{1};
-static std::atomic<int> g_bwt_threads{1};
 
 // ---------------------------------------------------------------------------
 // Reversible ZIP/deflate recompression lane.  Local-entry headers, central
@@ -7985,9 +7984,9 @@ static inline void analyze_block_sample(const uint8_t *in, uint32_t len,
 static constexpr uint64_t FAST_BWT_MIN_INPUT_SIZE = 4ull << 20;
 static constexpr uint64_t FAST_BWT_BLOCK_SIZE = 64ull << 20;
 
-static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len) {
+static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len, int threads) {
     pipr_bwt::Options opt;
-    opt.threads = std::max(1, g_bwt_threads.load());
+    opt.threads = std::max(1, threads);
     opt.use_lzp = true;
     opt.lzp_min_len = 64;
     opt.allow_store_fallback = true;
@@ -7996,7 +7995,7 @@ static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len) 
     return out;
 }
 
-static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int threads) {
     if (in_len < pipr_bwt_detail::kFixedHeaderSize + pipr_bwt_detail::kTrailerSize) return false;
     // Validate the inner self-describing length against the outer block table
     // before invoking the BWT decoder or allocating its output vector.  This
@@ -8005,13 +8004,13 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
         zip_le64(in + 8) != raw_len || raw_len > pipr_bwt::kAbsoluteMaxOutputSize) return false;
     std::vector<uint8_t> decoded;
     std::string err;
-    if (!pipr_bwt::decompress(in, in_len, decoded, std::max(1, g_bwt_threads.load()), &err, raw_len)) return false;
+    if (!pipr_bwt::decompress(in, in_len, decoded, std::max(1, threads), &err, raw_len)) return false;
     if (decoded.size() != raw_len) return false;
     if (raw_len) std::memcpy(out, decoded.data(), raw_len);
     return true;
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false) {
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
@@ -8198,7 +8197,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_s
     // wins are not made to pay for a predictable extra whole-block transform.
     const bool specialized_dominant = best_method != METHOD_STORE && best_size * 8 < (size_t)len;
     if (large_stream_context && !random_like && !specialized_dominant) {
-        bwt = compress_bwt_block(in, len);
+        bwt = compress_bwt_block(in, len, bwt_threads);
         if (!bwt.empty() && bwt.size() < best_size) {
             best_size = bwt.size();
             best_method = METHOD_BWT;
@@ -8396,8 +8395,48 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     }
 
     std::vector<EncodedBlock> comp_blocks(nblocks);
-    int nworkers = large_deterministic_layout ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
-    g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
+    int nworkers = large_deterministic_layout
+        ? (int)std::min<uint32_t>(nblocks, (uint32_t)std::max(1, threads / 2))
+        : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    std::vector<int> bwt_threads(nblocks, std::max(1, threads / std::max(1, nworkers)));
+    if (large_deterministic_layout && nblocks > 1 && nblocks <= (uint32_t)nworkers && fsize != 0) {
+        std::vector<double> ideal(nblocks);
+        int assigned = 0;
+        for (uint32_t i = 0; i < nblocks; ++i) {
+            ideal[i] = (double)threads * (double)ranges[i].len / (double)fsize;
+            bwt_threads[i] = std::max(1, (int)ideal[i]);
+            assigned += bwt_threads[i];
+        }
+        while (assigned < threads) {
+            uint32_t best = 0;
+            double deficit = -1.0;
+            for (uint32_t i = 0; i < nblocks; ++i) {
+                const double d = ideal[i] - (double)bwt_threads[i];
+                if (d > deficit) {
+                    deficit = d;
+                    best = i;
+                }
+            }
+            if (deficit <= 0.0) break;
+            ++bwt_threads[best];
+            ++assigned;
+        }
+        while (assigned > threads) {
+            uint32_t best = nblocks;
+            double excess = 0.0;
+            for (uint32_t i = 0; i < nblocks; ++i) {
+                if (bwt_threads[i] <= 1) continue;
+                const double x = (double)bwt_threads[i] - ideal[i];
+                if (best == nblocks || x > excess) {
+                    excess = x;
+                    best = i;
+                }
+            }
+            if (best == nblocks) break;
+            --bwt_threads[best];
+            --assigned;
+        }
+    }
     if (seeded_layout) {
         std::atomic<int> compress_error{0};
         const uint32_t model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(fsize, 0xffffffffULL));
@@ -8447,7 +8486,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi]);
             }
         };
         if (nworkers == 1) {
@@ -8648,8 +8687,47 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     result.data.resize((size_t)raw_size);
     uint8_t *out = result.data.data();
     std::atomic<int> decode_error{0};
-    int nworkers = has_bwt_block ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
-    g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
+    const int bwt_workers = (int)std::min<uint32_t>(nblocks, (uint32_t)std::max(1, threads / 2));
+    int nworkers = has_bwt_block ? bwt_workers : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    std::vector<int> bwt_threads(nblocks, std::max(1, threads / std::max(1, nworkers)));
+    if (has_bwt_block && nblocks > 1 && nblocks <= (uint32_t)nworkers && raw_size != 0) {
+        std::vector<double> ideal(nblocks);
+        int assigned = 0;
+        for (uint32_t i = 0; i < nblocks; ++i) {
+            ideal[i] = (double)threads * (double)metas[i].raw_len / (double)raw_size;
+            bwt_threads[i] = std::max(1, (int)ideal[i]);
+            assigned += bwt_threads[i];
+        }
+        while (assigned < threads) {
+            uint32_t best = 0;
+            double deficit = -1.0;
+            for (uint32_t i = 0; i < nblocks; ++i) {
+                const double d = ideal[i] - (double)bwt_threads[i];
+                if (d > deficit) {
+                    deficit = d;
+                    best = i;
+                }
+            }
+            if (deficit <= 0.0) break;
+            ++bwt_threads[best];
+            ++assigned;
+        }
+        while (assigned > threads) {
+            uint32_t best = nblocks;
+            double excess = 0.0;
+            for (uint32_t i = 0; i < nblocks; ++i) {
+                if (bwt_threads[i] <= 1) continue;
+                const double x = (double)bwt_threads[i] - ideal[i];
+                if (best == nblocks || x > excess) {
+                    excess = x;
+                    best = i;
+                }
+            }
+            if (best == nblocks) break;
+            --bwt_threads[best];
+            --assigned;
+        }
+    }
     std::vector<std::unique_ptr<PpmdModelSnapshot>> snapshots(nblocks);
     const uint32_t shared_model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(raw_size, 0xffffffffULL));
 
@@ -8718,7 +8796,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                                          out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_BWT) {
             ok = decompress_bwt_block(comp + m.comp_off, m.comp_len,
-                                      out + m.raw_off, m.raw_len);
+                                      out + m.raw_off, m.raw_len, bwt_threads[bi]);
         } else if (m.method == METHOD_SUBWORD_PPM) {
             ok = decompress_subword_ppm_block(comp + m.comp_off, m.comp_len,
                                               out + m.raw_off, m.raw_len);

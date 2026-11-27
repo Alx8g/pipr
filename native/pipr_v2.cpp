@@ -251,6 +251,11 @@ inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
         error = "cannot open " + path.string();
         return false;
     }
+    std::error_code size_ec;
+    const uintmax_t expected_size = fs::file_size(path, size_ec);
+    if (!size_ec && expected_size <= (uintmax_t)std::numeric_limits<size_t>::max() - out.size()) {
+        out.reserve(out.size() + (size_t)expected_size);
+    }
     std::array<char, 1024 * 1024> buf{};
     while (in) {
         in.read(buf.data(), (std::streamsize)buf.size());
@@ -400,6 +405,194 @@ inline void hash_memory(const std::vector<uint8_t> &data,
     }
     sha_out = sha.final();
     crc_out = crc.value();
+}
+
+inline bool fast_gate_magic_at(const uint8_t *d, size_t n, size_t pos,
+                               const void *magic, size_t len) noexcept {
+    return pos <= n && len <= n - pos && std::memcmp(d + pos, magic, len) == 0;
+}
+
+inline bool fast_gate_plausible_tga(const uint8_t *d, size_t n) noexcept {
+    if (n < 18) return false;
+    const uint8_t idlen = d[0];
+    const uint8_t cmaptype = d[1];
+    const uint8_t type = d[2];
+    const uint16_t cmap_len = (uint16_t)d[5] | ((uint16_t)d[6] << 8);
+    const uint8_t entry_bits = d[7];
+    const uint16_t width = (uint16_t)d[12] | ((uint16_t)d[13] << 8);
+    const uint16_t height = (uint16_t)d[14] | ((uint16_t)d[15] << 8);
+    const uint8_t bpp = d[16];
+    if (cmaptype > 1 || (type != 2 && type != 3) || !width || !height || (d[17] & 0xc0) != 0) return false;
+    uint64_t channels = 0;
+    if (type == 2) {
+        if (bpp == 24) channels = 3;
+        else if (bpp == 32) channels = 4;
+        else return false;
+    } else {
+        if (bpp != 8) return false;
+        channels = 1;
+    }
+    uint64_t cmap_bytes = 0;
+    if (cmaptype) {
+        if (!cmap_len || (entry_bits != 15 && entry_bits != 16 && entry_bits != 24 && entry_bits != 32)) return false;
+        cmap_bytes = (uint64_t)cmap_len * ((uint64_t)entry_bits + 7) / 8;
+    } else if (cmap_len || entry_bits) {
+        return false;
+    }
+    const uint64_t start = 18ull + idlen + cmap_bytes;
+    const uint64_t pixels = (uint64_t)width * height;
+    if (start > n || pixels > (UINT64_MAX - start) / channels) return false;
+    const uint64_t payload = pixels * channels;
+    const uint64_t tail = n - start;
+    return tail == payload || tail == payload + 26;
+}
+
+inline bool fast_gate_header_signal(const uint8_t *d, size_t n) noexcept {
+    static constexpr uint8_t pdf[] = {'%', 'P', 'D', 'F', '-'};
+    static constexpr uint8_t riff[] = {'R', 'I', 'F', 'F'};
+    static constexpr uint8_t form[] = {'F', 'O', 'R', 'M'};
+    static constexpr uint8_t jpeg[] = {0xff, 0xd8, 0xff};
+    static constexpr uint8_t bmp[] = {'B', 'M'};
+    static constexpr uint8_t tiff_le[] = {'I', 'I', 42, 0};
+    static constexpr uint8_t tiff_be[] = {'M', 'M', 0, 42};
+    static constexpr uint8_t ppm[] = {'P', '6'};
+    static constexpr uint8_t pgm[] = {'P', '5'};
+    static constexpr uint8_t ustar[] = {'u', 's', 't', 'a', 'r'};
+    static constexpr uint8_t elf[] = {0x7f, 'E', 'L', 'F'};
+    static constexpr uint8_t mz[] = {'M', 'Z'};
+    static constexpr uint8_t macho_magic[][4] = {
+        {0xfe, 0xed, 0xfa, 0xce}, {0xfe, 0xed, 0xfa, 0xcf},
+        {0xce, 0xfa, 0xed, 0xfe}, {0xcf, 0xfa, 0xed, 0xfe},
+        {0xca, 0xfe, 0xba, 0xbe}, {0xbe, 0xba, 0xfe, 0xca}
+    };
+    if (fast_gate_magic_at(d, n, 0, pdf, sizeof(pdf)) ||
+        fast_gate_magic_at(d, n, 0, riff, sizeof(riff)) ||
+        fast_gate_magic_at(d, n, 0, form, sizeof(form)) ||
+        fast_gate_magic_at(d, n, 0, jpeg, sizeof(jpeg)) ||
+        fast_gate_magic_at(d, n, 0, bmp, sizeof(bmp)) ||
+        fast_gate_magic_at(d, n, 0, tiff_le, sizeof(tiff_le)) ||
+        fast_gate_magic_at(d, n, 0, tiff_be, sizeof(tiff_be)) ||
+        fast_gate_magic_at(d, n, 0, ppm, sizeof(ppm)) ||
+        fast_gate_magic_at(d, n, 0, pgm, sizeof(pgm)) ||
+        fast_gate_magic_at(d, n, 257, ustar, sizeof(ustar)) ||
+        fast_gate_magic_at(d, n, 0, elf, sizeof(elf)) ||
+        fast_gate_magic_at(d, n, 0, mz, sizeof(mz)) ||
+        fast_gate_plausible_tga(d, n)) return true;
+    for (const auto &magic : macho_magic) {
+        if (fast_gate_magic_at(d, n, 0, magic, sizeof(magic))) return true;
+    }
+    size_t pos = 0;
+    if (n >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf) pos = 3;
+    while (pos < n && (d[pos] == ' ' || d[pos] == '\t' || d[pos] == '\r' || d[pos] == '\n')) ++pos;
+    return pos < n && (d[pos] == '{' || d[pos] == '[');
+}
+
+inline bool fast_gate_b64_char(uint8_t c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_';
+}
+
+inline bool fast_gate_hex_char(uint8_t c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+inline bool fast_gate_csv_sample(const uint8_t *d, size_t n) noexcept {
+    for (uint8_t delim : {(uint8_t)',', (uint8_t)'\t'}) {
+        size_t pos = 0;
+        size_t lines = 0;
+        size_t histogram[65]{};
+        while (pos < n && lines < 40) {
+            const size_t start = pos;
+            while (pos < n && d[pos] != '\n') ++pos;
+            size_t end = pos;
+            if (pos < n) ++pos;
+            if (end > start && d[end - 1] == '\r') --end;
+            if (end == start) continue;
+            ++lines;
+            size_t nd = 0;
+            bool quotes = false;
+            for (size_t i = start; i < end; ++i) {
+                quotes ^= d[i] == '"';
+                if (!quotes && d[i] == delim) ++nd;
+            }
+            if (nd && nd <= 64) ++histogram[nd];
+        }
+        size_t matching = 0;
+        for (size_t nd = 1; nd <= 64; ++nd) matching = std::max(matching, histogram[nd]);
+        if (lines >= 6 && matching >= 6 && matching * 10 >= lines * 9) return true;
+    }
+    return false;
+}
+
+inline bool fast_gate_sample_media_magic(const uint8_t *d, size_t n) noexcept {
+    if (n < 4) return false;
+    for (size_t i = 0; i + 4 <= n; ++i) {
+        if (d[i] == 0xff && d[i + 1] == 0xd8 && d[i + 2] == 0xff) return true;
+        if (d[i] == 0x7f && d[i + 1] == 'E' && d[i + 2] == 'L' && d[i + 3] == 'F') return true;
+        if ((d[i] == 0xfe && d[i + 1] == 0xed && d[i + 2] == 0xfa && (d[i + 3] == 0xce || d[i + 3] == 0xcf)) ||
+            ((d[i] == 0xce || d[i] == 0xcf) && d[i + 1] == 0xfa && d[i + 2] == 0xed && d[i + 3] == 0xfe) ||
+            (d[i] == 0xca && d[i + 1] == 0xfe && d[i + 2] == 0xba && d[i + 3] == 0xbe) ||
+            (d[i] == 0xbe && d[i + 1] == 0xba && d[i + 2] == 0xfe && d[i + 3] == 0xca)) return true;
+        if (i + 12 <= n && d[i] == 'R' && d[i + 1] == 'I' && d[i + 2] == 'F' && d[i + 3] == 'F' &&
+            d[i + 8] == 'W' && d[i + 9] == 'A' && d[i + 10] == 'V' && d[i + 11] == 'E') return true;
+        if (i + 12 <= n && d[i] == 'F' && d[i + 1] == 'O' && d[i + 2] == 'R' && d[i + 3] == 'M' &&
+            d[i + 8] == 'A' && d[i + 9] == 'I' && d[i + 10] == 'F' &&
+            (d[i + 11] == 'F' || d[i + 11] == 'C')) return true;
+    }
+    return false;
+}
+
+inline bool fast_gate_sample_signal(const uint8_t *d, size_t n) noexcept {
+    size_t b64_run = 0;
+    size_t hex_run = 0;
+    size_t b64_longest = 0;
+    size_t hex_longest = 0;
+    size_t b64_plausible = 0;
+    size_t hex_plausible = 0;
+    size_t csv_samples = 0;
+    bool media = false;
+    constexpr size_t sample_count = 8;
+    constexpr size_t sample_len = 8192;
+    size_t sampled = 0;
+    for (size_t si = 0; si < sample_count; ++si) {
+        const size_t len = std::min(sample_len, n);
+        const size_t pos = n <= len ? 0 : ((n - len) * si) / (sample_count - 1);
+        const uint8_t *s = d + pos;
+        csv_samples += fast_gate_csv_sample(s, len) ? 1 : 0;
+        media = media || fast_gate_sample_media_magic(s, len);
+        sampled += len;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t c = s[i];
+            if (fast_gate_b64_char(c)) {
+                ++b64_run;
+            } else {
+                b64_longest = std::max(b64_longest, b64_run);
+                if (b64_run >= 48) b64_plausible += b64_run;
+                b64_run = 0;
+            }
+            if (fast_gate_hex_char(c)) {
+                ++hex_run;
+            } else {
+                hex_longest = std::max(hex_longest, hex_run);
+                if (hex_run >= 48) hex_plausible += hex_run;
+                hex_run = 0;
+            }
+        }
+        b64_longest = std::max(b64_longest, b64_run);
+        hex_longest = std::max(hex_longest, hex_run);
+        if (b64_run >= 48) b64_plausible += b64_run;
+        if (hex_run >= 48) hex_plausible += hex_run;
+        b64_run = hex_run = 0;
+    }
+    const size_t encoded_threshold = sampled / 20;
+    return csv_samples >= 4 || media || b64_longest >= 256 || hex_longest >= 256 ||
+           b64_plausible >= encoded_threshold || hex_plausible >= encoded_threshold;
+}
+
+inline bool fast_large_filter_gate(const uint8_t *data, size_t size) noexcept {
+    if (!data || size < 4u * 1024u * 1024u) return true;
+    if (fast_gate_header_signal(data, size)) return true;
+    return fast_gate_sample_signal(data, size);
 }
 
 inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
@@ -707,7 +900,9 @@ inline bool path_is_regular_file_no_symlink(const fs::path &path, bool &is_file,
 inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mode mode,
                                 int threads, bool enable_filters, uint64_t bypass_size,
                                 std::vector<uint8_t> &archive_out, CompressStats &stats,
-                                std::string &error) {
+                                std::string &error,
+                                const std::array<uint8_t, 32> *precomputed_sha = nullptr,
+                                const uint32_t *precomputed_crc = nullptr) {
     auto t0 = std::chrono::steady_clock::now();
     stats.solid = solid;
     stats.mode = mode;
@@ -719,9 +914,15 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     info.solid = solid;
     info.backend = stats.backend;
     info.raw_size = raw.size();
-    hash_memory(raw, info.raw_sha256, info.raw_crc32);
+    if (precomputed_sha && precomputed_crc) {
+        info.raw_sha256 = *precomputed_sha;
+        info.raw_crc32 = *precomputed_crc;
+    } else {
+        hash_memory(raw, info.raw_sha256, info.raw_crc32);
+    }
 
-    std::vector<uint8_t> engine_input = raw;
+    std::vector<uint8_t> engine_input;
+    const std::vector<uint8_t> *engine_data = &raw;
     std::vector<uint8_t> filter_meta;
     EncodedPayload encoded;
     bool have_encoded = false;
@@ -732,6 +933,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     if (split_store_lane) {
         const size_t prefix = raw.size() - (size_t)bypass_size;
         engine_input.assign(raw.begin(), raw.begin() + (ptrdiff_t)prefix);
+        engine_data = &engine_input;
         encoded = encode_backend(mode, engine_input, threads);
         if (!encoded.ok) {
             error = encoded.error;
@@ -747,7 +949,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         info.store_lane = true;
     }
 
-    if (!split_store_lane && enable_filters && !solid) {
+    if (!split_store_lane && enable_filters && !solid && fast_large_filter_gate(raw.data(), raw.size())) {
         pipr_filters::Options fopt;
         pipr_filters::ApplyResult filtered = pipr_filters::apply(raw, fopt);
         if (filtered.active()) {
@@ -787,6 +989,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 if (confident_jpeg_win) {
                     use_filters = true;
                     engine_input = std::move(filtered.data);
+                    engine_data = &engine_input;
                     filter_meta = std::move(filtered.metadata);
                     encoded = std::move(filtered_encoded);
                 } else {
@@ -799,11 +1002,12 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                     if (filtered_total < raw_total) {
                         use_filters = true;
                         engine_input = std::move(filtered.data);
+                        engine_data = &engine_input;
                         filter_meta = std::move(filtered.metadata);
                         encoded = std::move(filtered_encoded);
                     } else {
                         fallback = true;
-                        engine_input = raw;
+                        engine_data = &raw;
                         encoded = std::move(raw_encoded);
                     }
                 }
@@ -813,7 +1017,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     }
 
     if (!have_encoded) {
-        encoded = encode_backend(mode, engine_input, threads);
+        encoded = encode_backend(mode, *engine_data, threads);
         if (!encoded.ok) {
             error = encoded.error;
             return false;
@@ -821,7 +1025,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     }
 
     info.filters = use_filters;
-    info.filtered_size = split_store_lane ? raw.size() : engine_input.size();
+    info.filtered_size = split_store_lane ? raw.size() : engine_data->size();
     info.filter_meta_size = filter_meta.size();
     info.backend_size = encoded.bytes.size() - (split_store_lane ? bypass_size : 0);
     std::vector<uint8_t> header = make_header(info);
@@ -833,7 +1037,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     stats.filters = use_filters;
     stats.filter_fallback = fallback;
-    stats.filtered_size = split_store_lane ? raw.size() : engine_input.size();
+    stats.filtered_size = split_store_lane ? raw.size() : engine_data->size();
     stats.meta_size = filter_meta.size();
     stats.archive_size = archive_out.size();
     stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1079,6 +1283,9 @@ inline int cmd_compress(int argc, char **argv) {
     size_t dir_count = 0;
     uint64_t solid_bypass_size = 0;
     size_t solid_filtered_files = 0;
+    std::array<uint8_t, 32> input_sha{};
+    uint32_t input_crc = 0;
+    bool have_input_hash = false;
     if (input_stdin) {
         if (!read_stdin_bounded(raw, error)) {
             std::fprintf(stderr, "pipr: %s\n", error.c_str());
@@ -1105,6 +1312,9 @@ inline int cmd_compress(int argc, char **argv) {
             std::fprintf(stderr, "pipr: %s\n", error.c_str());
             return 1;
         }
+        input_sha = sha.final();
+        input_crc = crc.value();
+        have_input_hash = true;
         file_count = 1;
     }
 
@@ -1112,7 +1322,9 @@ inline int cmd_compress(int argc, char **argv) {
     std::vector<uint8_t> archive;
     CompressStats st;
     if (!compress_raw_stream(raw, solid, opt.mode, threads, !opt.no_filter,
-                                solid && !opt.no_filter ? solid_bypass_size : 0, archive, st, error)) {
+                                solid && !opt.no_filter ? solid_bypass_size : 0, archive, st, error,
+                                have_input_hash ? &input_sha : nullptr,
+                                have_input_hash ? &input_crc : nullptr)) {
         std::fprintf(stderr, "pipr: compression failed: %s\n", error.c_str());
         return 1;
     }
