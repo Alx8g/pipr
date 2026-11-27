@@ -8000,6 +8000,11 @@ static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len, 
     opt.use_lzp = true;
     opt.lzp_min_len = 64;
     opt.allow_store_fallback = true;
+    static const size_t seg_kb = [] {
+        const char *e = std::getenv("PIPR_BWT_SEG_KB");
+        return (e && *e) ? (size_t)std::atoll(e) : (size_t)0;
+    }();
+    if (seg_kb != 0) opt.entropy_segment = seg_kb << 10;
     std::vector<uint8_t> out;
     if (!pipr_bwt::compress(in, len, out, opt)) return {};
     return out;

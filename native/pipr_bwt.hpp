@@ -2344,6 +2344,15 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
 
         // Every byte of L is written by a successful segment decode, and every
         // byte of `work` by the inverse BWT, so neither is zero-filled first.
+        static const bool dtiming = std::getenv("PIPR_BWT_TIMING") != nullptr;
+        auto dt0 = std::chrono::steady_clock::now();
+        auto dsec = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            double d = std::chrono::duration<double>(now - dt0).count();
+            dt0 = now;
+            return d;
+        };
+        double d_ent = 0, d_ibwt = 0, d_lzp = 0;
         std::unique_ptr<uint8_t[]> L(new uint8_t[work_len]);
         std::atomic<bool> decode_ok{true};
         parallel_for_jobs(seg_count, worker_count, [&](size_t si) {
@@ -2354,6 +2363,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             }
         });
         if (!decode_ok.load(std::memory_order_relaxed)) return fail("entropy decode failed");
+        d_ent = dsec();
 
         uint8_t *dst = nullptr;
         if (fixed) {
@@ -2368,6 +2378,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             if (!inverse_bwt_parallel(L.get(), work_len, rate, aux, work.get(), worker_count)) {
                 return fail("inverse bwt failed");
             }
+            d_ibwt = dsec();
             if (!lzp_decode_chunks(work.get(), work_len, lzp_chunks, lzp_esc, lzp_min, lzp_ht, dst, raw_len,
                                    worker_count)) {
                 return fail("lzp decode failed");
@@ -2377,7 +2388,11 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
                 return fail("inverse bwt failed");
             }
         }
+        d_lzp = dsec();
         if (crc32(dst, raw_len) != raw_crc) return fail("raw crc mismatch");
+        if (dtiming)
+            std::fprintf(stderr, "[bwt-dec] work=%zu T=%d ent=%.3fs ibwt=%.3fs lzp=%.3fs crc=%.3fs\n",
+                         (size_t)work_len, (int)worker_count, d_ent, d_ibwt, d_lzp, dsec());
         return true;
     } catch (...) {
         if (grow) grow->clear();
