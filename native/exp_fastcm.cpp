@@ -589,6 +589,8 @@ public:
     }
 
     inline int length() const noexcept { return active_in_byte_ ? match_len_ : 0; }
+    inline uint8_t expected() const noexcept { return expected_byte_; }
+    inline void kill() noexcept { active_in_byte_ = false; match_len_ = 0; }
 
 private:
     struct PairPos { uint32_t p0, p1; };
@@ -1016,6 +1018,8 @@ public:
         update_dense_row(ct0_, total0_, distinct0_, byte);
         ctx8_ = (ctx8_ << 8) | byte;
     }
+
+    inline void shift_only(uint8_t byte) noexcept { ctx8_ = (ctx8_ << 8) | byte; }
 
     inline int bit_p12(int bit_idx, int c0) const noexcept {
         const unsigned n0 = (unsigned)c0 * 2u;
@@ -1445,6 +1449,9 @@ struct DynDict {
 //   bit11(2048): replace t1_+t2_+t3_ (bh[8]) with canonical stem Order-3 (s1_, s2_, s3_, p_salt)
 //   bit12(4096): replace o6_ (bh[3]) with o5_ (5-byte context)
 // ---------------------------------------------------------------------------
+static constexpr int TWO_SPEED_LEVEL_FLAG = 16;
+static inline constexpr int cm_level(int level) noexcept { return level < 0 ? level : (level & 15); }
+
 class Predictor {
 public:
     explicit Predictor(const uint8_t *buf, int level = 1, const DynDict *dict = nullptr,
@@ -1454,16 +1461,16 @@ public:
           bits_(dict_ ? cm_bits : 0),
           o0_((bits_ & 2) ? 512 : 256, 5),
           o1_(((bits_ & 4) ? 512 : 256) * 256, 6),
-          o2_(level < 0 ? 12 : (14 + level), 200),
-          o3_(level < 0 ? 12 : (15 + level), 200),
-          o4_(level < 0 ? 12 : (15 + level), 200),
-          o6_(level < 0 ? 12 : (15 + level), 200),
-          o8_(level < 0 ? 12 : (16 + level), 200),
-          o12_(level < 0 ? 12 : (14 + level), 200),
-          word0_(level < 0 ? 12 : (14 + level), 200),
-          word1_(level < 0 ? 12 : (14 + level), 200),
-          sp13_(level < 0 ? 12 : (13 + level), 200),
-          match_(buf, level < 0 ? 13 : (16 + level), level < 0 ? 12 : (14 + level), false, (bits_ & 128) != 0),
+          o2_(cm_level(level) < 0 ? 12 : (14 + cm_level(level)), 200),
+          o3_(cm_level(level) < 0 ? 12 : (15 + cm_level(level)), 200),
+          o4_(cm_level(level) < 0 ? 12 : (15 + cm_level(level)), 200),
+          o6_(cm_level(level) < 0 ? 12 : (15 + cm_level(level)), 200),
+          o8_(cm_level(level) < 0 ? 12 : (16 + cm_level(level)), 200),
+          o12_(cm_level(level) < 0 ? 12 : (14 + cm_level(level)), 200),
+          word0_(cm_level(level) < 0 ? 12 : (14 + cm_level(level)), 200),
+          word1_(cm_level(level) < 0 ? 12 : (14 + cm_level(level)), 200),
+          sp13_(cm_level(level) < 0 ? 12 : (13 + cm_level(level)), 200),
+          match_(buf, cm_level(level) < 0 ? 13 : (16 + cm_level(level)), cm_level(level) < 0 ? 12 : (14 + cm_level(level)), false, (bits_ & 128) != 0),
           ibword_(16), ibo2_(16),
           mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift),
           mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift),
@@ -1471,6 +1478,8 @@ public:
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate)
     {
+        two_speed_ = level >= 0 && (level & TWO_SPEED_LEVEL_FLAG) != 0;
+        for (int i = 0; i < FAST_CTX; ++i) { fast_p_[i] = 58982; fast_n_[i] = 0; }
         prev_line_.fill(0);
         prev_line2_.fill(0);
         cur_line_.fill(0);
@@ -1498,7 +1507,12 @@ public:
         if (!warm_match_index) match_.reset_index();
     }
 
-    inline void start_byte(uint32_t pos) noexcept {
+    inline void start_byte(uint32_t pos) noexcept { begin_byte(pos); prepare_models(); }
+
+    // Cheap per-byte state that must run for every byte (history, token
+    // state machine, match finder).  prepare_models() does the hashing and
+    // model lookups and is skipped for bytes coded by the two-speed flag.
+    inline void begin_byte(uint32_t pos) noexcept {
         pos_ = pos;
         c1_ = (pos >= 1) ? buf_[pos - 1] : 0;
         c2_ = (pos >= 2) ? buf_[pos - 2] : 0;
@@ -1511,37 +1525,6 @@ public:
         if (!dict_) {
             if (pos >= 1) feed_orig_byte(c1_);
             match_.on_byte(pos);
-
-            uint64_t h2 = (uint64_t)c1_ | ((uint64_t)c2_ << 8);
-            uint64_t h3 = h2 | ((uint64_t)c3_ << 16);
-            uint64_t h4 = h3 | ((uint64_t)c4_ << 24);
-            uint64_t h6 = h4 | ((uint64_t)c5_ << 32) | ((uint64_t)c6_ << 40);
-            uint64_t h8 = h6;
-            if (pos >= 8) std::memcpy(&h8, buf_ + pos - 8, 8);
-            uint64_t h12 = h8;
-            if (pos >= 12) {
-                uint32_t hi4;
-                std::memcpy(&hi4, buf_ + pos - 12, 4);
-                h12 = hash64(h8) ^ ((uint64_t)hi4 * 0x9e3779b97f4a7c15ULL);
-            }
-
-            uint8_t pl_col = (col_ < 512) ? prev_line_[col_] : 0;
-            uint8_t pl_next = (col_ + 1 < 512) ? prev_line_[col_ + 1] : 0;
-
-            bh_[0] = hash64(h2 ^ 0x1111ULL);
-            bh_[1] = hash64(h3 ^ 0x2222ULL);
-            bh_[2] = hash64(h4 ^ 0x3333ULL);
-            bh_[3] = hash64(h6 ^ 0x4444ULL);
-            bh_[4] = hash64(h8 ^ 0x5555ULL);
-            bh_[5] = hash64(h12 ^ 0x6666ULL);
-            bh_[6] = hash64(w0_ ^ ((uint64_t)sep_ << 56) ^ 0x7777ULL);
-            bh_[7] = hash64(w0_ ^ (w1_ * 0x9e3779b97f4a7c15ULL) ^ 0x8888ULL);
-            bh_[8] = hash64(w0_ ^ (w2_ * 0xbf58476d1ce4e5b9ULL) ^ 0x9999ULL);
-            bh_[9] = hash64(((uint64_t)c1_ | ((uint64_t)c3_ << 8) | ((uint64_t)c4_ << 16)) ^ 0xaaaaULL);
-            bh_[10] = hash64(((uint64_t)c2_ | ((uint64_t)c4_ << 8) | ((uint64_t)c6_ << 16)) ^ 0xbbbbULL);
-            bh_[11] = hash64(((uint64_t)pl_col | ((uint64_t)pl_next << 8) | ((uint64_t)c1_ << 16) |
-                              ((uint64_t)(col_ & 63) << 24)) ^ 0xccccULL);
-
             c1_ctx_ = c1_;
             c1_class_ = byte_class(c1_);
             is_b2_ = 0;
@@ -1642,7 +1625,43 @@ public:
             }
 
             match_.on_byte(pos);
+        }
+        fast_eval();
+    }
 
+    inline void prepare_models() noexcept {
+        const uint32_t pos = pos_;
+        if (!dict_) {
+            uint64_t h2 = (uint64_t)c1_ | ((uint64_t)c2_ << 8);
+            uint64_t h3 = h2 | ((uint64_t)c3_ << 16);
+            uint64_t h4 = h3 | ((uint64_t)c4_ << 24);
+            uint64_t h6 = h4 | ((uint64_t)c5_ << 32) | ((uint64_t)c6_ << 40);
+            uint64_t h8 = h6;
+            if (pos >= 8) std::memcpy(&h8, buf_ + pos - 8, 8);
+            uint64_t h12 = h8;
+            if (pos >= 12) {
+                uint32_t hi4;
+                std::memcpy(&hi4, buf_ + pos - 12, 4);
+                h12 = hash64(h8) ^ ((uint64_t)hi4 * 0x9e3779b97f4a7c15ULL);
+            }
+
+            uint8_t pl_col = (col_ < 512) ? prev_line_[col_] : 0;
+            uint8_t pl_next = (col_ + 1 < 512) ? prev_line_[col_ + 1] : 0;
+
+            bh_[0] = hash64(h2 ^ 0x1111ULL);
+            bh_[1] = hash64(h3 ^ 0x2222ULL);
+            bh_[2] = hash64(h4 ^ 0x3333ULL);
+            bh_[3] = hash64(h6 ^ 0x4444ULL);
+            bh_[4] = hash64(h8 ^ 0x5555ULL);
+            bh_[5] = hash64(h12 ^ 0x6666ULL);
+            bh_[6] = hash64(w0_ ^ ((uint64_t)sep_ << 56) ^ 0x7777ULL);
+            bh_[7] = hash64(w0_ ^ (w1_ * 0x9e3779b97f4a7c15ULL) ^ 0x8888ULL);
+            bh_[8] = hash64(w0_ ^ (w2_ * 0xbf58476d1ce4e5b9ULL) ^ 0x9999ULL);
+            bh_[9] = hash64(((uint64_t)c1_ | ((uint64_t)c3_ << 8) | ((uint64_t)c4_ << 16)) ^ 0xaaaaULL);
+            bh_[10] = hash64(((uint64_t)c2_ | ((uint64_t)c4_ << 8) | ((uint64_t)c6_ << 16)) ^ 0xbbbbULL);
+            bh_[11] = hash64(((uint64_t)pl_col | ((uint64_t)pl_next << 8) | ((uint64_t)c1_ << 16) |
+                              ((uint64_t)(col_ & 63) << 24)) ^ 0xccccULL);
+        } else {
             uint64_t h2 = (uint64_t)c1_ | ((uint64_t)c2_ << 8);
             uint64_t h3 = h2 | ((uint64_t)c3_ << 16);
             uint64_t h4 = h3 | ((uint64_t)c4_ << 24);
@@ -1847,6 +1866,38 @@ public:
         if (dict_ == nullptr) ibword_.finish_byte(b);
         else ibo2_.finish_byte(b);
         ppmd_.update(pos_, b);
+        word_hash_byte(b);
+    }
+
+    // ---- two-speed coding (inside long confirmed matches) ----
+    // fast_state(): -1 not eligible, 0 eligible but flag not coded (track only),
+    // 1 code a single is-match flag.  Everything is decided from already-coded
+    // bytes, so encoder and decoder agree.
+    inline int fast_state() const noexcept { return fast_state_; }
+    inline uint8_t fast_expected() const noexcept { return fast_exp_; }
+    inline uint16_t fast_p() const noexcept {
+        const uint16_t p = fast_p_[fast_cx_];
+        return p > 65511 ? (uint16_t)65511 : p;
+    }
+    inline void fast_update(bool hit) noexcept {
+        uint16_t &p = fast_p_[fast_cx_];
+        uint8_t &n = fast_n_[fast_cx_];
+        const int sh = n < 1 ? 1 : (n < 3 ? 2 : (n < 7 ? 3 : (n < 15 ? 4 : (n < 31 ? 5 : 6))));
+        if (n < 255) ++n;
+        if (hit) p = (uint16_t)(p + ((65535u - p) >> sh));
+        else p = (uint16_t)(p - (p >> sh));
+        fast_miss_ = !hit;
+    }
+    // A coded miss proves the copy broke: drop the match lane for this byte so
+    // the mixer does not pay twice for the expected byte.
+    inline void fast_kill() noexcept { if (fast_kill_) match_.kill(); }
+    inline void finish_fast(uint8_t b) noexcept {
+        ppmd_.shift_only(b);
+        word_hash_byte(b);
+    }
+
+private:
+    inline void word_hash_byte(uint8_t b) noexcept {
         const bool isw = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
                          (b >= '0' && b <= '9') || b == '_' || b >= 128;
         if (isw) {
@@ -1859,7 +1910,17 @@ public:
         }
     }
 
-private:
+    inline void fast_eval() noexcept {
+        fast_state_ = -1;
+        if (!two_speed_) return;
+        const int ml = match_.length();
+        if (ml < fast_min_) return;
+        fast_exp_ = match_.expected();
+        const int lb = ml < 16 ? 0 : (ml < 24 ? 1 : (ml < 32 ? 2 : (ml < 48 ? 3 : (ml < 64 ? 4 : (ml < 128 ? 5 : (ml < 512 ? 6 : 7))))));
+        fast_cx_ = (lb << 1) | (fast_miss_ ? 1 : 0);
+        fast_state_ = fast_p_[fast_cx_] >= fast_thr_ ? 1 : 0;
+    }
+
     inline void feed_orig_byte(uint8_t ch) noexcept {
         bool is_w = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                     (ch >= '0' && ch <= '9') || ch == '_' || ch >= 128;
@@ -1978,7 +2039,74 @@ private:
     uint32_t ibm_len_ = 0;
     Mixer mix0_, mix1_, mix2_;
     APM apm0_, apm1_;
+
+    static constexpr int FAST_CTX = 16;
+    bool two_speed_ = false;
+    bool fast_miss_ = false;
+    bool fast_kill_ = true;
+    int fast_state_ = -1;
+    int fast_cx_ = 0;
+    // Flag only after a 48-byte confirmed match, and only while the adaptive
+    // hit rate for that length bucket is at least 62259/65536 (sweep 27 Nov:
+    // enwik1m/lean1m/mozilla1m/numeric_table bytes flat-or-better).
+    int fast_min_ = 48;
+    uint16_t fast_thr_ = 62259;
+    uint8_t fast_exp_ = 0;
+    uint16_t fast_p_[FAST_CTX];
+    uint8_t fast_n_[FAST_CTX];
 };
+
+// Byte-level coding with the two-speed flag.  A hit costs a few dozen
+// instructions instead of 8 full mixed predictions.
+static inline void cm_encode_byte(Predictor &pred, RangeEncoder &enc, uint32_t pos, uint8_t b) noexcept {
+    pred.begin_byte(pos);
+    const int fs = pred.fast_state();
+    if (fs >= 0) {
+        const bool hit = b == pred.fast_expected();
+        if (fs > 0) {
+            enc.encode(hit ? 1 : 0, pred.fast_p());
+            pred.fast_update(hit);
+            if (hit) { pred.finish_fast(b); return; }
+            pred.fast_kill();
+        } else {
+            pred.fast_update(hit);
+        }
+    }
+    pred.prepare_models();
+    for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
+        const int bit = (b >> (7 - bit_idx)) & 1;
+        const uint16_t p = pred.predict_bit(bit_idx);
+        enc.encode(bit, p);
+        pred.update_bit(bit, bit_idx);
+    }
+    pred.finish_byte(b);
+}
+
+static inline uint8_t cm_decode_byte(Predictor &pred, RangeDecoder &dec, uint32_t pos) noexcept {
+    pred.begin_byte(pos);
+    const int fs = pred.fast_state();
+    if (fs > 0) {
+        const bool hit = dec.decode(pred.fast_p()) != 0;
+        pred.fast_update(hit);
+        if (hit) {
+            const uint8_t b = pred.fast_expected();
+            pred.finish_fast(b);
+            return b;
+        }
+        pred.fast_kill();
+    }
+    pred.prepare_models();
+    uint8_t b = 0;
+    for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
+        const uint16_t p = pred.predict_bit(bit_idx);
+        const int bit = dec.decode(p);
+        pred.update_bit(bit, bit_idx);
+        b = (uint8_t)((b << 1) | bit);
+    }
+    if (fs == 0) pred.fast_update(b == pred.fast_expected());
+    pred.finish_byte(b);
+    return b;
+}
 
 static inline void write_uleb128_u32(std::vector<uint8_t> &out, uint32_t v) {
     while (v >= 128) { out.push_back((uint8_t)((v & 0x7f) | 0x80)); v >>= 7; }
@@ -3201,15 +3329,7 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
     Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate);
     RangeEncoder enc(out);
     for (uint32_t pos = 0; pos < len; ++pos) {
-        pred.start_byte(pos);
-        uint8_t b = in[pos];
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            int bit = (b >> (7 - bit_idx)) & 1;
-            uint16_t p = pred.predict_bit(bit_idx);
-            enc.encode(bit, p);
-            pred.update_bit(bit, bit_idx);
-        }
-        pred.finish_byte(b);
+        cm_encode_byte(pred, enc, pos, in[pos]);
     }
     enc.finish();
     return out;
@@ -3377,6 +3497,7 @@ static std::vector<uint8_t> compress_qrecord_detected(const uint8_t *in, uint32_
     return out;
 }
 
+static constexpr size_t QRECORD_DETECT_SAMPLE = 262144;
 static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len) {
     namespace qr = pipr_fusion::qrecord;
     if (!qrecord_fast_gate(in, len)) return {};
@@ -3386,9 +3507,18 @@ static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t l
     // detection statistics are only a hypothesis, while the smaller self-describing
     // payload is the objective general-purpose acceptance criterion.
     std::vector<uint8_t> best;
-    const qr::Detected phase = qr::detect_phase(in, len);
+    // Record-lattice detection is a hypothesis test, not part of the bitstream:
+    // run it on a leading sample (it was ~80% of encode instructions on large
+    // numeric tables) and let the exact transform + size competition below
+    // decide on the full block.
+    size_t dlen = len;
+    {
+        const size_t s = QRECORD_DETECT_SAMPLE;
+        if (s != 0 && s < dlen) dlen = s;
+    }
+    const qr::Detected phase = qr::detect_phase(in, dlen);
     if (phase.stride) best = compress_qrecord_detected(in, len, phase);
-    const qr::Detected aligned = qr::detect(in, len);
+    const qr::Detected aligned = qr::detect(in, dlen);
     if (aligned.stride) {
         std::vector<uint8_t> alt = compress_qrecord_detected(in, len, aligned);
         if (!alt.empty() && (best.empty() || alt.size() < best.size())) best = std::move(alt);
@@ -3426,17 +3556,9 @@ static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
     Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate);
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
-        pred.start_byte(pos);
-        uint8_t b = 0;
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            uint16_t p = pred.predict_bit(bit_idx);
-            int bit = dec.decode(p);
-            pred.update_bit(bit, bit_idx);
-            b = (uint8_t)((b << 1) | bit);
-        }
+        const uint8_t b = cm_decode_byte(pred, dec, pos);
         if (dec.failed()) return false;
         out[pos] = b;
-        pred.finish_byte(b);
     }
     return !dec.failed() && dec.bytes_read() == in_len;
 }
@@ -3451,15 +3573,7 @@ static std::vector<uint8_t> compress_block_capture(const uint8_t *in, uint32_t l
     Predictor &pred = *trained;
     RangeEncoder enc(out);
     for (uint32_t pos = 0; pos < len; ++pos) {
-        pred.start_byte(pos);
-        const uint8_t b = in[pos];
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            const int bit = (b >> (7 - bit_idx)) & 1;
-            const uint16_t p = pred.predict_bit(bit_idx);
-            enc.encode(bit, p);
-            pred.update_bit(bit, bit_idx);
-        }
-        pred.finish_byte(b);
+        cm_encode_byte(pred, enc, pos, in[pos]);
     }
     enc.finish();
     return out;
@@ -3481,15 +3595,7 @@ static std::vector<uint8_t> compress_block_seeded(const uint8_t *seed, uint32_t 
     RangeEncoder enc(out);
     for (uint32_t i = 0; i < blk_len; ++i) {
         const uint32_t pos = seed_len + i;
-        pred.start_byte(pos);
-        const uint8_t b = blk[i];
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            const int bit = (b >> (7 - bit_idx)) & 1;
-            const uint16_t p = pred.predict_bit(bit_idx);
-            enc.encode(bit, p);
-            pred.update_bit(bit, bit_idx);
-        }
-        pred.finish_byte(b);
+        cm_encode_byte(pred, enc, pos, blk[i]);
     }
     enc.finish();
     return out;
@@ -3504,17 +3610,9 @@ static bool decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *
     Predictor &pred = *trained;
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
-        pred.start_byte(pos);
-        uint8_t b = 0;
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            const uint16_t p = pred.predict_bit(bit_idx);
-            const int bit = dec.decode(p);
-            pred.update_bit(bit, bit_idx);
-            b = (uint8_t)((b << 1) | bit);
-        }
+        const uint8_t b = cm_decode_byte(pred, dec, pos);
         if (dec.failed()) return false;
         out[pos] = b;
-        pred.finish_byte(b);
     }
     return !dec.failed() && dec.bytes_read() == in_len;
 }
@@ -3534,18 +3632,10 @@ static bool decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
     RangeDecoder dec(in, in_len);
     for (uint32_t i = 0; i < blk_len; ++i) {
         const uint32_t pos = seed_len + i;
-        pred.start_byte(pos);
-        uint8_t b = 0;
-        for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
-            const uint16_t p = pred.predict_bit(bit_idx);
-            const int bit = dec.decode(p);
-            pred.update_bit(bit, bit_idx);
-            b = (uint8_t)((b << 1) | bit);
-        }
+        const uint8_t b = cm_decode_byte(pred, dec, pos);
         if (dec.failed()) return false;
         work[pos] = b;
         out[i] = b;
-        pred.finish_byte(b);
     }
     return !dec.failed() && dec.bytes_read() == in_len;
 }
@@ -4382,10 +4472,8 @@ public:
         std::array<uint8_t, NCTR_VIRT_BYTES> saved{};
         size_t primed = 0;
         if (use_virtual_ && nctr_uses_virtual_context(cls)) primed = prime_virtual(saved, cls);
-        pred_.start_byte((uint32_t)pos_);
-        encode_byte_dispatch(pred_, enc_, v);
+        cm_encode_byte(pred_, enc_, (uint32_t)pos_, v);
         work_[pos_] = v;
-        pred_.finish_byte(v);
         if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
         if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) {
             virt_.append(v);
@@ -4506,10 +4594,8 @@ public:
         std::array<uint8_t, NCTR_VIRT_BYTES> saved{};
         size_t primed = 0;
         if (use_virtual_ && nctr_uses_virtual_context(cls)) primed = prime_virtual(saved, cls);
-        pred_.start_byte((uint32_t)pos_);
-        uint8_t b = decode_byte_dispatch(pred_, dec_);
+        uint8_t b = cm_decode_byte(pred_, dec_, (uint32_t)pos_);
         work_[pos_] = b;
-        pred_.finish_byte(b);
         if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
         if (cls == NctrByteClass::LiteralOutput || cls == NctrByteClass::StoredOutput) {
             virt_.append(b);
@@ -6752,7 +6838,7 @@ static bool decompress_memory_impl_inner(const std::vector<uint8_t> &comp, int t
         }
         csize -= 16;
     }
-    if ((comp[6] & 0xfcu) != 0 || level < 0 || level > 2) {
+    if ((comp[6] & 0xfcu) != 0 || level < 0 || (level & ~(15 | TWO_SPEED_LEVEL_FLAG)) != 0 || (level & 15) > 2) {
         std::fprintf(stderr, "unsupported archive flags/level\n");
         return false;
     }
@@ -7019,7 +7105,7 @@ inline bool compress_memory(const uint8_t *in, size_t in_len, int threads,
                             CompressResult &out) {
     std::vector<uint8_t> input(in, in + in_len);
     XfmConfig cfg;
-    return compress_memory_impl(input, threads, 2, 0, cfg, out, false);
+    return compress_memory_impl(input, threads, 2 | TWO_SPEED_LEVEL_FLAG, 0, cfg, out, false);
 }
 
 inline bool decompress_memory(const uint8_t *in, size_t in_len, int threads,
@@ -7093,7 +7179,7 @@ int main(int argc, char **argv) {
     std::string outpath = argv[3];
     int threads = (int)std::thread::hardware_concurrency();
     if (threads < 1) threads = 1;
-    int level = 2;
+    int level = 2 | pipr_fastcm::TWO_SPEED_LEVEL_FLAG;
     uint64_t block_size = 0;
     uint64_t max_bytes = 0;
     pipr_fastcm::XfmConfig cfg;
