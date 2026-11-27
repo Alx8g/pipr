@@ -8004,7 +8004,11 @@ static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len, 
         const char *e = std::getenv("PIPR_BWT_SEG_KB");
         return (e && *e) ? (size_t)std::atoll(e) : (size_t)0;
     }();
+    // Blocks of 128 MiB and more code 4 MiB entropy segments instead of
+    // 1 MiB (fewer QLFC model resets; >= 32 segments still feed 8 threads).
+    // Smaller blocks keep 1 MiB, so their bytes are unchanged.
     if (seg_kb != 0) opt.entropy_segment = seg_kb << 10;
+    else if (len >= (128u << 20)) opt.entropy_segment = size_t{4} << 20;
     std::vector<uint8_t> out;
     if (!pipr_bwt::compress(in, len, out, opt)) return {};
     return out;

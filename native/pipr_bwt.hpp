@@ -1988,7 +1988,21 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
         const char *e = std::getenv("PIPR_BWT_FWD_T");
         return (e && *e) ? std::atoi(e) : 0;
     }();
-    const int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
+    // Default (PIPR_BWT_FWD_T unset): parallel only on blocks of 8 MiB or
+    // more and only while the machine is not oversubscribed.  Under load the
+    // per-region barriers dominate: a 16 MB block took 6.6 s at 8T with load
+    // ~45 on 20 threads versus 0.3 s on the quiet machine.  The BWT is unique,
+    // so the thread choice never changes the bytes.
+    int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
+    if (fwd_cfg <= 0 && fwd_t > 1) {
+        if (n < (size_t{8} << 20)) {
+            fwd_t = 1;
+        } else {
+            double la[1] = {0.0};
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            if (getloadavg(la, 1) == 1 && la[0] + (double)fwd_t > 1.25 * (double)hw) fwd_t = 1;
+        }
+    }
     const int32_t rc = fwd_t > 1
         ? pipr_sais::libsais_bwt_aux_omp(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
                                          (int32_t)r, I.data(), (int32_t)fwd_t)
