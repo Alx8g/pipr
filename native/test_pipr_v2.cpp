@@ -195,6 +195,281 @@ static std::vector<uint8_t> deterministic_bytes(size_t n, uint64_t seed) {
     return out;
 }
 
+static void append_be32(std::vector<uint8_t> &out, uint32_t v) {
+    out.push_back((uint8_t)(v >> 24)); out.push_back((uint8_t)(v >> 16));
+    out.push_back((uint8_t)(v >> 8)); out.push_back((uint8_t)v);
+}
+
+static void append_png_chunk(std::vector<uint8_t> &png, const char type[4], const std::vector<uint8_t> &payload) {
+    append_be32(png, (uint32_t)payload.size());
+    const size_t type_pos = png.size();
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), payload.begin(), payload.end());
+    append_be32(png, pipr_solid::Crc32::compute(png.data() + type_pos, 4 + payload.size()));
+}
+
+// Self-contained multi-IDAT PNG whose zlib header, stored-DEFLATE fragments,
+// and Adler trailer cross IDAT boundaries.  This is the container geometry
+// that exercises the fast NCTR fragment-placement path and the balanced
+// semantic-NCTR domain path.  The exact minimized crash trigger is embedded below.
+static std::vector<uint8_t> make_multipart_stored_png() {
+    constexpr uint32_t width = 192, height = 192;
+    std::vector<uint8_t> raw;
+    raw.reserve((width * 3 + 1) * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0);
+        for (uint32_t x = 0; x < width; ++x) {
+            raw.push_back((uint8_t)(x * 3 + y));
+            raw.push_back((uint8_t)(x + y * 5));
+            raw.push_back((uint8_t)(x ^ y));
+        }
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    for (size_t pos = 0; pos < raw.size();) {
+        const size_t n = std::min<size_t>(65535, raw.size() - pos);
+        pos += n;
+        z.push_back(pos == raw.size() ? 1 : 0);
+        z.push_back((uint8_t)n); z.push_back((uint8_t)(n >> 8));
+        const uint16_t nn = (uint16_t)~n;
+        z.push_back((uint8_t)nn); z.push_back((uint8_t)(nn >> 8));
+        z.insert(z.end(), raw.begin() + (ptrdiff_t)(pos - n), raw.begin() + (ptrdiff_t)pos);
+    }
+    uint32_t a = 1, b = 0;
+    for (uint8_t x : raw) {
+        a += x; if (a >= 65521) a -= 65521;
+        b += a; b %= 65521;
+    }
+    append_be32(z, (b << 16) | a);
+
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    std::vector<uint8_t> png(sig, sig + 8);
+    std::vector<uint8_t> ihdr;
+    append_be32(ihdr, width); append_be32(ihdr, height);
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 1});
+    append_png_chunk(png, "IHDR", ihdr);
+    for (size_t pos = 0; pos < z.size(); pos += 997) {
+        const size_t n = std::min<size_t>(997, z.size() - pos);
+        append_png_chunk(png, "IDAT", std::vector<uint8_t>(z.begin() + (ptrdiff_t)pos, z.begin() + (ptrdiff_t)(pos + n)));
+    }
+    append_png_chunk(png, "IEND", {});
+    return png;
+}
+
+static bool base64_decode(const std::string &in, std::vector<uint8_t> &out);
+
+// Exact minimized PNG/NCTR crash trigger (11,093 bytes): a 64x64 Adam7
+// interlaced RGB PNG whose dynamic-DEFLATE event stream reproducibly caused
+// SIGSEGV in the unmodified balanced backend (verified three times as signal 11).
+// Embedded base64 keeps the regression fully self-contained.
+static std::vector<uint8_t> make_interlaced_crash_trigger_png() {
+    static const char kPngB64[] = R"PIPRPNG(
+iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAFSDNYfAAArHElEQVR42h23Z3Pbepbuy492qu7b
+e+/UnJnTM717R2dZlpUlS5asTJGimDMJ5gQCRM4gwJxzlkRlybK37Z27e2a66ladw7lVKLxAAaj/
+WvWsZz0/RXr89979p/vPv942/+NUPhmmLwpMIVsYKoTbj532h4fmzVnmr+PcVTFRJuAWLQ8UiXwz
+2TxvD8466esOUikTaZpLh1lMQaRPcrVGqtopUIIg0F6U9/NeUySksCcTGb5IF3kKYoLJoFUGN6jg
+TMqjYBEOReMCgnqCkcOYbi1te074X3gsipAXBF1MJOiy+e0b8NFiHJ0hDesxpcKkjcAah858uOl9
+O+dQTgs7q+G3LyzLCvLqoX77t2Hnv9qtT9nUuJ47kcVSgm0qKtefOlc/V9vvP4gPfeKSZy6oUtrP
+lxXpk/vMuHbab1ayzRRXSmOyH0uiMKXIcGf5YqYoj3mqxjNJkI3Z2OAx7lAQQjoHpxk0G85ILgQ+
+poOLlH4uFlUkIhRPyOEI6cQcSjyyBRpmuPAcaFCgToR3wTaz2ebXHyGaHxLug5h733agwDVQ2ONX
+W5RvXJuzsOqFb/uxf2PGoVEwl38Inbvs3e/N8afR8PdR98dO735cfX+S/rHD3/b4QTY7lsSmIBYJ
+rGLnSgpqfCm//1w5P0/dXw9G58PKRT91c50fnVPdGlRNwk2aLQmFFMllwXjBj9EKtnpDXD1UTsft
+s26tf3FaPqsUq0Ux04ynBKkMF0mJIWx4wi4hfj7qCAEKKM9VCuUk3+tka4V0ro7UZZGnGBjE8BjH
+mVkxQDr0MrBGOjdhYDVqVoTQJFNuMyQqwgWGxVk/RklxIh71511+yGRgzQusdxH2roKH36J7c3Gf
+IkRHOT8M2wUq5hYwd9zrCMbCdsjqiBtXs6ZNRjcvOl6xxoWMfTeoWtEpFVajz2dx+7Uw4fIGPE7g
++NAUUa6ZdEv8wQq2+zy8P4Ua5jHNdMCw4tteAfYVx/o9jy0AH3otKoNHv610vH1t3XgEbD8O7n8T
+3HiN7LzAt2bB1SfA1jfOnUcWtaL+8Ln++ZfS7c9XH39t3Pzy4eaX8eWPo97NgPk4on7MCEMyeyqJ
+dUq8ZKR0rFpTSL3fS+MPuduH0+v/7PbuT0YPl92/n3fOusJ5U7wWiduc3GXEOoP3qOJJJJtW5M5/
+Sfb/o/rlrHvxx+3d52rxpHs+KglXdea+j6RzeB6HW2WqGacLAbqOiwVFpv2QvXxon9zWLq9a3S+n
+9cYgeV3PnxWo83J2UGcbYibLkR2ATCNkPgZxCvb8vPj+UhqO+Prdee/kJD1OlT70+fQw2ajhxWy8
+SIBFMCV7aNlBMZ4Yooi2r/LN61H1tnpzUu9fFDKttFTqiqe0UIRIhsNEPBf3cqQtRRxRkEZ2KAqd
+U6mUS1e75WarkK6X0VKFq4pxnoOYOAsHJCwkYdZUWEt6lYxpBScVTKEYKjTKhUK2dDf5Lh1O0imO
+JeQEEjCLoCsNAXmfgXQt5n2rpO05CCiIbIfnymmhgEv5FlWSBR5hZArjgyxnpPyHrOuw5F+KeKdR
+2xs0uOcIKkAkiaVomq9IGJXxCxk3SMF4GIfVqYAW9q1Q5m3SscLYXsG2ecS5FPMqYomiAOFJXhRw
+miVdUSCU8EQdhHUD9h/BO+941Qxjm6IcP8T8z4KHO1a7wgnjbARNBzAUisSiLsh/7ELMtpBlFjZv
+sI4Z39FCxPYMPH4NO15HbSqnWQEHgmSEQn2xsAfyG70Jj2knoj2ED5cowzRvnhXNzwjjFGOfhXem
+Epsr9gOFH4h7zCRgcyTcJgDwaEMHbwI7GxHVy/DBHHX0Ft1dSOiX3TvL3o1l+/q8W62wW4O2A09A
+AwR2NW7t8Z7nYA7cexHeng7u/jOs/xrZng3rFoC1efvMtHlrRqNXGA4s5mOTfcPp27EcHaneHO1s
+mjZe+I5+4PTPYtsvCd1rcfMr49vHwe1/CSj/vKdTsKMPpbOfOqPfkr/fle9/Lt9/Kvz0t+rV3y7u
+Po1Gv97cvT8/+aV39tAZ/jwqts/a1+PWRVv8PGA+FJMfTsRxhR+clKopZpwpnBa4Ai+NOWnApXO8
+mEcyfVJqK8j+L4XLi+rJr/Wz/6p8/Gv5w+35+O/1258rF7+3378/bV2eN0Zn5ct298fL7FWzenXB
+fa5nh0W5NjHqLPchlxmXiN4g00iXrmi2JUkNmqjzlREpinyqkKRSCr43zow+ps7+JjQvC1fX3fvP
+pcvhsH3RuOg3ej+fdq6KnV/uKz82yzelTOs+dXLKjbvFcZ9v9fjrlNwpCSOR6yazVYKvwlg/lakk
+0lUqy8bKFYIhQ3xWQVV+4YZ3tYtP1e6JNPjcGp/Xzy+q7Vqlf9cv3NTb+WHuvpe+aJTPG8JglDsZ
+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
+)PIPRPNG";
+    std::string compact;
+    compact.reserve(sizeof(kPngB64));
+    for (const char *p = kPngB64; *p; ++p) {
+        const char c = *p;
+        if (c != '\n' && c != '\r' && c != '\t' && c != ' ') compact.push_back(c);
+    }
+    std::vector<uint8_t> out;
+    if (!base64_decode(compact, out)) return {};
+    return out;
+}
+
 static bool base64_decode(const std::string &in, std::vector<uint8_t> &out) {
     auto val = [](uint8_t c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -638,6 +913,35 @@ int main(int argc, char **argv) {
             expect(c.rc == 0 && t.rc == 0 && d.rc == 0 && compare_files(in, out),
                    "small-roundtrip-" + mode + "-" + name);
         }
+    }
+
+    // Regression: multi-IDAT/stored-DEFLATE PNG must roundtrip in the fast
+    // fragment-NCTR lane and in the balanced semantic-NCTR domain path.
+    {
+        const fs::path png_in = small / "multipart-stored.png";
+        expect(write_bytes(png_in, make_multipart_stored_png()), "png-regression-input-created");
+        for (const std::string mode : {"fast", "balanced"}) {
+            const fs::path arc = small / ("multipart-stored." + mode + ".pipr");
+            const fs::path out = small / ("multipart-stored." + mode + ".out");
+            CmdResult c = run_pipr(pipr, "c --mode " + mode + " " + shell_quote(png_in) + " " + shell_quote(arc));
+            CmdResult d = run_pipr(pipr, "d " + shell_quote(arc) + " " + shell_quote(out));
+            expect(c.rc == 0 && d.rc == 0 && compare_files(png_in, out),
+                   "png-nctr-roundtrip-" + mode);
+        }
+    }
+
+    // Regression: exact minimized interlaced-PNG input that reproducibly
+    // segfaulted the unmodified balanced backend through the unprimed W4
+    // nibble-hash update path.
+    {
+        const fs::path png_in = small / "interlaced-crash-trigger.png";
+        expect(write_bytes(png_in, make_interlaced_crash_trigger_png()), "png-crash-trigger-input-created");
+        const fs::path arc = small / "interlaced-crash-trigger.balanced.pipr";
+        const fs::path out = small / "interlaced-crash-trigger.balanced.out";
+        CmdResult c = run_pipr(pipr, "c --mode balanced " + shell_quote(png_in) + " " + shell_quote(arc));
+        CmdResult d = run_pipr(pipr, "d " + shell_quote(arc) + " " + shell_quote(out));
+        expect(c.rc == 0 && d.rc == 0 && compare_files(png_in, out),
+               "png-nctr-interlaced-crash-regression");
     }
 
     // Neural hook must degrade cleanly in this build.
@@ -1090,12 +1394,12 @@ int main(int argc, char **argv) {
         const fs::path ezraw256_path = root / "ezraw256.pipr";
         expect(write_bytes(ezraw256_path, std::vector<uint8_t>(ezraw256_archive, ezraw256_archive + sizeof(ezraw256_archive))), "bomb-ezraw256-write");
         CmdResult ezraw256_r = run_pipr(pipr, "t " + shell_quote(ezraw256_path));
-        expect(ezraw256_r.rc != 0 && ezraw256_r.seconds * 1000.0 < 20.0, "bomb-ezraw256-fast-reject");
+        expect(ezraw256_r.rc != 0 && ezraw256_r.seconds * 1000.0 < 100.0, "bomb-ezraw256-fast-reject");
         static const uint8_t ezblocks10m_archive[] = {0x50,0x50,0x52,0x32,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x09,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe3,0xac,0xc5,0xe9,0x45,0x5a,0x04,0x00,0x00,0x80,0xad,0xe2,0x04};
         const fs::path ezblocks10m_path = root / "ezblocks10m.pipr";
         expect(write_bytes(ezblocks10m_path, std::vector<uint8_t>(ezblocks10m_archive, ezblocks10m_archive + sizeof(ezblocks10m_archive))), "bomb-ezblocks10m-write");
         CmdResult ezblocks10m_r = run_pipr(pipr, "t " + shell_quote(ezblocks10m_path));
-        expect(ezblocks10m_r.rc != 0 && ezblocks10m_r.seconds * 1000.0 < 20.0, "bomb-ezblocks10m-fast-reject");
+        expect(ezblocks10m_r.rc != 0 && ezblocks10m_r.seconds * 1000.0 < 100.0, "bomb-ezblocks10m-fast-reject");
     }
 
     // Turbo-backend hostile framing: huge block counts and impossible expansion

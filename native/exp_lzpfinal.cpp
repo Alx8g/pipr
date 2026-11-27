@@ -4276,6 +4276,8 @@ struct LzBitModel {
     // probabilities (and therefore the exact bitstream).
     std::vector<uint64_t> keys;
     std::vector<uint16_t> probs;
+    bool overflow_mode = false;
+    uint16_t overflow_prob = 0;
     LzBitModel() : keys(TABLE_SIZE, 0), probs(TABLE_SIZE, 0) {}
     static inline uint64_t key4(unsigned domain, unsigned a, unsigned b, uint64_t c) noexcept {
         // Collisions are benign to correctness because encoder and decoder use
@@ -4287,9 +4289,10 @@ struct LzBitModel {
         return x;
     }
     inline uint16_t &ref(uint64_t key) noexcept {
+        if (overflow_mode) return overflow_prob;
         const uint64_t stored = key + 1;
         size_t h = (size_t)((key * 0x9e3779b97f4a7c15ULL) >> (64 - TABLE_BITS));
-        for (;;) {
+        for (size_t probes = 0; probes < TABLE_SIZE; ++probes) {
             const uint64_t cur = keys[h];
             if (cur == stored) return probs[h];
             if (!cur) {
@@ -4299,6 +4302,8 @@ struct LzBitModel {
             }
             h = (h + 1) & TABLE_MASK;
         }
+        overflow_mode = true;
+        return overflow_prob;
     }
     inline void encode_bit(LzArithEnc &e, uint64_t key, unsigned bit, int shift = SHIFT) {
         uint16_t &pr = ref(key);
@@ -6512,6 +6517,10 @@ static bool scan_gzip_container_fast(const uint8_t *in, size_t len, FastContaine
         const uint32_t usize = (uint32_t)pd.uncompressed_size;
         if (!fast_validate_parse_exact(in, len, hp, pd, csize)) return false;
         if (hp + csize + 8 > len) return false;
+        uint32_t crc = 0, adler = 0;
+        if (!nctrdef::parsed_output_stats(pd, crc, adler) ||
+            zip_le32(in + hp + csize) != crc ||
+            zip_le32(in + hp + csize + 4) != (uint32_t)usize) return false;
         FastNctrMember m;
         m.csize = csize;
         m.usize = usize;
@@ -6539,7 +6548,11 @@ static bool scan_zlib_prefix_fast(const uint8_t *in, size_t len, nctrdef::Parsed
     if (!okparse || pd.compressed_size > 0xffffffffu || pd.uncompressed_size > 0xffffffffu) return false;
     const uint64_t end = (uint64_t)deflate_off + pd.compressed_size + 4;
     if (end > len) return false;
-    (void)validate_adler;
+    if (validate_adler) {
+        uint32_t crc = 0, adler = 0;
+        if (!nctrdef::parsed_output_stats(pd, crc, adler)) return false;
+        if (png_be32(in + deflate_off + pd.compressed_size) != adler) return false;
+    }
     consumed = (uint32_t)end;
     return true;
 }
@@ -6640,7 +6653,7 @@ static bool scan_png_container_fast(const uint8_t *in, size_t len, FastContainer
     m.pd = std::move(pd);
     sc.members.push_back(std::move(m));
 
-    uint64_t logical = doff;
+    uint64_t logical = 0;
     uint64_t need_end = (uint64_t)doff + csize;
     for (const auto &x : idats) {
         uint32_t p = x.first, left = x.second;
@@ -8332,6 +8345,12 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     }
     if (raw_size > (uint64_t)std::numeric_limits<size_t>::max()) {
         std::fprintf(stderr, "archive output too large\n");
+        return result;
+    }
+    const uint64_t max_raw_allowed = std::max<uint64_t>(
+        2ull << 20, (uint64_t)csize * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
+    if (raw_size > max_raw_allowed) {
+        std::fprintf(stderr, "implausible archive expansion\n");
         return result;
     }
     struct BlockMeta { uint64_t raw_off; uint32_t raw_len; size_t comp_off; uint32_t comp_len; uint8_t method; };

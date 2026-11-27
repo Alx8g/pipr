@@ -1615,6 +1615,7 @@ public:
     }
 
     inline void update(int bit) noexcept {
+        if (!st_ptr_) return;
         sm_.update(bit);
         const uint8_t ns = G_ST.next[last_state_][bit];
         *st_ptr_ = ns;
@@ -1731,12 +1732,8 @@ public:
             int w;
             if (__builtin_expect(hit != 0, 1)) {
                 w = __builtin_ctz(hit) >> 3;
-                uint32_t bv, cv;
-                std::memcpy(&bv, bk.b[w], 4);
-                std::memcpy(&cv, bk.c[w] - 1, 4);
-                cv >>= 8;
-                b0[m] = (uint8_t)bv; b1[m] = (uint8_t)(bv >> 8); b2[m] = (uint8_t)(bv >> 16);
-                c0[m] = (uint8_t)cv; c1[m] = (uint8_t)(cv >> 8); c2[m] = (uint8_t)(cv >> 16);
+                b0[m] = bk.b[w][0]; b1[m] = bk.b[w][1]; b2[m] = bk.b[w][2];
+                c0[m] = bk.c[w][0]; c1[m] = bk.c[w][1]; c2[m] = bk.c[w][2];
                 // Higher order models have lower escape noise; esc scaled cleanly
                 ev[m] = (uint16_t)(1u + (bk.esc[w] >> 1));
                 hmask |= (1u << m);
@@ -1949,12 +1946,8 @@ public:
             int w;
             if (__builtin_expect(hit != 0, 1)) {
                 w = __builtin_ctz(hit) >> 3;
-                uint32_t bv, cv;
-                std::memcpy(&bv, bk.b[w], 4);
-                std::memcpy(&cv, bk.c[w] - 1, 4);
-                cv >>= 8;
-                b0[m] = (uint8_t)bv; b1[m] = (uint8_t)(bv >> 8); b2[m] = (uint8_t)(bv >> 16);
-                c0[m] = (uint8_t)cv; c1[m] = (uint8_t)(cv >> 8); c2[m] = (uint8_t)(cv >> 16);
+                b0[m] = bk.b[w][0]; b1[m] = bk.b[w][1]; b2[m] = bk.b[w][2];
+                c0[m] = bk.c[w][0]; c1[m] = bk.c[w][1]; c2[m] = bk.c[w][2];
                 ev[m] = (uint16_t)(1u + (bk.esc[w] >> 1));
                 hmask |= (1u << m);
             } else {
@@ -15840,8 +15833,10 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
     }
-    if (use_nctr && stream_size > std::max<uint64_t>(65536, (uint64_t)csize * CM_MAX_EXPANSION_RATIO + 65536)) {
-        std::fprintf(stderr, "implausible NCTR stream expansion\n");
+    const uint64_t max_stream_allowed = std::max<uint64_t>(
+        2ull << 20, (uint64_t)csize * CM_MAX_EXPANSION_RATIO + (1ull << 20));
+    if (stream_size > max_stream_allowed) {
+        std::fprintf(stderr, "implausible archive stream expansion\n");
         return result;
     }
     if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return result; }

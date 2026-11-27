@@ -1646,6 +1646,7 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
 inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len,
                               const PayloadInfo &info, uint8_t *out) {
     if (!xfm || !out || info.row_count < MIN_FRAMES) return false;
+    if ((uint64_t)info.row_count > (uint64_t)raw_len + 1) return false;
     const uint8_t *p = xfm;
     const uint8_t *end = xfm + xfm_len;
     const size_t nrows = info.row_count;
