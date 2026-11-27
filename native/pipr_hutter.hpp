@@ -824,6 +824,11 @@ struct Options {
     int wrt = 1;      // word transform: 0 off, 1 words, 2 words absorbing a leading space
     int backend = 1;  // 0: parallel context-mixing lanes, 1: one big BWT block + parallel QLFC segments,
                       // 2: one big BWT block + parallel context-mixing segments
+    int lzp = 1;          // backend 1: LZP pre-pass before the BWT
+    int lzp_min = 64;     // backend 1: LZP minimum match length
+    int qsegs = 8;        // backend 1: number of parallel QLFC segments
+    int dict_order = 0;   // word transform tier order: 0 by suffix, 1 by prefix, 2 by frequency
+    int bwt_blocks = 1;   // backends 1/2: independent BWT blocks built in parallel (1 = whole input)
 };
 
 inline int auto_ht_bits(size_t lane_bytes) {
@@ -868,6 +873,9 @@ inline void run_parallel(int jobs, int threads, F &&fn) {
 #ifndef H50_BCM_LR
 #define H50_BCM_LR 4
 #endif
+#ifndef H50_BCM_T3
+#define H50_BCM_T3 1
+#endif
 
 struct BcmModel {
     const Tables *tp = &T();
@@ -875,6 +883,8 @@ struct BcmModel {
     std::vector<uint16_t> t2;  // [hash(c2, c1) & 0xffff][c0]
     uint16_t t0[256];
     uint16_t trun[8][8];
+    std::vector<uint16_t> t3;  // [c1][run bucket][c0]
+    uint16_t *r3 = nullptr;
     std::vector<int16_t> wA, wB;
     alignas(16) int16_t xs[8];
     APM a1{8 * 256}, a2{65536};
@@ -886,12 +896,13 @@ struct BcmModel {
     BcmModel() {
         t1.assign((size_t)256 * 256 * 2, 32768);
         t2.assign((size_t)65536 * 256, 32768);
+        t3.assign((size_t)256 * 8 * 256, 32768);
         for (auto &v : t0) v = 32768;
         for (auto &r : trun) for (auto &v : r) v = 49152;
         wA.assign((size_t)64 * 8, 0);
         wB.assign((size_t)256 * 8, 0);
-        for (size_t i = 0; i < wA.size(); ++i) wA[i] = (i % 8) < 6 ? 2400 : 0;
-        for (size_t i = 0; i < wB.size(); ++i) wB[i] = (i % 8) < 6 ? 2400 : 0;
+        for (size_t i = 0; i < wA.size(); ++i) wA[i] = (i % 8) < 7 ? 2400 : 0;
+        for (size_t i = 0; i < wB.size(); ++i) wB[i] = (i % 8) < 7 ? 2400 : 0;
         for (auto &v : xs) v = 0;
         set_rows();
     }
@@ -919,6 +930,7 @@ struct BcmModel {
     }
     H50_INLINE void set_rows() {
         r1 = &t1[(size_t)c1 * 512];
+        r3 = &t3[((size_t)c1 * 8 + rlb) * 256];
         r2 = &t2[(size_t)((hc(c2, c1) >> 16) & 0xffff) * 256];
         __builtin_prefetch(r2);
         __builtin_prefetch(r2 + 32);
@@ -944,6 +956,9 @@ struct BcmModel {
             xs[4] = 0;
         }
         xs[5] = 256;
+#if H50_BCM_T3
+        xs[6] = t.st[r3[c0] >> 4];
+#endif
         selA = (int)(rlb * 8 + bitpos);
         selB = (int)c0;
         int dA = dot8(xs, &wA[(size_t)selA * 8]) >> 13;
@@ -966,6 +981,9 @@ struct BcmModel {
         sl = (uint16_t)(sl + ((tg - (int)sl) >> H50_BCM_R1S));
         u2 = (uint16_t)(u2 + ((tg - (int)u2) >> H50_BCM_R2));
         u0 = (uint16_t)(u0 + ((tg - (int)u0) >> 6));
+#if H50_BCM_T3
+        r3[c0] = (uint16_t)(r3[c0] + ((tg - (int)r3[c0]) >> 5));
+#endif
         if (eb >= 0) {
             uint16_t &r = trun[rlb][bitpos];
             r = (uint16_t)(r + (((y == eb) ? 65535 : 0) - (int)r) / 32);
@@ -1115,7 +1133,7 @@ inline bool compress(const uint8_t *in, size_t n, const Options &opt, std::vecto
 
     pipr_hwrt::Dict dict;
     bool use_wrt = false;
-    if (opt.wrt && n >= ((size_t)64 << 10)) use_wrt = pipr_hwrt::build(in, n, dict, nullptr, (size_t)256 << 20, opt.threads, opt.wrt >= 2 ? 1 : 0);
+    if (opt.wrt && n >= ((size_t)64 << 10)) use_wrt = pipr_hwrt::build(in, n, dict, nullptr, (size_t)256 << 20, opt.threads, opt.wrt >= 2 ? 1 : 0, opt.dict_order);
     if (use_wrt) set_word_mask(prm, dict);
     if (use_wrt) {
         out[5] |= 1;
@@ -1156,23 +1174,43 @@ inline bool compress(const uint8_t *in, size_t n, const Options &opt, std::vecto
         } else {
             for (int l = 0; l < L; ++l) coded[(size_t)l] = off[(size_t)l + 1] - off[(size_t)l];
         }
-        std::vector<uint8_t> payload;
-        if (opt.backend == 2) {
-            out[5] |= 4;
-            if (!bwt_bcm_encode(work, work_n, opt.threads, payload)) return false;
-        } else {
-            pipr_bwt::Options bo;
-            bo.threads = opt.threads;
-            bo.entropy_segment = std::max<size_t>((size_t)4 << 20, (work_n + 7) / 8);
-            bo.allow_store_fallback = true;
-            if (!pipr_bwt::compress(work, work_n, payload, bo)) return false;
+        // BWT blocks are groups of whole transform segments
+        const int NB = std::max(1, std::min(opt.bwt_blocks, L));
+        std::vector<size_t> boff((size_t)NB + 1, 0);
+        for (int b = 0; b <= NB; ++b) {
+            const int seg_end = (int)((int64_t)L * b / NB);
+            size_t s0 = 0;
+            for (int l = 0; l < seg_end; ++l) s0 += coded[(size_t)l];
+            boff[(size_t)b] = s0;
         }
+        if (opt.backend == 2) out[5] |= 4;
+        std::vector<std::vector<uint8_t>> pay((size_t)NB);
+        std::atomic<int> bad{0};
+        const int inner = std::max(1, opt.threads / NB);
+        run_parallel(NB, NB, [&](int b) {
+            const uint8_t *bw = work + boff[(size_t)b];
+            const size_t bn = boff[(size_t)b + 1] - boff[(size_t)b];
+            if (opt.backend == 2) {
+                if (!bwt_bcm_encode(bw, bn, inner, pay[(size_t)b])) bad = 1;
+            } else {
+                pipr_bwt::Options bo;
+                bo.threads = inner;
+                const int qs = std::max(1, opt.qsegs / NB);
+                bo.entropy_segment = std::max<size_t>((size_t)4 << 20, (bn + (size_t)qs - 1) / (size_t)qs);
+                bo.use_lzp = opt.lzp != 0;
+                bo.lzp_min_len = opt.lzp_min;
+                bo.allow_store_fallback = true;
+                if (!pipr_bwt::compress(bw, bn, pay[(size_t)b], bo)) bad = 1;
+            }
+        });
+        if (bad) return false;
         for (int l = 0; l < L; ++l) {
             put64(out, off[(size_t)l + 1] - off[(size_t)l]);
             put64(out, coded[(size_t)l]);
         }
-        put64(out, payload.size());
-        out.insert(out.end(), payload.begin(), payload.end());
+        put64(out, (uint64_t)NB);
+        for (auto &v : pay) put64(out, v.size());
+        for (auto &v : pay) out.insert(out.end(), v.begin(), v.end());
         if (stats) { stats->coded_bytes = work_n; stats->lanes = L; stats->wrt = use_wrt; }
         return true;
     }
@@ -1257,28 +1295,41 @@ inline bool decompress(const uint8_t *a, size_t an, int threads, std::vector<uin
             rsum += rn[(size_t)l]; csum += cn[(size_t)l];
             if (cn[(size_t)l] > 2 * rn[(size_t)l] + 16) { err = "corrupt segment table"; return false; }
         }
-        const uint64_t psz = get64(a + p);
-        p += 8;
-        if (rsum != n || psz > an - p) { err = "corrupt segment table"; return false; }
+        if (rsum != n || an - p < 8) { err = "corrupt segment table"; return false; }
         if (!use_wrt && csum != n) { err = "corrupt segment table"; return false; }
-        std::vector<uint8_t> t;
-        if (flags & 4) {
-            if (!bwt_bcm_decode(a + p, (size_t)psz, (size_t)csum, threads, t)) { err = "bwt-cm stage failed"; return false; }
-        } else {
-            std::string berr;
-            if (!pipr_bwt::decompress(a + p, (size_t)psz, t, threads, &berr, std::max<uint64_t>(csum, 1))) {
-                err = "bwt stage: " + berr;
-                return false;
-            }
-        }
-        if (t.size() != csum) { err = "bwt stage size mismatch"; return false; }
-        if (!use_wrt) { out.swap(t); return true; }
+        const uint64_t NB = get64(a + p);
+        p += 8;
+        if (NB < 1 || NB > (uint64_t)L || an - p < 8 * NB) { err = "corrupt block table"; return false; }
+        std::vector<uint64_t> bsz((size_t)NB), bpo((size_t)NB);
+        uint64_t bt = 0;
+        for (size_t b = 0; b < NB; ++b) { bsz[b] = get64(a + p + 8 * b); bpo[b] = bt; bt += bsz[b]; }
+        p += 8 * (size_t)NB;
+        if (bt > an - p) { err = "corrupt block table"; return false; }
+        std::vector<std::vector<uint8_t>> tb((size_t)NB);
         std::atomic<int> bad{0};
-        run_parallel(L, threads, [&](int l) {
-            const size_t li = (size_t)l;
-            if (!pipr_hwrt::decode(dict, t.data() + co[li], (size_t)cn[li], out.data() + ro[li], (size_t)rn[li])) bad = 1;
+        const int inner = std::max(1, threads / (int)NB);
+        run_parallel((int)NB, (int)NB, [&](int b) {
+            const int s0 = (int)((int64_t)L * b / (int64_t)NB), s1 = (int)((int64_t)L * (b + 1) / (int64_t)NB);
+            uint64_t want = 0;
+            for (int l = s0; l < s1; ++l) want += cn[(size_t)l];
+            std::vector<uint8_t> &t = tb[(size_t)b];
+            if (flags & 4) {
+                if (!bwt_bcm_decode(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], (size_t)want, inner, t)) { bad = 1; return; }
+            } else {
+                std::string berr;
+                if (!pipr_bwt::decompress(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], t, inner, &berr, std::max<uint64_t>(want, 1))) { bad = 1; return; }
+            }
+            if (t.size() != want) { bad = 1; return; }
+            if (!use_wrt) { std::memcpy(out.data() + ro[(size_t)s0], t.data(), t.size()); return; }
+            size_t q = 0;
+            for (int l = s0; l < s1; ++l) {
+                const size_t li = (size_t)l;
+                if (!pipr_hwrt::decode(dict, t.data() + q, (size_t)cn[li], out.data() + ro[li], (size_t)rn[li])) bad = 1;
+                q += (size_t)cn[li];
+            }
+            std::vector<uint8_t>().swap(t);
         });
-        if (bad) { err = "word transform decode failed"; return false; }
+        if (bad) { err = "bwt block or word transform decode failed"; return false; }
         return true;
     }
     if (an < p + 24 * (size_t)L) { err = "truncated lane table"; return false; }

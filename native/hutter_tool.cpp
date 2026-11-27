@@ -43,6 +43,11 @@ int main(int argc, char **argv) {
         else if (a == "-H" && i + 1 < argc) opt.ht_bits = std::atoi(argv[++i]);
         else if (a == "-W" && i + 1 < argc) opt.wrt = std::atoi(argv[++i]);
         else if (a == "-B" && i + 1 < argc) opt.backend = std::atoi(argv[++i]);
+        else if (a == "-Z" && i + 1 < argc) opt.lzp = std::atoi(argv[++i]);
+        else if (a == "-M" && i + 1 < argc) opt.lzp_min = std::atoi(argv[++i]);
+        else if (a == "-S" && i + 1 < argc) opt.qsegs = std::atoi(argv[++i]);
+        else if (a == "-O" && i + 1 < argc) opt.dict_order = std::atoi(argv[++i]);
+        else if (a == "-K" && i + 1 < argc) opt.bwt_blocks = std::atoi(argv[++i]);
         else files.push_back(argv[i]);
     }
     if (cmd == 'w') {  // write the word-transformed stream (whole input as one segment) + dictionary

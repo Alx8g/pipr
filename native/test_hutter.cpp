@@ -18,16 +18,20 @@ static std::vector<uint8_t> slurp(const char *f) {
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(s)), std::istreambuf_iterator<char>());
 }
 
-static void rt_engine(const std::vector<uint8_t> &in, int lanes, int wrt, const std::string &name) {
+static void rt_engine(const std::vector<uint8_t> &in, int lanes, int wrt, const std::string &name, int backend = 1,
+                      int blocks = 1) {
     pipr_hutter::Options o;
     o.lanes = lanes;
     o.threads = 4;
     o.wrt = wrt;
+    o.backend = backend;
+    o.bwt_blocks = blocks;
     std::vector<uint8_t> c, d;
     pipr_hutter::compress(in.data(), in.size(), o, c);
     std::string err;
     const bool ok = pipr_hutter::decompress(c.data(), c.size(), 3, d, err);
     expect(ok && d == in, "engine " + name + " L=" + std::to_string(lanes) + " W=" + std::to_string(wrt) +
+                              " B=" + std::to_string(backend) + " K=" + std::to_string(blocks) +
                               (ok ? "" : " err=" + err));
     // truncation must fail cleanly or produce a mismatch, never crash
     if (c.size() > 40) {
@@ -108,7 +112,10 @@ int main(int argc, char **argv) {
             rt_wrt(t, 1, name);
             rt_wrt(t, 0, name);
             for (int lanes : {1, 3, 8})
-                for (int wrt : {0, 1, 2}) rt_engine(t, lanes, wrt, name);
+                for (int wrt : {0, 1, 2})
+                    for (int be : {0, 1, 2}) rt_engine(t, lanes, wrt, name, be, 1);
+            for (int blocks : {2, 3, 8}) rt_engine(t, 8, 1, name, 1, blocks);
+            rt_engine(t, 8, 0, name, 1, 3);
         }
     }
     for (int i = 1; i < argc; ++i) {
@@ -116,7 +123,9 @@ int main(int argc, char **argv) {
         const char *b = std::strrchr(argv[i], '/');
         const std::string name = b ? b + 1 : argv[i];
         rt_wrt(in, 1, name);
-        rt_engine(in, 8, 2, name);
+        rt_engine(in, 8, 1, name, 1, 1);
+        rt_engine(in, 8, 1, name, 1, 2);
+        rt_engine(in, 8, 1, name, 0, 1);
     }
     std::printf("test_hutter: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

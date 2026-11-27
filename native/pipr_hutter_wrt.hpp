@@ -174,7 +174,7 @@ inline void count_chunk(const uint8_t *in, size_t i, size_t e, StrTab &cnt) {
 }
 
 inline bool build(const uint8_t *in, size_t n, Dict &d, BuildStats *bs = nullptr, size_t sample_cap = (size_t)256 << 20,
-                  int threads = 1, int spmode = 1) {
+                  int threads = 1, int spmode = 1, int tier_order = 0) {
     threads = std::max(1, std::min(threads, 16));
     uint64_t hist[256] = {0};
     {
@@ -278,8 +278,13 @@ inline bool build(const uint8_t *in, size_t n, Dict &d, BuildStats *bs = nullptr
     auto by_suffix = [](const std::string &a, const std::string &b) {
         return std::lexicographical_compare(a.rbegin(), a.rend(), b.rbegin(), b.rend());
     };
-    std::sort(t2.begin(), t2.end(), by_suffix);
-    std::sort(t3.begin(), t3.end(), by_suffix);
+    if (tier_order == 0) {
+        std::sort(t2.begin(), t2.end(), by_suffix);
+        std::sort(t3.begin(), t3.end(), by_suffix);
+    } else if (tier_order == 1) {
+        std::sort(t2.begin(), t2.end());
+        std::sort(t3.begin(), t3.end());
+    }
     d.words.clear();
     d.words.insert(d.words.end(), t1.begin(), t1.end());
     // pad tier 1 so tier 2 starts at rank A
