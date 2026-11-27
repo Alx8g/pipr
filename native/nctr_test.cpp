@@ -731,6 +731,236 @@ static Counts run_predictive_deflate_tests() {
     return c;
 }
 
+struct ZipTestEnt {
+    std::string name;
+    std::vector<uint8_t> payload;
+};
+
+static std::vector<uint8_t> make_zip_test_archive(const std::vector<ZipTestEnt> &input) {
+    struct Ent {
+        std::string name;
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> comp;
+        uint32_t crc = 0;
+        size_t off = 0;
+    };
+    std::vector<Ent> ents;
+    for (const ZipTestEnt &x : input) {
+        Ent e;
+        e.name = x.name;
+        e.payload = x.payload;
+        e.comp = nctr::zdeflate::deflate_exact(x.payload.data(), x.payload.size(), 6, 8);
+        e.crc = crc32_bytes(x.payload);
+        ents.push_back(std::move(e));
+    }
+    std::vector<uint8_t> out;
+    for (Ent &e : ents) {
+        e.off = out.size();
+        append_le32(out, 0x04034b50u);
+        append_le16(out, 20);
+        append_le16(out, 0);
+        append_le16(out, 8);
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le32(out, e.crc);
+        append_le32(out, (uint32_t)e.comp.size());
+        append_le32(out, (uint32_t)e.payload.size());
+        append_le16(out, (uint16_t)e.name.size());
+        append_le16(out, 0);
+        out.insert(out.end(), e.name.begin(), e.name.end());
+        out.insert(out.end(), e.comp.begin(), e.comp.end());
+    }
+    size_t cdstart = out.size();
+    for (const Ent &e : ents) {
+        append_le32(out, 0x02014b50u);
+        append_le16(out, 20);
+        append_le16(out, 20);
+        append_le16(out, 0);
+        append_le16(out, 8);
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le32(out, e.crc);
+        append_le32(out, (uint32_t)e.comp.size());
+        append_le32(out, (uint32_t)e.payload.size());
+        append_le16(out, (uint16_t)e.name.size());
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le16(out, 0);
+        append_le32(out, 0);
+        append_le32(out, (uint32_t)e.off);
+        out.insert(out.end(), e.name.begin(), e.name.end());
+    }
+    size_t cdlen = out.size() - cdstart;
+    append_le32(out, 0x06054b50u);
+    append_le16(out, 0);
+    append_le16(out, 0);
+    append_le16(out, (uint16_t)ents.size());
+    append_le16(out, (uint16_t)ents.size());
+    append_le32(out, (uint32_t)cdlen);
+    append_le32(out, (uint32_t)cdstart);
+    append_le16(out, 0);
+    return out;
+}
+
+static std::vector<uint8_t> make_group_test_gif(unsigned w, unsigned h) {
+    std::vector<uint8_t> pixels((size_t)w * h);
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            pixels[(size_t)y * w + x] = (uint8_t)(((x / 3) * 5 + (y / 4) * 11 + ((x / 9) == (y / 8) ? 2 : 0)) & 31);
+        }
+    }
+    std::vector<uint8_t> lzw = nctr::gif_lzw_encode_greedy(pixels.data(), pixels.size(), 8, {});
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'G','I','F','8','9','a'});
+    append_le16(out, (uint16_t)w);
+    append_le16(out, (uint16_t)h);
+    out.push_back(0x87);
+    out.push_back(0);
+    out.push_back(0);
+    for (unsigned i = 0; i < 768; ++i) out.push_back((uint8_t)i);
+    out.push_back(0x2c);
+    append_le16(out, 0);
+    append_le16(out, 0);
+    append_le16(out, (uint16_t)w);
+    append_le16(out, (uint16_t)h);
+    out.push_back(0);
+    out.push_back(8);
+    size_t pos = 0;
+    while (pos < lzw.size()) {
+        size_t n = std::min<size_t>(255, lzw.size() - pos);
+        out.push_back((uint8_t)n);
+        out.insert(out.end(), lzw.begin() + (ptrdiff_t)pos, lzw.begin() + (ptrdiff_t)(pos + n));
+        pos += n;
+    }
+    out.push_back(0);
+    out.push_back(0x3b);
+    return out;
+}
+
+static Counts run_grouped_zip_gif_tests() {
+    Counts c;
+    auto expect_true = [&](bool ok, const std::string &name) {
+        if (ok) ++c.pass;
+        else {
+            std::cerr << "FAIL " << name << "\n";
+            ++c.fail;
+        }
+    };
+
+    std::vector<uint8_t> gif = make_group_test_gif(32, 24);
+    nctr::GifTransform xf = nctr::build_gif_pixel_transform(gif.data(), gif.size());
+    expect_true(xf.ok, "synthetic GIF pixel transform is accepted");
+    std::vector<uint8_t> inv;
+    expect_true(xf.ok && nctr::inverse_gif_pixel_transform(xf.bytes.data(), xf.bytes.size(), inv) && bytes_equal(inv, gif),
+                "synthetic GIF pixel transform inverse is bit-exact");
+    std::vector<uint8_t> corrupt_gif = xf.bytes;
+    if (!corrupt_gif.empty()) corrupt_gif.back() ^= 1;
+    bool bad_accepted = false;
+    try {
+        std::vector<uint8_t> tmp;
+        bad_accepted = nctr::inverse_gif_pixel_transform(corrupt_gif.data(), corrupt_gif.size(), tmp);
+    } catch (const std::exception &) {
+        bad_accepted = false;
+    }
+    expect_true(!bad_accepted, "corrupted GIF transform is rejected");
+
+    std::vector<uint8_t> text1 = pattern_bytes(1200, 21);
+    for (uint8_t &b : text1) b = (uint8_t)(32 + (b % 90));
+    std::vector<uint8_t> text2 = pattern_bytes(1500, 22);
+    for (uint8_t &b : text2) b = (uint8_t)(32 + (b % 90));
+    std::vector<uint8_t> text3 = pattern_bytes(1100, 23);
+    for (uint8_t &b : text3) b = (uint8_t)(32 + (b % 90));
+    std::vector<uint8_t> zip = make_zip_test_archive({
+        {"images/a.gif", gif},
+        {"locale/b.dtd", text1},
+        {"images/c.gif", gif},
+        {"locale/d.properties", text2},
+        {"help/e.html", text3},
+    });
+    nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(zip.data(), zip.size());
+    expect_true(scan.members.size() == 5, "grouped ZIP scanner accepts all five members");
+    if (scan.members.size() == 5) {
+        bool monotonic_logical = true;
+        bool physical_identity = true;
+        bool saw_row = false;
+        for (size_t i = 0; i < scan.members.size(); ++i) {
+            if (i && scan.members[i].data_start < scan.members[i - 1].data_start) monotonic_logical = false;
+            if (!scan.members[i].fragments.empty() && scan.members[i].fragments.front().outer_offset != scan.members[i].data_start) physical_identity = false;
+            if (scan.members[i].png_row_bytes == 32) saw_row = true;
+        }
+        expect_true(monotonic_logical, "grouped member logical positions remain monotonic");
+        expect_true(!physical_identity, "grouped member emission order differs from physical ZIP order");
+        expect_true(saw_row, "GIF pixel transform exposes raster row stride");
+        try {
+            std::vector<uint8_t> residual = nctr::excise_deflate_residual(zip.data(), zip.size(), scan.members);
+            std::vector<uint8_t> rebuilt = nctr::reconstruct_outer_bytes(residual.data(), residual.size(), zip.size(), scan.members);
+            expect_true(bytes_equal(rebuilt, zip), "grouped ZIP direct reconstruction is bit-exact");
+            std::vector<uint8_t> logical = nctr::serialize_nctr_logical(scan.members);
+            std::vector<nctr::ZipMember> decoded = nctr::deserialize_nctr_logical(logical.data(), logical.size());
+            std::vector<uint8_t> rebuilt2 = nctr::reconstruct_outer_bytes(residual.data(), residual.size(), zip.size(), decoded);
+            expect_true(bytes_equal(rebuilt2, zip), "grouped ZIP serialized reconstruction is bit-exact");
+
+            std::vector<nctr::ZipMember> overlap = decoded;
+            if (overlap.size() >= 2 && !overlap[0].fragments.empty() && !overlap[1].fragments.empty()) {
+                overlap[1].fragments[0].outer_offset = overlap[0].fragments[0].outer_offset;
+                bool accepted = true;
+                try {
+                    (void)nctr::reconstruct_outer_bytes(residual.data(), residual.size(), zip.size(), overlap);
+                } catch (const std::exception &) {
+                    accepted = false;
+                }
+                expect_true(!accepted, "overlapping grouped member fragments are rejected");
+            } else {
+                expect_true(false, "grouped overlap corruption test has explicit fragments");
+            }
+            std::vector<nctr::ZipMember> oob = decoded;
+            if (!oob.empty() && !oob[0].fragments.empty()) {
+                oob[0].fragments[0].outer_offset = zip.size() + 100;
+                bool accepted = true;
+                try {
+                    (void)nctr::reconstruct_outer_bytes(residual.data(), residual.size(), zip.size(), oob);
+                } catch (const std::exception &) {
+                    accepted = false;
+                }
+                expect_true(!accepted, "out-of-range grouped member fragments are rejected");
+            } else {
+                expect_true(false, "grouped OOB corruption test has explicit fragments");
+            }
+
+            size_t pos = 8;
+            uint64_t v = 0;
+            std::vector<std::pair<size_t, uint64_t>> idx_positions;
+            bool parse_header = nctr::read_uv(logical.data(), logical.size(), pos, v);
+            uint64_t nextended = 0;
+            parse_header = parse_header && nctr::read_uv(logical.data(), logical.size(), pos, nextended);
+            for (uint64_t ei = 0; parse_header && ei < nextended; ++ei) {
+                size_t ipos = pos;
+                parse_header = nctr::read_uv(logical.data(), logical.size(), pos, v);
+                idx_positions.push_back({ipos, v});
+                for (unsigned k = 0; k < 4 && parse_header; ++k) parse_header = nctr::read_uv(logical.data(), logical.size(), pos, v);
+                parse_header = parse_header && nctr::read_uv(logical.data(), logical.size(), pos, v);
+            }
+            if (parse_header && idx_positions.size() >= 2 && idx_positions[0].second < 128 && idx_positions[1].second < 128) {
+                std::vector<uint8_t> dup = logical;
+                dup[idx_positions[1].first] = (uint8_t)idx_positions[0].second;
+                bool accepted = true;
+                try {
+                    (void)nctr::deserialize_nctr_logical(dup.data(), dup.size());
+                } catch (const std::exception &) {
+                    accepted = false;
+                }
+                expect_true(!accepted, "duplicate grouped member extension permutation index is rejected");
+            } else {
+                expect_true(false, "grouped serialized extension header is present for corruption test");
+            }
+        } catch (const std::exception &) {
+            expect_true(false, "grouped ZIP roundtrip throws");
+        }
+    }
+    return c;
+}
+
 int main(int argc, char **argv) {
     fs::path golden = argc > 1 ? fs::path(argv[1]) : fs::path("/tmp/pipr2/nctr_oracle/cmp_artifacts");
     const bool have_golden = fs::is_directory(golden);
@@ -751,6 +981,7 @@ int main(int argc, char **argv) {
     Counts zipdd_c = run_zip_descriptor_tests();
     Counts v2_c = run_v2_parse_invariants();
     Counts predictive_c = run_predictive_deflate_tests();
+    Counts grouped_c = run_grouped_zip_gif_tests();
 
     if (have_golden) std::cout << "golden_bitexact: " << golden_c.pass << " pass, " << golden_c.fail << " fail\n";
     else std::cout << "golden_bitexact: skipped (external oracle absent)\n";
@@ -766,8 +997,9 @@ int main(int argc, char **argv) {
     std::cout << "zip_descriptors: " << zipdd_c.pass << " pass, " << zipdd_c.fail << " fail\n";
     std::cout << "v2_parse_invariants: " << v2_c.pass << " pass, " << v2_c.fail << " fail\n";
     std::cout << "predictive_deflate: " << predictive_c.pass << " pass, " << predictive_c.fail << " fail\n";
-    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail + v2_c.fail + predictive_c.fail;
-    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass + v2_c.pass + predictive_c.pass;
+    std::cout << "grouped_zip_gif: " << grouped_c.pass << " pass, " << grouped_c.fail << " fail\n";
+    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail + v2_c.fail + predictive_c.fail + grouped_c.fail;
+    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass + v2_c.pass + predictive_c.pass + grouped_c.pass;
     std::cout << "TOTAL: " << total_pass << " pass, " << total_fail << " fail\n";
     return total_fail ? 1 : 0;
 }
