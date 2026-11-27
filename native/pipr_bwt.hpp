@@ -1667,9 +1667,20 @@ constexpr size_t kLzpMaxChunks = 16;
 // (+1.6% archive) and 8.7 KB on enwik10m, so chunking only starts at 256 MiB,
 // i.e. never for the <= 64 MiB fast-mode BWT blocks; the chunk table stays in
 // the format for very large single blocks.
+// Counts of 8 or more are rounded down to a multiple of 8 so an 8-thread run
+// has no straggler chunk (a 606 MB block gave 9 chunks: two rounds).
 inline size_t lzp_chunk_count(size_t n) noexcept {
     if (n < (size_t{256} << 20)) return 1;
-    return std::clamp<size_t>(n / (size_t{64} << 20), 1, kLzpMaxChunks);
+    size_t c = std::clamp<size_t>(n / (size_t{64} << 20), 1, kLzpMaxChunks);
+    if (c >= 8) c = c / 8 * 8;
+    return c;
+}
+
+// The decoder accepts any stored count for large inputs (the chunk layout is
+// derived from the count alone), so earlier archives still decode.
+inline bool lzp_chunk_count_valid(size_t n, size_t c) noexcept {
+    if (n < (size_t{256} << 20)) return c == 1;
+    return c >= 1 && c <= kLzpMaxChunks;
 }
 
 inline size_t lzp_chunk_begin(size_t n, size_t count, size_t i) noexcept {
@@ -1888,7 +1899,7 @@ inline bool lzp_decode_chunks(const uint8_t *in, size_t in_len, const std::vecto
                               uint8_t esc, uint8_t min_len, uint8_t ht_bits, uint8_t *out, size_t raw_len,
                               int threads) {
     const size_t chunks = chunk_comp.size();
-    if (chunks == 0 || chunks != lzp_chunk_count(raw_len)) return false;
+    if (chunks == 0 || !lzp_chunk_count_valid(raw_len, chunks)) return false;
     std::vector<size_t> offs(chunks + 1, 0);
     for (size_t ci = 0; ci < chunks; ++ci) offs[ci + 1] = offs[ci] + chunk_comp[ci];
     if (offs[chunks] != in_len) return false;
@@ -1991,7 +2002,21 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
         const char *e = std::getenv("PIPR_BWT_FWD_T");
         return (e && *e) ? std::atoi(e) : 0;
     }();
-    const int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
+    // Default (PIPR_BWT_FWD_T unset): parallel only on blocks of 8 MiB or
+    // more and only while the machine is not oversubscribed.  Under load the
+    // per-region barriers dominate: a 16 MB block took 6.6 s at 8T with load
+    // ~45 on 20 threads versus 0.3 s on the quiet machine.  The BWT is unique,
+    // so the thread choice never changes the bytes.
+    int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
+    if (fwd_cfg <= 0 && fwd_t > 1) {
+        if (n < (size_t{8} << 20)) {
+            fwd_t = 1;
+        } else {
+            double la[1] = {0.0};
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            if (getloadavg(la, 1) == 1 && la[0] + (double)fwd_t > 1.25 * (double)hw) fwd_t = 1;
+        }
+    }
     const int32_t rc = fwd_t > 1
         ? pipr_sais::libsais_bwt_aux_omp(input, res.L.data(), A.get(), (int32_t)n, fs, nullptr,
                                          (int32_t)r, I.data(), (int32_t)fwd_t)
@@ -2293,7 +2318,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             lzp_ht = in[off++];
             const size_t chunk_count = in[off++];
             if (lzp_min < 8 || lzp_ht < 12 || lzp_ht > 22) return fail("invalid lzp parameters");
-            if (chunk_count != lzp_chunk_count(raw_len)) return fail("lzp chunk count mismatch");
+            if (!lzp_chunk_count_valid(raw_len, chunk_count)) return fail("lzp chunk count mismatch");
             if (chunk_count == 1) {
                 lzp_chunks.assign(1, (uint32_t)work_len);
             } else {
@@ -2347,6 +2372,15 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
 
         // Every byte of L is written by a successful segment decode, and every
         // byte of `work` by the inverse BWT, so neither is zero-filled first.
+        static const bool dtiming = std::getenv("PIPR_BWT_TIMING") != nullptr;
+        auto dt0 = std::chrono::steady_clock::now();
+        auto dsec = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            double d = std::chrono::duration<double>(now - dt0).count();
+            dt0 = now;
+            return d;
+        };
+        double d_ent = 0, d_ibwt = 0, d_lzp = 0;
         std::unique_ptr<uint8_t[]> L(new uint8_t[work_len]);
         std::atomic<bool> decode_ok{true};
         parallel_for_jobs(seg_count, worker_count, [&](size_t si) {
@@ -2357,6 +2391,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             }
         });
         if (!decode_ok.load(std::memory_order_relaxed)) return fail("entropy decode failed");
+        d_ent = dsec();
 
         uint8_t *dst = nullptr;
         if (fixed) {
@@ -2371,6 +2406,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             if (!inverse_bwt_parallel(L.get(), work_len, rate, aux, work.get(), worker_count)) {
                 return fail("inverse bwt failed");
             }
+            d_ibwt = dsec();
             if (!lzp_decode_chunks(work.get(), work_len, lzp_chunks, lzp_esc, lzp_min, lzp_ht, dst, raw_len,
                                    worker_count)) {
                 return fail("lzp decode failed");
@@ -2380,7 +2416,11 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
                 return fail("inverse bwt failed");
             }
         }
+        d_lzp = dsec();
         if (crc32(dst, raw_len) != raw_crc) return fail("raw crc mismatch");
+        if (dtiming)
+            std::fprintf(stderr, "[bwt-dec] work=%zu T=%d ent=%.3fs ibwt=%.3fs lzp=%.3fs crc=%.3fs\n",
+                         (size_t)work_len, (int)worker_count, d_ent, d_ibwt, d_lzp, dsec());
         return true;
     } catch (...) {
         if (grow) grow->clear();

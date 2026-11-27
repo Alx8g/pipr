@@ -628,6 +628,21 @@ inline bool fast_large_filter_gate(const uint8_t *data, size_t size) noexcept {
     return fast_gate_sample_signal(data, size);
 }
 
+inline bool stage_timing_enabled() {
+    static const bool on = std::getenv("PIPR_BWT_TIMING") != nullptr;
+    return on;
+}
+
+struct StageTimer {
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    void mark(const char *what) {
+        const auto now = std::chrono::steady_clock::now();
+        if (stage_timing_enabled())
+            std::fprintf(stderr, "[stage] %s %.3fs\n", what, std::chrono::duration<double>(now - t).count());
+        t = now;
+    }
+};
+
 inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
     EncodedPayload out;
     if (mode == Mode::Pcm) {
@@ -910,7 +925,9 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
 
     const uint8_t *meta = archive.data() + out.info.metadata_offset;
     const uint8_t *payload = archive.data() + out.info.payload_offset;
+    StageTimer dtt;
     EncodedPayload decoded = decode_backend(out.info.backend, payload, (size_t)out.info.backend_size, threads);
+    dtt.mark("dec-backend");
     if (!decoded.ok) {
         out.error = decoded.error;
         return out;
@@ -936,6 +953,7 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
             out.error = "WRT text transform inversion failed";
             return out;
         }
+        dtt.mark("dec-wrt-inverse");
     } else if (out.info.filters) {
         if (!pipr_filters::invert(decoded.bytes.data(), decoded.bytes.size(), meta,
                                   (size_t)out.info.filter_meta_size, raw)) {
@@ -953,6 +971,7 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
     std::array<uint8_t, 32> sha{};
     uint32_t crc = 0;
     hash_memory(raw, sha, crc, threads > 1);
+    dtt.mark("dec-hash");
     if (crc != out.info.raw_crc32) {
         out.error = "CRC-32 mismatch: archive integrity check failed";
         return out;
@@ -1012,6 +1031,8 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     } else {
         hash_memory(raw, info.raw_sha256, info.raw_crc32);
     }
+    StageTimer stt;
+    stt.mark("enc-hash");
 
     std::vector<uint8_t> engine_input;
     const std::vector<uint8_t> *engine_data = &raw;
@@ -1113,6 +1134,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     // only if the backend output is smaller than without it.
     // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
     // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
+    stt.mark("enc-filters");
     if (!split_store_lane && enable_filters && !solid && !use_filters &&
         mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) {
         pipr_wrt::Options wopt = pipr_wrt::backend_options(false);
@@ -1120,18 +1142,55 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         std::vector<uint8_t> wbuf;
         pipr_wrt::Stats wst;
         pipr_wrt::forward(raw, wbuf, wopt, &wst);
+        stt.mark("enc-wrt-forward");
         if (!wst.bypass) {
+            // Large inputs: a prefix trial decides whether the full raw-path
+            // encode (a second whole-input BWT) can be skipped.  The raw side
+            // codes the first S input bytes; the WRT side codes its
+            // dictionary plus the proportional share of its body, and the
+            // dictionary's own cost is measured separately so both estimates
+            // scale only the body.  The raw encode is skipped only when the
+            // WRT estimate wins by at least 0.5%; otherwise both full encodes
+            // run exactly as before.
+            bool skip_raw_trial = false;
+            static const bool trial_on = [] {
+                const char *e = std::getenv("PIPR_WRT_TRIAL");
+                return !(e && e[0] == '0');
+            }();
+            const size_t kTrialRaw = size_t{16} << 20;
+            if (trial_on && !have_encoded && raw.size() >= (size_t{128} << 20) &&
+                wst.dict_bytes < wbuf.size() && wbuf.size() > wst.dict_bytes + 4096) {
+                const size_t dict_end = std::min(wbuf.size(), (size_t)wst.dict_bytes + 32);
+                const size_t body = wbuf.size() - dict_end;
+                const size_t wbody = (size_t)((double)body * (double)kTrialRaw / (double)raw.size());
+                std::vector<uint8_t> rp(raw.begin(), raw.begin() + (ptrdiff_t)kTrialRaw);
+                std::vector<uint8_t> wd(wbuf.begin(), wbuf.begin() + (ptrdiff_t)dict_end);
+                std::vector<uint8_t> wp(wbuf.begin(), wbuf.begin() + (ptrdiff_t)(dict_end + wbody));
+                EncodedPayload re = encode_backend(mode, rp, threads);
+                EncodedPayload de = encode_backend(mode, wd, threads);
+                EncodedPayload we = encode_backend(mode, wp, threads);
+                if (re.ok && de.ok && we.ok && we.bytes.size() > de.bytes.size()) {
+                    const double scale = (double)raw.size() / (double)kTrialRaw;
+                    const double raw_est = (double)re.bytes.size() * scale;
+                    const double wrt_est = (double)(we.bytes.size() - de.bytes.size()) * scale + (double)de.bytes.size();
+                    skip_raw_trial = wrt_est < raw_est * 0.995;
+                    if (stage_timing_enabled())
+                        std::fprintf(stderr, "[stage] wrt-trial raw_est=%.0f wrt_est=%.0f dict=%zu skip=%d\n",
+                                     raw_est, wrt_est, de.bytes.size(), (int)skip_raw_trial);
+                }
+                stt.mark("enc-wrt-trial");
+            }
             EncodedPayload wenc = encode_backend(mode, wbuf, threads);
             if (!wenc.ok) {
                 error = wenc.error;
                 return false;
             }
-            // Cheap gate: when the transform removes more than a quarter of the
-            // symbols the input is word-dominated text and the transformed encode
-            // wins (enwik8 -4%, enwik9 63% of symbols); skip the comparison encode
-            // of the raw input instead of compressing large text twice.
-            const bool wrt_clear_win = !have_encoded && wbuf.size() < raw.size() / 4u * 3u;
-            if (wrt_clear_win) {
+            stt.mark("enc-wrt-backend");
+            // Cheap gate for inputs below the trial size: when the transform removes
+            // more than a quarter of the symbols the input is word-dominated text and
+            // the transformed encode wins (enwik8 -4%); skip the raw comparison encode.
+            if (!have_encoded && wbuf.size() < raw.size() / 4u * 3u) skip_raw_trial = true;
+            if (skip_raw_trial) {
                 engine_input = std::move(wbuf);
                 engine_data = &engine_input;
                 filter_meta.assign({'W', 'R', 'T', 'F'});
@@ -1139,8 +1198,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 use_filters = true;
                 fallback = false;
                 have_encoded = true;
-            } else {
-            if (!have_encoded) {
+            } else if (!have_encoded) {
                 encoded = encode_backend(mode, raw, threads);
                 if (!encoded.ok) {
                     error = encoded.error;
@@ -1148,15 +1206,15 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 }
                 engine_data = &raw;
                 have_encoded = true;
+                stt.mark("enc-raw-backend");
             }
-            if (wenc.bytes.size() + 4 < encoded.bytes.size()) {
+            if (!skip_raw_trial && wenc.bytes.size() + 4 < encoded.bytes.size()) {
                 engine_input = std::move(wbuf);
                 engine_data = &engine_input;
                 filter_meta.assign({'W', 'R', 'T', 'F'});
                 encoded = std::move(wenc);
                 use_filters = true;
                 fallback = false;
-            }
             }
         }
     }
