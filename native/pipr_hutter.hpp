@@ -1038,7 +1038,7 @@ inline void bcm_decode(const uint8_t *src, size_t srcn, uint8_t *out, size_t n) 
 }
 
 // One BWT block over `work`, its output coded in S parallel segments.
-// Wire: u32 primary, u8 checkpoints, [63 x u32 checkpoints], u32 S, S x u64 comp sizes, payloads.
+// Wire: u32 rate, u32 aux count, aux indexes, u32 S, S x u64 comp sizes, payloads.
 static constexpr int kBcmSegments = 8;
 
 inline bool bwt_bcm_encode(const uint8_t *work, size_t n, int threads, std::vector<uint8_t> &out) {
@@ -1053,9 +1053,9 @@ inline bool bwt_bcm_encode(const uint8_t *work, size_t n, int threads, std::vect
         bcm_encode(fwd.L.data() + a, b - a, seg[(size_t)s]);
     });
     auto put32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (8 * i))); };
-    put32(fwd.primary);
-    out.push_back(fwd.checkpoints ? 1 : 0);
-    if (fwd.checkpoints) for (uint32_t v : fwd.cp) put32(v);
+    put32(fwd.rate);
+    put32((uint32_t)fwd.aux.size());
+    for (uint32_t v : fwd.aux) put32(v);
     put32((uint32_t)S);
     for (auto &v : seg) put64(out, v.size());
     for (auto &v : seg) out.insert(out.end(), v.begin(), v.end());
@@ -1066,16 +1066,14 @@ inline bool bwt_bcm_decode(const uint8_t *a, size_t an, size_t n, int threads, s
     using namespace pipr_bwt_detail;
     auto get32 = [&](size_t q) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= (uint32_t)a[q + i] << (8 * i); return v; };
     size_t p = 0;
-    if (an < 5) return false;
-    const uint32_t primary = get32(0);
-    const bool ckp = a[4] != 0;
-    p = 5;
-    std::array<uint32_t, kCheckpointCount - 1> cp{};
-    if (ckp) {
-        if (an < p + 4 * (kCheckpointCount - 1)) return false;
-        for (size_t i = 0; i < cp.size(); ++i) cp[i] = get32(p + 4 * i);
-        p += 4 * (kCheckpointCount - 1);
-    }
+    if (an < 8) return false;
+    const uint32_t rate = get32(0);
+    const uint32_t naux = get32(4);
+    p = 8;
+    if (naux > (an - p) / 4) return false;
+    std::vector<uint32_t> aux((size_t)naux);
+    for (size_t i = 0; i < aux.size(); ++i) aux[i] = get32(p + 4 * i);
+    p += 4 * (size_t)naux;
     if (an < p + 4) return false;
     const int S = (int)get32(p);
     p += 4;
@@ -1092,7 +1090,7 @@ inline bool bwt_bcm_decode(const uint8_t *a, size_t an, size_t n, int threads, s
         bcm_decode(a + p + so[(size_t)s], sz[(size_t)s], L.data() + lo, hi - lo);
     });
     out.assign(n, 0);
-    return inverse_bwt_parallel(L.data(), n, primary, ckp, cp, out.data(), threads);
+    return inverse_bwt_parallel(L.data(), n, rate, aux, out.data(), threads);
 }
 
 struct Stats {
