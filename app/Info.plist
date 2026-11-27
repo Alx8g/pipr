@@ -16,8 +16,14 @@
 <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>pipr Archive</string>
-<key>CFBundleTypeRole</key><string>Editor</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Owner</string>
 <key>LSItemContentTypes</key><array><string>com.pipr.archive</string></array>
+</dict><dict>
+<key>CFBundleTypeName</key><string>ZIP Archive</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.zip-archive</string></array>
 </dict></array>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>com.pipr.archive</string>

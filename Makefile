@@ -1,6 +1,7 @@
 # pipr v2 turnkey build and verification Makefile.
-# Zero external dependencies beyond a C++20 compiler, POSIX shell, pthreads,
-# and the standard system tools already used by the integration suite.
+# No third-party runtime installation is required.  Builds use a C++20 compiler,
+# POSIX shell, pthreads, the system archiver CLIs used as test baselines, and
+# macOS system libraries (Accelerate and libarchive) for the shipping product.
 
 ifeq ($(origin CXX),default)
 CXX := c++
@@ -63,14 +64,14 @@ TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_
 all: pipr
 
 pipr: $(PIPR_DEPS)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive
 	strip $@
 
 $(BUILD_DIR):
 	mkdir -p $@
 
 $(BUILD_DIR)/pipr: $(PIPR_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive
 	strip $@
 
 $(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)

@@ -21,6 +21,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -548,7 +549,7 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
     const uint8_t *p = data + 8;
     const uint8_t *end = data + size;
     uint64_t count = 0;
-    if (!read_uvar(p, end, count) || count > 1000000) {
+    if (!read_uvar(p, end, count) || count > 1000000 || count > size / 8) {
         r.error = "corrupt solid entry count";
         return r;
     }
@@ -556,8 +557,8 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         r.error = "corrupt solid data size";
         return r;
     }
-    r.manifest.entries.reserve((size_t)count);
     uint64_t lane_cursor[2] = {0, 0};
+    uint64_t total_output_size = 0;
     for (uint64_t i = 0; i < count; ++i) {
         if (p >= end) {
             r.error = "truncated solid manifest";
@@ -600,6 +601,11 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         e.mtime_nsec = (uint32_t)nsec;
         e.size = esize;
         e.stored_size = esize;
+        if (UINT64_MAX - total_output_size < esize) {
+            r.error = "solid output size overflow";
+            return r;
+        }
+        total_output_size += esize;
         e.crc32 = load_u32(p);
         p += 4;
         if ((uint64_t)(end - p) < path_len) {
@@ -691,6 +697,12 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         }
         r.manifest.entries.push_back(std::move(e));
     }
+    const uint64_t amplification_limit = r.manifest.data_size > (UINT64_MAX - (16ull << 20)) / 1024
+        ? UINT64_MAX : r.manifest.data_size * 1024 + (16ull << 20);
+    if (total_output_size > amplification_limit) {
+        r.error = "solid extraction amplification exceeds safety limit";
+        return r;
+    }
     r.manifest.compressible_size = lane_cursor[0];
     r.manifest.bypass_size = lane_cursor[1];
     if (UINT64_MAX - lane_cursor[0] < lane_cursor[1] ||
@@ -714,6 +726,20 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
     if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) {
         r.error = "duplicate path in solid manifest";
         return r;
+    }
+    std::unordered_set<std::string> file_paths;
+    for (const Entry &e : r.manifest.entries) {
+        if (e.type == EntryType::File) file_paths.insert(e.path);
+    }
+    for (const Entry &e : r.manifest.entries) {
+        size_t slash = e.path.find('/');
+        while (slash != std::string::npos) {
+            if (file_paths.find(e.path.substr(0, slash)) != file_paths.end()) {
+                r.error = "file path conflicts with descendant path in solid manifest: " + e.path;
+                return r;
+            }
+            slash = e.path.find('/', slash + 1);
+        }
     }
 
     r.data_offset = consumed;
@@ -1172,6 +1198,13 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     result.manifest.entries.reserve(dirs.size() + files.size());
     for (const detail::ScanEntry &se : dirs) result.manifest.entries.push_back(se.meta);
     for (const detail::ScanEntry &se : files) result.manifest.entries.push_back(se.meta);
+    std::unordered_set<std::string> packed_paths;
+    for (const Entry &e : result.manifest.entries) {
+        if (!packed_paths.insert(e.path).second) {
+            result.error = "multiple inputs produce the same archive path: " + e.path;
+            return result;
+        }
+    }
 
     std::vector<uint8_t> header;
     if (!serialize_manifest(result.manifest, header)) {
@@ -1320,10 +1353,13 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
     }
 
     const uint8_t *data_base = stream + parsed.data_offset;
+    std::unordered_set<std::string> created_directories;
     for (const Entry &e : parsed.manifest.entries) {
         if (e.type == EntryType::Directory) {
-            if (!detail::ensure_parent_dirs(destination, e.path + "/x", result.error)) return result;
             const fs::path target = destination / fs::path(e.path);
+            struct stat before{};
+            const bool existed_before = ::lstat(target.c_str(), &before) == 0;
+            if (!detail::ensure_parent_dirs(destination, e.path + "/x", result.error)) return result;
             struct stat st{};
             if (::lstat(target.c_str(), &st) != 0 && errno == ENOENT) {
                 if (::mkdir(target.c_str(), 0755) != 0 && errno != EEXIST) {
@@ -1331,6 +1367,7 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
                     return result;
                 }
             }
+            if (!existed_before) created_directories.insert(e.path);
             ++result.directories_written;
             continue;
         }
@@ -1376,6 +1413,7 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
         return a->path.size() > b->path.size();
     });
     for (const Entry *e : dirs) {
+        if (created_directories.find(e->path) == created_directories.end()) continue;
         const fs::path target = destination / fs::path(e->path);
         if (!detail::set_path_metadata_nofollow(target, e->mode, e->mtime_sec, e->mtime_nsec)) {
             result.error = "cannot restore directory metadata on " + target.string() + ": " + std::strerror(errno);

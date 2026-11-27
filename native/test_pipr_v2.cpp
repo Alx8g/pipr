@@ -124,6 +124,77 @@ static void store_u32le(uint8_t *p, uint32_t v) {
     for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (i * 8));
 }
 
+static void append_u16le(std::vector<uint8_t> &out, uint16_t v) {
+    out.push_back((uint8_t)v);
+    out.push_back((uint8_t)(v >> 8));
+}
+
+static void append_u32le(std::vector<uint8_t> &out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (i * 8)));
+}
+
+struct StoredZipEntry {
+    std::string name;
+    std::vector<uint8_t> data;
+    uint32_t external_attributes = 0;
+};
+
+static bool write_stored_zip(const fs::path &path, const std::vector<StoredZipEntry> &entries) {
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> central;
+    for (const StoredZipEntry &entry : entries) {
+        if (entry.name.size() > UINT16_MAX || entry.data.size() > UINT32_MAX || out.size() > UINT32_MAX) return false;
+        pipr_solid::Crc32 crc;
+        if (!entry.data.empty()) crc.update(entry.data.data(), entry.data.size());
+        const uint32_t crc32 = crc.value();
+        const uint32_t local_offset = (uint32_t)out.size();
+        append_u32le(out, 0x04034b50u);
+        append_u16le(out, 20);
+        append_u16le(out, 0);
+        append_u16le(out, 0);
+        append_u16le(out, 0);
+        append_u16le(out, 0);
+        append_u32le(out, crc32);
+        append_u32le(out, (uint32_t)entry.data.size());
+        append_u32le(out, (uint32_t)entry.data.size());
+        append_u16le(out, (uint16_t)entry.name.size());
+        append_u16le(out, 0);
+        out.insert(out.end(), entry.name.begin(), entry.name.end());
+        out.insert(out.end(), entry.data.begin(), entry.data.end());
+
+        append_u32le(central, 0x02014b50u);
+        append_u16le(central, (3u << 8) | 20u);
+        append_u16le(central, 20);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u32le(central, crc32);
+        append_u32le(central, (uint32_t)entry.data.size());
+        append_u32le(central, (uint32_t)entry.data.size());
+        append_u16le(central, (uint16_t)entry.name.size());
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u32le(central, entry.external_attributes);
+        append_u32le(central, local_offset);
+        central.insert(central.end(), entry.name.begin(), entry.name.end());
+    }
+    if (entries.size() > UINT16_MAX || central.size() > UINT32_MAX || out.size() > UINT32_MAX) return false;
+    const uint32_t central_offset = (uint32_t)out.size();
+    out.insert(out.end(), central.begin(), central.end());
+    append_u32le(out, 0x06054b50u);
+    append_u16le(out, 0);
+    append_u16le(out, 0);
+    append_u16le(out, (uint16_t)entries.size());
+    append_u16le(out, (uint16_t)entries.size());
+    append_u32le(out, (uint32_t)central.size());
+    append_u32le(out, central_offset);
+    append_u16le(out, 0);
+    return write_bytes(path, out);
+}
+
 static uint64_t fnv1a64_bytes(const uint8_t *p, size_t n) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < n; ++i) {
@@ -1244,6 +1315,39 @@ int main(int argc, char **argv) {
                read_text_file(victim_d, victim_after_d) && victim_after_d == victim_text,
            "cli-force-never-overwrites-decode-symlink");
 
+    const fs::path atomic_victim = cli / "atomic-victim.bin";
+    const fs::path atomic_hardlink = cli / "atomic-hardlink.bin";
+    write_text(atomic_victim, victim_text);
+    ::unlink(atomic_hardlink.c_str());
+    expect(::link(atomic_victim.c_str(), atomic_hardlink.c_str()) == 0, "cli-atomic-hardlink-fixture-created");
+    CmdResult atomic_d = run_pipr(pipr, "d -q -f " + shell_quote(overwrite_arc) + " " + shell_quote(atomic_victim));
+    std::string hardlink_after;
+    bool temp_left = false;
+    for (const auto &entry : fs::directory_iterator(cli)) {
+        if (entry.path().filename().string().find(".pipr-tmp.") != std::string::npos) temp_left = true;
+    }
+    expect(atomic_d.rc == 0 && compare_files(pipe_in, atomic_victim) &&
+               read_text_file(atomic_hardlink, hardlink_after) && hardlink_after == victim_text && !temp_left,
+           "cli-atomic-write-preserves-hardlink-and-cleans-temp");
+
+    const fs::path newline_input = cli / "bad\nname.bin";
+    write_text(newline_input, "terminal escape test");
+    const fs::path newline_arc = cli / "newline-name.pipr";
+    CmdResult newline_c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(newline_arc) + " " + shell_quote(newline_input));
+    CmdResult newline_info = run_pipr(pipr, "info " + shell_quote(newline_arc));
+    expect(newline_c.rc == 0 && newline_info.rc == 0 &&
+               contains(newline_info.output, "name=bad\\x0aname.bin"),
+           "cli-info-escapes-control-characters-in-stored-name");
+
+    const fs::path bidi_input = cli / "evil\xe2\x80\xaename.bin";
+    write_text(bidi_input, "bidi escape test");
+    const fs::path bidi_arc = cli / "bidi-name.pipr";
+    CmdResult bidi_c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(bidi_arc) + " " + shell_quote(bidi_input));
+    CmdResult bidi_info = run_pipr(pipr, "info " + shell_quote(bidi_arc));
+    expect(bidi_c.rc == 0 && bidi_info.rc == 0 &&
+               contains(bidi_info.output, "name=evil\\u202ename.bin"),
+           "cli-info-escapes-bidi-controls-in-stored-name");
+
     const fs::path quiet_arc = cli / "quiet.pipr";
     CmdResult quiet_c = run_cmd_redirected(
         pipr_cmd(pipr) + " c --mode fast -q " + shell_quote(pipe_in) + " " + shell_quote(quiet_arc),
@@ -1302,6 +1406,63 @@ int main(int argc, char **argv) {
     expect(!copy_ec && dunique.rc == 0 && compare_files(pipe_in, unique_dir / "foo 2.bin") &&
                read_text_file(unique_dir / "foo.bin", kept_text) && kept_text == "keep me",
            "cli-unique-decode-preserves-existing-file");
+
+    // ZIP import interoperability and hostile-entry rejection.  The normal fixture
+    // is created by the system zip tool; hostile fixtures are tiny raw stored ZIPs
+    // generated above so no Python or external fixture files are required.
+    {
+        const fs::path zroot_src = root / "zip_src" / "zroot";
+        fs::create_directories(zroot_src / "sub");
+        write_text(zroot_src / "a.txt", "zip alpha\n");
+        write_text(zroot_src / "sub" / "b.txt", "zip beta\n");
+        const fs::path zip_arc = root / "zip_sample.zip";
+        const fs::path zip_dst = root / "zip_dst";
+        CmdResult make_zip = run_cmd("(cd " + shell_quote(zroot_src.parent_path()) + " && zip -q -r " + shell_quote(zip_arc) + " zroot)");
+        CmdResult zdecode = run_pipr(pipr, "d -q " + shell_quote(zip_arc) + " " + shell_quote(zip_dst));
+        expect(make_zip.rc == 0 && zdecode.rc == 0 &&
+                   compare_files(zroot_src / "a.txt", zip_dst / "a.txt") &&
+                   compare_files(zroot_src / "sub" / "b.txt", zip_dst / "sub" / "b.txt"),
+               "zip-import-rooted-roundtrip");
+
+        const fs::path zip_json_dst = root / "zip_json_dst";
+        CmdResult zjson = run_cmd_redirected(
+            pipr_cmd(pipr) + " d -q --json " + shell_quote(zip_arc) + " " + shell_quote(zip_json_dst),
+            fs::path(), root / "zip-json.stdout", root / "zip-json.stderr");
+        std::string zip_json_out;
+        expect(zjson.rc == 0 && path_size(root / "zip-json.stderr") == 0 &&
+                   read_text_file(root / "zip-json.stdout", zip_json_out) &&
+                   contains(zip_json_out, "\"operation\":\"extract\"") &&
+                   contains(zip_json_out, zip_json_dst.string()) &&
+                   compare_files(zroot_src / "a.txt", zip_json_dst / "a.txt"),
+               "zip-json-extract-reports-exact-output");
+
+        const fs::path traversal_zip = root / "zip-traversal.zip";
+        expect(write_stored_zip(traversal_zip, {{"../evil.txt", {'x'}, 0}}), "zip-traversal-fixture-created");
+        CmdResult ztrav = run_pipr(pipr, "d -q " + shell_quote(traversal_zip) + " " + shell_quote(root / "zip_trav_dst"));
+        expect(ztrav.rc != 0 && contains(ztrav.output, "dotdot") && !fs::exists(root / "evil.txt"),
+               "zip-import-rejects-traversal");
+
+        const fs::path backslash_zip = root / "zip-backslash-traversal.zip";
+        expect(write_stored_zip(backslash_zip, {{"..\\evil.txt", {'x'}, 0}}), "zip-backslash-fixture-created");
+        CmdResult zback = run_pipr(pipr, "d -q " + shell_quote(backslash_zip) + " " + shell_quote(root / "zip_back_dst"));
+        expect(zback.rc != 0 && contains(zback.output, "dotdot") && !fs::exists(root / "evil.txt"),
+               "zip-import-rejects-backslash-traversal");
+
+        const fs::path symlink_zip = root / "zip-symlink.zip";
+        expect(write_stored_zip(symlink_zip, {{"link", {'/', 't', 'm', 'p'}, 0120777u << 16}}),
+               "zip-symlink-fixture-created");
+        CmdResult zlink = run_pipr(pipr, "d -q " + shell_quote(symlink_zip) + " " + shell_quote(root / "zip_link_dst"));
+        expect(zlink.rc != 0 && contains(zlink.output, "unsupported ZIP entry type"),
+               "zip-import-rejects-symlink");
+
+        std::vector<uint8_t> truncated_zip;
+        expect(read_bytes(zip_arc, truncated_zip) && truncated_zip.size() > 16, "zip-truncate-fixture-read");
+        truncated_zip.resize(truncated_zip.size() / 2);
+        const fs::path damaged_zip = root / "zip-damaged.zip";
+        write_bytes(damaged_zip, truncated_zip);
+        CmdResult zdamage = run_pipr(pipr, "d -q " + shell_quote(damaged_zip) + " " + shell_quote(root / "zip_damage_dst"));
+        expect(zdamage.rc != 0 && !fs::exists(root / "zip_damage_dst"), "zip-import-rejects-damaged-archive");
+    }
 
     // Mach-O executable filter proof: filtered archive must be smaller and bit-exact.
     {

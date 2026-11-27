@@ -29,6 +29,35 @@ final class Runner {
     private let taskLock = NSLock()
     private let workQueue = DispatchQueue(label: "pipr.runner.serial")
 
+    private final class PipeCapture {
+        private let handle: FileHandle
+        private let lock = NSLock()
+        private var data = Data()
+
+        init(pipe: Pipe) { handle = pipe.fileHandleForReading }
+
+        func start() {
+            handle.readabilityHandler = { [weak self] fileHandle in
+                self?.append(fileHandle.availableData)
+            }
+        }
+
+        func finish() -> Data {
+            handle.readabilityHandler = nil
+            append(handle.readDataToEndOfFile())
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+
+        private func append(_ chunk: Data) {
+            guard !chunk.isEmpty else { return }
+            lock.lock()
+            data.append(chunk)
+            lock.unlock()
+        }
+    }
+
     func cancel() {
         taskLock.lock(); let current = task; taskLock.unlock()
         current?.terminate()
@@ -49,32 +78,43 @@ final class Runner {
         return url
     }
 
-    private func size(of url: URL) -> UInt64 {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue { return (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0 }
-        var total: UInt64 = 0
-        if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) {
-            for case let file as URL in enumerator {
-                if let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true { total += UInt64(values.fileSize ?? 0) }
-            }
-        }
-        return total
-    }
-
-    private func run(_ arguments: [String]) throws {
-        let process = Process(), errorPipe = Pipe()
+    private func run(_ arguments: [String]) throws -> String {
+        let process = Process(), outputPipe = Pipe(), errorPipe = Pipe()
         process.executableURL = try executable()
         process.arguments = arguments
+        process.standardOutput = outputPipe
         process.standardError = errorPipe
-        process.standardOutput = FileHandle.nullDevice
+        let output = PipeCapture(pipe: outputPipe), errorOutput = PipeCapture(pipe: errorPipe)
+        output.start(); errorOutput.start()
         taskLock.lock(); task = process; taskLock.unlock()
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            taskLock.lock(); task = nil; taskLock.unlock()
+            _ = output.finish(); _ = errorOutput.finish()
+            throw error
+        }
         process.waitUntilExit()
         taskLock.lock(); task = nil; taskLock.unlock()
+        let stdoutData = output.finish(), stderrData = errorOutput.finish()
         if process.terminationStatus != 0 {
-            throw PiprError.failed(String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Couldn’t complete.")
+            throw PiprError.failed(String(data: stderrData, encoding: .utf8) ?? "Couldn’t complete.")
         }
+        return String(data: stdoutData, encoding: .utf8) ?? ""
+    }
+
+    private func jsonResult(_ text: String) throws -> (outputs: [URL], inputBytes: UInt64, outputBytes: UInt64) {
+        guard let line = text.split(whereSeparator: \.isNewline).first,
+              let data = line.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outputStrings = object["outputs"] as? [String] else {
+            throw PiprError.failed("Compressor returned an invalid result.")
+        }
+        func number(_ key: String) -> UInt64 {
+            if let n = object[key] as? NSNumber { return n.uint64Value }
+            return 0
+        }
+        return (outputStrings.map { URL(fileURLWithPath: $0) }, number("inputBytes"), number("outputBytes"))
     }
 
     func process(_ input: [URL], mode: CompressMode) throws -> WorkState {
@@ -84,26 +124,23 @@ final class Runner {
     private func processLocked(_ input: [URL], mode: CompressMode) throws -> WorkState {
         let urls = input.filter(\.isFileURL), fm = FileManager.default
         guard let first = urls.first else { throw PiprError.failed("Couldn’t complete.") }
-        if urls.allSatisfy({ $0.pathExtension.lowercased() == "pipr" }) {
+        if urls.allSatisfy({ ["pipr", "zip"].contains($0.pathExtension.lowercased()) }) {
             var inputBytes: UInt64 = 0, outputBytes: UInt64 = 0, firstOutput = first.deletingPathExtension()
             for archive in urls {
-                let dir = archive.deletingLastPathComponent()
-                let before = Set((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
-                try run(["d", "-q", "--unique", archive.path])
-                let created = Set((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).subtracting(before)
-                guard created.count == 1, let name = created.first else { throw PiprError.failed("Couldn’t complete.") }
-                let out = dir.appendingPathComponent(name)
-                guard fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
-                inputBytes += size(of: archive); outputBytes += size(of: out)
+                let result = try jsonResult(run(["d", "-q", "--json", "--unique", archive.path]))
+                guard result.outputs.count == 1, let out = result.outputs.first, fm.fileExists(atPath: out.path) else {
+                    throw PiprError.failed("Couldn’t complete.")
+                }
+                inputBytes += result.inputBytes; outputBytes += result.outputBytes
                 if archive == first { firstOutput = out }
             }
             return .done(inputBytes: inputBytes, outputBytes: outputBytes, outputURL: firstOutput)
         }
         let base = urls.count == 1 ? first.lastPathComponent : "Archive"
         let out = unique(first.deletingLastPathComponent().appendingPathComponent(base + ".pipr"))
-        try run(["c", "-q", "-f", "--mode", mode.rawValue, "-o", out.path] + urls.map(\.path))
-        guard fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
-        return .done(inputBytes: urls.reduce(0) { $0 + size(of: $1) }, outputBytes: size(of: out), outputURL: out)
+        let result = try jsonResult(run(["c", "-q", "--json", "--mode", mode.rawValue, "-o", out.path] + urls.map(\.path)))
+        guard result.outputs.contains(out), fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
+        return .done(inputBytes: result.inputBytes, outputBytes: result.outputBytes, outputURL: out)
     }
 }
 
@@ -142,6 +179,7 @@ struct WindowConfigurator: NSViewRepresentable {
 struct ModeSelector: View {
     @Binding var mode: CompressMode
     @State private var dragPosition: CGFloat?
+    @FocusState private var focused: Bool
 
     private func position(for mode: CompressMode) -> CGFloat { CGFloat(CompressMode.allCases.firstIndex(of: mode) ?? 1) }
     private func mode(at index: Int) -> CompressMode { CompressMode.allCases[index] }
@@ -181,6 +219,13 @@ struct ModeSelector: View {
             )
         }
         .frame(width: 250, height: 29)
+        .focusable(true)
+        .focused($focused)
+        .onMoveCommand { direction in
+            let current = Int(position(for: mode))
+            if direction == .right { mode = mode(at: min(2, current + 1)) }
+            if direction == .left { mode = mode(at: max(0, current - 1)) }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Compression speed")
         .accessibilityValue(mode.title)
@@ -202,6 +247,10 @@ struct ContentView: View {
     @State private var chromeHot = false
 
     private func bytes(_ n: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
+    private func savings(_ input: UInt64, _ output: UInt64) -> String {
+        guard input > 0, output < input else { return "" }
+        return " · −" + String(Int((Double(input - output) / Double(input) * 100).rounded())) + "%"
+    }
     private func cancelWork() { cancelRequested = true; queued.removeAll(); Runner.shared.cancel() }
 
     private func handle(_ urls: [URL]) {
@@ -220,11 +269,20 @@ struct ContentView: View {
         }
     }
 
+    private func announce(_ message: String) {
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: message])
+    }
+
     private func finish(with result: WorkState) {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
             state = cancelRequested ? .idle : result
         }
         if cancelRequested { queued.removeAll(); return }
+        switch result {
+        case .done: announce("Complete")
+        case .failed(let message): announce("Error. \(message)")
+        default: break
+        }
         if !queued.isEmpty { handle(queued.removeFirst()) }
     }
 
@@ -247,6 +305,7 @@ struct ContentView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .keyboardShortcut("o", modifiers: .command)
                         .accessibilityLabel("Choose files")
                     case .working:
                         VStack(spacing: 10) {
@@ -255,6 +314,7 @@ struct ContentView: View {
                                 Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .keyboardShortcut(.cancelAction)
                             .accessibilityLabel("Cancel")
                         }
                     case .done(let inputBytes, let outputBytes, let outputURL):
@@ -264,8 +324,14 @@ struct ContentView: View {
                                 Text(bytes(inputBytes)); Image(systemName: "arrow.right"); Text(bytes(outputBytes)).fontWeight(.semibold)
                             }
                             .font(.title3)
-                            Text(outputURL.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 290)
+                            Button(action: { NSWorkspace.shared.activateFileViewerSelecting([outputURL]) }) {
+                                Text(outputURL.lastPathComponent + savings(inputBytes, outputBytes))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 290)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Show output in Finder")
                         }
+                        .draggable(outputURL)
                     case .failed(let message):
                         VStack(spacing: 8) {
                             Image(systemName: "exclamationmark").font(.system(size: 52, weight: .light)).foregroundStyle(.red)
@@ -347,16 +413,16 @@ struct ContentView: View {
 
     private func loadURLs(_ providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) {
         let group = DispatchGroup(), lock = NSLock()
-        var urls: [URL] = []
-        for provider in providers {
+        var urls = [URL?](repeating: nil, count: providers.count)
+        for (index, provider) in providers.enumerated() {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 defer { group.leave() }
                 let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
-                if let url { lock.lock(); urls.append(url); lock.unlock() }
+                lock.lock(); urls[index] = url; lock.unlock()
             }
         }
-        group.notify(queue: .main) { completion(urls) }
+        group.notify(queue: .main) { completion(urls.compactMap { $0 }) }
     }
 }
 
