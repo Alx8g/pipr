@@ -25,6 +25,95 @@
 #include <vector>
 
 #include "nctr_codec.hpp"
+
+#ifndef FUS_TRIE_ENABLE
+#define FUS_TRIE_ENABLE 1
+#endif
+#ifndef FUS_TRIE_ORDER
+#define FUS_TRIE_ORDER 20
+#endif
+#ifndef FUS_TRIE_ARENA_MB
+#define FUS_TRIE_ARENA_MB 256
+#endif
+#ifndef FUS_TRIE_PRED_EXCL
+#define FUS_TRIE_PRED_EXCL 1
+#endif
+#ifndef FUS_TRIE_UPDATE_PARENT
+#define FUS_TRIE_UPDATE_PARENT 0
+#endif
+#ifndef FUS_TRIE_DUAL
+#define FUS_TRIE_DUAL 1
+#endif
+#ifndef FUS_TRIE_HIGH_MODE
+#define FUS_TRIE_HIGH_MODE 0
+#endif
+#ifndef FUS_TRIE_OUT_SCALE
+#define FUS_TRIE_OUT_SCALE 256
+#endif
+#ifndef FUS_TRIE_DEPTH_SCALE
+#define FUS_TRIE_DEPTH_SCALE 0
+#endif
+#ifndef FUS_TRIE_DEPTH_CAP
+#define FUS_TRIE_DEPTH_CAP 8
+#endif
+#ifndef FUS_TRIE_EXTRA_LANE
+#define FUS_TRIE_EXTRA_LANE 0
+#endif
+#ifndef FUS_TRIE_COMPLEMENT
+#define FUS_TRIE_COMPLEMENT 1
+#endif
+#ifndef FUS_PPMD_FAST_OUT_SCALE
+#define FUS_PPMD_FAST_OUT_SCALE 256
+#endif
+#ifndef FUS_TRIE_FAST_MAIN_HIGH
+#define FUS_TRIE_FAST_MAIN_HIGH 0
+#endif
+#ifndef FUS_TRIE_ORIG_FAST
+#define FUS_TRIE_ORIG_FAST 0
+#endif
+#ifndef FUS_TRIE_FAST_HI_LANE
+#define FUS_TRIE_FAST_HI_LANE 0
+#endif
+#ifndef FUS_TRIE_FAST_HI_INIT
+#define FUS_TRIE_FAST_HI_INIT 128
+#endif
+#ifndef FUS_TRIE_HIGH_LANE
+#define FUS_TRIE_HIGH_LANE 0
+#endif
+#ifndef FUS_TRIE_MAIN_HIGH
+#define FUS_TRIE_MAIN_HIGH 0
+#endif
+#ifndef FUS_TRIE_HIGH_INIT
+#define FUS_TRIE_HIGH_INIT 128
+#endif
+#ifndef FUS_TRIE_MIX_INIT
+#define FUS_TRIE_MIX_INIT 256
+#endif
+#ifndef FUS_TRIE_FAST_MIX_INIT
+#define FUS_TRIE_FAST_MIX_INIT 64
+#endif
+#if FUS_TRIE_ENABLE
+#define PPMD_TRIE_MAX_ORDER FUS_TRIE_ORDER
+#define PPMD_TRIE_ARENA_MB FUS_TRIE_ARENA_MB
+#define PPMD_TRIE_PRED_EXCL FUS_TRIE_PRED_EXCL
+#define PPMD_TRIE_UPDATE_PARENT FUS_TRIE_UPDATE_PARENT
+#define PPMD_TRIE_HIGH_MODE FUS_TRIE_HIGH_MODE
+#ifndef PPMD_TRIE_PRED_ADAPT_DEPTH
+#define PPMD_TRIE_PRED_ADAPT_DEPTH 0
+#endif
+#ifndef PPMD_TRIE_PRED_ADAPT_MASS
+#define PPMD_TRIE_PRED_ADAPT_MASS 1048576u
+#endif
+#ifndef PPMD_TRIE_INITIAL_BUDGET_MB
+#define PPMD_TRIE_INITIAL_BUDGET_MB 256
+#endif
+#if FUS_TRIE_COMPLEMENT && !FUS_TRIE_EXTRA_LANE && !FUS_TRIE_HIGH_LANE && !FUS_TRIE_MAIN_HIGH
+#define PPMD_TRIE_ENABLE_HIGH 0
+#else
+#define PPMD_TRIE_ENABLE_HIGH 1
+#endif
+#include "ppmd_trie.hpp"
+#endif
 #include "pipr_qrecord.hpp"
 #include "pipr_varrec.hpp"
 #include "pipr_raster2d.hpp"
@@ -529,6 +618,9 @@
 #endif
 #ifndef FUS_USE_RLESTORE
 #define FUS_USE_RLESTORE 1
+#endif
+#ifndef FUS_CASCADE_WARM_KB
+#define FUS_CASCADE_WARM_KB 1024
 #endif
 #ifndef FUS_USE_U16RES
 #define FUS_USE_U16RES 1
@@ -7942,6 +8034,40 @@ private:
     uint8_t hist_[32] = {};
     double high_order_mass_ = 0.0;
 };
+#if FUS_TRIE_ENABLE
+class PpmdTrieLane {
+public:
+    PpmdTrieLane(int scale_shift = 0) noexcept { (void)scale_shift; }
+    inline void set_text(const uint8_t *text) noexcept { trie_.rebind_text(text); }
+    inline void prepare(uint32_t pos) noexcept { trie_.prepare(pos); }
+    inline void update(uint32_t pos, uint8_t byte) noexcept { trie_.update(pos, byte); }
+    inline void roll_only(uint32_t pos, uint8_t byte) noexcept {
+        // U16/XRAY wakeup is a permanent byte-invariant latch.  Once asleep the
+        // lane never contributes again, so both encoder and decoder can omit all
+        // further trie work bit-exactly.
+        (void)pos;
+        (void)byte;
+    }
+    inline int bit_p12(int bit_idx, int c0) const noexcept {
+#if FUS_TRIE_MAIN_HIGH
+        const int p = trie_.bit_p12_high(bit_idx, c0);
+#else
+        const int p = trie_.bit_p12(bit_idx, c0);
+#endif
+        int scale = FUS_TRIE_OUT_SCALE;
+#if FUS_TRIE_DEPTH_SCALE != 0
+        const unsigned d = trie_.last_max_depth();
+        scale += (int)((unsigned)FUS_TRIE_DEPTH_SCALE * std::min<unsigned>(d, (unsigned)FUS_TRIE_DEPTH_CAP));
+#endif
+        return std::clamp(2048 + (int)(((int64_t)(p - 2048) * scale) / 256), 1, 4095);
+    }
+    inline int bit_p12_high(int bit_idx, int c0) const noexcept { return trie_.bit_p12_high(bit_idx, c0); }
+    inline void reset_transients() noexcept { trie_.reset_transients(); }
+private:
+    ppmdtrie::PpmdTrie<> trie_;
+};
+#endif
+
 #endif // FUS_PPMD_ENABLE
 
 // ---------------------------------------------------------------------------
@@ -10112,7 +10238,11 @@ public:
           balance_(level < 0 ? 12 : (14 + level), 1023, 1),
           balance2_(level < 0 ? 12 : (14 + level), 1023, 1),
 #if FUS_PPMD_ENABLE
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+          ppmd_fast_(geom.ppmd_shift),
+#else
           ppmd_(geom.ppmd_shift),
+#endif
 #endif
           match_(buf, level < 0 ? 13 : (20 + level + geom.match_shift), level < 0 ? 12 : (18 + level + geom.match_shift), (bits_ & 1) != 0, (bits_ & 128) != 0),
 #if FUS_USE_SPARSE_MATCH
@@ -10134,6 +10264,9 @@ public:
           , sse_(geom.sse_shift)
 #endif
     {
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE
+        ppmd_.set_text(buf_);
+#endif
 #if FUS_USE_TOP3
         const int tlv = (level < 0) ? -5 : (level + geom.top_shift);
         const uint32_t tl2[16] = {
@@ -10180,6 +10313,22 @@ public:
             for (int lane = CROWN_DOMAIN_END; lane < W4_END; ++lane) {
                 m->set_initial_input_weight(lane, lane == W4_END - 1 ? (int16_t)FUS_W4_MIX_INIT_L47 : (int16_t)FUS_W4_MIX_INIT);
             }
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_FAST_HI_LANE
+            m->set_initial_input_weight(FUS_TRIE_FAST_HI_LANE, (int16_t)FUS_TRIE_FAST_HI_INIT);
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_HIGH_LANE
+            m->set_initial_input_weight(FUS_TRIE_HIGH_LANE, (int16_t)FUS_TRIE_HIGH_INIT);
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE
+#if FUS_TRIE_ORIG_FAST
+            m->set_initial_input_weight(46, (int16_t)FUS_TRIE_MIX_INIT);
+#else
+            m->set_initial_input_weight(FUS_PPMD_REPLACE, (int16_t)FUS_TRIE_MIX_INIT);
+#endif
+#if FUS_TRIE_COMPLEMENT
+            m->set_initial_input_weight(FUS_PPMD_SECOND_REPLACE, (int16_t)FUS_TRIE_FAST_MIX_INIT);
+#endif
+#endif
         }
 #if FUS_USE_O2D
         o2d_mask_ = (level < 0 ? (1 << 14) : (1 << 21)) - 1;
@@ -10231,8 +10380,33 @@ public:
 #endif
 #if FUS_PPMD_ENABLE
         ppmd_.reset_transients();
+#if FUS_TRIE_ENABLE
+        ppmd_.set_text(buf);
+#if FUS_TRIE_COMPLEMENT
+        ppmd_fast_.reset_transients();
+#endif
+#endif
 #endif
         if (!warm_match_index) match_.reset_index();
+    }
+
+    // Byte-deterministic causal warm scan.  The copy indexes and rolling PPMD
+    // byte context are pure plaintext functions, so an already available prefix
+    // can be absorbed without replaying bit-level mixer training.  Encode and
+    // decode scan exactly the same causal byte interval.
+    inline void warm_byte_indexes(uint32_t begin, uint32_t end) noexcept {
+        for (uint32_t pos = begin; pos < end; ++pos) {
+            match_.on_byte(pos);
+#if FUS_USE_SPARSE_MATCH
+            sparse_.on_byte(pos, true);
+#endif
+#if FUS_PPMD_ENABLE
+            ppmd_.roll_only(pos, buf_[pos]);
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+            ppmd_fast_.roll_only(pos, buf_[pos]);
+#endif
+#endif
+        }
     }
 
     inline void start_byte(uint32_t pos) noexcept {
@@ -10293,7 +10467,12 @@ public:
 #endif
         if (FUS_PPMD_U16_SLEEP && u16_.awake()) ppmd_skip_ = true;
         if (FUS_PPMD_ZIP_SLEEP && zip_.awake()) ppmd_skip_ = true;
-        if (!ppmd_skip_) ppmd_.prepare(pos);
+        if (!ppmd_skip_) {
+            ppmd_.prepare(pos);
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+            ppmd_fast_.prepare(pos);
+#endif
+        }
 #endif
         wordind_cur_.prepare_context(crown_lex_);
         wordind_prev_.prepare_context(crown_lex_);
@@ -10858,7 +11037,19 @@ public:
         static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
         const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
         in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
-#if FUS_PPMD_SECOND
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+        const int ppmd_f0 = ppmd_skip_ ? 2048 : (FUS_TRIE_FAST_MAIN_HIGH ? ppmd_fast_.bit_p12_hi(bit_idx, c0_) : ppmd_fast_.bit_p12(bit_idx, c0_));
+        const int ppmd_f = std::clamp(2048 + (int)(((int64_t)(ppmd_f0 - 2048) * FUS_PPMD_FAST_OUT_SCALE) / 256), 1, 4095);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_f];
+#if FUS_TRIE_ORIG_FAST
+        const int ppmd_hi0 = ppmd_skip_ ? 2048 : ppmd_fast_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_f];
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi0];
+#endif
+#elif FUS_TRIE_ENABLE && FUS_TRIE_DUAL
+        const int ppmd_h = ppmd_skip_ ? 2048 : ppmd_.bit_p12_high(bit_idx, c0_);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_h];
+#elif FUS_PPMD_SECOND
         const int ppmd_hi_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12_hi(bit_idx, c0_);
         in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi_p];
 #endif
@@ -10916,6 +11107,17 @@ public:
         in_[LANE_WORDIND_BIGRAM] = 0;
         in_[46] = 0;
         in_[47] = 0;
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_ORIG_FAST
+        in_[46] = G_TAB.stretch12[ppmd_p];
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_FAST_HI_LANE
+        const int ppmd_fast_hi = ppmd_skip_ ? 2048 : ppmd_fast_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_TRIE_FAST_HI_LANE] = G_TAB.stretch12[ppmd_fast_hi];
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_HIGH_LANE
+        const int ppmd_trie_hi = ppmd_skip_ ? 2048 : ppmd_.bit_p12_high(bit_idx, c0_);
+        in_[FUS_TRIE_HIGH_LANE] = G_TAB.stretch12[ppmd_trie_hi];
+#endif
         const uint8_t crown_bitctx8 = (uint8_t)c0_;
         if (uint16_t q = dblind_a_.input(crown_bitctx8, 0x1D1BEC71000ULL)) {
             if (crown_evidence_active()) in_[LANE_DBLIND_A] = G_TAB.stretch12[q];
@@ -11300,7 +11502,19 @@ public:
         static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
         const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
         in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
-#if FUS_PPMD_SECOND
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+        const int ppmd_f0 = ppmd_skip_ ? 2048 : (FUS_TRIE_FAST_MAIN_HIGH ? ppmd_fast_.bit_p12_hi(bit_idx, c0_) : ppmd_fast_.bit_p12(bit_idx, c0_));
+        const int ppmd_f = std::clamp(2048 + (int)(((int64_t)(ppmd_f0 - 2048) * FUS_PPMD_FAST_OUT_SCALE) / 256), 1, 4095);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_f];
+#if FUS_TRIE_ORIG_FAST
+        const int ppmd_hi0 = ppmd_skip_ ? 2048 : ppmd_fast_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_f];
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi0];
+#endif
+#elif FUS_TRIE_ENABLE && FUS_TRIE_DUAL
+        const int ppmd_h = ppmd_skip_ ? 2048 : ppmd_.bit_p12_high(bit_idx, c0_);
+        in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_h];
+#elif FUS_PPMD_SECOND
         const int ppmd_hi_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12_hi(bit_idx, c0_);
         in_[FUS_PPMD_SECOND_REPLACE] = G_TAB.stretch12[ppmd_hi_p];
 #endif
@@ -11361,6 +11575,17 @@ public:
         in_[LANE_WORDIND_BIGRAM] = 0;
         in_[46] = 0;
         in_[47] = 0;
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_ORIG_FAST
+        in_[46] = G_TAB.stretch12[ppmd_p];
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_FAST_HI_LANE
+        const int ppmd_fast_hi = ppmd_skip_ ? 2048 : ppmd_fast_.bit_p12_hi(bit_idx, c0_);
+        in_[FUS_TRIE_FAST_HI_LANE] = G_TAB.stretch12[ppmd_fast_hi];
+#endif
+#if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_HIGH_LANE
+        const int ppmd_trie_hi = ppmd_skip_ ? 2048 : ppmd_.bit_p12_high(bit_idx, c0_);
+        in_[FUS_TRIE_HIGH_LANE] = G_TAB.stretch12[ppmd_trie_hi];
+#endif
         const uint8_t crown_bitctx8 = (uint8_t)c0_;
         if (uint16_t q = dblind_a_.input(crown_bitctx8, 0x1D1BEC71000ULL)) {
             if (crown_evidence_active()) in_[LANE_DBLIND_A] = G_TAB.stretch12[q];
@@ -11803,8 +12028,17 @@ public:
         (void)b;
 #endif
 #if FUS_PPMD_ENABLE
-        if (ppmd_skip_) ppmd_.roll_only(pos_, b);
-        else ppmd_.update(pos_, b);
+        if (ppmd_skip_) {
+            ppmd_.roll_only(pos_, b);
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+            ppmd_fast_.roll_only(pos_, b);
+#endif
+        } else {
+            ppmd_.update(pos_, b);
+#if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
+            ppmd_fast_.update(pos_, b);
+#endif
+        }
 #endif
 #if FUS_TL_TEXT || FUS_TL_GAP
         topx_.finish_byte(b);
@@ -12012,7 +12246,14 @@ private:
     NibbleHashModel sp13_, sp24_, rec0_;
     NibbleHashModel synskel_, synskel2_, balance_, balance2_;
 #if FUS_PPMD_ENABLE
+#if FUS_TRIE_ENABLE
+    PpmdTrieLane ppmd_;
+#if FUS_TRIE_COMPLEMENT
+    PpmdFastLane ppmd_fast_;
+#endif
+#else
     PpmdFastLane ppmd_;
+#endif
 #endif
     StructuralState sstate_;
     uint64_t xh_[8] = {};
@@ -12414,6 +12655,27 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     }
 
+    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(in, len);
+    std::vector<uint8_t> raster_payload;
+    bool raster_ready = raster_det.valid &&
+        pipr_raster2d::compress_raster(in, len, raster_det, raster_payload);
+    // A strong raster lattice with a very large exact win over STORE is a
+    // candidate after a short CM probe: the byte-oriented CM model does not exploit
+    // two-dimensional 16-bit lattice structure.  Trying it first avoids a
+    // doomed full-block CM encode on large medical/scientific rasters.  If
+    // the raster win is weaker or the probe is ambiguous, retain exact
+    // byte-for-byte method selection by falling through and comparing against
+    // the completed CM payload below.
+    if (raster_ready && raster_payload.size() * 20 < (size_t)len * 9) {
+        uint32_t probe_len = std::min<uint32_t>(len, 8192);
+        std::vector<uint8_t> cm_probe = compress_block(in, probe_len, level, dict, cm_bits, lr_shift, apm_rate, geom);
+        double raster_ratio = (double)raster_payload.size() / (double)len;
+        double probe_ratio = (double)cm_probe.size() / (double)probe_len;
+        if (raster_ratio + 0.03 < probe_ratio) {
+            return CompressedBlock{METHOD_RASTER2D, std::move(raster_payload)};
+        }
+    }
+
     std::vector<uint8_t> best_payload = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
     size_t best_size = best_payload.size();
     uint8_t best_method = METHOD_CM;
@@ -12441,17 +12703,10 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
     }
-    {
-        pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(in, len);
-        if (raster_det.valid) {
-            std::vector<uint8_t> raster_payload;
-            if (pipr_raster2d::compress_raster(in, len, raster_det, raster_payload) &&
-                raster_payload.size() < best_size) {
-                best_size = raster_payload.size();
-                best_method = METHOD_RASTER2D;
-                best_payload = std::move(raster_payload);
-            }
-        }
+    if (raster_ready && raster_payload.size() < best_size) {
+        best_size = raster_payload.size();
+        best_method = METHOD_RASTER2D;
+        best_payload = std::move(raster_payload);
     }
     if (best_method == METHOD_STORE) {
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
@@ -12566,6 +12821,20 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
     }
 
+    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(blk, blk_len);
+    std::vector<uint8_t> raster_payload;
+    bool raster_ready = raster_det.valid &&
+        pipr_raster2d::compress_raster(blk, blk_len, raster_det, raster_payload);
+    if (raster_ready && raster_payload.size() * 20 < (size_t)blk_len * 9) {
+        uint32_t probe_len = std::min<uint32_t>(blk_len, 8192);
+        std::vector<uint8_t> cm_probe = compress_block_seeded(seed, seed_len, blk, probe_len, seed_pred, mode);
+        double raster_ratio = (double)raster_payload.size() / (double)blk_len;
+        double probe_ratio = (double)cm_probe.size() / (double)probe_len;
+        if (raster_ratio + 0.03 < probe_ratio) {
+            return CompressedBlock{METHOD_RASTER2D, std::move(raster_payload)};
+        }
+    }
+
     std::vector<uint8_t> best_payload = compress_block_seeded(seed, seed_len, blk, blk_len, seed_pred, mode);
     size_t best_size = best_payload.size();
     uint8_t best_method = METHOD_CM;
@@ -12593,17 +12862,10 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
     }
-    {
-        pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(blk, blk_len);
-        if (raster_det.valid) {
-            std::vector<uint8_t> raster_payload;
-            if (pipr_raster2d::compress_raster(blk, blk_len, raster_det, raster_payload) &&
-                raster_payload.size() < best_size) {
-                best_size = raster_payload.size();
-                best_method = METHOD_RASTER2D;
-                best_payload = std::move(raster_payload);
-            }
-        }
+    if (raster_ready && raster_payload.size() < best_size) {
+        best_size = raster_payload.size();
+        best_method = METHOD_RASTER2D;
+        best_payload = std::move(raster_payload);
     }
     if (best_method == METHOD_STORE) {
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
@@ -12612,6 +12874,182 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
 #else
     return CompressedBlock{METHOD_CM, compress_block_seeded(seed, seed_len, blk, blk_len, seed_pred, mode)};
 #endif
+}
+
+
+static std::vector<uint8_t> compress_block_seeded_global(const uint8_t *stream,
+                                                         uint32_t blk_off, uint32_t blk_len,
+                                                         uint32_t warm_begin, uint32_t warm_end,
+                                                         const Predictor &seed_pred, SeedMode mode) {
+    // Logical causal worker stream: the decode-visible prefix followed directly
+    // by this block.  Same-wave bytes are deliberately absent, exactly as they
+    // are absent (not yet decoded) in parallel decode.
+    const size_t total_len = (size_t)warm_end + blk_len;
+    std::unique_ptr<uint8_t[]> work_owner(new uint8_t[total_len]);
+    uint8_t *work = work_owner.get();
+    std::memcpy(work, stream, warm_end);
+    std::memcpy(work + warm_end, stream + blk_off, blk_len);
+
+    Predictor pred(seed_pred);
+    pred.rebind_seeded_buffer(work, mode == SeedMode::Full);
+    if (warm_end > warm_begin) pred.warm_byte_indexes(warm_begin, warm_end);
+
+    std::vector<uint8_t> out;
+    out.reserve(blk_len / 4 + 64);
+    RangeEncoder enc(out);
+    for (uint32_t i = 0; i < blk_len; ++i) {
+        const uint32_t pos = warm_end + i;
+        pred.start_byte(pos);
+        encode_byte_dispatch(pred, enc, stream[blk_off + i]);
+        pred.finish_byte(stream[blk_off + i]);
+    }
+    enc.finish();
+    return out;
+}
+
+static CompressedBlock compress_block_seeded_global_auto(const uint8_t *stream,
+                                                         uint32_t blk_off, uint32_t blk_len,
+                                                         uint32_t warm_begin, uint32_t warm_end,
+                                                         const Predictor &seed_pred, SeedMode mode) {
+#if FUS_USE_RLESTORE
+    const uint8_t *blk = stream + blk_off;
+    const size_t rle_size = rle_encoded_size(blk, blk_len);
+    if (blk_len >= 128 && rle_size * 16 + 32 < (size_t)blk_len) {
+        return CompressedBlock{METHOD_RLE, rle_encode(blk, blk_len)};
+    }
+    if (looks_white_incompressible(blk, blk_len)) {
+        return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
+    }
+
+    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(blk, blk_len);
+    std::vector<uint8_t> raster_payload;
+    bool raster_ready = raster_det.valid &&
+        pipr_raster2d::compress_raster(blk, blk_len, raster_det, raster_payload);
+    if (raster_ready && raster_payload.size() * 20 < (size_t)blk_len * 9) {
+        uint32_t probe_len = std::min<uint32_t>(blk_len, 8192);
+        std::vector<uint8_t> cm_probe = compress_block_seeded_global(
+            stream, blk_off, probe_len, warm_begin, warm_end, seed_pred, mode);
+        double raster_ratio = (double)raster_payload.size() / (double)blk_len;
+        double probe_ratio = (double)cm_probe.size() / (double)probe_len;
+        if (raster_ratio + 0.03 < probe_ratio) {
+            return CompressedBlock{METHOD_RASTER2D, std::move(raster_payload)};
+        }
+    }
+
+    std::vector<uint8_t> best_payload = compress_block_seeded_global(
+        stream, blk_off, blk_len, warm_begin, warm_end, seed_pred, mode);
+    size_t best_size = best_payload.size();
+    uint8_t best_method = METHOD_CM;
+    if ((size_t)blk_len < best_size) {
+        best_size = blk_len;
+        best_method = METHOD_STORE;
+    }
+    if (rle_size < best_size) {
+        std::vector<uint8_t> rle = rle_encode(blk, blk_len);
+        if (rle.size() < best_size) {
+            best_size = rle.size();
+            best_method = METHOD_RLE;
+            best_payload = std::move(rle);
+        }
+    }
+    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    if (!qr.empty() && qr.size() < best_size) {
+        best_size = qr.size();
+        best_method = METHOD_QRECORD;
+        best_payload = std::move(qr);
+    }
+    std::vector<uint8_t> vr = compress_varrec_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    if (!vr.empty() && vr.size() < best_size) {
+        best_size = vr.size();
+        best_method = METHOD_VARREC;
+        best_payload = std::move(vr);
+    }
+    if (raster_ready && raster_payload.size() < best_size) {
+        best_size = raster_payload.size();
+        best_method = METHOD_RASTER2D;
+        best_payload = std::move(raster_payload);
+    }
+    if (best_method == METHOD_STORE) {
+        return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
+    }
+    return CompressedBlock{best_method, std::move(best_payload)};
+#else
+    return CompressedBlock{METHOD_CM, compress_block_seeded_global(
+        stream, blk_off, blk_len, warm_begin, warm_end, seed_pred, mode)};
+#endif
+}
+
+static bool decompress_block_seeded_global(const uint8_t *in, size_t in_len,
+                                           uint8_t *stream,
+                                           uint32_t blk_off, uint32_t blk_len,
+                                           uint32_t warm_begin, uint32_t warm_end,
+                                           const Predictor &seed_pred, SeedMode mode) {
+    if ((!in && in_len) || (!stream && (blk_len || warm_end)) ||
+        in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
+    const size_t total_len = (size_t)warm_end + blk_len;
+    std::unique_ptr<uint8_t[]> work_owner(new uint8_t[total_len]);
+    uint8_t *work = work_owner.get();
+    std::memcpy(work, stream, warm_end);
+
+    Predictor pred(seed_pred);
+    pred.rebind_seeded_buffer(work, mode == SeedMode::Full);
+    if (warm_end > warm_begin) pred.warm_byte_indexes(warm_begin, warm_end);
+
+    RangeDecoder dec(in, in_len);
+    for (uint32_t i = 0; i < blk_len; ++i) {
+        if (dec.eof_error()) return false;
+        const uint32_t pos = warm_end + i;
+        pred.start_byte(pos);
+        const uint8_t b = decode_byte_dispatch(pred, dec);
+        work[pos] = b;
+        stream[blk_off + i] = b;
+        pred.finish_byte(b);
+    }
+    return dec.finished_exactly();
+}
+
+static std::vector<uint8_t> compress_block_seeded_continuous_capture(const uint8_t *stream,
+                                                                    uint32_t blk_off, uint32_t blk_len,
+                                                                    const Predictor &seed_pred, SeedMode mode,
+                                                                    std::unique_ptr<Predictor> &trained) {
+    trained = std::make_unique<Predictor>(seed_pred);
+    trained->rebind_seeded_buffer(stream, mode == SeedMode::Full);
+    Predictor &pred = *trained;
+
+    std::vector<uint8_t> out;
+    out.reserve(blk_len / 4 + 64);
+    RangeEncoder enc(out);
+    for (uint32_t i = 0; i < blk_len; ++i) {
+        const uint32_t pos = blk_off + i;
+        pred.start_byte(pos);
+        encode_byte_dispatch(pred, enc, stream[pos]);
+        pred.finish_byte(stream[pos]);
+    }
+    enc.finish();
+    return out;
+}
+
+static bool decompress_block_seeded_continuous_capture(const uint8_t *in, size_t in_len,
+                                                       uint8_t *stream,
+                                                       uint32_t blk_off, uint32_t blk_len,
+                                                       const Predictor &seed_pred, SeedMode mode,
+                                                       std::unique_ptr<Predictor> &trained) {
+    if ((!in && in_len) || (!stream && (blk_len || blk_off)) ||
+        in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
+    trained = std::make_unique<Predictor>(seed_pred);
+    trained->rebind_seeded_buffer(stream, mode == SeedMode::Full);
+    Predictor &pred = *trained;
+
+    RangeDecoder dec(in, in_len);
+    for (uint32_t i = 0; i < blk_len; ++i) {
+        if (dec.eof_error()) return false;
+        const uint32_t pos = blk_off + i;
+        pred.start_byte(pos);
+        const uint8_t b = decode_byte_dispatch(pred, dec);
+        stream[pos] = b;
+        pred.finish_byte(b);
+    }
+    return dec.finished_exactly();
 }
 
 static bool decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
@@ -15072,6 +15510,23 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             }
         }
     }
+    // Large threaded archives use a narrow causal warm-up block after the
+    // serial seed.  Block lengths are archive metadata, so the decoder follows
+    // the same deterministic schedule without serialized model state.
+    const bool cascade_archive = scale_models && seed_len > 0 &&
+        stream_size >= 4ULL * 1024 * 1024 && ranges.size() > 2;
+    if (cascade_archive) {
+        const uint64_t warm_target = (uint64_t)FUS_CASCADE_WARM_KB * 1024ULL;
+        uint64_t warm_end = (uint64_t)seed_len + warm_target;
+        if (use_xfm) warm_end = align_to_token_boundary(stream_ptr, stream_size, warm_end, dict);
+        if (warm_end > (uint64_t)seed_len + 65536ULL &&
+            warm_end + 65536ULL < (uint64_t)ranges[1].off + ranges[1].len) {
+            const uint64_t first_end = (uint64_t)ranges[1].off + ranges[1].len;
+            ranges[1].len = (uint32_t)(warm_end - ranges[1].off);
+            ranges.insert(ranges.begin() + 2,
+                          {warm_end, (uint32_t)(first_end - warm_end)});
+        }
+    }
     uint32_t nblocks = (uint32_t)ranges.size();
 
     uint16_t eff_bits = use_xfm ? cfg.cm_bits : 0;
@@ -15086,8 +15541,37 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             eff_bits, eff_lr, eff_apm, seed_pred, geom);
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
-        std::atomic<uint32_t> next_blk{1};
-        int nworkers = (int)std::min<uint32_t>(threads, nblocks - 1);
+        // Continue the seed predictor through the warm block and hand that
+        // fully warmed statistical state to every later parallel worker.
+        std::unique_ptr<Predictor> warm_pred;
+        const Predictor *parallel_pred = seed_pred.get();
+        uint32_t warm_end = seed_len;
+        uint32_t first_parallel = 1;
+        if (cascade_archive && nblocks > 2) {
+            const uint8_t *warm_blk = stream_ptr + ranges[1].off;
+            const size_t warm_rle = rle_encoded_size(warm_blk, ranges[1].len);
+            const bool warm_useful_cm =
+                !(ranges[1].len >= 128 && warm_rle * 16 + 32 < (size_t)ranges[1].len) &&
+                !looks_white_incompressible(warm_blk, ranges[1].len);
+            if (warm_useful_cm) {
+                comp_blocks[1].method = METHOD_CM;
+                comp_blocks[1].payload = compress_block_seeded_continuous_capture(
+                    stream_ptr, (uint32_t)ranges[1].off, ranges[1].len,
+                    *seed_pred, seed_mode, warm_pred);
+                warm_end = (uint32_t)ranges[2].off;
+                parallel_pred = warm_pred.get();
+                first_parallel = 2;
+            }
+        }
+
+        const uint32_t parallel_count = (nblocks > first_parallel) ? (nblocks - first_parallel) : 0;
+        const uint32_t wave_a_count = (parallel_count > 1) ? std::max<uint32_t>(1, parallel_count / 2) : parallel_count;
+        const uint32_t wave_b_begin = first_parallel + wave_a_count;
+        const uint32_t wave_scan_end = (cascade_archive && wave_b_begin < nblocks)
+            ? (uint32_t)ranges[wave_b_begin].off : warm_end;
+
+        std::atomic<uint32_t> next_blk{first_parallel};
+        int nworkers = (int)std::min<uint32_t>(threads, parallel_count);
         std::vector<std::thread> workers;
         workers.reserve(nworkers);
         for (int w = 0; w < nworkers; ++w) {
@@ -15095,10 +15579,17 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 while (true) {
                     uint32_t bi = next_blk.fetch_add(1);
                     if (bi >= nblocks) break;
-                    comp_blocks[bi] = compress_block_seeded_auto(
-                        stream_ptr, seed_len,
-                        stream_ptr + ranges[bi].off, ranges[bi].len,
-                        *seed_pred, seed_mode);
+                    if (cascade_archive) {
+                        const uint32_t scan_end = (bi >= wave_b_begin) ? wave_scan_end : warm_end;
+                        comp_blocks[bi] = compress_block_seeded_global_auto(
+                            stream_ptr, (uint32_t)ranges[bi].off, ranges[bi].len,
+                            warm_end, scan_end, *parallel_pred, seed_mode);
+                    } else {
+                        comp_blocks[bi] = compress_block_seeded_auto(
+                            stream_ptr, seed_len,
+                            stream_ptr + ranges[bi].off, ranges[bi].len,
+                            *seed_pred, seed_mode);
+                    }
                 }
             });
         }
@@ -15128,7 +15619,8 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     uint8_t archive_version = use_nctr ? 7 : ((seed_len > 0) ? 6 : 5);
     header.push_back(archive_version);
     header.push_back((uint8_t)level);
-    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u) | ((uint8_t)geom.policy_id() << 4)));
+    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u) |
+                               (cascade_archive ? 128u : 0u) | ((uint8_t)geom.policy_id() << 4)));
     header.push_back((uint8_t)((eff_lr & 15) | ((eff_apm & 15) << 4)));
     write_u64(header, fsize);
     if (use_xfm) {
@@ -15267,6 +15759,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     int level = comp[5];
     bool use_xfm = (comp[6] & 1u) != 0;
     bool use_nctr = (comp[6] & 2u) != 0;
+    const bool cascade_archive = (comp[6] & 128u) != 0;
     const ModelGeom geom = ModelGeom::from_policy_id((comp[6] >> 4) & 7);
     uint8_t rates = comp[7];
     if (ver < 4 || ver > FORMAT_VERSION) {
@@ -15444,63 +15937,102 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         }
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
-        std::atomic<uint32_t> next_blk{1};
-        int nworkers = (int)std::min<uint32_t>(threads, nblocks - 1);
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    uint32_t bi = next_blk.fetch_add(1);
-                    if (bi >= nblocks) break;
-                    const auto &m = metas[bi];
-                    if (m.method == METHOD_STORE) {
-                        if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
-                            blocks_ok = false;
-                            break;
-                        }
-                        if (m.comp_len > 0) {
-                            std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
-                        }
-                    } else if (m.method == METHOD_RLE) {
-                        if (!rle_decode(comp + m.comp_off, m.comp_len,
-                                        stream_out.data() + m.raw_off, m.raw_len)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_QRECORD) {
-                        if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
-                                                      stream_out.data() + m.raw_off, m.raw_len,
-                                                      0, nullptr, 0, 7, 7)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_VARREC) {
-                        if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
-                                                     stream_out.data() + m.raw_off, m.raw_len,
-                                                     0, nullptr, 0, 7, 7)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_RASTER2D) {
-                        if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
-                                                              stream_out.data() + m.raw_off, m.raw_len)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else {
-                        if (!decompress_block_seeded(stream_out.data(), seed_len,
-                                                     comp + m.comp_off, m.comp_len,
-                                                     stream_out.data() + m.raw_off, m.raw_len,
-                                                     *seed_pred, seed_mode)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    }
-                }
-            });
+        std::unique_ptr<Predictor> warm_pred;
+        const Predictor *parallel_pred = seed_pred.get();
+        uint32_t warm_end = seed_len;
+        uint32_t first_parallel = 1;
+        if (cascade_archive && nblocks > 2 && metas[1].method == METHOD_CM) {
+            if (!decompress_block_seeded_continuous_capture(
+                    comp + metas[1].comp_off, metas[1].comp_len,
+                    stream_out.data(), (uint32_t)metas[1].raw_off, metas[1].raw_len,
+                    *seed_pred, seed_mode, warm_pred) || !warm_pred) {
+                std::fprintf(stderr, "corrupt cascade warm payload\n");
+                return result;
+            }
+            warm_end = (uint32_t)metas[2].raw_off;
+            parallel_pred = warm_pred.get();
+            first_parallel = 2;
         }
-        for (auto &th : workers) th.join();
+
+        const uint32_t parallel_count = (nblocks > first_parallel) ? (nblocks - first_parallel) : 0;
+        const uint32_t wave_a_count = (parallel_count > 1) ? std::max<uint32_t>(1, parallel_count / 2) : parallel_count;
+        const uint32_t wave_b_begin = first_parallel + wave_a_count;
+        const uint32_t wave_scan_end = (cascade_archive && wave_b_begin < nblocks)
+            ? (uint32_t)metas[wave_b_begin].raw_off : warm_end;
+
+        auto decode_one = [&](uint32_t bi) {
+            const auto &m = metas[bi];
+            if (m.method == METHOD_STORE) {
+                if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
+                    blocks_ok = false;
+                    return;
+                }
+                if (m.comp_len > 0) {
+                    std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
+                }
+            } else if (m.method == METHOD_RLE) {
+                if (!rle_decode(comp + m.comp_off, m.comp_len,
+                                stream_out.data() + m.raw_off, m.raw_len)) {
+                    blocks_ok = false;
+                }
+            } else if (m.method == METHOD_QRECORD) {
+                if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
+                                              stream_out.data() + m.raw_off, m.raw_len,
+                                              0, nullptr, 0, 7, 7)) {
+                    blocks_ok = false;
+                }
+            } else if (m.method == METHOD_VARREC) {
+                if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
+                                             stream_out.data() + m.raw_off, m.raw_len,
+                                             0, nullptr, 0, 7, 7)) {
+                    blocks_ok = false;
+                }
+            } else if (m.method == METHOD_RASTER2D) {
+                if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
+                                                      stream_out.data() + m.raw_off, m.raw_len)) {
+                    blocks_ok = false;
+                }
+            } else if (cascade_archive) {
+                const uint32_t scan_end = (bi >= wave_b_begin) ? wave_scan_end : warm_end;
+                if (!decompress_block_seeded_global(comp + m.comp_off, m.comp_len,
+                                                    stream_out.data(), (uint32_t)m.raw_off, m.raw_len,
+                                                    warm_end, scan_end, *parallel_pred, seed_mode)) {
+                    blocks_ok = false;
+                }
+            } else {
+                if (!decompress_block_seeded(stream_out.data(), seed_len,
+                                             comp + m.comp_off, m.comp_len,
+                                             stream_out.data() + m.raw_off, m.raw_len,
+                                             *seed_pred, seed_mode)) {
+                    blocks_ok = false;
+                }
+            }
+        };
+
+        auto decode_range = [&](uint32_t lo, uint32_t hi) {
+            if (lo >= hi || !blocks_ok.load()) return;
+            std::atomic<uint32_t> next_blk{lo};
+            const int nworkers = (int)std::min<uint32_t>(threads, hi - lo);
+            std::vector<std::thread> workers;
+            workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) {
+                workers.emplace_back([&]() {
+                    while (blocks_ok.load()) {
+                        const uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= hi) break;
+                        decode_one(bi);
+                    }
+                });
+            }
+            for (auto &th : workers) th.join();
+        };
+
+        if (cascade_archive) {
+            decode_range(first_parallel, std::min(wave_b_begin, nblocks));
+            if (wave_b_begin < nblocks) decode_range(wave_b_begin, nblocks);
+        } else {
+            decode_range(first_parallel, nblocks);
+        }
     } else {
         std::atomic<uint32_t> next_blk{0};
         int nworkers = (int)std::min<uint32_t>(threads, nblocks);
