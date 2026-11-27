@@ -405,13 +405,9 @@ public:
         sm_.init((size_t)nctx * 256, sm_lim, true);
         run_.init((size_t)nctx * 4096, run_lim, false);
         bh_.init((size_t)nctx * 2048, bh_lim, false);
-        bh2_.init((size_t)nctx * 4096, bh_lim, false);
         smi_.assign(nctx, 0);
         runi_.assign(nctx, -1);
         bhi_.assign(nctx, -1);
-        bh2i_.assign(nctx, -1);
-        sms_.resize(nctx);
-        for (auto &s : sms_) s = &sm_;
     }
     // Set the byte context of slot i (call at bit 0 for all i).
     inline void set(int i, uint64_t h) {
@@ -451,7 +447,6 @@ public:
                 smi_[i] = -1;
                 runi_[i] = -1;
                 bhi_[i] = -1;
-                bh2i_[i] = -1;
                 continue;
             }
             uint8_t *sp = c.cur + state_loc(bpos, c0);
@@ -611,9 +606,8 @@ private:
     std::unique_ptr<CMBucket[]> tab_;
     int n_ = 0;
     std::vector<Ctx> ctx_;
-    StateMap sm_, run_, bh_, bh2_;
-    std::vector<int64_t> smi_, runi_, bhi_, bh2i_;
-    std::vector<StateMap *> sms_;
+    StateMap sm_, run_, bh_;
+    std::vector<int64_t> smi_, runi_, bhi_;
     int ishift_ = 0;
 };
 

@@ -25,8 +25,9 @@ ifeq ($(ACCEL),1)
 ifeq ($(UNAME_S),Darwin)
 ACCEL_DEFS := -DPIPR_USE_ACCELERATE=1
 ACCEL_LDFLAGS := -framework Accelerate
+ARCH_FLAGS += -mmacosx-version-min=13.0
 ifeq ($(UNAME_M),arm64)
-ARCH_FLAGS := $(call cc-option,-mcpu=apple-m1)
+ARCH_FLAGS += $(call cc-option,-mcpu=apple-m1)
 endif
 endif
 ifeq ($(strip $(ARCH_FLAGS)),)
@@ -34,11 +35,17 @@ ARCH_FLAGS := $(call cc-option,-march=native)
 endif
 endif
 
-CXXFLAGS ?= -O3 -std=c++20 -pthread -Wall -Wextra
+CXXFLAGS ?= -Os -flto -fno-rtti -std=c++20 -pthread -Wall -Wextra
 CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS)
 ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) -fsanitize=address,undefined
 LDFLAGS ?=
 LDFLAGS += $(ACCEL_LDFLAGS)
+ifeq ($(UNAME_S),Darwin)
+LDFLAGS += -Wl,-dead_strip
+else
+CXXFLAGS += -ffunction-sections -fdata-sections
+LDFLAGS += -Wl,--gc-sections
+endif
 
 NATIVE_HEADERS := $(wildcard native/*.hpp)
 PIPR_DEPS := native/pipr_v2.cpp native/exp_fusion.cpp native/exp_lzpfinal.cpp native/exp_fastcm.cpp $(NATIVE_HEADERS)
@@ -57,12 +64,14 @@ all: pipr
 
 pipr: $(PIPR_DEPS)
 	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS)
+	strip $@
 
 $(BUILD_DIR):
 	mkdir -p $@
 
 $(BUILD_DIR)/pipr: $(PIPR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS)
+	strip $@
 
 $(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/exp_lzpfinal.cpp -o $@ $(LDFLAGS)
@@ -92,7 +101,7 @@ dmg: app
 	rm -rf build/dmgroot
 	mkdir -p build/dmgroot
 	cp -R build/pipr.app build/dmgroot/pipr.app
-	diskutil image create from --format UDZO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
+	diskutil image create from --format ULMO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
 
 test: pipr $(TEST_BINS)
 	$(BUILD_DIR)/test_filters

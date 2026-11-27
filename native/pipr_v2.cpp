@@ -7,18 +7,20 @@
 // engine sources are included directly with PIPR_EMBEDDED_LIB so future engine
 // improvements are inherited immediately without source duplication.
 //
-// PPR2 fixed header (all multi-byte integers little-endian):
+// PPR2 header (all multi-byte integers little-endian):
 //   0   4   magic "PPR2"
-//   4   1   container version (=1)
-//   5   1   flags: bit0 solid, bit1 filters, bits2..3 backend (0/1/2)
+//   4   1   container version (1, 2, or 3)
+//   5   1   flags: bit0 solid, bit1 filters, bits2..3 backend, bit4 store lane,
+//                 bit5 extended backend, bit6 filename metadata (version 3)
 //   6   8   raw untransformed payload length
 //   14  32  SHA-256 of raw untransformed payload
 //   46  4   CRC-32 of raw untransformed payload
 //   50  8   filtered payload length (backend input length)
 //   58  8   filter metadata length
 //   66  8   backend payload length
-//   74  4   CRC-32 of bytes 0..73
-//   78  ..  filter metadata, then backend payload
+//   74  4   CRC-32 of bytes 0..73 plus filename metadata when present
+//   78  ..  optional u8 filename length + UTF-8 filename bytes (version 3),
+//           then filter metadata, then backend payload
 
 #include <algorithm>
 #include <array>
@@ -64,9 +66,12 @@ namespace fs = std::filesystem;
 static constexpr size_t HEADER_SIZE = 78;
 static constexpr uint8_t FORMAT_VERSION = 1;
 static constexpr uint8_t FORMAT_VERSION_LANES = 2;
+static constexpr uint8_t FORMAT_VERSION_NAMES = 3;
 static constexpr uint8_t FLAG_SOLID = 1u << 0;
 static constexpr uint8_t FLAG_FILTERS = 1u << 1;
 static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
+static constexpr uint8_t FLAG_NAME = 1u << 6;
+static constexpr size_t MAX_STORED_NAME_BYTES = 255;
 // Backend ids 4..7 set this bit (same encoding as the swift branch, which uses 4).
 static constexpr uint8_t FLAG_BACKEND_EXT = 1u << 5;
 static constexpr unsigned BACKEND_SHIFT = 2;
@@ -91,6 +96,7 @@ struct ArchiveInfo {
     uint64_t backend_size = 0;
     uint32_t raw_crc32 = 0;
     std::array<uint8_t, 32> raw_sha256{};
+    std::string input_name;
     size_t payload_offset = 0;
     size_t metadata_offset = 0;
 };
@@ -126,6 +132,40 @@ struct CompressStats {
     size_t file_count = 0;
     size_t directory_count = 0;
 };
+
+inline std::string stored_input_name(const fs::path &input) {
+    std::error_code ec;
+    fs::path p = fs::absolute(input, ec);
+    if (ec) p = input;
+    p = p.lexically_normal();
+    if (p.filename().empty()) p = p.parent_path();
+    return p.filename().string();
+}
+
+inline bool valid_utf8(const std::string &s) {
+    const auto *p = (const uint8_t *)s.data();
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = p[i];
+        if (c < 0x80) { ++i; continue; }
+        const auto cont = [&](size_t n) {
+            if (i + n > s.size()) return false;
+            for (size_t j = 1; j < n; ++j) if ((p[i + j] & 0xc0) != 0x80) return false;
+            return true;
+        };
+        if (c >= 0xc2 && c <= 0xdf && cont(2)) { i += 2; continue; }
+        if (c >= 0xe0 && c <= 0xef && cont(3) &&
+            !(c == 0xe0 && p[i + 1] < 0xa0) && !(c == 0xed && p[i + 1] >= 0xa0)) { i += 3; continue; }
+        if (c >= 0xf0 && c <= 0xf4 && cont(4) &&
+            !(c == 0xf0 && p[i + 1] < 0x90) && !(c == 0xf4 && p[i + 1] >= 0x90)) { i += 4; continue; }
+        return false;
+    }
+    return true;
+}
+
+inline bool valid_stored_name(const std::string &name) {
+    if (name.empty() || name.size() > MAX_STORED_NAME_BYTES || name == "." || name == ".." || !valid_utf8(name)) return false;
+    return name.find('\0') == std::string::npos && name.find('/') == std::string::npos;
+}
 
 inline void append_u32le(std::vector<uint8_t> &out, uint32_t v) {
     pipr_solid::append_u32(out, v);
@@ -361,6 +401,22 @@ inline bool validate_output_target(const fs::path &path, bool force, std::string
     if (errno == ENOENT) return true;
     error = "cannot inspect output " + path.string() + ": " + std::strerror(errno);
     return false;
+}
+
+inline fs::path unique_output_path(const fs::path &path) {
+    auto exists = [](const fs::path &p) {
+        struct stat st {};
+        return ::lstat(p.c_str(), &st) == 0;
+    };
+    if (!exists(path)) return path;
+    const fs::path parent = path.parent_path();
+    const std::string stem = path.stem().string();
+    const std::string ext = path.extension().string();
+    for (unsigned i = 2; i < 1000; ++i) {
+        const fs::path candidate = parent / (stem + " " + std::to_string(i) + ext);
+        if (!exists(candidate)) return candidate;
+    }
+    return path;
 }
 
 inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
@@ -959,13 +1015,14 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         error = "invalid archive magic (not a PPR2 archive)";
         return false;
     }
-    if (h[4] != FORMAT_VERSION && h[4] != FORMAT_VERSION_LANES) {
+    if (h[4] != FORMAT_VERSION && h[4] != FORMAT_VERSION_LANES && h[4] != FORMAT_VERSION_NAMES) {
         error = "unsupported PPR2 container version";
         return false;
     }
     info.container_version = h[4];
     const uint8_t flags = h[5];
-    if ((flags & 0xc0u) != 0 || (info.container_version == FORMAT_VERSION && (flags & FLAG_STORE_LANE) != 0)) {
+    if ((flags & 0x80u) != 0 || (info.container_version == FORMAT_VERSION && (flags & FLAG_STORE_LANE) != 0) ||
+        ((flags & FLAG_NAME) != 0 && info.container_version != FORMAT_VERSION_NAMES)) {
         error = "unsupported PPR2 flag bits";
         return false;
     }
@@ -974,9 +1031,35 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         error = "unsupported PPR2 backend id";
         return false;
     }
+
+    size_t variable_header_size = 0;
+    if ((flags & FLAG_NAME) != 0) {
+        if (archive.size() < HEADER_SIZE + 1) {
+            error = "truncated PPR2 filename metadata";
+            return false;
+        }
+        const size_t name_size = h[HEADER_SIZE];
+        if (name_size == 0) {
+            error = "empty PPR2 filename metadata";
+            return false;
+        }
+        if (archive.size() < HEADER_SIZE + 1 + name_size) {
+            error = "truncated PPR2 filename metadata";
+            return false;
+        }
+        info.input_name.assign((const char *)h + HEADER_SIZE + 1, name_size);
+        if (!valid_stored_name(info.input_name)) {
+            error = "unsafe or invalid PPR2 filename metadata";
+            return false;
+        }
+        variable_header_size = 1 + name_size;
+    }
+
+    pipr_solid::Crc32 header_crc_builder;
+    header_crc_builder.update(h, 74);
+    if (variable_header_size != 0) header_crc_builder.update(h + HEADER_SIZE, variable_header_size);
     const uint32_t header_crc = load_u32le(h + 74);
-    const uint32_t actual_crc = pipr_solid::Crc32::compute(h, 74);
-    if (header_crc != actual_crc) {
+    if (header_crc != header_crc_builder.value()) {
         error = "PPR2 header CRC-32 mismatch";
         return false;
     }
@@ -1013,12 +1096,13 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         error = "corrupt archive component sizes";
         return false;
     }
-    if (info.filter_meta_size > UINT64_MAX - (uint64_t)HEADER_SIZE ||
-        info.backend_size > UINT64_MAX - (uint64_t)HEADER_SIZE - info.filter_meta_size) {
+    const uint64_t fixed_header_size = (uint64_t)HEADER_SIZE + (uint64_t)variable_header_size;
+    if (info.filter_meta_size > UINT64_MAX - fixed_header_size ||
+        info.backend_size > UINT64_MAX - fixed_header_size - info.filter_meta_size) {
         error = "archive component sizes overflow";
         return false;
     }
-    const uint64_t expected = (uint64_t)HEADER_SIZE + info.filter_meta_size + info.backend_size;
+    const uint64_t expected = fixed_header_size + info.filter_meta_size + info.backend_size;
     if (info.store_lane) {
         if (expected > archive.size()) {
             error = "truncated PPR2 payload";
@@ -1032,20 +1116,21 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         error = "unfiltered archive size mismatch";
         return false;
     }
-    info.metadata_offset = HEADER_SIZE;
-    info.payload_offset = HEADER_SIZE + (size_t)info.filter_meta_size;
+    info.metadata_offset = (size_t)fixed_header_size;
+    info.payload_offset = (size_t)fixed_header_size + (size_t)info.filter_meta_size;
     return true;
 }
 
 inline std::vector<uint8_t> make_header(const ArchiveInfo &info) {
     std::vector<uint8_t> h;
-    h.reserve(HEADER_SIZE);
+    h.reserve(HEADER_SIZE + (info.input_name.empty() ? 0 : 1 + info.input_name.size()));
     h.insert(h.end(), {'P', 'P', 'R', '2'});
     h.push_back(info.container_version);
     uint8_t flags = 0;
     if (info.solid) flags |= FLAG_SOLID;
     if (info.filters) flags |= FLAG_FILTERS;
     if (info.store_lane) flags |= FLAG_STORE_LANE;
+    if (!info.input_name.empty()) flags |= FLAG_NAME;
     flags |= (uint8_t)(((uint8_t)info.backend & 3u) << BACKEND_SHIFT);
     if ((uint8_t)info.backend & 4u) flags |= FLAG_BACKEND_EXT;
     h.push_back(flags);
@@ -1055,7 +1140,18 @@ inline std::vector<uint8_t> make_header(const ArchiveInfo &info) {
     append_u64le(h, info.filtered_size);
     append_u64le(h, info.filter_meta_size);
     append_u64le(h, info.backend_size);
-    append_u32le(h, pipr_solid::Crc32::compute(h.data(), h.size()));
+    pipr_solid::Crc32 crc;
+    crc.update(h.data(), h.size());
+    if (!info.input_name.empty()) {
+        const uint8_t name_size = (uint8_t)info.input_name.size();
+        crc.update(&name_size, 1);
+        crc.update((const uint8_t *)info.input_name.data(), info.input_name.size());
+    }
+    append_u32le(h, crc.value());
+    if (!info.input_name.empty()) {
+        h.push_back((uint8_t)info.input_name.size());
+        h.insert(h.end(), info.input_name.begin(), info.input_name.end());
+    }
     return h;
 }
 
@@ -1154,7 +1250,8 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                                 std::vector<uint8_t> &archive_out, CompressStats &stats,
                                 std::string &error,
                                 const std::array<uint8_t, 32> *precomputed_sha = nullptr,
-                                const uint32_t *precomputed_crc = nullptr) {
+                                const uint32_t *precomputed_crc = nullptr,
+                                const std::string *input_name = nullptr) {
     auto t0 = std::chrono::steady_clock::now();
     stats.solid = solid;
     stats.mode = mode;
@@ -1163,6 +1260,13 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     stats.threads = threads;
 
     ArchiveInfo info;
+    if (input_name && !input_name->empty()) {
+        if (!valid_stored_name(*input_name)) {
+            error = "input filename cannot be represented safely in the archive: " + *input_name;
+            return false;
+        }
+        info.input_name = *input_name;
+    }
     info.solid = solid;
     info.backend = stats.backend;
     if ((uint8_t)info.backend >= 4u) info.container_version = FORMAT_VERSION_LANES;
@@ -1383,9 +1487,10 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     info.filtered_size = split_store_lane ? raw.size() : engine_data->size();
     info.filter_meta_size = filter_meta.size();
     info.backend_size = encoded.bytes.size() - (split_store_lane ? bypass_size : 0);
+    if (!info.input_name.empty()) info.container_version = FORMAT_VERSION_NAMES;
     std::vector<uint8_t> header = make_header(info);
     archive_out.clear();
-    archive_out.reserve(HEADER_SIZE + filter_meta.size() + encoded.bytes.size());
+    archive_out.reserve(header.size() + filter_meta.size() + encoded.bytes.size());
     archive_out.insert(archive_out.end(), header.begin(), header.end());
     archive_out.insert(archive_out.end(), filter_meta.begin(), filter_meta.end());
     archive_out.insert(archive_out.end(), encoded.bytes.begin(), encoded.bytes.end());
@@ -1431,10 +1536,10 @@ struct CliOptions {
     Mode mode = Mode::Auto;
     int threads = 0;
     bool no_filter = false;
-    bool neural = false;
     bool force = false;
     bool quiet = false;
     bool stdout_output = false;
+    bool unique_output = false;
     bool help = false;
 };
 
@@ -1469,13 +1574,14 @@ inline void usage(const char *argv0) {
         "      --neural          legacy accepted flag (ultra/max enable neural automatically)\n"
         "  -c, --stdout          write archive/output bytes to stdout (same as output '-')\n"
         "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
+        "      --unique          choose a non-conflicting default extraction output name\n"
         "  -q, --quiet           suppress non-error status output on stderr\n"
         "  -h, --help            show this help\n"
         "\n"
         "Use '-' as an input or output path for stdin/stdout.  Binary stdout is kept\n"
         "pure: normal status output always goes to stderr.  stdin input is streamed\n"
         "in 1 MiB chunks with a 256 MiB safety bound.  Outputs are not overwritten\n"
-        "unless -f/--force is given.  Archives are self-describing PPR2 files: decode\n"
+        "unless -f/--force or --unique is given.  Archives are self-describing PPR2 files: decode\n"
         "auto-selects backend, solid/single extraction, inverse filters, and verifies\n"
         "SHA-256 + CRC-32.\n",
         argv0, argv0, argv0, argv0, argv0, argv0);
@@ -1531,10 +1637,11 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         }
         opt.threads = (int)n;
     } else if (a == "--no-filter") opt.no_filter = true;
-    else if (a == "--neural") opt.neural = true;
+    else if (a == "--neural") {}
     else if (a == "-f" || a == "--force") opt.force = true;
     else if (a == "-q" || a == "--quiet") opt.quiet = true;
     else if (a == "-c" || a == "--stdout") opt.stdout_output = true;
+    else if (a == "--unique") opt.unique_output = true;
     else if (a == "-h" || a == "--help") opt.help = true;
     else return true;
     matched = true;
@@ -1649,6 +1756,7 @@ inline int cmd_compress(int argc, char **argv) {
     }
 
     const bool solid = !input_stdin && (any_directory || any_multi);
+    const std::string single_input_name = (!input_stdin && inputs.size() == 1) ? stored_input_name(inputs[0]) : std::string();
     std::vector<uint8_t> raw;
     size_t file_count = 0;
     size_t dir_count = 0;
@@ -1699,7 +1807,8 @@ inline int cmd_compress(int argc, char **argv) {
     if (!compress_raw_stream(raw, solid, effective_mode, threads, !opt.no_filter,
                                 solid && !opt.no_filter ? solid_bypass_size : 0, archive, st, error,
                                 have_input_hash ? &input_sha : nullptr,
-                                have_input_hash ? &input_crc : nullptr)) {
+                                have_input_hash ? &input_crc : nullptr,
+                                single_input_name.empty() ? nullptr : &single_input_name)) {
         std::fprintf(stderr, "pipr: compression failed: %s\n", error.c_str());
         return 1;
     }
@@ -1799,13 +1908,15 @@ inline int cmd_decode(int argc, char **argv) {
         return 1;
     }
 
+    if (output_default && !dec.info.input_name.empty()) {
+        const fs::path archive_parent = fs::path(archive_path).parent_path();
+        output = (archive_parent.empty() ? fs::path(dec.info.input_name) : archive_parent / dec.info.input_name).string();
+    }
+    if (output_default && !opt.force && (opt.unique_output || dec.info.solid)) output = unique_output_path(output).string();
+
     if (dec.info.solid) {
         if (output_stdout) {
             std::fprintf(stderr, "pipr: refusing to extract solid multi-file archive to stdout\n");
-            return 1;
-        }
-        if (output_default) {
-            std::fprintf(stderr, "pipr: solid archives require an explicit output directory\n");
             return 1;
         }
         pipr_solid::ExtractResult ex = pipr_solid::extract_stream(dec.raw.data(), dec.raw.size(), output);
@@ -1948,6 +2059,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
         std::printf("ratio_percent=%.2f\n", ratio);
         std::printf("bpb=%.4f\n", bpb);
         std::printf("solid=%s\n", dec.info.solid ? "yes" : "no");
+        if (!dec.info.input_name.empty()) std::printf("name=%s\n", dec.info.input_name.c_str());
         std::printf("filters=%s\n", dec.info.filters ? "yes" : "no");
         std::printf("store_lane=%s\n", dec.info.store_lane ? "yes" : "no");
         std::printf("sha256=%s\n", pipr_solid::sha256_hex(dec.info.raw_sha256).c_str());
@@ -1968,6 +2080,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     std::printf("  sha256=%s  crc32=%08x  OK (SHA-256 verified)\n",
                 pipr_solid::sha256_hex(dec.info.raw_sha256).c_str(), (unsigned)dec.info.raw_crc32);
     if (!dec.info.solid) {
+        if (!dec.info.input_name.empty()) std::printf("  name=%s\n", dec.info.input_name.c_str());
         std::printf("  single-file payload: %" PRIu64 " B\n", dec.info.raw_size);
         return 0;
     }

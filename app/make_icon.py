@@ -31,8 +31,5 @@ def icon(size):
     im = im.resize((size,size), Image.Resampling.LANCZOS)
     return im
 
-for sz in [16,32,64,128,256,512,1024]:
-    icon(sz).save(out / f'icon_{sz}x{sz}.png')
-    if sz in [16,32,128,256,512]:
-        icon(sz*2).save(out / f'icon_{sz}x{sz}@2x.png')
+icon(512).save(out / 'icon_256x256@2x.png', optimize=True)
 print(out)

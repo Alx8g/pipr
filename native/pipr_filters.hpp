@@ -1711,50 +1711,6 @@ inline void wav_ms_forward(std::vector<uint32_t> &v, size_t frames, unsigned bit
     }
 }
 
-inline unsigned wav_choose_mode(const uint8_t *src, size_t len, unsigned channels, unsigned bits) {
-    std::vector<uint32_t> v;
-    size_t frames = 0;
-    if (!wav_load_samples(src, len, channels, bits, v, frames)) return 3u | (2u << 4);
-    if (channels == 2) wav_ms_forward(v, frames, bits);
-    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
-    const unsigned bytes_per_sample = bits / 8;
-    unsigned best[2] = {2, 2};
-    const size_t sample_frames = std::min<size_t>(frames, 4096);
-    for (unsigned c = 0; c < channels; ++c) {
-        double best_cost = std::numeric_limits<double>::max();
-        for (unsigned order = 1; order <= 4; ++order) {
-            std::array<std::array<uint32_t, 256>, 3> counts{};
-            uint32_t hist[4] = {0, 0, 0, 0};
-            for (size_t f = 0; f < sample_frames; ++f) {
-                const uint32_t cur = v[f * channels + c];
-                const uint32_t pred = wav_fixed_predict(order, hist, f, bits, mask);
-                const uint32_t raw_res = (cur - pred) & mask;
-                const uint32_t res = wav_zigzag_encode(sign_extend_bits(raw_res, bits));
-                for (unsigned b = 0; b < bytes_per_sample; ++b) {
-                    ++counts[b][(res >> (8 * b)) & 0xffu];
-                }
-                hist[3] = hist[2];
-                hist[2] = hist[1];
-                hist[1] = hist[0];
-                hist[0] = cur;
-            }
-            double cost = 0.0;
-            for (unsigned b = 0; b < bytes_per_sample; ++b) {
-                for (uint32_t n : counts[b]) {
-                    if (n) cost += (double)n * std::log2((double)sample_frames / (double)n);
-                }
-            }
-            if (cost < best_cost) {
-                best_cost = cost;
-                best[c] = order;
-            }
-        }
-    }
-    unsigned mode = 7u | (1u << 10) | (best[0] << 4);
-    if (channels == 2) mode |= best[1] << 7;
-    return mode;
-}
-
 inline bool wav_forward_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
                              unsigned mode, std::vector<uint8_t> &out) {
     if ((channels != 1 && channels != 2) || (bits != 16 && bits != 24)) return false;
@@ -2293,25 +2249,6 @@ inline bool wav2_inverse_core(const uint8_t *src, size_t len, unsigned channels,
         }
     }
     return true;
-}
-
-inline void wav2_append_record(std::vector<uint8_t> &payload, const Wav2Rec &r) {
-    put_uvar(payload, r.start);
-    put_uvar(payload, r.len);
-    put_uvar(payload, r.channels);
-    put_uvar(payload, r.bits);
-    put_uvar(payload, r.blocks.size());
-    for (const Wav2BlockParams &b : r.blocks) {
-        put_uvar(payload, b.stereo_mode);
-        for (unsigned c = 0; c < r.channels; ++c) {
-            const Wav2ChannelParams &p = b.ch[c];
-            put_uvar(payload, p.order);
-            put_uvar(payload, p.shift);
-            for (unsigned j = 0; j < p.order; ++j) {
-                put_uvar(payload, wav_zigzag_encode((int32_t)p.coef[j]));
-            }
-        }
-    }
 }
 
 inline bool wav2_parse_record(const uint8_t *&p, const uint8_t *end, Wav2Rec &r) {
@@ -3493,97 +3430,6 @@ inline bool rgb_inverse_core(const uint8_t *src, size_t len, size_t width, size_
     }
     return padin == len;
 }
-
-inline bool parse_bmp_at(const uint8_t *d, size_t n, size_t pos, RgbRec &rec) {
-    if (pos + 54 > n || d[pos] != 'B' || d[pos + 1] != 'M') return false;
-    const uint32_t filesize = le32(d + pos + 2);
-    const uint32_t pixoff = le32(d + pos + 10);
-    const uint32_t dibsize = le32(d + pos + 14);
-    if (filesize < 54 || !add_leq(pos, filesize, n) || dibsize < 40 || pixoff < 14 + dibsize || pixoff > filesize) return false;
-    const int32_t swidth = (int32_t)le32(d + pos + 18);
-    const int32_t sheight = (int32_t)le32(d + pos + 22);
-    const uint16_t planes = le16(d + pos + 26);
-    const uint16_t bpp = le16(d + pos + 28);
-    const uint32_t compression = le32(d + pos + 30);
-    if (swidth <= 0 || sheight == 0 || planes != 1 || bpp != 24 || compression != 0) return false;
-    const uint64_t width = (uint32_t)swidth;
-    const uint64_t height = sheight < 0 ? (uint64_t)(-(int64_t)sheight) : (uint32_t)sheight;
-    if (width > 100000 || height > 100000 || width * height > (256ull << 20)) return false;
-    const uint64_t stride = ((width * 3 + 3) / 4) * 4;
-    const uint64_t len = stride * height;
-    if (!add_leq(pos + pixoff, len, pos + filesize)) return false;
-    const uint32_t imagesize = le32(d + pos + 34);
-    if (imagesize && imagesize < len) return false;
-    rec.start = pos + pixoff;
-    rec.len = len;
-    rec.width = width;
-    rec.height = height;
-    rec.stride = stride;
-    rec.mode = 2;
-    return true;
-}
-
-inline bool parse_ppm_at(const uint8_t *d, size_t n, size_t pos, RgbRec &rec) {
-    if (pos + 3 > n || d[pos] != 'P' || d[pos + 1] != '6') return false;
-    size_t p = pos + 2;
-    auto token = [&](uint64_t &v) {
-        for (;;) {
-            while (p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\r' || d[p] == '\n')) ++p;
-            if (p < n && d[p] == '#') {
-                while (p < n && d[p] != '\n') ++p;
-                continue;
-            }
-            break;
-        }
-        if (p >= n || d[p] < '0' || d[p] > '9') return false;
-        v = 0;
-        while (p < n && d[p] >= '0' && d[p] <= '9') {
-            v = v * 10 + (d[p] - '0');
-            if (v > 1000000) return false;
-            ++p;
-        }
-        return true;
-    };
-    uint64_t width, height, maxval;
-    if (!token(width) || !token(height) || !token(maxval)) return false;
-    if (!width || !height || width > 100000 || height > 100000 || width * height > (256ull << 20) || maxval != 255) return false;
-    if (p >= n || !(d[p] == ' ' || d[p] == '\t' || d[p] == '\r' || d[p] == '\n')) return false;
-    ++p;
-    const uint64_t len = width * height * 3;
-    if (!add_leq(p, len, n)) return false;
-    rec.start = p;
-    rec.len = len;
-    rec.width = width;
-    rec.height = height;
-    rec.stride = width * 3;
-    rec.mode = 2;
-    return true;
-}
-
-inline bool parse_tga_at(const uint8_t *d, size_t n, size_t pos, RgbRec &rec) {
-    if (pos + 18 > n) return false;
-    const uint8_t *h = d + pos;
-    const uint8_t idlen = h[0];
-    const uint8_t cmaptype = h[1];
-    const uint8_t type = h[2];
-    const uint16_t width = le16(h + 12);
-    const uint16_t height = le16(h + 14);
-    const uint8_t bpp = h[16];
-    if (cmaptype != 0 || type != 2 || !width || !height || bpp != 24) return false;
-    const uint64_t start = pos + 18 + idlen;
-    const uint64_t len = (uint64_t)width * height * 3;
-    if (start < pos || !add_leq(start, len, n)) return false;
-    const uint64_t total_end = start + len;
-    if (total_end != n) return false;
-    rec.start = start;
-    rec.len = len;
-    rec.width = width;
-    rec.height = height;
-    rec.stride = (uint64_t)width * 3;
-    rec.mode = 2;
-    return true;
-}
-
 
 struct RawImageRec {
     uint64_t start = 0;

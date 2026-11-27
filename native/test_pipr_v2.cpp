@@ -153,10 +153,20 @@ static std::vector<uint8_t> hostile_fastcm_archive(uint64_t raw_size, uint32_t n
 static std::vector<uint8_t> replace_turbo_backend(std::vector<uint8_t> archive,
                                                    const std::vector<uint8_t> &backend) {
     if (archive.size() < 78) return {};
-    archive.resize(78);
+    size_t header_size = 78;
+    if ((archive[5] & 0x40u) != 0) {
+        if (archive.size() < 79) return {};
+        const size_t name_size = archive[78];
+        if (archive.size() < 79 + name_size) return {};
+        header_size += 1 + name_size;
+    }
+    archive.resize(header_size);
     archive.insert(archive.end(), backend.begin(), backend.end());
     store_u64le(archive.data() + 66, backend.size());
-    store_u32le(archive.data() + 74, pipr_solid::Crc32::compute(archive.data(), 74));
+    pipr_solid::Crc32 crc;
+    crc.update(archive.data(), 74);
+    if (header_size > 78) crc.update(archive.data() + 78, header_size - 78);
+    store_u32le(archive.data() + 74, crc.value());
     return archive;
 }
 
@@ -1179,6 +1189,22 @@ int main(int argc, char **argv) {
                contains(solid_info.output, "file_count=2"),
            "cli-info-solid-file-count");
 
+    const fs::path trail_parent = cli / "trail_parent";
+    const fs::path trail_folder = trail_parent / "TrailingFolder";
+    fs::create_directories(trail_folder);
+    write_text(trail_folder / "inside.txt", "trailing slash input\n");
+    const fs::path trail_arc = trail_parent / "compressed.pipr";
+    CmdResult ctrail = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(trail_arc) + " " + shell_quote(trail_folder.string() + "/"));
+    const fs::path trail_out = cli / "trail_out";
+    fs::create_directories(trail_out);
+    const fs::path trail_renamed = trail_out / "renamed.pipr";
+    std::error_code trail_copy_ec;
+    fs::copy_file(trail_arc, trail_renamed, fs::copy_options::overwrite_existing, trail_copy_ec);
+    CmdResult dtrail = run_pipr(pipr, "d -q " + shell_quote(trail_renamed));
+    expect(ctrail.rc == 0 && !trail_copy_ec && dtrail.rc == 0 &&
+               compare_files(trail_folder / "inside.txt", trail_out / "TrailingFolder" / "inside.txt"),
+           "cli-trailing-slash-folder-preserves-name");
+
     const fs::path overwrite_arc = cli / "overwrite.pipr";
     write_text(overwrite_arc, "pre-existing junk");
     CmdResult noforce_c = run_pipr(pipr, "c --mode fast " + shell_quote(pipe_in) + " " + shell_quote(overwrite_arc));
@@ -1257,6 +1283,25 @@ int main(int argc, char **argv) {
     expect(drefuse.rc != 0 && contains(drefuse.output, "use -f") && dforce_default.rc == 0 &&
                compare_files(pipe_in, defref / "foo.bin"),
            "cli-default-decode-refuses-then-force-overwrites");
+
+    const fs::path renamed = cli / "renamed_archive";
+    fs::create_directories(renamed);
+    const fs::path renamed_arc = renamed / "completely-different-name.pipr";
+    fs::copy_file(def_arc, renamed_arc, fs::copy_options::overwrite_existing, copy_ec);
+    CmdResult drenamed = run_pipr(pipr, "d " + shell_quote(renamed_arc));
+    expect(!copy_ec && drenamed.rc == 0 && compare_files(pipe_in, renamed / "foo.bin"),
+           "cli-renamed-archive-restores-stored-filename");
+
+    const fs::path unique_dir = cli / "unique_decode";
+    fs::create_directories(unique_dir);
+    const fs::path unique_arc = unique_dir / "shared.pipr";
+    fs::copy_file(def_arc, unique_arc, fs::copy_options::overwrite_existing, copy_ec);
+    write_text(unique_dir / "foo.bin", "keep me");
+    CmdResult dunique = run_pipr(pipr, "d --unique " + shell_quote(unique_arc));
+    std::string kept_text;
+    expect(!copy_ec && dunique.rc == 0 && compare_files(pipe_in, unique_dir / "foo 2.bin") &&
+               read_text_file(unique_dir / "foo.bin", kept_text) && kept_text == "keep me",
+           "cli-unique-decode-preserves-existing-file");
 
     // Mach-O executable filter proof: filtered archive must be smaller and bit-exact.
     {
@@ -1562,7 +1607,13 @@ int main(int argc, char **argv) {
             const uint32_t crc = pipr_solid::Crc32::compute(raw, raw_len);
             std::copy(sha.begin(), sha.end(), b.begin() + 14);
             for (int i = 0; i < 4; ++i) b[46 + i] = (uint8_t)(crc >> (i * 8));
-            const uint32_t hcrc = pipr_solid::Crc32::compute(b.data(), 74);
+            pipr_solid::Crc32 header_crc;
+            header_crc.update(b.data(), 74);
+            if ((b[5] & 0x40u) != 0 && b.size() > 78) {
+                const size_t name_len = b[78];
+                if (b.size() >= 79 + name_len) header_crc.update(b.data() + 78, 1 + name_len);
+            }
+            const uint32_t hcrc = header_crc.value();
             for (int i = 0; i < 4; ++i) b[74 + i] = (uint8_t)(hcrc >> (i * 8));
             write_bytes(root / "trav.malicious.pipr", b);
             CmdResult t = run_pipr(pipr, "t " + shell_quote(root / "trav.malicious.pipr"));
