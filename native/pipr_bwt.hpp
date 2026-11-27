@@ -1667,9 +1667,20 @@ constexpr size_t kLzpMaxChunks = 16;
 // (+1.6% archive) and 8.7 KB on enwik10m, so chunking only starts at 256 MiB,
 // i.e. never for the <= 64 MiB fast-mode BWT blocks; the chunk table stays in
 // the format for very large single blocks.
+// Counts of 8 or more are rounded down to a multiple of 8 so an 8-thread run
+// has no straggler chunk (a 606 MB block gave 9 chunks: two rounds).
 inline size_t lzp_chunk_count(size_t n) noexcept {
     if (n < (size_t{256} << 20)) return 1;
-    return std::clamp<size_t>(n / (size_t{64} << 20), 1, kLzpMaxChunks);
+    size_t c = std::clamp<size_t>(n / (size_t{64} << 20), 1, kLzpMaxChunks);
+    if (c >= 8) c = c / 8 * 8;
+    return c;
+}
+
+// The decoder accepts any stored count for large inputs (the chunk layout is
+// derived from the count alone), so earlier archives still decode.
+inline bool lzp_chunk_count_valid(size_t n, size_t c) noexcept {
+    if (n < (size_t{256} << 20)) return c == 1;
+    return c >= 1 && c <= kLzpMaxChunks;
 }
 
 inline size_t lzp_chunk_begin(size_t n, size_t count, size_t i) noexcept {
@@ -1888,7 +1899,7 @@ inline bool lzp_decode_chunks(const uint8_t *in, size_t in_len, const std::vecto
                               uint8_t esc, uint8_t min_len, uint8_t ht_bits, uint8_t *out, size_t raw_len,
                               int threads) {
     const size_t chunks = chunk_comp.size();
-    if (chunks == 0 || chunks != lzp_chunk_count(raw_len)) return false;
+    if (chunks == 0 || !lzp_chunk_count_valid(raw_len, chunks)) return false;
     std::vector<size_t> offs(chunks + 1, 0);
     for (size_t ci = 0; ci < chunks; ++ci) offs[ci + 1] = offs[ci] + chunk_comp[ci];
     if (offs[chunks] != in_len) return false;
@@ -2304,7 +2315,7 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
             lzp_ht = in[off++];
             const size_t chunk_count = in[off++];
             if (lzp_min < 8 || lzp_ht < 12 || lzp_ht > 22) return fail("invalid lzp parameters");
-            if (chunk_count != lzp_chunk_count(raw_len)) return fail("lzp chunk count mismatch");
+            if (!lzp_chunk_count_valid(raw_len, chunk_count)) return fail("lzp chunk count mismatch");
             if (chunk_count == 1) {
                 lzp_chunks.assign(1, (uint32_t)work_len);
             } else {
