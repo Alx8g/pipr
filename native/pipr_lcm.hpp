@@ -26,18 +26,23 @@
 //
 // Container "LCM1" (little-endian):
 //   0  4  magic "LCM1"
-//   4  1  version (4)
+//   4  1  version (6)
 //   5  1  lanes L (1..64; 0 = stored, raw bytes follow the header)
 //   6  2  step S bytes per lane per round
-//   8  8  raw length N
-//   16 1  table log2 (buckets per high-order model)
-//   17 8*L stream lengths, then the L range-coder streams.
+//   8  8  coded length N (the WRT stream length when flag 0 is set)
+//   16 1  table log2 in bits 0..5; bit 7 flags a pipr_wrt payload
+//   17 64  packed WRT code lengths, 2 bits per byte (only with the WRT flag)
+//   then 8*L stream lengths, then the L range-coder streams, then an
+//   8-byte integrity hash of the original uncompressed bytes.
 
 #pragma once
+
+#include "pipr_wrt.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -196,6 +201,15 @@ static inline int squash(int d) {
 #endif
 #ifndef LCM_FMIX2     // second final mixer keyed by hit order x match bucket x bit position
 #define LCM_FMIX2 1
+#endif
+#ifndef LCM_FASTMATCH // one is-match bit inside confirmed long matches
+#define LCM_FASTMATCH 0
+#endif
+#ifndef LCM_FASTMIN
+#define LCM_FASTMIN 32
+#endif
+#ifndef LCM_FASTTHR   // Q16 adaptive hit-rate threshold (62259 = 95%)
+#define LCM_FASTTHR 62259
 #endif
 
 // ------------------------------------------------------------ range coder
@@ -584,8 +598,9 @@ static inline void make_keys(const Shared &sh, const int32_t *pns, const uint32_
 
 // One record per coded byte: the bucket keys the commit must replay.
 struct Rec {
-    Keys k[2];  // per nibble
-    uint8_t byte;
+    uint32_t h[NMP] = {};  // pre-byte model hashes; nibble keys are rebuilt in the commit
+    uint8_t byte = 0;
+    uint8_t skip = 0;      // confirmed-match hit: no hashed-model updates were coded
 };
 
 // ------------------------------------------------------------------- lane
@@ -622,6 +637,8 @@ struct Lane {
     bool direct = false;
     const uint32_t *frontier = nullptr;  // committed end of every lane
     uint32_t seglen = 1, nlanes = 1;
+    uint8_t wlen[256] = {};             // WRT code token length by lead byte
+    uint8_t wtok_left = 0;              // continuation bytes left in the current WRT token
 
     // byte contexts
     uint32_t c4 = 0, c8 = 0, c12 = 0, c16 = 0, c20 = 0, c24 = 0, word = 0, word1 = 0, word2 = 0;
@@ -632,6 +649,9 @@ struct Lane {
     NKeys nkn;
 #ifndef LCM_OVERLAY
 #define LCM_OVERLAY 1
+#endif
+#ifndef LCM_OV_MUL
+#define LCM_OV_MUL 4
 #endif
 #if LCM_OVERLAY
     Bucket *bk[NM] = {};
@@ -644,7 +664,10 @@ struct Lane {
     // (384..511); replay-synced across lanes at every commit (LCM_SMSYNC)
     uint16_t smx[512] = {};
     std::vector<uint16_t> srec;   // this step's updates: idx | bit << 15
-    uint32_t mptr = 0, mlen = 0, mptr2 = 0, mlen2 = 0;
+    uint32_t mptr = 0, mlen = 0, fwlen = 0, mptr2 = 0, mlen2 = 0;
+    uint16_t fast_p[16];
+    uint8_t fast_n[16] = {};
+    bool fast_miss = false;
     uint32_t ncoded = 0;          // bytes coded by this lane
     std::vector<uint32_t> lidx;   // own-segment match index, updated immediately
     std::vector<uint32_t> lidx2;  // own-segment long match index
@@ -682,7 +705,7 @@ struct Lane {
     Bucket scratch[NM];
     void ov_init(int S) {
         uint32_t cap = 1024;
-        while (cap < (uint32_t)S * 4u * (uint32_t)NM && cap < (1u << 18)) cap <<= 1;
+        while (cap < (uint32_t)S * (uint32_t)LCM_OV_MUL * (uint32_t)NM && cap < (1u << 18)) cap <<= 1;
         okey.assign(cap, OKey{0, 0});
         obk = (Bucket *)std::aligned_alloc(32, (size_t)cap * sizeof(Bucket));
         omask = cap - 1;
@@ -713,6 +736,7 @@ struct Lane {
     ~Lane() { std::free(obk); }
     Lane() {
         init_w(&wm[0][0]);
+        for (int i = 0; i < 16; ++i) fast_p[i] = 58982;
     }
 
     inline bool readable(uint32_t q) const {
@@ -767,15 +791,33 @@ struct Lane {
 #endif
         (void)m;
     }
-    static inline void update_word(uint8_t c, uint32_t &word, uint32_t &word1, uint32_t &word2) {
-        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128;
+    inline void finish_word(uint32_t &word, uint32_t &word1, uint32_t &word2) const {
+        if (word) {
+            word2 = word1;
+            word1 = word;
+            word = 0;
+        }
+    }
+    // WRT code bytes are atomic dictionary tokens, not punctuation and not a
+    // word continued across the next token.  The length table lets the word
+    // hash close at the end of every 1/2/3-byte code even when space_join
+    // removed the literal space that used to mark the boundary.
+    inline void update_word(uint8_t c, uint32_t &word, uint32_t &word1, uint32_t &word2, uint8_t &tok_left) const {
+        const uint8_t tl = wlen[c];
+        const bool in_tok = tok_left != 0;
+        const bool alnum = in_tok || tl || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c >= 128;
         if (alnum) {
             const uint32_t lc = (c >= 'A' && c <= 'Z') ? c + 32u : c;
             word = (word + lc + 1) * 0x3D4D51CBu;
         } else if (word) {
-            word2 = word1;
-            word1 = word;
-            word = 0;
+            finish_word(word, word1, word2);
+        }
+        if (in_tok) {
+            if (--tok_left == 0) finish_word(word, word1, word2);
+        } else if (tl) {
+            if (tl == 1) finish_word(word, word1, word2);
+            else tok_left = (uint8_t)(tl - 1);
         }
     }
     inline void prefetch_keys(const NKeys &k) const {
@@ -861,8 +903,8 @@ struct Lane {
     // Byte-level match model maintenance after coding the byte at pos-1.
     void match_update(uint8_t c) {
         if (mlen) {
-            if (buf[mptr] == c) { if (mlen < 65535) ++mlen; ++mptr; }
-            else mlen = 0;
+            if (buf[mptr] == c) { if (mlen < 65535) ++mlen; ++mptr; if (fwlen < 65535) ++fwlen; }
+            else { mlen = 0; fwlen = 0; }
         }
         if (pos >= start + MINLEN) {
             const uint32_t hh = mhash(buf + pos - MINLEN);
@@ -874,12 +916,12 @@ struct Lane {
                     if (!cand || cand == pos || !readable(cand)) continue;
                     const uint32_t cs = (cand / seglen) * seglen;
                     const uint32_t k = back_match(cand, std::min({32u, cand - cs, pos - start}));
-                    if (k >= (uint32_t)MINLEN) { mlen = k; mptr = cand; }
+                    if (k >= (uint32_t)MINLEN) { mlen = k; mptr = cand; fwlen = 0; }
                 }
             }
             lidx[hh & lmask] = pos;
         }
-        if (mlen && !readable(mptr)) mlen = 0;
+        if (mlen && !readable(mptr)) { mlen = 0; fwlen = 0; }
     }
     void match2_update(uint8_t c) {
         if (mlen2) {
@@ -903,9 +945,52 @@ struct Lane {
         if (mlen2 && !readable(mptr2)) mlen2 = 0;
     }
 
+    // Adaptive confirmed-match gate.  The probability is lane-private state,
+    // updated only when a match is long enough to be eligible, so encoder and
+    // decoder make the same decision without any cross-lane synchronization.
+    inline void fast_update_cx(int cx, bool hit) {
+        uint16_t &p = fast_p[cx];
+        uint8_t &n = fast_n[cx];
+        const int sh = n < 1 ? 1 : (n < 3 ? 2 : (n < 7 ? 3 : (n < 15 ? 4 : (n < 31 ? 5 : 6))));
+        if (n < 255) ++n;
+        if (hit) p = (uint16_t)(p + ((65535u - p) >> sh));
+        else p = (uint16_t)(p - (p >> sh));
+        fast_miss = !hit;
+    }
+    inline int fast_context() const {
+        const int lb = mlen < 16 ? 0 : (mlen < 24 ? 1 : (mlen < 32 ? 2 : (mlen < 48 ? 3 :
+                       (mlen < 64 ? 4 : (mlen < 128 ? 5 : (mlen < 512 ? 6 : 7))))));
+        return (lb << 1) | (fast_miss ? 1 : 0);
+    }
+
     template <class Coder>
     inline void code_byte(Coder &cd, int in_byte) {
         const Tabs &T = tabs();
+        typename Coder::Reg cr = cd.load();
+        bool fast_hit = false, fast_track = false;
+        int fast_cx = 0;
+        uint8_t fast_exp = 0;
+#if LCM_FASTMATCH
+        if (fwlen >= (uint32_t)LCM_FASTMIN) {
+            fast_exp = buf[mptr];
+            fast_cx = fast_context();
+            if (fast_p[fast_cx] >= (uint32_t)LCM_FASTTHR) {
+                bool hit;
+                const uint32_t fp = std::min<uint32_t>(fast_p[fast_cx], 65511);
+                if constexpr (Coder::kKnowsInput) {
+                    hit = (uint8_t)in_byte == fast_exp;
+                    cd.code(cr, hit ? 1 : 0, fp);
+                } else {
+                    hit = cd.code(cr, 0, fp) != 0;
+                }
+                fast_update_cx(fast_cx, hit);
+                if (hit) fast_hit = true;
+                else { mlen = 0; fwlen = 0; }  // a coded miss proves the copy broke before this byte
+            } else {
+                fast_track = true;
+            }
+        }
+#endif
         const uint32_t c1 = c4 & 0xff;
         const int mb = mlen == 0 ? 0 : (mlen < 16 ? 1 : (mlen < 32 ? 2 : 3));
         const int mexp = mlen ? (int)buf[mptr] : -1;
@@ -925,7 +1010,6 @@ struct Lane {
         alignas(16) int x[NIN] = {};  // inputs NUSED.. stay 0
         alignas(16) uint16_t sv[NMP] = {};  // this bit's shared slots (padding stays 0)
         alignas(16) uint16_t pv[NMP] = {};  // this bit's private slots
-        typename Coder::Reg cr = cd.load();
         // Codes bit bp with the current buckets bk[], pbk[] at node j of their nibble tree.
         auto code_bit = [&](int bp, int j) __attribute__((always_inline)) {
             int ord = 0;
@@ -1202,6 +1286,52 @@ struct Lane {
             return bit;
         };
         NKeys k1;  // low-nibble keys
+        // Decoder direct-mode next-byte candidates (filled at bit 7 of a full byte).
+        alignas(16) uint32_t hq2[2][NMP] = {};
+        NKeys kq2[2];
+        auto finish_byte = [&](uint8_t c, bool skipped) {
+            if (fast_track) fast_update_cx(fast_cx, c == fast_exp);
+            cd.store(cr);
+            ++ncoded;
+            if (!direct) {
+                Rec &r = rec[nrec++];
+                if (!skipped) std::memcpy(r.h, h, sizeof(r.h));
+                r.byte = c;
+                r.skip = (uint8_t)skipped;
+            }
+            buf[pos] = c;
+            ++pos;
+            c24 = (c24 << 8) | (c20 >> 24);
+            c20 = (c20 << 8) | (c16 >> 24);
+            c16 = (c16 << 8) | (c12 >> 24);
+            c12 = (c12 << 8) | (c8 >> 24);
+            c8 = (c8 << 8) | (c4 >> 24);
+            c4 = (c4 << 8) | c;
+#if LCM_IND
+            it1[(c4 >> 8) & 0xff] = (it1[(c4 >> 8) & 0xff] << 8) | c;
+            it2[(c4 >> 8) & 0xffff] = (uint16_t)((it2[(c4 >> 8) & 0xffff] << 8) | c);
+#endif
+            if (c == '\n') { pls = ls; ls = pos; }
+            update_word(c, word, word1, word2, wtok_left);
+            match_update(c);
+#if LCM_MM2
+            match2_update(c);
+#endif
+            if (pos < end) {
+                if constexpr (Coder::kKnowsInput) {
+                    std::memcpy(h, hn, sizeof(h));
+                    nk = nkn;
+                } else {
+                    if (direct && !skipped) {
+                        // the candidate made at bit 7 equals compute_contexts() (already prefetched)
+                        std::memcpy(h, hq2[c & 1], sizeof(h));
+                        nk = kq2[c & 1];
+                    } else {
+                        compute_contexts();
+                    }
+                }
+            }
+        };
         if constexpr (Coder::kKnowsInput) {
             // The encoder knows this byte, so it fetches the buckets of its low
             // nibble and of the next byte's high nibble a whole byte ahead.
@@ -1210,7 +1340,8 @@ struct Lane {
             const uint32_t np = pos + 1;
             const uint32_t nls = c == '\n' ? np : ls, npls = c == '\n' ? ls : pls;
             uint32_t w = word, w1 = word1, w2 = word2;
-            update_word(c, w, w1, w2);
+            uint8_t wl = wtok_left;
+            update_word(c, w, w1, w2, wl);
             uint32_t ni1 = 0, ni2 = 0;
 #if LCM_IND
             {
@@ -1227,6 +1358,10 @@ struct Lane {
             make_keys(*sh, pnshift, hn, 0, nkn);
             prefetch_keys(k1);
             prefetch_keys(nkn);
+        }
+        if (fast_hit) {
+            finish_byte(fast_exp, true);
+            return;
         }
         fetch(nk);
 #pragma clang loop unroll(full)
@@ -1247,8 +1382,6 @@ struct Lane {
         if constexpr (!Coder::kKnowsInput) make_keys(*sh, pnshift, h, 16u + (c0 & 15), k1);
         fetch(k1);
         // decoder: hashes and keys of both next-byte candidates (made at bit 7)
-        alignas(16) uint32_t hq2[2][NMP] = {};
-        NKeys kq2[2];
 #pragma clang loop unroll(full)
         for (int bp = 4, j = 1; bp < 8; ++bp) {
             j = (j << 1) | code_bit(bp, j);
@@ -1261,7 +1394,8 @@ struct Lane {
                         const uint32_t np = pos + 1;
                         const uint32_t nls = c == 10 ? np : ls, npls = c == 10 ? ls : pls;
                         uint32_t w = word, w1 = word1, w2 = word2;
-                        update_word(c, w, w1, w2);
+                        uint8_t wl = wtok_left;
+                        update_word(c, w, w1, w2, wl);
                         uint32_t ni1 = 0, ni2 = 0;
 #if LCM_IND
                         {
@@ -1281,47 +1415,7 @@ struct Lane {
                 }
             }
         }
-        cd.store(cr);
-        const uint8_t c = (uint8_t)c0;
-        ++ncoded;
-        if (!direct) {
-            Rec &r = rec[nrec++];
-            r.k[0] = nk.k;
-            r.k[1] = k1.k;
-            r.byte = c;
-        }
-        buf[pos] = c;
-        ++pos;
-        c24 = (c24 << 8) | (c20 >> 24);
-        c20 = (c20 << 8) | (c16 >> 24);
-        c16 = (c16 << 8) | (c12 >> 24);
-        c12 = (c12 << 8) | (c8 >> 24);
-        c8 = (c8 << 8) | (c4 >> 24);
-        c4 = (c4 << 8) | c;
-#if LCM_IND
-        it1[(c4 >> 8) & 0xff] = (it1[(c4 >> 8) & 0xff] << 8) | c;
-        it2[(c4 >> 8) & 0xffff] = (uint16_t)((it2[(c4 >> 8) & 0xffff] << 8) | c);
-#endif
-        if (c == '\n') { pls = ls; ls = pos; }
-        update_word(c, word, word1, word2);
-        match_update(c);
-#if LCM_MM2
-        match2_update(c);
-#endif
-        if (pos < end) {
-            if constexpr (Coder::kKnowsInput) {
-                std::memcpy(h, hn, sizeof(h));
-                nk = nkn;
-            } else {
-                if (direct) {
-                    // the candidate made at bit 7 equals compute_contexts() (already prefetched)
-                    std::memcpy(h, hq2[c & 1], sizeof(h));
-                    nk = kq2[c & 1];
-                } else {
-                    compute_contexts();
-                }
-            }
-        }
+        finish_byte((uint8_t)c0, false);
     }
 };
 
@@ -1338,12 +1432,15 @@ static void commit_model(Shared &sh, int m, Lane *const *lanes, int L) {
             const Rec &r = rec[i];
             // The buckets were last read on other cores: fetch them a few
             // records ahead (for writing).
-            if (i + LCM_COMMIT_PF < nrec) {
-                __builtin_prefetch(tb.b + rec[i + LCM_COMMIT_PF].k[0].ix[m], 1);
-                __builtin_prefetch(tb.b + rec[i + LCM_COMMIT_PF].k[1].ix[m], 1);
+            if (i + LCM_COMMIT_PF < nrec && !rec[i + LCM_COMMIT_PF].skip) {
+                const uint32_t hp = rec[i + LCM_COMMIT_PF].h[m];
+                __builtin_prefetch(tb.b + tb.index(hp), 1);
+                __builtin_prefetch(tb.b + tb.index(hcomb(hp, 16u + (rec[i + LCM_COMMIT_PF].byte >> 4))), 1);
             }
+            if (r.skip) continue;
             for (int nb = 0; nb < 2; ++nb) {
-                Bucket *b = tb.find_ins(r.k[nb].ix[m], r.k[nb].tg[m]);
+                const uint32_t hb = nb == 0 ? r.h[m] : hcomb(r.h[m], 16u + (r.byte >> 4));
+                Bucket *b = tb.find_ins(tb.index(hb), Table::tag_of(hb));
                 const int nv = nb == 0 ? (r.byte >> 4) : (r.byte & 15);
                 int j = 1;
                 for (int k = 3; k >= 0; --k) {
@@ -1510,10 +1607,28 @@ struct Barrier {
     }
 };
 
+#ifndef LCM_WRT_SPACE_JOIN
+#define LCM_WRT_SPACE_JOIN 0
+#endif
+#ifndef LCM_WRT_KINDS
+#define LCM_WRT_KINDS 0x2
+#endif
+#ifndef LCM_WRT_ORDER
+#define LCM_WRT_ORDER 1
+#endif
+#ifndef LCM_WRT_ORDER_GROUPS
+#define LCM_WRT_ORDER_GROUPS 6
+#endif
+#ifndef LCM_WRT_CASE
+#define LCM_WRT_CASE 1
+#endif
+
+
 struct Params {
     int lanes = 8;
     int threads = 0;  // 0 = one per lane (capped by hardware); does not change the output
     int step = 0;  // bytes per lane per round; 0 = automatic (256 below 4 MiB, else 1024)
+    int wrt = 1;   // 1 = auto learned-dictionary text transform, 0 = raw bytes
 };
 
 static int table_bits_for(uint64_t n) {
@@ -1530,7 +1645,7 @@ struct RunStats { double seconds = 0; };
 // Runs the lockstep schedule. Coder is Encoder or Decoder per lane.
 template <class Coder>
 static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
-                      std::vector<Coder> &coders, bool encoding, int T) {
+                      const uint8_t *wlenpack, std::vector<Coder> &coders, bool encoding, int T) {
     T = std::max(1, std::min(T, L));
     Shared sh;
     sh.init(tbits, std::max(16, std::min(24, tbits + 2)));
@@ -1585,6 +1700,9 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
             ln->frontier = frontier.data();
             ln->seglen = seglen;
             ln->nlanes = (uint32_t)L;
+            if (wlenpack) {
+                for (int c = 0; c < 256; ++c) ln->wlen[c] = (uint8_t)((wlenpack[c >> 2] >> ((c & 3) * 2)) & 3);
+            }
             ln->start = (uint32_t)std::min<uint64_t>(n, (uint64_t)li * seglen);
             ln->end = (uint32_t)std::min<uint64_t>(n, (uint64_t)(li + 1) * seglen);
             if (!ln->direct) ln->rec.resize((size_t)S);
@@ -1693,14 +1811,39 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
 static inline void put_u64(std::vector<uint8_t> &o, uint64_t v) { for (int i = 0; i < 8; ++i) o.push_back((uint8_t)(v >> (8 * i))); }
 static inline uint64_t get_u64(const uint8_t *p) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i); return v; }
 
-// Format version 3: version 2 (own-pending overlay, private per-lane tables,
-// mixer and APM sync at every commit) plus the ratio-track model (14 shared
-// contexts, young-counter inputs, third and final mixers, two match models,
-// new counter rates and APM contexts).  Version 2 streams are not decodable
-// by this model.
-// Version 4 adds indirect contexts, a fourth mixer and a second final mixer
-// (LCM_IND, LCM_MIX4, LCM_FMIX2); version 3 streams are not decodable.
-static constexpr uint8_t kVersion = 5;
+// Fast 64-bit whole-file integrity hash.  It is not cryptographic; it exists
+// so structural or payload corruption is rejected instead of silently decoding
+// to the wrong bytes.  The word-wise loop hashes eight bytes per multiply.
+static inline uint64_t integrity_hash(const uint8_t *p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    while (n >= 8) {
+        uint64_t x;
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(&x, p, 8);
+        } else {
+            x = 0;
+            for (int i = 0; i < 8; ++i) x |= (uint64_t)p[i] << (8 * i);
+        }
+        h = (h ^ x) * 1099511628211ull;
+        p += 8;
+        n -= 8;
+    }
+    while (n--) h = (h ^ *p++) * 1099511628211ull;
+    h ^= h >> 32;
+    h *= 0xd6e8feb86659fd93ull;
+    h ^= h >> 32;
+    return h;
+}
+
+// Version 6 places a reversible input-learned WRT token stream in front of the
+// lockstep model when scale and a text-density sample say it can pay.  The WRT
+// code alphabet is stored as a 32-byte mask in the archive; those otherwise
+// punctuation/control-valued code bytes are treated as word bytes by the word
+// contexts.  Everything is learned from the input itself and the transform is
+// independent of the number of worker threads.
+static constexpr uint8_t kVersion = 6;
+static constexpr uint8_t kFlagWrt = 0x80;
+static constexpr uint8_t kTbBits = 0x3f;
 
 // Stored form (lanes = 0): used when modelling would expand the input.
 inline std::vector<uint8_t> store(const uint8_t *in, size_t n) {
@@ -1708,6 +1851,7 @@ inline std::vector<uint8_t> store(const uint8_t *in, size_t n) {
     put_u64(out, n);
     out.push_back(16);
     out.insert(out.end(), in, in + n);
+    put_u64(out, integrity_hash(in, n));
     return out;
 }
 
@@ -1715,47 +1859,136 @@ static inline int default_threads(int L, int threads) {
     return threads > 0 ? threads : std::min<int>(L, (int)std::max(1u, std::thread::hardware_concurrency()));
 }
 
+// Extract the WRT code lengths from a mode-1 stream and pack them as two bits
+// per byte value.  Single-byte WRT codes are whole lexical atoms; multi-byte
+// codes need their continuations so the word model can close the token at the
+// right boundary even when space_join removed the following literal space.
+static inline bool wrt_lengths(const uint8_t *in, size_t n, uint8_t *packed) {
+    if (n < 22 || std::memcmp(in, "WRT1", 4) != 0 || in[4] != 1) return false;
+    const unsigned K = in[13], n1 = in[14], n2 = in[15];
+    if (!K || n1 + n2 + unsigned(in[16]) != K) return false;
+    const size_t at = 21 + ((in[20] & 2) ? 1 : 0);
+    if (at + K > n) return false;
+    std::memset(packed, 0, 64);
+    for (size_t i = 0; i < K; ++i) {
+        const unsigned len = i < n1 ? 1 : (i < n1 + n2 ? 2 : 3);
+        const uint8_t c = in[at + i];
+        packed[c >> 2] |= (uint8_t)(len << ((c & 3) * 2));
+    }
+    return true;
+}
+
+// Cheap scale-independent text test over up to 64 KiB of evenly spaced input.
+// It is only a transform gate: WRT itself still has to learn a dictionary and
+// prove that it shrinks this particular input.
+static inline bool text_rich(const uint8_t *in, size_t n) {
+    const size_t want = std::min<size_t>(n, 65536);
+    if (!want) return false;
+    const size_t stride = std::max<size_t>(1, n / want);
+    size_t cnt = 0, good = 0, letters = 0;
+    for (size_t pos = 0; pos < n && cnt < want; pos += stride, ++cnt) {
+        const uint8_t c = in[pos];
+        const bool g = (c >= 32 && c <= 126) || c == '\n' || c == '\r' || c == '\t' || c >= 128;
+        good += g;
+        letters += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+    return good * 5 >= cnt * 4 && letters * 8 >= cnt;
+}
+
 inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &prm) {
+    std::vector<uint8_t> wbuf;
+    uint8_t wlenpack[64] = {};
+    bool use_wrt = false;
+    // Small inputs cannot amortise a learned dictionary through this byte-wise
+    // model; below 4 MiB the raw engine is both smaller and faster.  Above it,
+    // WRT still has to shrink the input by at least 5% after paying its own
+    // dictionary and chunk table.
+    if (prm.wrt && n >= (size_t(4) << 20) && text_rich(in, n)) {
+        pipr_wrt::Options wopt = pipr_wrt::backend_options(true);
+        wopt.space_join = LCM_WRT_SPACE_JOIN != 0;
+        wopt.kinds = LCM_WRT_KINDS;
+        wopt.order = LCM_WRT_ORDER;
+        wopt.order_groups = LCM_WRT_ORDER_GROUPS;
+        wopt.case_xform = LCM_WRT_CASE != 0;
+        wopt.threads = std::max(1, prm.threads ? prm.threads : (int)std::max(1u, std::thread::hardware_concurrency()));
+        pipr_wrt::Stats wst;
+        pipr_wrt::forward(in, n, wbuf, wopt, &wst);
+        if (!wst.bypass && pipr_wrt::is_wrt(wbuf.data(), wbuf.size()) && wbuf.size() * 20 < n * 19 &&
+            wrt_lengths(wbuf.data(), wbuf.size(), wlenpack)) {
+            use_wrt = true;
+        }
+    }
+
+    std::vector<uint8_t> work;
+    if (use_wrt) work = std::move(wbuf);
+    else work.assign(in, in + n);
+    const size_t cn = work.size();
     int L = std::max(1, std::min(64, prm.lanes));
-    if (n < (size_t)L * 16384) L = std::max<int>(1, (int)(n / 16384));
-    const int S = prm.step > 0 ? std::min(65535, prm.step) : (n < (4u << 20) ? 256 : 1024);
-    const int tb = table_bits_for(n);
-    std::vector<uint8_t> work(in, in + n);
+    if (cn < (size_t)L * 16384) L = std::max<int>(1, (int)(cn / 16384));
+    const int S = prm.step > 0 ? std::min(65535, prm.step) : (cn < (4u << 20) ? 256 : 4096);
+    const int tb = table_bits_for(use_wrt ? n : cn);
     std::vector<Encoder> enc(L);
-    if (n) run_lanes(work.data(), n, L, S, tb, enc, true, default_threads(L, prm.threads));
+    if (cn) run_lanes(work.data(), cn, L, S, tb, use_wrt ? wlenpack : nullptr, enc, true, default_threads(L, prm.threads));
     for (auto &e : enc) e.flush();
     std::vector<uint8_t> out = {'L', 'C', 'M', '1', kVersion, (uint8_t)L, (uint8_t)(S & 255), (uint8_t)(S >> 8)};
-    put_u64(out, n);
-    out.push_back((uint8_t)tb);
+    put_u64(out, cn);
+    out.push_back((uint8_t)((use_wrt ? kFlagWrt : 0) | tb));
+    if (use_wrt) out.insert(out.end(), wlenpack, wlenpack + 64);
     for (auto &e : enc) put_u64(out, e.out.size());
     for (auto &e : enc) out.insert(out.end(), e.out.begin(), e.out.end());
-    if (out.size() > n + 17) return store(in, n);
+    put_u64(out, integrity_hash(in, n));
+    if (out.size() > n + 25) return store(in, n);
     return out;
 }
 
 inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, std::string &err, int threads = 0) {
-    if (len < 17 || std::memcmp(in, "LCM1", 4) != 0 || in[4] != kVersion) { err = "not an LCM1 v5 stream"; return false; }
+    if (len < 25 || std::memcmp(in, "LCM1", 4) != 0 || in[4] != kVersion) { err = "not an LCM1 v6 stream"; return false; }
+    const uint64_t want_hash = get_u64(in + len - 8);
+    const size_t data_end = len - 8;
     const int L = in[5];
     const int S = in[6] | (in[7] << 8);
     const uint64_t n = get_u64(in + 8);
-    const int tb = in[16];
+    if (in[16] & 0x40) { err = "bad LCM1 flags"; return false; }
+    const bool use_wrt = (in[16] & kFlagWrt) != 0;
+    const int tb = in[16] & kTbBits;
+    uint8_t wlenpack[64] = {};
+    size_t off = 17;
+    if (use_wrt) {
+        if (len < off + 64) { err = "truncated LCM1 WRT token table"; return false; }
+        std::memcpy(wlenpack, in + off, 64);
+        off += 64;
+    }
     if (L == 0) {
-        if (n != len - 17) { err = "bad LCM1 stored length"; return false; }
-        out.assign(in + 17, in + len);
+        if (n != data_end - off) { err = "bad LCM1 stored length"; return false; }
+        out.assign(in + off, in + data_end);
+        if (use_wrt) {
+            std::vector<uint8_t> raw;
+            if (!pipr_wrt::inverse(out, raw, std::max(1, threads))) { err = "WRT inversion failed"; return false; }
+            out = std::move(raw);
+        }
+        if (integrity_hash(out.data(), out.size()) != want_hash) { err = "LCM1 integrity hash mismatch"; out.clear(); return false; }
         return true;
     }
     if (L > 64 || S < 1 || tb < 16 || tb > 24 || n > 0xffffffffull - 1) { err = "bad LCM1 header"; return false; }
-    if (len < 17 + 8ull * L) { err = "truncated LCM1 header"; return false; }
+    if (data_end < off + 8ull * L) { err = "truncated LCM1 header"; return false; }
     std::vector<Decoder> dec(L);
-    size_t off = 17 + 8ull * L;
+    size_t stream_off = off + 8ull * L;
+    size_t pos = stream_off;
     for (int i = 0; i < L; ++i) {
-        const uint64_t sz = get_u64(in + 17 + 8ull * i);
-        if (sz > len - off) { err = "truncated LCM1 stream"; return false; }
-        dec[i].init(in + off, (size_t)sz);
-        off += (size_t)sz;
+        const uint64_t sz = get_u64(in + off + 8ull * i);
+        if (sz > data_end - pos) { err = "truncated LCM1 stream"; return false; }
+        dec[i].init(in + pos, (size_t)sz);
+        pos += (size_t)sz;
     }
+    if (pos != data_end) { err = "trailing bytes in LCM1 stream"; return false; }
     out.assign((size_t)n, 0);
-    if (n) run_lanes(out.data(), n, L, S, tb, dec, false, default_threads(L, threads));
+    if (n) run_lanes(out.data(), n, L, S, tb, use_wrt ? wlenpack : nullptr, dec, false, default_threads(L, threads));
+    if (use_wrt) {
+        std::vector<uint8_t> raw;
+        if (!pipr_wrt::inverse(out, raw, std::max(1, default_threads(L, threads)))) { err = "WRT inversion failed"; return false; }
+        out = std::move(raw);
+    }
+    if (integrity_hash(out.data(), out.size()) != want_hash) { err = "LCM1 integrity hash mismatch"; out.clear(); return false; }
     return true;
 }
 
