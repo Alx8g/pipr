@@ -3458,18 +3458,932 @@ private:
     std::vector<float> W_, b_, k_, logits_, probs_;
 };
 
+
+// ---------------------------------------------------------------------------
+// W10-6 sparse/Delta-rule associative memory + online LSTM hybrid.
+//
+// This namespace is a production adaptation of the zero-prior HybridSparseLstmX
+// prototype.  Unlike the research driver, prediction and target training are
+// split at the byte boundary: begin_byte() publishes three exact 256-way causal
+// distributions (sparse-only, dense-LSTM-only, and their additive-logit hybrid),
+// while train_byte() applies the online sparse update and records the BPTT
+// loss/gradient after the arithmetic coder has revealed the target byte.
+// ---------------------------------------------------------------------------
+namespace neural_hybridv2 {
+
+static inline uint64_t hx_splitmix64(uint64_t &x) noexcept {
+    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static inline float hx_frand(uint64_t &s, float lo, float hi) noexcept {
+    const float u = (float)(hx_splitmix64(s) >> 40) * (1.0f / 16777216.0f);
+    return lo + u * (hi - lo);
+}
+
+static inline float hx_sigmoid(float x) noexcept {
+    const float y = std::clamp(-x, -20.0f, 20.0f);
+    const float fx = y * 1.4426950408889634f + 0.5f;
+    const int ni = (int)std::floor(fx);
+    const float r = y - (float)ni * 0.6931471805599453f;
+    float p = 0.0083333333f;
+    p = p * r + 0.0416666667f;
+    p = p * r + 0.1666666667f;
+    p = p * r + 0.5f;
+    p = p * r + 1.0f;
+    p = p * r + 1.0f;
+    const uint32_t bits = (uint32_t)(ni + 127) << 23;
+    float pw;
+    std::memcpy(&pw, &bits, 4);
+    return 1.0f / (1.0f + p * pw);
+}
+
+static inline float hx_sigmoid_prime(float x) noexcept {
+    const float y0 = -x;
+    const float y = std::clamp(y0, -20.0f, 20.0f);
+    if (y != y0) return 0.0f;
+    const float fx = y * 1.4426950408889634f + 0.5f;
+    const int ni = (int)std::floor(fx);
+    const float r = y - (float)ni * 0.6931471805599453f;
+    float p = 0.0083333333f;
+    p = p * r + 0.0416666667f;
+    p = p * r + 0.1666666667f;
+    p = p * r + 0.5f;
+    p = p * r + 1.0f;
+    p = p * r + 1.0f;
+    float pp = 0.0416666667f;
+    pp = pp * r + 0.1666666667f;
+    pp = pp * r + 0.5f;
+    pp = pp * r + 1.0f;
+    pp = pp * r + 1.0f;
+    const uint32_t bits = (uint32_t)(ni + 127) << 23;
+    float pw;
+    std::memcpy(&pw, &bits, 4);
+    const float en = p * pw;
+    const float enp = pp * pw;
+    const float den = 1.0f + en;
+    return enp / (den * den);
+}
+
+static inline float hx_tanh(float x) noexcept {
+    x = std::clamp(x, -3.0f, 3.0f);
+    const float x2 = x * x;
+    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+static inline float hx_tanh_prime(float x) noexcept {
+    if (x <= -3.0f || x >= 3.0f) return 0.0f;
+    const float x2 = x * x;
+    const float n = x * (27.0f + x2);
+    const float d = 27.0f + 9.0f * x2;
+    const float np = 27.0f + 3.0f * x2;
+    const float dp = 18.0f * x;
+    return (np * d - n * dp) / (d * d);
+}
+
+static inline float hx_exp(float x) noexcept {
+    return std::exp(std::clamp(x, -80.0f, 80.0f));
+}
+
+// y[j] += sum_i x[i] * W[i*cols+j]; input-major row-major W.
+static inline void hx_matvec_add(const float * __restrict__ W, const float * __restrict__ x,
+                                 float * __restrict__ y, int rows, int cols) noexcept {
+    for (int i = 0; i < rows; ++i) {
+        const float xv = x[i];
+        if (xv == 0.0f) continue;
+        const float *wr = W + (size_t)i * cols;
+#if PIPR_NEON
+        const float32x4_t xvv = vdupq_n_f32(xv);
+        int j = 0;
+        for (; j + 8 <= cols; j += 8) {
+            float32x4_t a0 = vld1q_f32(y + j);
+            float32x4_t a1 = vld1q_f32(y + j + 4);
+            a0 = vfmaq_f32(a0, xvv, vld1q_f32(wr + j));
+            a1 = vfmaq_f32(a1, xvv, vld1q_f32(wr + j + 4));
+            vst1q_f32(y + j, a0);
+            vst1q_f32(y + j + 4, a1);
+        }
+        for (; j + 4 <= cols; j += 4) {
+            float32x4_t a0 = vld1q_f32(y + j);
+            a0 = vfmaq_f32(a0, xvv, vld1q_f32(wr + j));
+            vst1q_f32(y + j, a0);
+        }
+        for (; j < cols; ++j) y[j] += xv * wr[j];
+#else
+        for (int j = 0; j < cols; ++j) y[j] += xv * wr[j];
+#endif
+    }
+}
+
+static inline void hx_matvec(const float *W, const float *x, const float *bias,
+                             float *y, int rows, int cols) noexcept {
+    if (bias) std::memcpy(y, bias, (size_t)cols * sizeof(float));
+    else std::memset(y, 0, (size_t)cols * sizeof(float));
+    hx_matvec_add(W, x, y, rows, cols);
+}
+
+// dx[i] = sum_j W[i*cols+j] * dy[j].
+static inline void hx_matvec_transpose(const float * __restrict__ W, const float * __restrict__ dy,
+                                       float * __restrict__ dx, int rows, int cols) noexcept {
+    for (int i = 0; i < rows; ++i) {
+        const float *wr = W + (size_t)i * cols;
+#if PIPR_NEON
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 8 <= cols; j += 8) {
+            a0 = vfmaq_f32(a0, vld1q_f32(wr + j), vld1q_f32(dy + j));
+            a1 = vfmaq_f32(a1, vld1q_f32(wr + j + 4), vld1q_f32(dy + j + 4));
+        }
+        a0 = vaddq_f32(a0, a1);
+        for (; j + 4 <= cols; j += 4) a0 = vfmaq_f32(a0, vld1q_f32(wr + j), vld1q_f32(dy + j));
+        float s = vaddvq_f32(a0);
+        for (; j < cols; ++j) s += wr[j] * dy[j];
+        dx[i] = s;
+#else
+        float s = 0.0f;
+        for (int j = 0; j < cols; ++j) s += wr[j] * dy[j];
+        dx[i] = s;
+#endif
+    }
+}
+
+static inline void hx_outer_acc(float *g, const float *x, const float *dy, int rows, int cols) noexcept {
+    for (int i = 0; i < rows; ++i) {
+        const float xv = x[i];
+        if (xv == 0.0f) continue;
+        float *gr = g + (size_t)i * cols;
+#if PIPR_NEON
+        const float32x4_t xvv = vdupq_n_f32(xv);
+        int j = 0;
+        for (; j + 8 <= cols; j += 8) {
+            vst1q_f32(gr + j, vfmaq_f32(vld1q_f32(gr + j), xvv, vld1q_f32(dy + j)));
+            vst1q_f32(gr + j + 4, vfmaq_f32(vld1q_f32(gr + j + 4), xvv, vld1q_f32(dy + j + 4)));
+        }
+        for (; j + 4 <= cols; j += 4)
+            vst1q_f32(gr + j, vfmaq_f32(vld1q_f32(gr + j), xvv, vld1q_f32(dy + j)));
+        for (; j < cols; ++j) gr[j] += xv * dy[j];
+#else
+        for (int j = 0; j < cols; ++j) gr[j] += xv * dy[j];
+#endif
+    }
+}
+
+static inline void hx_softmax256(const float *in, float *out) noexcept {
+    float mx = in[0];
+    for (int i = 1; i < 256; ++i) mx = std::max(mx, in[i]);
+    float sum = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        out[i] = hx_exp(in[i] - mx);
+        sum += out[i];
+    }
+    const float inv = 1.0f / std::max(sum, 1e-30f);
+    for (int i = 0; i < 256; ++i) out[i] *= inv;
+}
+
+#if PIPR_GEMM_ACCELERATE
+static inline void hx_cblas_gemm_tn(int rows, int cols, int nk,
+                                    const float *a, int lda,
+                                    const float *b, int ldb,
+                                    float *g, int ldg) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, rows, cols, nk, 1.0f,
+                a, lda, b, ldb, 1.0f, g, ldg);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+}
+#endif
+
+static inline void hx_rmsprop_update(std::vector<float> &w, std::vector<float> &v, std::vector<float> &g,
+                                     float lr, float decay = 0.99995f, float beta = 0.99f,
+                                     float eps = 1e-4f) noexcept {
+    for (size_t i = 0; i < w.size(); ++i) {
+        v[i] = beta * v[i] + (1.0f - beta) * g[i] * g[i];
+        w[i] = decay * w[i] - lr * g[i] / (std::sqrt(v[i]) + eps);
+        g[i] = 0.0f;
+    }
+}
+
+static inline bool hx_wordch(uint8_t c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static inline uint32_t hx_mix32(uint32_t x) noexcept {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static inline uint64_t hx_mix64(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+#ifndef PIPR_HYBRID_SPARSE_ORDER_BITS
+#define PIPR_HYBRID_SPARSE_ORDER_BITS 14
+#endif
+#ifndef PIPR_HYBRID_SPARSE_WORD_BITS
+#define PIPR_HYBRID_SPARSE_WORD_BITS 14
+#endif
+
+// Sparse neural context-output memory: hashed suffix/word contexts own direct
+// 256-way softmax logits.  Each active row is updated immediately after its
+// target byte, making this a multi-scale associative fast-weight memory.
+struct HxSparseContextOutput {
+    struct Tab {
+        int rows = 0;
+        std::vector<float> w;
+    };
+
+    std::vector<Tab> tabs;
+    std::vector<float> bias;
+    int orders = 8;
+    int obits = PIPR_HYBRID_SPARSE_ORDER_BITS;
+    int wbits = PIPR_HYBRID_SPARSE_WORD_BITS;
+
+    // Causal extractor state: h[0] is the most recent byte.
+    uint8_t h[8] = {0};
+    uint64_t wh = 0, pw = 0, stem = 0;
+    int wl = 0;
+
+    std::array<float *, 11> rows{};
+    std::array<uint32_t, 11> ids{};
+    std::array<int, 11> rowtab{};
+    int na = 0;
+
+    explicit HxSparseContextOutput(int orders_ = 8) : orders(orders_) {
+        auto add = [&](int r) {
+            Tab t;
+            t.rows = r;
+            t.w.assign((size_t)r * 256, 0.0f);
+            tabs.push_back(std::move(t));
+        };
+        add(256);
+        add(65536);
+        for (int o = 3; o <= 8; ++o) add(1 << obits);
+        add(1 << wbits);
+        add(1 << wbits);
+        add(1 << wbits);
+        bias.assign(256, 0.0f);
+    }
+
+    HxSparseContextOutput(const HxSparseContextOutput &o)
+        : tabs(o.tabs), bias(o.bias), orders(o.orders), obits(o.obits), wbits(o.wbits),
+          wh(o.wh), pw(o.pw), stem(o.stem), wl(o.wl), ids(o.ids), rowtab(o.rowtab), na(0) {
+        std::memcpy(h, o.h, sizeof(h));
+        rows.fill(nullptr);
+        if (o.na > 0) {
+            prepare();
+        }
+    }
+
+    HxSparseContextOutput &operator=(const HxSparseContextOutput &o) {
+        if (this == &o) return *this;
+        tabs = o.tabs;
+        bias = o.bias;
+        orders = o.orders;
+        obits = o.obits;
+        wbits = o.wbits;
+        std::memcpy(h, o.h, sizeof(h));
+        wh = o.wh;
+        pw = o.pw;
+        stem = o.stem;
+        wl = o.wl;
+        ids = o.ids;
+        rowtab = o.rowtab;
+        rows.fill(nullptr);
+        na = 0;
+        if (o.na > 0) prepare();
+        return *this;
+    }
+
+    void reset_state() noexcept {
+        std::memset(h, 0, sizeof(h));
+        wh = 0;
+        pw = 0;
+        stem = 0;
+        wl = 0;
+        na = 0;
+        rows.fill(nullptr);
+        ids.fill(0);
+    }
+
+    inline void prepare() noexcept {
+        int nf = 0;
+        ids[nf] = (uint32_t)h[0];
+        rowtab[nf] = 0;
+        rows[nf] = tabs[0].w.data() + ((size_t)ids[nf] << 8);
+        ++nf;
+        const uint32_t packed2 = ((uint32_t)h[1] << 8) | h[0];
+        ids[nf] = packed2;
+        rowtab[nf] = 1;
+        rows[nf] = tabs[1].w.data() + ((size_t)ids[nf] << 8);
+        ++nf;
+        const uint32_t packed3 = ((uint32_t)h[2] << 16) | packed2;
+        const uint32_t packed4 = ((uint32_t)h[3] << 24) | packed3;
+        const uint64_t packed5 = ((uint64_t)h[4] << 32) | packed4;
+        const uint64_t packed6 = ((uint64_t)h[5] << 40) | packed5;
+        const uint64_t packed7 = ((uint64_t)h[6] << 48) | packed6;
+        const uint64_t packed8 = ((uint64_t)h[7] << 56) | packed7;
+        const uint32_t om = (1u << obits) - 1u;
+        if (orders >= 3) {
+            ids[nf] = hx_mix32(packed3 ^ 0x33000000u) & om;
+            rowtab[nf] = 2;
+            rows[nf] = tabs[2].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        if (orders >= 4) {
+            ids[nf] = hx_mix32(packed4 ^ 0x44000000u) & om;
+            rowtab[nf] = 3;
+            rows[nf] = tabs[3].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        if (orders >= 5) {
+            ids[nf] = (uint32_t)hx_mix64(packed5 ^ 0x5500000000000000ULL) & om;
+            rowtab[nf] = 4;
+            rows[nf] = tabs[4].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        if (orders >= 6) {
+            ids[nf] = (uint32_t)hx_mix64(packed6 ^ 0x6600000000000000ULL) & om;
+            rowtab[nf] = 5;
+            rows[nf] = tabs[5].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        if (orders >= 7) {
+            ids[nf] = (uint32_t)hx_mix64(packed7 ^ 0x7700000000000000ULL) & om;
+            rowtab[nf] = 6;
+            rows[nf] = tabs[6].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        if (orders >= 8) {
+            ids[nf] = (uint32_t)hx_mix64(packed8 ^ 0x8800000000000000ULL) & om;
+            rowtab[nf] = 7;
+            rows[nf] = tabs[7].w.data() + ((size_t)ids[nf] << 8);
+            ++nf;
+        }
+        const uint32_t wm = (1u << wbits) - 1u;
+        const uint64_t lenmix = (uint64_t)(wl < 16 ? wl : 16);
+        ids[nf] = (uint32_t)hx_mix64(wh ^ lenmix * 0x9e3779b97f4a7c15ULL ^ 0x77aa55ccdd001122ULL) & wm;
+        rowtab[nf] = 8;
+        rows[nf] = tabs[8].w.data() + ((size_t)ids[nf] << 8);
+        ++nf;
+        ids[nf] = (uint32_t)hx_mix64(pw ^ lenmix * 0x517cc1b727220a95ULL ^ 0x123456789abcdef0ULL) & wm;
+        rowtab[nf] = 9;
+        rows[nf] = tabs[9].w.data() + ((size_t)ids[nf] << 8);
+        ++nf;
+        ids[nf] = (uint32_t)hx_mix64(stem ^ lenmix * 0x27d4eb2f165667c5ULL ^ 0x8877665544332211ULL) & wm;
+        rowtab[nf] = 10;
+        rows[nf] = tabs[10].w.data() + ((size_t)ids[nf] << 8);
+        ++nf;
+        na = nf;
+    }
+
+    inline void add_logits(float *z, float rowscale = 1.0f) const noexcept {
+#if PIPR_NEON
+        for (int j = 0; j < 256; j += 4) vst1q_f32(z + j, vld1q_f32(bias.data() + j));
+#else
+        for (int j = 0; j < 256; ++j) z[j] = bias[j];
+#endif
+        for (int f = 0; f < na; ++f) {
+            const float *r = rows[f];
+#if PIPR_NEON
+            for (int j = 0; j < 256; j += 4)
+                vst1q_f32(z + j, vfmaq_n_f32(vld1q_f32(z + j), vld1q_f32(r + j), rowscale));
+#else
+            for (int j = 0; j < 256; ++j) z[j] += rowscale * r[j];
+#endif
+        }
+    }
+
+    // dnats is softmax-onehot in natural-log units.  The immediate sparse SGD
+    // step is intentionally inside end-of-byte training; prediction is pure.
+    inline void update_rows(const float *dnats, float lr, bool apply, float rowscale = 1.0f) noexcept {
+        if (!apply) return;
+        const float lrb = lr;
+        const float lrf = lr / std::sqrt((float)na);
+#if PIPR_NEON
+        for (int j = 0; j < 256; j += 4) {
+            const float32x4_t pp = vld1q_f32(dnats + j);
+            const float32x4_t bb = vld1q_f32(bias.data() + j);
+            vst1q_f32(bias.data() + j, vmlsq_n_f32(bb, pp, lrb));
+        }
+#else
+        for (int j = 0; j < 256; ++j) bias[j] -= lrb * dnats[j];
+#endif
+        for (int f = 0; f < na; ++f) {
+            float *r = rows[f];
+#if PIPR_NEON
+            for (int j = 0; j < 256; j += 4) {
+                const float32x4_t pp = vld1q_f32(dnats + j);
+                const float32x4_t rr = vld1q_f32(r + j);
+                vst1q_f32(r + j, vmlsq_n_f32(rr, pp, lrf * rowscale));
+            }
+#else
+            for (int j = 0; j < 256; ++j) r[j] -= lrf * rowscale * dnats[j];
+#endif
+        }
+    }
+
+    inline void update_state(uint8_t y) noexcept {
+        std::memmove(h + 1, h, 7);
+        h[0] = y;
+        if (hx_wordch(y)) {
+            wh = wh * 1315423911u + y + 0x9e3779b97f4a7c15ULL;
+            ++wl;
+            if (wl < 5) stem = stem * 1315423911u + y + 0x9e3779b97f4a7c15ULL;
+            if (wl == 1) stem = (uint64_t)y + 0x9e3779b97f4a7c15ULL;
+        } else {
+            if (wl > 0) pw = wh;
+            wh = 0;
+            stem = 0;
+            wl = 0;
+        }
+    }
+};
+
+// Dense h-to-256 logits head used by the hybrid recurrent/sparse model.
+struct HxFullHead {
+    int H = 0;
+    std::vector<float> W, vW, gW, dxs;
+
+    void init(int H_, uint64_t seed) {
+        H = H_;
+        uint64_t rng = seed ^ ((uint64_t)H << 17);
+        const float scale = 0.15f / std::sqrt((float)H);
+        W.resize((size_t)H * 256);
+        for (float &x : W) x = hx_frand(rng, -scale, scale);
+        vW.assign(W.size(), 0.002f);
+        gW.assign(W.size(), 0.0f);
+        dxs.assign(H, 0.0f);
+    }
+
+    inline void add_logits(const float *h, float *z) const noexcept {
+        hx_matvec_add(W.data(), h, z, H, 256);
+    }
+
+    inline void direct_grad(const float *dy, float *dh) const noexcept {
+        hx_matvec_transpose(W.data(), dy, dh, H, 256);
+    }
+
+    void update(float lr) noexcept {
+        hx_rmsprop_update(W, vW, gW, lr * 1.35f);
+    }
+};
+
+// Generic full-matrix LSTM layer with arbitrary dense input vector.  The
+// reverse-mode implementation exposes exact input gradients so byte/ngram/word
+// embeddings can be trained online at chunk boundaries.
+struct HxGenericLstm {
+    int H, D, K;
+    float lr;
+    bool use_blas = false;
+    std::vector<float> W[4], vW[4], gW[4], U[4], vU[4], gU[4], b[4], vb[4], gb[4];
+    std::vector<float> h, c, dhnext, dcnext, tmp[4];
+    std::vector<float> hx, hhp, hcc, hpre, hcn, hh, hdx, dgates;
+    int step = 0;
+
+    HxGenericLstm(int H_ = 64, int D_ = 16, int K_ = 32, float lr_ = 0.006f,
+                  uint64_t seed = 0x474c53544dULL, bool blas = false)
+        : H(H_), D(D_), K(K_), lr(lr_), use_blas(blas) {
+        uint64_t rng = seed ^ ((uint64_t)H << 20) ^ ((uint64_t)D << 8) ^ (uint64_t)K;
+        auto initv = [&](size_t n, float sc) {
+            std::vector<float> a(n);
+            for (float &x : a) x = hx_frand(rng, -sc, sc);
+            return a;
+        };
+        for (int g = 0; g < 4; ++g) {
+            W[g] = initv((size_t)D * H, 0.28f / std::sqrt((float)D));
+            U[g] = initv((size_t)H * H, 0.32f / std::sqrt((float)H));
+            b[g].assign(H, 0.0f);
+            vW[g].assign(W[g].size(), 0.002f);
+            gW[g].assign(W[g].size(), 0.0f);
+            vU[g].assign(U[g].size(), 0.002f);
+            gU[g].assign(U[g].size(), 0.0f);
+            vb[g].assign(H, 0.002f);
+            gb[g].assign(H, 0.0f);
+        }
+        for (int i = 0; i < H; ++i) b[1][i] = 1.0f;
+        h.assign(H, 0.0f);
+        c.assign(H, 0.0f);
+        dhnext.assign(H, 0.0f);
+        dcnext.assign(H, 0.0f);
+        for (int z = 0; z < 4; ++z) tmp[z].assign(H, 0.0f);
+        hx.assign((size_t)K * D, 0.0f);
+        hhp.assign((size_t)K * H, 0.0f);
+        hcc.assign((size_t)K * H, 0.0f);
+        hpre.assign((size_t)K * 4 * H, 0.0f);
+        hcn.assign((size_t)K * H, 0.0f);
+        hh.assign((size_t)K * H, 0.0f);
+        hdx.assign((size_t)K * D, 0.0f);
+        dgates.assign((size_t)K * 4 * H, 0.0f);
+    }
+
+    void reset_state() noexcept {
+        std::fill(h.begin(), h.end(), 0.0f);
+        std::fill(c.begin(), c.end(), 0.0f);
+        std::fill(dhnext.begin(), dhnext.end(), 0.0f);
+        std::fill(dcnext.begin(), dcnext.end(), 0.0f);
+        step = 0;
+    }
+
+    inline void forward_input(const float *x) noexcept {
+        const int k = step;
+        std::memcpy(hx.data() + (size_t)k * D, x, (size_t)D * sizeof(float));
+        std::memcpy(hhp.data() + (size_t)k * H, h.data(), (size_t)H * sizeof(float));
+        std::memcpy(hcc.data() + (size_t)k * H, c.data(), (size_t)H * sizeof(float));
+        float *pre = hpre.data() + (size_t)k * 4 * H;
+        for (int g = 0; g < 4; ++g) {
+            hx_matvec(W[g].data(), x, b[g].data(), tmp[g].data(), D, H);
+            hx_matvec_add(U[g].data(), h.data(), tmp[g].data(), H, H);
+            std::memcpy(pre + (size_t)g * H, tmp[g].data(), (size_t)H * sizeof(float));
+        }
+        float *cnout = hcn.data() + (size_t)k * H;
+        float *hout = hh.data() + (size_t)k * H;
+        for (int i = 0; i < H; ++i) {
+            const float ii = hx_sigmoid(pre[i]);
+            const float ff = hx_sigmoid(pre[H + i]);
+            const float oo = hx_sigmoid(pre[2 * H + i]);
+            const float gg = hx_tanh(pre[3 * H + i]);
+            const float cn = ff * c[i] + ii * gg;
+            const float hn = oo * hx_tanh(cn);
+            c[i] = cn;
+            h[i] = hn;
+            cnout[i] = cn;
+            hout[i] = hn;
+        }
+        ++step;
+    }
+
+    bool backward_lstm(const float *extra_direct, bool apply_update) noexcept {
+        const int nk = step;
+        if (!nk) return false;
+        std::fill(dhnext.begin(), dhnext.end(), 0.0f);
+        std::fill(dcnext.begin(), dcnext.end(), 0.0f);
+        std::fill(dgates.begin(), dgates.end(), 0.0f);
+        std::fill(hdx.begin(), hdx.end(), 0.0f);
+        std::vector<float> pass(H), dx(D), dhp(H), tx(D), thv(H);
+        for (int t = nk - 1; t >= 0; --t) {
+            const float *pre = hpre.data() + (size_t)t * 4 * H;
+            const float *cp = hcc.data() + (size_t)t * H;
+            const float *cn = hcn.data() + (size_t)t * H;
+            float *dg = dgates.data() + (size_t)t * 4 * H;
+            for (int i = 0; i < H; ++i) {
+                const float direct = extra_direct ? extra_direct[(size_t)t * H + i] : 0.0f;
+                pass[i] = dhnext[i] + direct;
+            }
+            std::fill(dx.begin(), dx.end(), 0.0f);
+            std::fill(dhp.begin(), dhp.end(), 0.0f);
+            for (int i = 0; i < H; ++i) {
+                const float ii = hx_sigmoid(pre[i]);
+                const float ff = hx_sigmoid(pre[H + i]);
+                const float oo = hx_sigmoid(pre[2 * H + i]);
+                const float gg = hx_tanh(pre[3 * H + i]);
+                const float th = hx_tanh(cn[i]);
+                const float dhv = pass[i];
+                const float dpre_o = dhv * th * hx_sigmoid_prime(pre[2 * H + i]);
+                const float dc = dhv * oo * hx_tanh_prime(cn[i]) + dcnext[i];
+                const float dpre_f = dc * cp[i] * hx_sigmoid_prime(pre[H + i]);
+                const float dpre_i = dc * gg * hx_sigmoid_prime(pre[i]);
+                const float dpre_g = dc * ii * hx_tanh_prime(pre[3 * H + i]);
+                dg[i] = dpre_i;
+                dg[H + i] = dpre_f;
+                dg[2 * H + i] = dpre_o;
+                dg[3 * H + i] = dpre_g;
+                gb[0][i] += dpre_i;
+                gb[1][i] += dpre_f;
+                gb[2][i] += dpre_o;
+                gb[3][i] += dpre_g;
+                dcnext[i] = std::clamp(dc * ff, -3.0f, 3.0f);
+            }
+            const float *inp = hx.data() + (size_t)t * D;
+            const float *hp = hhp.data() + (size_t)t * H;
+            for (int g = 0; g < 4; ++g) {
+                const float *ds = dg + (size_t)g * H;
+                if (!use_blas) {
+                    hx_outer_acc(gW[g].data(), inp, ds, D, H);
+                    hx_outer_acc(gU[g].data(), hp, ds, H, H);
+                }
+                hx_matvec_transpose(W[g].data(), ds, tx.data(), D, H);
+                hx_matvec_transpose(U[g].data(), ds, thv.data(), H, H);
+                for (int i = 0; i < D; ++i) dx[i] += tx[i];
+                for (int i = 0; i < H; ++i) dhp[i] += thv[i];
+            }
+            std::memcpy(hdx.data() + (size_t)t * D, dx.data(), (size_t)D * sizeof(float));
+            for (int i = 0; i < H; ++i) dhnext[i] = std::clamp(dhp[i], -3.0f, 3.0f);
+        }
+#if PIPR_GEMM_ACCELERATE
+        if (use_blas) {
+            for (int g = 0; g < 4; ++g) {
+                const float *dgt = dgates.data() + (size_t)g * H;
+                hx_cblas_gemm_tn(D, H, nk, hx.data(), D, dgt, 4 * H, gW[g].data(), H);
+                hx_cblas_gemm_tn(H, H, nk, hhp.data(), H, dgt, 4 * H, gU[g].data(), H);
+            }
+        }
+#endif
+        if (apply_update) update(lr);
+        return true;
+    }
+
+    void update(float lrv) noexcept {
+        for (int g = 0; g < 4; ++g) {
+            hx_rmsprop_update(W[g], vW[g], gW[g], lrv);
+            hx_rmsprop_update(U[g], vU[g], gU[g], lrv);
+            hx_rmsprop_update(b[g], vb[g], gb[g], lrv, 1.0f);
+        }
+    }
+};
+
+// Sparse-updated trainable embedding table.  Only rows activated in the
+// current chunk receive RMSProp updates.
+struct HxSparseEmbedding {
+    int rows = 0, D = 0;
+    std::vector<float> w, v, g;
+    std::vector<uint8_t> inflight;
+    std::vector<int> touched;
+
+    HxSparseEmbedding() = default;
+    HxSparseEmbedding(int rows_, int D_, uint64_t seed, float scale) : rows(rows_), D(D_) {
+        w.resize((size_t)rows * D);
+        uint64_t rng = seed;
+        for (float &x : w) x = hx_frand(rng, -scale, scale);
+        v.assign(w.size(), 0.002f);
+        g.assign(w.size(), 0.0f);
+        inflight.assign(rows, 0);
+    }
+
+    inline const float *row(int id) const noexcept {
+        return w.data() + (size_t)id * D;
+    }
+
+    inline void mark(int id) noexcept {
+        if (!inflight[id]) {
+            inflight[id] = 1;
+            touched.push_back(id);
+        }
+    }
+
+    inline void add_grad(int id, const float *dx) noexcept {
+        float *gr = g.data() + (size_t)id * D;
+        for (int i = 0; i < D; ++i) gr[i] += dx[i];
+    }
+
+    void update(float lr) noexcept {
+        for (int id : touched) {
+            const size_t off = (size_t)id * D;
+            for (int i = 0; i < D; ++i) {
+                const size_t q = off + (size_t)i;
+                v[q] = 0.99f * v[q] + 0.01f * g[q] * g[q];
+                w[q] = 0.99995f * w[q] - lr * g[q] / (std::sqrt(v[q]) + 1e-4f);
+                g[q] = 0.0f;
+            }
+            inflight[id] = 0;
+        }
+        touched.clear();
+    }
+};
+
+// Input feature embedding bundle: previous byte + exact bigram + hashed
+// trigram + current-word state.
+struct HxInputEmbBundle {
+    int D = 0;
+    HxSparseEmbedding eb, e2, e3, ew;
+    std::vector<float> x;
+    std::vector<int> hb, h2, h3, hw;
+
+    explicit HxInputEmbBundle(int K = 32)
+        : eb(256, 16, 0x494556001ULL, 0.20f / 4.0f),
+          e2(65536, 8, 0x494556002ULL, 0.10f),
+          e3(16384, 8, 0x494556003ULL, 0.09f),
+          ew(16384, 8, 0x494556004ULL, 0.09f) {
+        D = 40;
+        x.assign(D, 0.0f);
+        hb.assign(K, 0);
+        h2.assign(K, 0);
+        h3.assign(K, 0);
+        hw.assign(K, 0);
+    }
+
+    inline void prepare(int k, uint8_t prev, const HxSparseContextOutput &sp) noexcept {
+        const float *rb = eb.row(prev);
+        std::memcpy(x.data(), rb, 16 * sizeof(float));
+        const uint32_t p2 = ((uint32_t)sp.h[1] << 8) | sp.h[0];
+        const uint32_t p3 = ((uint32_t)sp.h[2] << 16) | p2;
+        const int id2 = (int)p2;
+        const int id3 = (int)(hx_mix32(p3 ^ 0x63000000u) & 16383u);
+        const uint64_t lenmix = (uint64_t)(sp.wl < 16 ? sp.wl : 16);
+        const int idw = (int)(hx_mix64(sp.wh ^ lenmix * 0x9e3779b97f4a7c15ULL ^
+                                       0x5151515151515151ULL) & 16383u);
+        std::memcpy(x.data() + 16, e2.row(id2), 8 * sizeof(float));
+        std::memcpy(x.data() + 24, e3.row(id3), 8 * sizeof(float));
+        std::memcpy(x.data() + 32, ew.row(idw), 8 * sizeof(float));
+        hb[k] = prev;
+        h2[k] = id2;
+        h3[k] = id3;
+        hw[k] = idw;
+        eb.mark(prev);
+        e2.mark(id2);
+        e3.mark(id3);
+        ew.mark(idw);
+    }
+
+    void distribute_and_update(const HxGenericLstm &core, int nk, float lr) noexcept {
+        for (int t = 0; t < nk; ++t) {
+            const float *dx = core.hdx.data() + (size_t)t * D;
+            eb.add_grad(hb[t], dx);
+            e2.add_grad(h2[t], dx + 16);
+            e3.add_grad(h3[t], dx + 24);
+            ew.add_grad(hw[t], dx + 32);
+        }
+        eb.update(lr * 0.85f);
+        e2.update(lr * 0.85f);
+        e3.update(lr * 0.85f);
+        ew.update(lr * 0.85f);
+    }
+};
+
+// Additive-logit hybrid of sparse fast-memory output and a BPTT LSTM residual.
+struct HxHybridSparseLstm {
+    HxGenericLstm core;
+    HxFullHead fhead;
+    HxSparseContextOutput sparse;
+    HxInputEmbBundle ein;
+    float sparse_lr, rowscale;
+    std::vector<float> z_sparse, z_dense, z_combined, p_sparse, p_dense, p_combined, dnats, hist_dlog, direct, dh;
+    bool have_prediction = false;
+    int pred_k = 0;
+
+    HxHybridSparseLstm(int H = 64, int K = 32, float lr = 0.008f, float slr = 0.45f,
+                       bool blas = false, int orders = 8, float rowscale_ = 1.0f)
+        : core(H, 40, K, lr, 0x584c53544dULL, blas), sparse(orders), ein(K),
+          sparse_lr(slr), rowscale(rowscale_) {
+        const uint64_t rng = 0x5846554c4c484541ULL ^ ((uint64_t)H << 20) ^ (uint64_t)K;
+        fhead.init(H, rng);
+        z_sparse.assign(256, 0.0f);
+        z_dense.assign(256, 0.0f);
+        z_combined.assign(256, 0.0f);
+        p_sparse.assign(256, 0.0f);
+        p_dense.assign(256, 0.0f);
+        p_combined.assign(256, 0.0f);
+        dnats.assign(256, 0.0f);
+        hist_dlog.assign((size_t)K * 256, 0.0f);
+        dh.assign(H, 0.0f);
+    }
+
+    void reset_state() noexcept {
+        core.reset_state();
+        sparse.reset_state();
+        have_prediction = false;
+        pred_k = 0;
+    }
+
+    // Causal prediction for the next byte.  prev is the preceding plaintext
+    // byte (zero at position zero); no target-dependent state is consumed here.
+    inline void begin_byte(uint8_t prev) noexcept {
+        const int k = core.step;
+        sparse.prepare();
+        ein.prepare(k, prev, sparse);
+        core.forward_input(ein.x.data());
+        const float *hv = core.hh.data() + (size_t)k * core.H;
+        sparse.add_logits(z_sparse.data(), rowscale);
+        std::memcpy(z_combined.data(), z_sparse.data(), 256 * sizeof(float));
+        fhead.add_logits(hv, z_combined.data());
+        std::memset(z_dense.data(), 0, 256 * sizeof(float));
+        fhead.add_logits(hv, z_dense.data());
+        hx_softmax256(z_sparse.data(), p_sparse.data());
+        hx_softmax256(z_dense.data(), p_dense.data());
+        hx_softmax256(z_combined.data(), p_combined.data());
+        have_prediction = true;
+        pred_k = k;
+    }
+
+    // Train exactly the distribution published by begin_byte().  The sparse
+    // state advances only after the target has been scored, preserving causality.
+    inline void train_byte(uint8_t target) noexcept {
+        if (!have_prediction) return;
+        const int k = pred_k;
+        for (int j = 0; j < 256; ++j) dnats[j] = p_combined[j];
+        dnats[target] -= 1.0f;
+        sparse.update_rows(dnats.data(), sparse_lr, true, rowscale);
+        float *hd = hist_dlog.data() + (size_t)k * 256;
+        for (int j = 0; j < 256; ++j) hd[j] = dnats[j] * 1.4426950408889634f;
+        sparse.update_state(target);
+        have_prediction = false;
+        if (core.step == core.K) {
+            backward(true);
+            core.step = 0;
+        }
+    }
+
+    void backward(bool apply) noexcept {
+        const int nk = core.step;
+        if (!nk) return;
+        direct.assign((size_t)nk * core.H, 0.0f);
+        for (int t = nk - 1; t >= 0; --t) {
+            const float *dy = hist_dlog.data() + (size_t)t * 256;
+            fhead.direct_grad(dy, dh.data());
+            std::memcpy(direct.data() + (size_t)t * core.H, dh.data(), (size_t)core.H * sizeof(float));
+            if (!core.use_blas) {
+                const float *hv = core.hh.data() + (size_t)t * core.H;
+                hx_outer_acc(fhead.gW.data(), hv, dy, core.H, 256);
+            }
+        }
+#if PIPR_GEMM_ACCELERATE
+        if (core.use_blas) {
+            hx_cblas_gemm_tn(core.H, 256, nk, core.hh.data(), core.H,
+                             hist_dlog.data(), 256, fhead.gW.data(), 256);
+        }
+#endif
+        core.backward_lstm(direct.data(), apply);
+        if (apply) ein.distribute_and_update(core, nk, core.lr);
+        if (apply) fhead.update(core.lr);
+    }
+};
+
+// Byte-boundary adapter used by NeuralLane.  It owns three exact binary prefix
+// trees so bit conditional probabilities are simple tree-mass ratios.
+class HxByteExpert {
+public:
+    explicit HxByteExpert(const NeuralLaneConfig &cfg)
+        : model_(std::clamp<int>((int)cfg.hidden2 & ~3, 32, 64),
+                 std::clamp<int>((int)cfg.bptt, 16, 32), 0.008f, 0.45f,
+                 PIPR_GEMM_ACCELERATE != 0, 8, 1.0f) {}
+
+    inline void start_byte(const NeuralContext &nc) noexcept {
+        model_.begin_byte(nc.c1);
+        tree_combined_.build(model_.p_combined.data());
+        tree_sparse_.build(model_.p_sparse.data());
+        tree_dense_.build(model_.p_dense.data());
+    }
+
+    inline int16_t combined_predict_bit() const noexcept {
+        return neural_stretch_prob(tree_combined_.p1());
+    }
+
+    inline int16_t sparse_predict_bit() const noexcept {
+        return neural_stretch_prob(tree_sparse_.p1());
+    }
+
+    inline int16_t dense_predict_bit() const noexcept {
+        return neural_stretch_prob(tree_dense_.p1());
+    }
+
+    inline void update_bit(int bit) noexcept {
+        tree_combined_.update(bit);
+        tree_sparse_.update(bit);
+        tree_dense_.update(bit);
+    }
+
+    inline void end_byte(uint8_t actual) noexcept {
+        model_.train_byte(actual);
+    }
+
+private:
+    HxHybridSparseLstm model_;
+    ByteProbTree tree_combined_, tree_sparse_, tree_dense_;
+};
+
+} // namespace neural_hybridv2
+
+
+#ifndef PIPR_NEURAL_HYBRID_REPLACE_DEEP
+#define PIPR_NEURAL_HYBRID_REPLACE_DEEP 0
+#endif
+#ifndef PIPR_NEURAL_HYBRID_MAP
+#define PIPR_NEURAL_HYBRID_MAP 0
+#endif
+
 // Unified optional lane wrapper.  Mode bit0 and bit1 can be ablated separately
 // or enabled together; MGU evidence lands in post-structural mixer slots 40+.
 class NeuralLane {
 public:
     explicit NeuralLane(const NeuralLaneConfig &cfg) : cfg_(cfg) {
         if (cfg_.use_deep()) {
-            deep_ = std::make_unique<OnlineByteDeep>(cfg_);
-            if ((cfg_.deep_core & 16) == 0) {
-                // The auxiliary expert is the proven W5 H64 MGU even when the
-                // deep frontier core is widened to H128.  Keeping the auxiliary
-                // at H64 preserves its complementary evidence without doubling
-                // its large online embedding tables.
+            if (use_hybrid_max()) {
+                hybrid_ = std::make_unique<neural_hybridv2::HxByteExpert>(cfg_);
+#if !PIPR_NEURAL_HYBRID_REPLACE_DEEP
+                deep_ = std::make_unique<OnlineByteDeep>(cfg_);
+#endif
+            } else {
+                deep_ = std::make_unique<OnlineByteDeep>(cfg_);
+            }
+            if (!hybrid_ && (cfg_.deep_core & 16) == 0) {
+                // The auxiliary expert is the proven W5 MGU for the lighter deep
+                // modes.  Hybrid max uses aux slots 11/12 for its dense/sparse
+                // experts instead, avoiding a second large recurrent copy.
                 NeuralLaneConfig acfg = cfg_;
                 if (acfg.hidden > PIPR_NEURAL_AUX_MAX_HIDDEN) acfg.hidden = PIPR_NEURAL_AUX_MAX_HIDDEN;
                 aux_mgu_ = std::make_unique<OnlineByteMgu>(acfg);
@@ -3480,6 +4394,7 @@ public:
 
     NeuralLane(const NeuralLane &o) : cfg_(o.cfg_) {
         if (o.deep_) deep_ = std::make_unique<OnlineByteDeep>(*o.deep_);
+        if (o.hybrid_) hybrid_ = std::make_unique<neural_hybridv2::HxByteExpert>(*o.hybrid_);
         if (o.aux_mgu_) aux_mgu_ = std::make_unique<OnlineByteMgu>(*o.aux_mgu_);
         if (o.mgu_) mgu_ = std::make_unique<OnlineByteMgu>(*o.mgu_);
         if (o.delta_) delta_ = std::make_unique<OnlineDeltaFastWeights>(*o.delta_);
@@ -3488,8 +4403,9 @@ public:
     NeuralLane &operator=(const NeuralLane &o) {
         if (this == &o) return *this;
         cfg_ = o.cfg_;
-        deep_.reset(); aux_mgu_.reset(); mgu_.reset(); delta_.reset();
+        deep_.reset(); hybrid_.reset(); aux_mgu_.reset(); mgu_.reset(); delta_.reset();
         if (o.deep_) deep_ = std::make_unique<OnlineByteDeep>(*o.deep_);
+        if (o.hybrid_) hybrid_ = std::make_unique<neural_hybridv2::HxByteExpert>(*o.hybrid_);
         if (o.aux_mgu_) aux_mgu_ = std::make_unique<OnlineByteMgu>(*o.aux_mgu_);
         if (o.mgu_) mgu_ = std::make_unique<OnlineByteMgu>(*o.mgu_);
         if (o.delta_) delta_ = std::make_unique<OnlineDeltaFastWeights>(*o.delta_);
@@ -3500,6 +4416,7 @@ public:
 
     inline void start_byte(const NeuralContext &nc) noexcept {
         if (deep_) deep_->start_byte(nc);
+        if (hybrid_) hybrid_->start_byte(nc);
         if (aux_mgu_) aux_mgu_->start_byte(nc);
         if (mgu_) mgu_->start_byte(nc);
         if (delta_) delta_->start_byte(nc);
@@ -3508,24 +4425,37 @@ public:
     inline void predict_bit(int bit_idx, int hi, int16_t &d_mgu, int16_t &d_delta, int16_t &d_cache,
                             int16_t &d_cache3, int16_t &d_attn, int16_t &a_mgu, int16_t &a_cache2,
                             int16_t &a_cache, int16_t &a_cache3, int16_t &a_attn) noexcept {
-        d_mgu = deep_ ? deep_->predict_bit(bit_idx, hi) : (mgu_ ? mgu_->predict_bit(bit_idx, hi) : 0);
+        const bool augmenting_deep = deep_ && hybrid_;
+        d_mgu = deep_ ? deep_->predict_bit(bit_idx, hi)
+                      : (hybrid_ ? hybrid_->combined_predict_bit()
+                                 : (mgu_ ? mgu_->predict_bit(bit_idx, hi) : 0));
         d_delta = delta_ ? delta_->predict_bit(bit_idx) : 0;
 #if PIPR_CACHE2_MODE
-        if (!delta_ && deep_) d_delta = deep_->cache2_predict_bit(bit_idx);
+        if (!delta_ && hybrid_ && !augmenting_deep) d_delta = hybrid_->dense_predict_bit();
+        else if (!delta_ && deep_) d_delta = deep_->cache2_predict_bit(bit_idx);
         else if (!delta_ && mgu_) d_delta = mgu_->cache2_predict_bit(bit_idx);
 #endif
-        d_cache = deep_ ? deep_->cache_predict_bit(bit_idx) : (mgu_ ? mgu_->cache_predict_bit(bit_idx) : 0);
+        d_cache = deep_ ? deep_->cache_predict_bit(bit_idx)
+                        : (hybrid_ ? hybrid_->sparse_predict_bit()
+                                   : (mgu_ ? mgu_->cache_predict_bit(bit_idx) : 0));
         d_cache3 = deep_ ? deep_->cache3_predict_bit(bit_idx) : (mgu_ ? mgu_->cache3_predict_bit(bit_idx) : 0);
         d_attn = deep_ ? deep_->attn_predict_bit(bit_idx) : (mgu_ ? mgu_->attn_predict_bit(bit_idx) : 0);
-        a_mgu = aux_mgu_ ? aux_mgu_->predict_bit(bit_idx, hi) : 0;
-        a_cache2 = aux_mgu_ ? aux_mgu_->cache2_predict_bit(bit_idx) : 0;
-        a_cache = aux_mgu_ ? aux_mgu_->cache_predict_bit(bit_idx) : 0;
+        if (augmenting_deep) {
+            a_cache2 = hybrid_->dense_predict_bit();
+            a_cache = hybrid_->sparse_predict_bit();
+        } else {
+            a_cache2 = aux_mgu_ ? aux_mgu_->cache2_predict_bit(bit_idx) : 0;
+            a_cache = aux_mgu_ ? aux_mgu_->cache_predict_bit(bit_idx) : 0;
+        }
+        a_mgu = augmenting_deep ? hybrid_->combined_predict_bit()
+                                : (aux_mgu_ ? aux_mgu_->predict_bit(bit_idx, hi) : 0);
         a_cache3 = aux_mgu_ ? aux_mgu_->cache3_predict_bit(bit_idx) : 0;
         a_attn = aux_mgu_ ? aux_mgu_->attn_predict_bit(bit_idx) : 0;
     }
 
     inline void update_bit(int bit) noexcept {
         if (deep_) deep_->update_bit(bit);
+        if (hybrid_) hybrid_->update_bit(bit);
         if (aux_mgu_) aux_mgu_->update_bit(bit);
         if (mgu_) mgu_->update_bit(bit);
         if (delta_) delta_->update_bit(bit);
@@ -3533,6 +4463,7 @@ public:
 
     inline void end_byte(uint8_t actual) noexcept {
         if (deep_) deep_->end_byte(actual);
+        if (hybrid_) hybrid_->end_byte(actual);
         if (aux_mgu_) aux_mgu_->end_byte(actual);
         if (mgu_) mgu_->end_byte(actual);
         if (delta_) delta_->end_byte(actual);
@@ -3545,10 +4476,15 @@ public:
     inline NeuralLaneStats delta_stats() const noexcept { return delta_ ? delta_->stats() : NeuralLaneStats{}; }
 
 private:
+    inline bool use_hybrid_max() const noexcept {
+        return cfg_.use_deep() && cfg_.hidden >= 128;
+    }
+
     NeuralLaneConfig cfg_;
     std::unique_ptr<OnlineByteMgu> mgu_;
     std::unique_ptr<OnlineByteMgu> aux_mgu_;
     std::unique_ptr<OnlineByteDeep> deep_;
+    std::unique_ptr<neural_hybridv2::HxByteExpert> hybrid_;
     std::unique_ptr<OnlineDeltaFastWeights> delta_;
 };
 

@@ -915,6 +915,70 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Neural ultra/max product modes: tiny inputs keep these end-to-end tests
+    // fast while still exercising archive self-description, aliases, piping,
+    // solid extraction, metadata display, and corruption rejection.
+    const fs::path neural_dir = root / "neural_modes";
+    fs::create_directories(neural_dir);
+    std::vector<uint8_t> neural_bytes;
+    for (int i = 0; i < 24; ++i) {
+        const std::string line = "the hybrid neural compressor adapts online\n";
+        neural_bytes.insert(neural_bytes.end(), line.begin(), line.end());
+    }
+    const fs::path neural_in = neural_dir / "neural.txt";
+    expect(write_bytes(neural_in, neural_bytes), "neural-mode-fixture-write");
+    for (const auto &[mode, alias] : {std::pair<const char *, const char *>{"ultra", "-7"}, {"max", "-9"}}) {
+        const std::string m(mode);
+        const fs::path arc = neural_dir / (m + ".pipr");
+        const fs::path out = neural_dir / (m + ".out");
+        CmdResult c = run_pipr(pipr, "c " + std::string(alias) + " --threads 1 -q " + shell_quote(neural_in) + " " + shell_quote(arc));
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(arc) + " " + shell_quote(out));
+        expect(c.rc == 0 && d.rc == 0 && compare_files(neural_in, out),
+               "neural-roundtrip-alias-" + m);
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        expect(info.rc == 0 && contains(info.output, "backend=ultra") &&
+                   contains(info.output, "neural=" + m),
+               "neural-info-self-describing-" + m);
+        CmdResult list = run_pipr(pipr, "list " + shell_quote(arc));
+        expect(list.rc == 0 && contains(list.output, "neural=" + m),
+               "neural-list-self-describing-" + m);
+    }
+    {
+        const fs::path arc = neural_dir / "max-stream.pipr";
+        const fs::path arc_err = neural_dir / "max-stream.cerr";
+        CmdResult c = run_cmd_redirected(
+            pipr_cmd(pipr) + " c -9 --threads 1 -q --stdout " + shell_quote(neural_in),
+            fs::path(), arc, arc_err);
+        const fs::path out = neural_dir / "max-stream.out";
+        CmdResult d = run_cmd_redirected(
+            pipr_cmd(pipr) + " d -q - -", arc, out, neural_dir / "max-stream.derr");
+        expect(c.rc == 0 && d.rc == 0 && compare_files(neural_in, out) &&
+                   path_size(arc_err) == 0,
+               "neural-max-stdin-stdout-pipe");
+    }
+    {
+        const fs::path src = neural_dir / "solid_src";
+        fs::create_directories(src / "nested");
+        write_text(src / "a.txt", "alpha neural alpha neural\n");
+        write_text(src / "nested" / "b.txt", "beta neural beta neural\n");
+        const fs::path arc = neural_dir / "solid-max.pipr";
+        const fs::path dst = neural_dir / "solid-out";
+        CmdResult c = run_pipr(pipr, "c --mode max --threads 1 -q " + shell_quote(src) + " " + shell_quote(arc));
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(arc) + " " + shell_quote(dst));
+        CmdResult diff = run_cmd("diff -rq " + shell_quote(src) + " " + shell_quote(dst));
+        expect(c.rc == 0 && d.rc == 0 && diff.rc == 0, "neural-max-solid-roundtrip");
+        std::vector<uint8_t> bytes;
+        if (read_bytes(arc, bytes) && bytes.size() > 32) {
+            bytes[bytes.size() - 17] ^= 0x20u;
+            const fs::path corrupt = neural_dir / "solid-max-corrupt.pipr";
+            write_bytes(corrupt, bytes);
+            CmdResult t = run_pipr(pipr, "t " + shell_quote(corrupt));
+            expect(t.rc != 0, "neural-max-corrupt-archive-rejected");
+        } else {
+            expect(false, "neural-max-corrupt-archive-rejected");
+        }
+    }
+
     // Regression: multi-IDAT/stored-DEFLATE PNG must roundtrip in the fast
     // fragment-NCTR lane and in the balanced semantic-NCTR domain path.
     {
@@ -944,14 +1008,15 @@ int main(int argc, char **argv) {
                "png-nctr-interlaced-crash-regression");
     }
 
-    // Neural hook must degrade cleanly in this build.
+    // The legacy --neural flag is accepted as a compatibility no-op; ultra is
+    // neural intrinsically and remains self-describing without a decode mode.
     {
         const fs::path arc = small / "neural.pipr";
         const fs::path out = small / "neural.out";
         CmdResult c = run_pipr(pipr, "c --mode ultra --neural " + shell_quote(small / "hello.txt") + " " + shell_quote(arc));
         CmdResult d = run_pipr(pipr, "d " + shell_quote(arc) + " " + shell_quote(out));
-        expect(c.rc == 0 && contains(c.output, "neural hook") && d.rc == 0 &&
-                   compare_files(small / "hello.txt", out), "neural-hook-graceful");
+        expect(c.rc == 0 && d.rc == 0 && compare_files(small / "hello.txt", out),
+               "neural-flag-compatibility");
     }
 
     // Daily-driver CLI ergonomics: pure binary stdout, stdin archive/input,

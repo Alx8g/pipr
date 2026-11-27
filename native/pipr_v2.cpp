@@ -69,7 +69,7 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #endif
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -104,6 +104,7 @@ struct DecodedArchive {
 
 struct CompressStats {
     bool solid = false;
+    Mode mode = Mode::Balanced;
     bool filters = false;
     bool filter_fallback = false;
     Backend backend = Backend::Balanced;
@@ -145,17 +146,76 @@ inline const char *backend_name(Backend b) noexcept {
     return "unknown";
 }
 
+inline const char *mode_name(Mode mode) noexcept {
+    switch (mode) {
+        case Mode::Fast: return "fast";
+        case Mode::Balanced: return "balanced";
+        case Mode::Ultra: return "ultra";
+        case Mode::Turbo: return "turbo";
+        case Mode::Max: return "max";
+    }
+    return "unknown";
+}
+
+inline NeuralLaneConfig neural_config_for_mode(Mode mode) noexcept {
+    NeuralLaneConfig ncfg;
+    if (mode != Mode::Ultra && mode != Mode::Max) return ncfg;
+    ncfg.mode = 12; // deep lane + ngram embeddings
+    ncfg.hidden = 64;
+    ncfg.hidden2 = 64;
+    ncfg.dim = 16;
+    ncfg.dim2 = 16;
+    ncfg.bptt = 32;
+    ncfg.surp_q4 = 4;
+    ncfg.lr_x1000 = 6;
+    ncfg.flags = 0xc7;
+    ncfg.deep_core = 1 | 2 | (2 << 2);
+    ncfg.deep_head = 1;
+    ncfg.deep_embdim = 16;
+    ncfg.deep_flags = 5;
+    ncfg.deep_lr1 = 92;
+    ncfg.deep_lr2 = 108;
+    if (mode == Mode::Ultra) {
+        ncfg.hidden2 = 32;
+        ncfg.bptt = 24;
+    } else {
+        ncfg.hidden = 128;
+        ncfg.hidden2 = 64;
+        ncfg.bptt = 32;
+        ncfg.deep_embdim = 32;
+    }
+    return ncfg;
+}
+
+inline const char *fusion_neural_name(const uint8_t *data, size_t size) noexcept {
+    if (size < 25 || std::memcmp(data, "PIPR", 4) != 0) return "none";
+    const uint8_t flags = data[6];
+    if ((flags & 8u) == 0) return "off";
+    const uint8_t mode = data[16];
+    const uint8_t hidden = data[17];
+    const uint8_t hidden2 = data[24];
+    if ((mode & 8u) == 0) return (mode & 3u) ? "shallow" : "off";
+    if (hidden >= 128) return "max";
+    if (hidden2 <= 32) return "ultra";
+    return "deep";
+}
+
 inline Backend backend_for_mode(Mode mode) noexcept {
     switch (mode) {
         case Mode::Fast: return Backend::Fast;
         case Mode::Balanced: return Backend::Balanced;
         case Mode::Ultra: return Backend::Ultra;
         case Mode::Turbo: return Backend::Turbo;
+        case Mode::Max: return Backend::Ultra;
     }
     return Backend::Balanced;
 }
 
 inline int auto_threads(uint64_t raw_size, bool solid = false, Mode mode = Mode::Balanced) noexcept {
+    // Neural-max blocks own large sparse fast-memory tables and recurrent
+    // training state.  Keep the automatic policy single-threaded rather than
+    // multiplying that state across independent block workers.
+    if (mode == Mode::Max) return 1;
     if (raw_size < 1536ull * 1024ull) return 1;
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;
@@ -360,7 +420,7 @@ inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t>
         const uint32_t magic = 0x52504950u;
         for (int i = 0; i < 4; ++i) out.bytes.push_back((uint8_t)(magic >> (8 * i)));
         out.bytes.push_back(5);
-        out.bytes.push_back(mode == Mode::Ultra ? 2 : 0);
+        out.bytes.push_back((mode == Mode::Ultra || mode == Mode::Max) ? 2 : 0);
         out.bytes.push_back(0);
         out.bytes.push_back(0x77);
         for (int i = 0; i < 8; ++i) out.bytes.push_back((uint8_t)(input.size() >> (8 * i)));
@@ -397,9 +457,10 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
         } else {
             pipr_fusion::XfmConfig cfg;
             const int level = mode == Mode::Ultra ? 2 : 0;
+            const NeuralLaneConfig ncfg = neural_config_for_mode(mode);
             pipr_fusion::CompressResult r = pipr_fusion::compress_buffer(
                 input.data(), input.size(), threads, level, 0, cfg, -1,
-                pipr_fusion::SeedMode::Full, 2);
+                pipr_fusion::SeedMode::Full, 2, ncfg);
             if (!r.ok) {
                 out.error = r.error.empty() ? "fusion backend compression failed" : r.error;
                 return out;
@@ -649,6 +710,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                                 std::string &error) {
     auto t0 = std::chrono::steady_clock::now();
     stats.solid = solid;
+    stats.mode = mode;
     stats.backend = backend_for_mode(mode);
     stats.raw_size = raw.size();
     stats.threads = threads;
@@ -764,7 +826,7 @@ inline void print_compress_summary(const CompressStats &st, const std::string &o
     std::fprintf(stderr, "  raw=%" PRIu64 " B  archive=%" PRIu64 " B  ratio=%.2f%%  bpb=%.4f\n",
                  st.raw_size, st.archive_size, ratio, bpb);
     std::fprintf(stderr, "  mode=%s  solid=%s  filters=%s%s  threads=%d  time=%.3fs  throughput=%.2f MB/s\n",
-                 backend_name(st.backend), st.solid ? "yes" : "no", st.filters ? "yes" : "no",
+                 mode_name(st.mode), st.solid ? "yes" : "no", st.filters ? "yes" : "no",
                  st.filter_fallback ? " (compression-aware fallback)" : "", st.threads, st.seconds, mbps);
     if (st.solid) {
         std::fprintf(stderr, "  entries=%zu files, %zu directories\n", st.file_count, st.directory_count);
@@ -810,13 +872,14 @@ inline void usage(const char *argv0) {
         "Compression modes:\n"
         "  -1, --mode fast       NCTR-Deflate + U16RASTER + LZP/PPM fast engine\n"
         "  -2, --mode balanced   NCTR-X + deep context-mixing engine (default)\n"
-        "  -3, --mode ultra      high-ratio fusion settings (neural-ready hook)\n"
+        "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"
+        "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
         "      --no-filter       disable reversible executable/media/base64 filters\n"
-        "      --neural          enable neural hook when available in this build\n"
+        "      --neural          legacy accepted flag (ultra/max enable neural automatically)\n"
         "  -c, --stdout          write archive/output bytes to stdout (same as output '-')\n"
         "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
         "  -q, --quiet           suppress non-error status output on stderr\n"
@@ -844,7 +907,8 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     };
     if (a == "-1") opt.mode = Mode::Fast;
     else if (a == "-2") opt.mode = Mode::Balanced;
-    else if (a == "-3") opt.mode = Mode::Ultra;
+    else if (a == "-3" || a == "-7" || a == "-8") opt.mode = Mode::Ultra;
+    else if (a == "-9") opt.mode = Mode::Max;
     else if (a == "-4") opt.mode = Mode::Turbo;
     else if (a == "--mode") {
         const char *v = need_value("--mode");
@@ -853,6 +917,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         if (m == "fast") opt.mode = Mode::Fast;
         else if (m == "balanced") opt.mode = Mode::Balanced;
         else if (m == "ultra") opt.mode = Mode::Ultra;
+        else if (m == "max") opt.mode = Mode::Max;
         else if (m == "turbo") opt.mode = Mode::Turbo;
         else {
             error = "unknown mode: " + m;
@@ -954,9 +1019,6 @@ inline int cmd_compress(int argc, char **argv) {
     if (output.empty()) {
         std::fprintf(stderr, "pipr: empty output path\n");
         return 2;
-    }
-    if (opt.neural) {
-        std::fprintf(stderr, "pipr: neural hook requested; neural weights are not merged in this build, using the ultra/balanced CM core\n");
     }
 
     const bool output_stdout = output == "-";
@@ -1268,6 +1330,10 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     if (info_mode) {
         std::printf("container_version=%u\n", (unsigned)dec.info.container_version);
         std::printf("backend=%s\n", backend_name(dec.info.backend));
+        if (dec.info.backend == Backend::Ultra || dec.info.backend == Backend::Balanced) {
+            const uint8_t *payload = archive.data() + dec.info.payload_offset;
+            std::printf("neural=%s\n", fusion_neural_name(payload, (size_t)dec.info.backend_size));
+        }
         std::printf("raw_size=%" PRIu64 "\n", dec.info.raw_size);
         std::printf("archive_size=%zu\n", archive.size());
         std::printf("ratio_percent=%.2f\n", ratio);
@@ -1282,8 +1348,11 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     }
 
     std::printf("Archive: %s\n", positional[0].c_str());
-    std::printf("  kind=%s  backend=%s  filters=%s\n",
-                dec.info.solid ? "solid" : "single", backend_name(dec.info.backend),
+    const char *neural_label = "off";
+    if (dec.info.backend == Backend::Ultra || dec.info.backend == Backend::Balanced)
+        neural_label = fusion_neural_name(archive.data() + dec.info.payload_offset, (size_t)dec.info.backend_size);
+    std::printf("  kind=%s  backend=%s  neural=%s  filters=%s\n",
+                dec.info.solid ? "solid" : "single", backend_name(dec.info.backend), neural_label,
                 dec.info.filters ? "yes" : "no");
     std::printf("  raw=%" PRIu64 " B  compressed=%zu B  ratio=%.2f%%  bpb=%.4f\n",
                 dec.info.raw_size, archive.size(), ratio, bpb);
