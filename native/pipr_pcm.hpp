@@ -20,13 +20,15 @@
 //
 // Container "PCM1" (little-endian):
 //   0  4  magic "PCM1"
-//   4  1  version (2)
+//   4  1  version (3)
 //   5  1  lanes L (0 = stored: N raw bytes follow at offset 24)
 //   6  1  hash table log2 (buckets of 16 bytes)
 //   7  1  match index log2
 //   8  8  raw length N
 //   16 8  warm-up head length H (coded serially first)
-//   24 8*(L+1) stream lengths (head, lane 0..L-1), then the streams.
+//   24 128 code lengths of the 8-bit-limited canonical Huffman binarization
+//          (two 4-bit lengths per byte, 0 = byte absent)
+//   152 8*(L+1) stream lengths (head, lane 0..L-1), then the streams.
 // Lane i covers bytes [H + i*(N-H)/L, H + (i+1)*(N-H)/L).
 
 #pragma once
@@ -46,13 +48,16 @@
 #endif
 
 #ifndef PCM_MIXSETS
-#define PCM_MIXSETS 1280
+#define PCM_MIXSETS 2560
 #endif
 #ifndef PCM_MIX2
 #define PCM_MIX2 1
 #endif
 #ifndef PCM_APMS
 #define PCM_APMS 1
+#endif
+#ifndef PCM_PF
+#define PCM_PF 1
 #endif
 #ifndef PCM_LR
 #define PCM_LR 3
@@ -182,9 +187,85 @@ struct APM {
 };
 
 // ------------------------------------------------------------------ model
+// Per-file binarization: canonical Huffman code limited to 8 bits.  A byte is
+// coded as the bits of its code (MSB first); the partial-code path
+// c0 = 1 << depth | bits addresses the same nibble trees as a partial byte.
+struct Code {
+    U8 len[256];
+    U16 bits[256];
+    int16_t sym[512];  // path -> byte, -1 for internal or unused paths
+    void identity() { for (int b = 0; b < 256; ++b) len[b] = 8; finish(); }
+    // Canonical codes from lengths (0 = unused).
+    void finish() {
+        for (int i = 0; i < 512; ++i) sym[i] = -1;
+        U32 code = 0;
+        int prev = 0;
+        for (int l = 1; l <= 8; ++l) {
+            for (int b = 0; b < 256; ++b) {
+                if (len[b] != l) continue;
+                code <<= (l - prev);
+                prev = l;
+                bits[b] = (U16)code;
+                sym[(1u << l) | code] = (int16_t)b;
+                ++code;
+            }
+        }
+        for (int b = 0; b < 256; ++b) if (len[b] == 0) bits[b] = 0;
+    }
+    void build(const U64 *freq) {
+        int used = 0, last = 0;
+        for (int b = 0; b < 256; ++b) if (freq[b]) { ++used; last = b; }
+        for (int b = 0; b < 256; ++b) len[b] = 0;
+        if (used == 0) { identity(); return; }
+        if (used == 1) { len[last] = 1; finish(); return; }
+        // Huffman lengths (O(n^2) merge over <= 256 leaves).
+        std::vector<U64> w;
+        std::vector<int> parent, leaf;
+        std::vector<int> act;
+        for (int b = 0; b < 256; ++b)
+            if (freq[b]) { leaf.push_back(b); w.push_back(freq[b]); parent.push_back(-1); act.push_back((int)w.size() - 1); }
+        while (act.size() > 1) {
+            int i1 = -1, i2 = -1;
+            for (int k = 0; k < (int)act.size(); ++k) {
+                int a = act[k];
+                if (i1 < 0 || w[a] < w[act[i1]]) { i2 = i1; i1 = k; }
+                else if (i2 < 0 || w[a] < w[act[i2]]) i2 = k;
+            }
+            int a = act[i1], bnode = act[i2];
+            w.push_back(w[a] + w[bnode]);
+            parent.push_back(-1);
+            int nn = (int)w.size() - 1;
+            parent[a] = nn; parent[bnode] = nn;
+            if (i1 > i2) std::swap(i1, i2);
+            act.erase(act.begin() + i2);
+            act.erase(act.begin() + i1);
+            act.push_back(nn);
+        }
+        for (int k = 0; k < (int)leaf.size(); ++k) {
+            int d = 0;
+            for (int x = k; parent[x] >= 0; x = parent[x]) ++d;
+            len[leaf[k]] = (U8)std::min(8, std::max(1, d));
+        }
+        // Enforce Kraft (in units of 2^-8): lengthen the least frequent short codes.
+        auto kraft = [&] { U32 k = 0; for (int b = 0; b < 256; ++b) if (len[b]) k += 1u << (8 - len[b]); return k; };
+        U32 K = kraft();
+        while (K > 256) {
+            int best = -1;
+            for (int b = 0; b < 256; ++b) {
+                if (!len[b] || len[b] >= 8) continue;
+                if (best < 0 || len[b] > len[best] || (len[b] == len[best] && freq[b] < freq[best])) best = b;
+            }
+            K -= 1u << (7 - len[best]);
+            ++len[best];
+        }
+        finish();
+    }
+};
+
 struct Params {
     int hbits = 22;    // log2 buckets in the shared hashed table (16 B each)
     int mbits = 22;    // log2 match index entries
+    const Code *code = nullptr;
 };
 
 // Mixer kernels over NI inputs (multiple of 4): x int32 (stretch units),
@@ -236,10 +317,10 @@ public:
     static constexpr int NI = W ? 12 : 8;  // NC + match + bias (+pad), multiple of 4
     static constexpr int NC = ND + NH;     // bit-history contexts
     explicit Model(U8 *buf, const Params &prm)
-        : T_(&tabs()), buf_(buf), hbits_(prm.hbits), mbits_(prm.mbits),
+        : T_(&tabs()), code_(prm.code), buf_(buf), hbits_(prm.hbits), mbits_(prm.mbits),
           ht_(((size_t)16 << prm.hbits) + 64), t2_((size_t)65536 * 17 * 16 + 64),
           t1_((size_t)256 * 17 * 16 + 64), t0_((size_t)17 * 16), mht_((size_t)1 << prm.mbits, 0),
-          w_((size_t)PCM_MIXSETS * NI), w2_((size_t)64 * NI), a1_(256), a2_(65536) {
+          w_((size_t)PCM_MIXSETS * NI), w2_((size_t)64 * NI), a1_(512), a2_(131072) {
         htb_ = ht_.p;
         t2b_ = t2_.p;
         t1b_ = t1_.p;
@@ -274,6 +355,7 @@ public:
     }
 
     inline int p() const { return pr_; }
+    inline size_t pos() const { return pos_; }
 
     inline void update(int y) {
         const Tabs *T = T_;
@@ -311,11 +393,11 @@ public:
         U32 c0 = (c0_ << 1) | (U32)y;
         c0_ = c0;
         int bp = ++bitpos_;
-        if (mlen_ > 0) {
-            if ((int)((mexp_ >> (8 - bp)) & 1) != y) mlen_ = 0;
-        }
-        if (bp == 8) {
-            U8 c = (U8)c0;
+        if (mlen_ > 0 && (mexp_ >> (mlenc_ - bp)) != c0) mlen_ = 0;
+        int sym = code_->sym[c0 & 511];
+        if (sym < 0 && bp >= 8) sym = 0;  // only reachable on a corrupt stream
+        if (sym >= 0) {
+            U8 c = (U8)sym;
             buf_[pos_++] = c;
             c8_ = (c8_ << 8) | (c4_ >> 24);
             c4_ = (c4_ << 8) | c;
@@ -328,6 +410,9 @@ public:
             int k = bp & 3;
             U32 node = (bp < 4) ? c0 : ((1u << k) | (c0 & ((1u << k) - 1)));
             for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + node;
+#if PCM_PF
+            if (bp == 3) prefetch_nibble1(c0);
+#endif
         }
         predict();
     }
@@ -399,7 +484,36 @@ private:
             }
             mht_[hm] = pos_;
         }
-        mexp_ = mlen_ > 0 ? (U32)buf_[mptr_] | 0x100 : 0;
+        if (mlen_ > 0) {
+            U32 eb = buf_[mptr_];
+            mlenc_ = code_->len[eb];
+            mexp_ = (1u << mlenc_) | code_->bits[eb];
+        } else {
+            mexp_ = 0; mlenc_ = 0;
+        }
+    }
+
+    void prefetch_nibble1(U32 c0) {
+        U32 n0 = (c0 << 1) & 15, n1 = n0 | 1;
+        for (int i = 0; i < NH; ++i) {
+            prefetch_h(hc(h_[i], n0 + 16));
+            prefetch_h(hc(h_[i], n1 + 16));
+        }
+    }
+    void prefetch_next_byte(U32 c0) {
+        U32 c8n = (c8_ << 8) | (c4_ >> 24);
+        for (U32 b = 0; b < 2; ++b) {
+            U32 c4n = (c4_ << 8) | (((c0 << 1) | b) & 255);
+            prefetch_h(hc(c4n & 0xffffff, 3));
+            prefetch_h(hc(c4n, 4));
+            if constexpr (W) {
+                prefetch_h(hc(c4n, (c8n & 0xff) | 0x500));
+                prefetch_h(hc(c4n, (c8n & 0xffff) | 0x60000));
+                prefetch_h(hc(hc(c4n, c8n), 8));
+            } else {
+                prefetch_h(hc(c4n, (c8n & 0xffff) | 0x60000));
+            }
+        }
     }
 
     void set_slots_nibble0() {
@@ -427,7 +541,7 @@ private:
         }
         int mq = 0;
         if (mlen_ > 0) {
-            int eb = (mexp_ >> (7 - bitpos_)) & 1;
+            int eb = (int)((mexp_ >> (mlenc_ - 1 - bitpos_)) & 1);
             int q = mlen_ < 16 ? (int)mlen_ : 16 + std::min(15, (int)(mlen_ - 16) >> 2);
             mcx_ = q * 2 + eb;
             x_[NC] = T->st[smm_[mcx_] >> 20];
@@ -437,7 +551,7 @@ private:
         }
         x_[NC + 1] = 256;
 #if PCM_MIXSETS > 256
-        ctx_ = (int)c0_ + 256 * mq;
+        ctx_ = (int)c0_ + 512 * mq;
 #else
         ctx_ = (int)c0_;
         (void)mq;
@@ -447,7 +561,7 @@ private:
         pa_ = T->sq[sa + 2048];
 #if PCM_MIX2
         int seen = (st_[ND] != 0) + (st_[ND + 1] != 0) * 2 + (st_[ND + 2] != 0) * 4;
-        ctx2_ = (mlen_ > 0 ? 1 + (mlen_ >= 16) * 2 + ((mexp_ >> (7 - bitpos_)) & 1) : 0) * 8 + seen;
+        ctx2_ = (mlen_ > 0 ? 1 + (mlen_ >= 16) * 2 + (int)((mexp_ >> (mlenc_ - 1 - bitpos_)) & 1) : 0) * 8 + seen;
         int sb = dotn<NI>(x_, &w2_[(size_t)ctx2_ * NI]);
         sb = std::max(-2047, std::min(2047, sb));
         pb_ = T->sq[sb + 2048];
@@ -457,7 +571,7 @@ private:
 #endif
         pm_ = T->sq[s + 2048];
         U32 c1 = c4_ & 255;
-        int p2 = a2_.pp(pm_, (int)((c0_ | (c1 << 8)) & 0xffff), s);
+        int p2 = a2_.pp(pm_, (int)((c0_ | (c1 << 9)) & 0x1ffff), s);
 #if PCM_APMS > 1
         int p1 = a1_.pp(pm_, (int)c0_, s);
         int pr = (pm_ * 2 + p1 * 3 + p2 * 3 + 4) >> 3;
@@ -468,6 +582,7 @@ private:
     }
 
     const Tabs *T_;
+    const Code *code_;
     U8 *buf_;
     U32 pos_ = 0;
     int hbits_, mbits_;
@@ -489,7 +604,7 @@ private:
     int ctx_ = 0, pm_ = 2048, pr_ = 2048;
     U32 c0_ = 1, c4_ = 0, c8_ = 0, w0_ = 0, w1_ = 0;
     int bitpos_ = 0;
-    U32 mlen_ = 0, mptr_ = 0, mexp_ = 0;
+    U32 mlen_ = 0, mptr_ = 0, mexp_ = 0, mlenc_ = 0;
 };
 
 // ---------------------------------------------------------- arithmetic coder
@@ -526,12 +641,12 @@ struct Decoder {
 };
 
 template <class M>
-inline void encode_span(M &m, const U8 *in, size_t n, std::vector<U8> &out) {
+inline void encode_span(M &m, const Code &cd, const U8 *in, size_t n, std::vector<U8> &out) {
     Encoder enc(out);
     for (size_t i = 0; i < n; ++i) {
-        U32 c = in[i];
-        for (int j = 7; j >= 0; --j) {
-            int y = (c >> j) & 1;
+        U32 c = in[i], bits = cd.bits[c];
+        for (int j = cd.len[c] - 1; j >= 0; --j) {
+            int y = (bits >> j) & 1;
             enc.code(y, m.p());
             m.update(y);
         }
@@ -542,8 +657,10 @@ inline void encode_span(M &m, const U8 *in, size_t n, std::vector<U8> &out) {
 template <class M>
 inline void decode_span(M &m, const U8 *src, size_t slen, size_t n) {
     Decoder dec(src, src + slen);
-    for (size_t i = 0; i < n; ++i)
-        for (int j = 0; j < 8; ++j) m.update(dec.code(m.p()));
+    for (size_t i = 0; i < n; ++i) {
+        size_t p0 = m.pos();
+        while (m.pos() == p0) m.update(dec.code(m.p()));
+    }
 }
 
 static inline void put64(std::vector<U8> &o, U64 v) { for (int i = 0; i < 8; ++i) o.push_back((U8)(v >> (8 * i))); }
@@ -588,7 +705,7 @@ template <bool W>
 inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, size_t head_bytes) {
     using Model = pipr_pcm::Model<W>;
     std::vector<U8> out;
-    out.insert(out.end(), {'P', 'C', 'M', '1', 2});
+    out.insert(out.end(), {'P', 'C', 'M', '1', 3});
     if (lanes < 1) lanes = 1;
     if (lanes > 64) lanes = 64;
     if ((size_t)lanes > n / 65536 + 1) lanes = (int)(n / 65536 + 1);
@@ -606,13 +723,21 @@ inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, 
     put64(out, n);
     put64(out, L.head);
     if (lanes == 0) return out;
+    Code code;
+    {
+        U64 freq[256] = {0};
+        for (size_t i = 0; i < n; ++i) ++freq[in[i]];
+        code.build(freq);
+    }
+    for (int b = 0; b < 256; b += 2) out.push_back((U8)(code.len[b] | (code.len[b + 1] << 4)));
+    prm.code = &code;
     const size_t H = (size_t)L.head;
     std::vector<std::vector<U8>> bufs(lanes);
     for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
     std::vector<std::unique_ptr<Model>> ms(lanes);
     ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
     std::vector<U8> hs;
-    if (H) encode_span(*ms[0], in, H, hs);
+    if (H) encode_span(*ms[0], code, in, H, hs);
     std::vector<std::vector<U8>> parts(lanes);
     std::atomic<int> cloned{0};
     run_lanes(lanes, [&](int i) {
@@ -625,7 +750,7 @@ inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, 
         }
         size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
         parts[i].reserve((b - a) / 3 + 64);
-        encode_span(*ms[i], in + a, b - a, parts[i]);
+        encode_span(*ms[i], code, in + a, b - a, parts[i]);
         ms[i].reset();
     });
     put64(out, hs.size());
@@ -643,13 +768,13 @@ inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, bool wide = P
 }
 
 inline bool is_pcm(const U8 *src, size_t slen) {
-    return slen >= 24 && std::memcmp(src, "PCM1", 4) == 0 && src[4] == 2;
+    return slen >= 24 && std::memcmp(src, "PCM1", 4) == 0 && src[4] == 3;
 }
 
 // Stored container (lanes = 0): the raw bytes follow the header.
 inline std::vector<U8> compress_stored(const U8 *in, size_t n) {
     std::vector<U8> out;
-    out.insert(out.end(), {'P', 'C', 'M', '1', 2, 0, 18, 18});
+    out.insert(out.end(), {'P', 'C', 'M', '1', 3, 0, 18, 18});
     put64(out, n);
     put64(out, 0);
     out.insert(out.end(), in, in + n);
@@ -674,11 +799,24 @@ inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     std::vector<U8> out((size_t)L.n);
     if (L.head > L.n) throw std::runtime_error("pcm: bad head");
     const int lanes = L.lanes;
-    size_t hdr = 24 + 8 * (size_t)(lanes + 1);
+    size_t hdr = 24 + 128 + 8 * (size_t)(lanes + 1);
     if (slen < hdr) throw std::runtime_error("pcm: truncated");
+    Code code;
+    U32 kraft = 0;
+    for (int b = 0; b < 256; b += 2) {
+        code.len[b] = src[24 + b / 2] & 15;
+        code.len[b + 1] = src[24 + b / 2] >> 4;
+    }
+    for (int b = 0; b < 256; ++b) {
+        if (code.len[b] > 8) throw std::runtime_error("pcm: bad code");
+        if (code.len[b]) kraft += 1u << (8 - code.len[b]);
+    }
+    if (kraft == 0 || kraft > 256) throw std::runtime_error("pcm: bad code");
+    code.finish();
+    prm.code = &code;
     std::vector<U64> len(lanes + 1), off(lanes + 1);
     U64 o = hdr;
-    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + 24 + 8 * i); off[i] = o; o += len[i]; }
+    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + 24 + 128 + 8 * i); off[i] = o; o += len[i]; }
     if (o > slen) throw std::runtime_error("pcm: truncated");
     const size_t H = (size_t)L.head;
     std::vector<std::vector<U8>> bufs(lanes);
