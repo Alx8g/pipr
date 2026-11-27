@@ -12832,6 +12832,7 @@ public:
     }
 
     inline int active_models() const noexcept { return active_models_; }
+    inline bool has_dict() const noexcept { return dict_ != nullptr; }
     inline int domain_awake() const noexcept { return u16_.awake() ? 1 : 0; }
     inline int domain_raster_width() const noexcept { return u16_.raster_width(); }
     inline uint64_t domain_trained() const noexcept { return u16_.trained(); }
@@ -13301,6 +13302,26 @@ static bool looks_white_incompressible(const uint8_t *in, uint32_t len) noexcept
     return h1 > 7.00;
 }
 
+// Screen for the raster probe.  A two-dimensional numeric raster does not
+// have the byte signature of prose or source code (almost all printable
+// ASCII, many letters, frequent spaces/newlines), and a subword-transformed
+// stream is text by construction, so the costly width scan (about 1.3 Ginstr
+// per MiB) is skipped for such blocks.
+static bool raster_screen_out(const uint8_t *in, uint32_t len, bool subword_stream) noexcept {
+    if (subword_stream) return true;
+    if (len < 4096) return false;
+    uint32_t printable = 0, letters = 0, gaps = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint8_t c = in[i];
+        printable += (c >= 32 && c < 127) || c == 10 || c == 13 || c == 9;
+        letters += (uint8_t)((c | 32) - 97) < 26;
+        gaps += c == 32 || c == 10;
+    }
+    return (uint64_t)printable * 100 >= (uint64_t)len * 95 &&
+           (uint64_t)letters * 100 >= (uint64_t)len * 40 &&
+           (uint64_t)gaps * 100 >= (uint64_t)len * 5;
+}
+
 template <int ACTIVE_MODELS>
 static inline void encode_byte_bits(Predictor &pred, RangeEncoder &enc, uint8_t b) {
     for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
@@ -13393,6 +13414,10 @@ static inline void train_known_bytes(Predictor &pred, const uint8_t *stream,
     }
 }
 
+static constexpr int CMX_LEVEL = 8;
+#include "pipr_cmx.hpp"
+static inline int nctr_pred_level(int level) noexcept { return level == CMX_LEVEL ? 0 : level; }
+
 // ---------------------------------------------------------------------------
 // Block-level encode / decode
 // ---------------------------------------------------------------------------
@@ -13403,6 +13428,7 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
                                            const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     std::vector<uint8_t> out;
     out.reserve(len + 64);
+    if (level == CMX_LEVEL) return cmx::encode(in, len, dict, cm_bits);
     Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     pred.enable_plaintext_lookahead(len);
     RangeEncoder enc(out);
@@ -13459,6 +13485,152 @@ static std::vector<uint8_t> compress_varrec_candidate(const uint8_t *in, uint32_
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Encoder-side candidate race.  When a block has record-transform candidates
+// (qrecord / varrec) besides the plain CM stream, the candidate streams are
+// coded progressively in eighths.  At 1/4, 1/2 and 3/4 of every stream the
+// projected payload sizes are compared and clear losers stop; survivors finish
+// and are compared exactly, as before.  The archive records only the winning
+// method and its exact payload, so the decoder is unchanged.  Before this, an
+// encode with one record candidate ran two complete CM passes.
+// ---------------------------------------------------------------------------
+#ifndef FUS_RACE
+#define FUS_RACE 1
+#endif
+#ifndef FUS_RACE_M1
+#define FUS_RACE_M1 0.20
+#endif
+#ifndef FUS_RACE_M2
+#define FUS_RACE_M2 0.08
+#endif
+#ifndef FUS_RACE_M3
+#define FUS_RACE_M3 0.03
+#endif
+
+class RaceCoder {
+public:
+    virtual ~RaceCoder() = default;
+    virtual void advance(uint32_t to) = 0;
+    virtual size_t emitted() const = 0;
+    virtual std::vector<uint8_t> finish() = 0;
+};
+
+class FusionRaceCoder final : public RaceCoder {
+public:
+    FusionRaceCoder(const uint8_t *in, uint32_t len, int level, const DynDict *dict, uint16_t cm_bits,
+                    int lr_shift, int apm_rate, const ModelGeom &geom, const NeuralLaneConfig &ncfg)
+        : in_(in), len_(len), pred_(in, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg), enc_(out_) {
+        out_.reserve(len + 64);
+        pred_.enable_plaintext_lookahead(len);
+    }
+    void advance(uint32_t to) override {
+        if (to > len_) to = len_;
+        for (; pos_ < to; ++pos_) {
+            pred_.start_byte(pos_);
+            const uint8_t b = in_[pos_];
+            encode_byte_dispatch(pred_, enc_, b);
+            pred_.finish_byte(b);
+        }
+    }
+    size_t emitted() const override { return out_.size(); }
+    std::vector<uint8_t> finish() override {
+        advance(len_);
+        enc_.finish();
+        return std::move(out_);
+    }
+
+private:
+    const uint8_t *in_;
+    uint32_t len_;
+    uint32_t pos_ = 0;
+    std::vector<uint8_t> out_;   // must precede enc_
+    Predictor pred_;
+    RangeEncoder enc_;
+};
+
+class CmxRaceCoder final : public RaceCoder {
+public:
+    CmxRaceCoder(const uint8_t *in, uint32_t len, const DynDict *dict, uint16_t cm_bits) : s_(in, len, dict, cm_bits) {}
+    void advance(uint32_t to) override { s_.advance(to); }
+    size_t emitted() const override { return s_.emitted(); }
+    std::vector<uint8_t> finish() override { return s_.finish(); }
+
+private:
+    cmx::StreamEncoder s_;
+};
+
+static std::unique_ptr<RaceCoder> make_race_coder(const uint8_t *in, uint32_t len, int level,
+                                                  const DynDict *dict, uint16_t cm_bits,
+                                                  int lr_shift, int apm_rate,
+                                                  const ModelGeom &geom, const NeuralLaneConfig &ncfg) {
+    if (level == CMX_LEVEL) return std::make_unique<CmxRaceCoder>(in, len, dict, cm_bits);
+    return std::make_unique<FusionRaceCoder>(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
+}
+
+static bool qrecord_candidate_stream(const uint8_t *in, uint32_t len,
+                                     std::vector<uint8_t> &header, std::vector<uint8_t> &xfm) {
+    const qrecord::Detected det = qrecord::detect(in, len);
+    if (!det.stride) return false;
+    if (!qrecord::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return false;
+    if (!qrecord::transform_entropy_gate(in, len, xfm.data(), xfm.size())) return false;
+    header.reserve(16 + det.fields.size() * 24);
+    qrecord::serialize_header(header, det, (uint32_t)xfm.size());
+    return true;
+}
+
+static bool varrec_candidate_stream(const uint8_t *in, uint32_t len,
+                                    std::vector<uint8_t> &header, std::vector<uint8_t> &xfm) {
+    varrec::Detected det = varrec::detect(in, len);
+    if (det.frames.empty()) return false;
+    if (!varrec::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return false;
+    header.reserve(64 + det.ops.size() * 32);
+    varrec::serialize_header(header, det, (uint32_t)xfm.size());
+    return true;
+}
+
+struct RaceCandidate {
+    uint8_t method = METHOD_CM;
+    std::vector<uint8_t> header;
+    std::vector<uint8_t> stream;   // unused for the plain CM candidate, which codes the block itself
+    uint32_t stream_len = 0;
+    std::unique_ptr<RaceCoder> coder;
+    bool alive = true;
+};
+
+// Codes the plain CM stream plus every record candidate, abandoning clear
+// losers early.  Returns finished payloads (header + CM) for the survivors;
+// abandoned candidates come back empty with alive == false.
+static void race_candidates(std::vector<RaceCandidate> &cands) {
+    constexpr int STEPS = 8;
+    for (int step = 1; step < STEPS; ++step) {
+        size_t alive = 0;
+        for (auto &c : cands) {
+            if (!c.alive) continue;
+            c.coder->advance((uint32_t)(((uint64_t)c.stream_len * (uint64_t)step) / STEPS));
+            ++alive;
+        }
+        if (alive <= 1) break;
+        if (step != 2 && step != 4 && step != 6) continue;
+        const double margin = step == 2 ? FUS_RACE_M1 : (step == 4 ? FUS_RACE_M2 : FUS_RACE_M3);
+        std::vector<double> est(cands.size(), 0.0);
+        double best = -1.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (!cands[i].alive) continue;
+            est[i] = (double)cands[i].coder->emitted() * STEPS / step + (double)cands[i].header.size();
+            if (best < 0.0 || est[i] < best) best = est[i];
+        }
+        // Only the plain CM stream may be abandoned: a record transform
+        // reorders fields, so its early prefix is not representative of its
+        // total (numeric_table: qrecord looks worse at 1/4 and wins by 13%).
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].alive && cands[i].method == METHOD_CM && est[i] > best * (1.0 + margin)) {
+                cands[i].alive = false;
+                cands[i].coder.reset();
+            }
+        }
+    }
+}
+
 static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                                            int lr_shift = 7, int apm_rate = 7,
@@ -13481,7 +13653,8 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     }
 
-    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(in, len);
+    pipr_raster2d::Detection raster_det = raster_screen_out(in, len, dict != nullptr)
+        ? pipr_raster2d::Detection{} : pipr_raster2d::detect_raster(in, len);
     std::vector<uint8_t> raster_payload;
     bool raster_ready = raster_det.valid &&
         pipr_raster2d::compress_raster(in, len, raster_det, raster_payload);
@@ -13502,9 +13675,58 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         }
     }
 
+#if FUS_RACE
+    std::vector<RaceCandidate> cands(1);
+    cands[0].method = METHOD_CM;
+    cands[0].stream_len = len;
+    {
+        RaceCandidate c;
+        c.method = METHOD_QRECORD;
+        if (qrecord_candidate_stream(in, len, c.header, c.stream)) {
+            c.stream_len = (uint32_t)c.stream.size();
+            cands.push_back(std::move(c));
+        }
+    }
+    {
+        RaceCandidate c;
+        c.method = METHOD_VARREC;
+        if (varrec_candidate_stream(in, len, c.header, c.stream)) {
+            c.stream_len = (uint32_t)c.stream.size();
+            cands.push_back(std::move(c));
+        }
+    }
+    for (auto &c : cands) {
+        const uint8_t *src = (c.method == METHOD_CM) ? in : c.stream.data();
+        c.coder = make_race_coder(src, c.stream_len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
+    }
+    if (cands.size() > 1) race_candidates(cands);
+    std::vector<uint8_t> payloads[3];
+    bool have[3] = {false, false, false};
+    for (auto &c : cands) {
+        if (!c.alive) continue;
+        std::vector<uint8_t> cm = c.coder->finish();
+        c.coder.reset();
+        const int slot = c.method == METHOD_CM ? 0 : (c.method == METHOD_QRECORD ? 1 : 2);
+        if (slot == 0) {
+            payloads[0] = std::move(cm);
+        } else {
+            payloads[slot] = std::move(c.header);
+            payloads[slot].insert(payloads[slot].end(), cm.begin(), cm.end());
+        }
+        have[slot] = true;
+    }
+    std::vector<uint8_t> best_payload;
+    size_t best_size = SIZE_MAX;
+    uint8_t best_method = METHOD_CM;
+    if (have[0]) {
+        best_payload = std::move(payloads[0]);
+        best_size = best_payload.size();
+    }
+#else
     std::vector<uint8_t> best_payload = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     size_t best_size = best_payload.size();
     uint8_t best_method = METHOD_CM;
+#endif
     if ((size_t)len < best_size) {
         best_size = len;
         best_method = METHOD_STORE;
@@ -13517,6 +13739,18 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
             best_payload = std::move(rle);
         }
     }
+#if FUS_RACE
+    if (have[1] && payloads[1].size() < best_size) {
+        best_size = payloads[1].size();
+        best_method = METHOD_QRECORD;
+        best_payload = std::move(payloads[1]);
+    }
+    if (have[2] && payloads[2].size() < best_size) {
+        best_size = payloads[2].size();
+        best_method = METHOD_VARREC;
+        best_payload = std::move(payloads[2]);
+    }
+#else
     std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     if (!qr.empty() && qr.size() < best_size) {
         best_size = qr.size();
@@ -13529,6 +13763,7 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
     }
+#endif
     if (raster_ready && raster_payload.size() < best_size) {
         best_size = raster_payload.size();
         best_method = METHOD_RASTER2D;
@@ -13549,6 +13784,7 @@ static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
                              const ModelGeom &geom = ModelGeom{},
                              const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
+    if (level == CMX_LEVEL) return cmx::decode(in, in_len, out, raw_len, dict, cm_bits);
     Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
@@ -13652,7 +13888,8 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
     }
 
-    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(blk, blk_len);
+    pipr_raster2d::Detection raster_det = raster_screen_out(blk, blk_len, seed_pred.has_dict())
+        ? pipr_raster2d::Detection{} : pipr_raster2d::detect_raster(blk, blk_len);
     std::vector<uint8_t> raster_payload;
     bool raster_ready = raster_det.valid &&
         pipr_raster2d::compress_raster(blk, blk_len, raster_det, raster_payload);
@@ -13753,7 +13990,8 @@ static CompressedBlock compress_block_seeded_global_auto(const uint8_t *stream,
         return CompressedBlock{METHOD_STORE, std::vector<uint8_t>(blk, blk + blk_len)};
     }
 
-    pipr_raster2d::Detection raster_det = pipr_raster2d::detect_raster(blk, blk_len);
+    pipr_raster2d::Detection raster_det = raster_screen_out(blk, blk_len, seed_pred.has_dict())
+        ? pipr_raster2d::Detection{} : pipr_raster2d::detect_raster(blk, blk_len);
     std::vector<uint8_t> raster_payload;
     bool raster_ready = raster_det.valid &&
         pipr_raster2d::compress_raster(blk, blk_len, raster_det, raster_payload);
@@ -16229,7 +16467,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 gate_den = 7;
             }
             if ((__uint128_t)(xfm_data.size() + dict_raw.size() / 2) * gate_num <= (__uint128_t)fsize * gate_den) {
-                dict_comp = compress_block(dict_raw.data(), (uint32_t)dict_raw.size(), -1, nullptr, 0, 7, 7);
+                dict_comp = compress_block(dict_raw.data(), (uint32_t)dict_raw.size(), level == CMX_LEVEL ? CMX_LEVEL : -1, nullptr, 0, 7, 7);
                 use_xfm = true;
             } else {
                 dict = DynDict{};
@@ -16251,7 +16489,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             bool direct_extra_bits = (nctr_mode >= 4);
             uint64_t semantic_stream_size = 0;
             std::vector<uint8_t> payload = compress_nctr_semantic(
-                nctr_residual, nctr_logical, nctr_scan.members, level, use_virtual,
+                nctr_residual, nctr_logical, nctr_scan.members, nctr_pred_level(level), use_virtual,
                 direct_extra_bits, semantic_stream_size, ncfg);
             stream_size = semantic_stream_size;
             std::vector<uint8_t> header;
@@ -16698,7 +16936,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         try {
             result.data = decompress_nctr_semantic(
                 comp + off, csize - off, stream_size_v8, residual_len_v8,
-                (size_t)raw_size, level, nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4, ncfg);
+                (size_t)raw_size, nctr_pred_level(level), nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4, ncfg);
             result.ok = true;
             result.raw_size = raw_size;
             result.blocks = 1;
@@ -16805,7 +17043,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     DynDict dict;
     if (use_xfm) {
         std::vector<uint8_t> dict_raw(dict_raw_len);
-        if (!decompress_block(comp + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, -1, nullptr, 0, 7, 7)) {
+        if (!decompress_block(comp + dict_off, dict_comp_len, dict_raw.data(), dict_raw_len, level == CMX_LEVEL ? CMX_LEVEL : -1, nullptr, 0, 7, 7)) {
             std::fprintf(stderr, "corrupt dictionary payload\n");
             return result;
         }

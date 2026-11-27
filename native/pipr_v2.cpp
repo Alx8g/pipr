@@ -74,7 +74,7 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #endif
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Hutter = 5 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6, Cmx = 7 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -161,6 +161,7 @@ inline const char *mode_name(Mode mode) noexcept {
         case Mode::Max: return "max";
         case Mode::Pcm: return "pcm";
         case Mode::Hutter: return "hutter";
+        case Mode::Cmx: return "cmx";
     }
     return "unknown";
 }
@@ -218,6 +219,7 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         // PCM payloads carry their own "PCM1" magic; the turbo decoder dispatches on it.
         case Mode::Pcm: return Backend::Turbo;
         case Mode::Hutter: return Backend::Hutter;
+        case Mode::Cmx: return Backend::Balanced;
     }
     return Backend::Balanced;
 }
@@ -701,10 +703,10 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
             out.seconds = r.seconds;
         } else {
             pipr_fusion::XfmConfig cfg;
-            const int level = mode == Mode::Ultra ? 2 : 0;
+            const int level = mode == Mode::Ultra ? 2 : (mode == Mode::Cmx ? pipr_fusion::CMX_LEVEL : 0);
             const NeuralLaneConfig ncfg = neural_config_for_mode(mode);
             pipr_fusion::CompressResult r = pipr_fusion::compress_buffer(
-                input.data(), input.size(), threads, level, 0, cfg, -1,
+                input.data(), input.size(), threads, level, 0, cfg, mode == Mode::Cmx ? 0 : -1,
                 pipr_fusion::SeedMode::Full, 2, ncfg);
             if (!r.ok) {
                 out.error = r.error.empty() ? "fusion backend compression failed" : r.error;
@@ -1226,6 +1228,7 @@ inline void usage(const char *argv0) {
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
         "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
         "  -6, --mode hutter     word transform + 8 parallel context-mixing lanes (large text)\n"
+        "      --mode cmx        compact symmetric CM (balanced pipeline, far fewer instructions)\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
@@ -1274,6 +1277,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         else if (m == "turbo") opt.mode = Mode::Turbo;
         else if (m == "pcm") opt.mode = Mode::Pcm;
         else if (m == "hutter") opt.mode = Mode::Hutter;
+        else if (m == "cmx") opt.mode = Mode::Cmx;
         else {
             error = "unknown mode: " + m;
             return false;
