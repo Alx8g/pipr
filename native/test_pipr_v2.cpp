@@ -62,11 +62,10 @@ static std::string shell_quote(const fs::path &p) {
     return out;
 }
 
-static CmdResult run_cmd(const std::string &cmd) {
+static CmdResult run_shell_capture(const std::string &cmd) {
     CmdResult r;
     auto t0 = std::chrono::steady_clock::now();
-    const std::string wrapped = cmd + " 2>&1";
-    FILE *pipe = ::popen(wrapped.c_str(), "r");
+    FILE *pipe = ::popen(cmd.c_str(), "r");
     if (!pipe) {
         r.output = "popen failed";
         return r;
@@ -86,6 +85,19 @@ static CmdResult run_cmd(const std::string &cmd) {
     else r.rc = status;
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
+}
+
+static CmdResult run_cmd(const std::string &cmd) {
+    return run_shell_capture(cmd + " 2>&1");
+}
+
+static CmdResult run_cmd_redirected(const std::string &cmd, const fs::path &stdin_path,
+                                    const fs::path &stdout_path, const fs::path &stderr_path) {
+    std::string wrapped = "( " + cmd + " )";
+    if (!stdin_path.empty()) wrapped += " < " + shell_quote(stdin_path);
+    if (!stdout_path.empty()) wrapped += " > " + shell_quote(stdout_path);
+    if (!stderr_path.empty()) wrapped += " 2> " + shell_quote(stderr_path);
+    return run_shell_capture(wrapped);
 }
 
 static bool write_bytes(const fs::path &path, const std::vector<uint8_t> &data) {
@@ -161,6 +173,14 @@ static bool read_bytes(const fs::path &path, std::vector<uint8_t> &data) {
     data.resize((size_t)n);
     if (n) in.read((char *)data.data(), (std::streamsize)n);
     return !!in || n == 0;
+}
+
+static bool read_text_file(const fs::path &path, std::string &text) {
+    std::vector<uint8_t> bytes;
+    if (!read_bytes(path, bytes)) return false;
+    if (bytes.empty()) text.clear();
+    else text.assign((const char *)bytes.data(), bytes.size());
+    return true;
 }
 
 static bool compare_files(const fs::path &a, const fs::path &b) {
@@ -629,6 +649,209 @@ int main(int argc, char **argv) {
         expect(c.rc == 0 && contains(c.output, "neural hook") && d.rc == 0 &&
                    compare_files(small / "hello.txt", out), "neural-hook-graceful");
     }
+
+    // Daily-driver CLI ergonomics: pure binary stdout, stdin archive/input,
+    // force/overwrite policy, quiet mode, info output, and default names.
+    const fs::path cli = root / "cli";
+    fs::create_directories(cli);
+    std::vector<uint8_t> pipe_bytes = deterministic_bytes(65536, 4242);
+    for (size_t i = 0; i < pipe_bytes.size(); i += 997) pipe_bytes[i] = 0;
+    pipe_bytes[0] = 0;
+    pipe_bytes[pipe_bytes.size() / 2] = 0;
+    const fs::path pipe_in = cli / "pipe.bin";
+    expect(write_bytes(pipe_in, pipe_bytes), "cli-pipe-fixture-write");
+    for (const std::string mode : {"fast", "turbo", "balanced"}) {
+        const fs::path out = cli / ("pipe." + mode + ".out");
+        const fs::path cerr = cli / ("pipe." + mode + ".c.err");
+        const fs::path derr = cli / ("pipe." + mode + ".d.err");
+        const fs::path outerr = cli / ("pipe." + mode + ".outer.err");
+        const std::string pipeline = pipr_cmd(pipr) + " c --mode " + mode + " - - 2> " + shell_quote(cerr) +
+                                     " | " + pipr_cmd(pipr) + " d - - 2> " + shell_quote(derr);
+        CmdResult r = run_cmd_redirected(pipeline, pipe_in, out, outerr);
+        expect(r.rc == 0 && compare_files(pipe_in, out), "cli-pipe-roundtrip-" + mode);
+    }
+
+    const fs::path stdout_arc = cli / "stdout-archive.pipr";
+    const fs::path stdout_arc_err = cli / "stdout-archive.err";
+    CmdResult cstdout = run_cmd_redirected(
+        pipr_cmd(pipr) + " c --mode fast " + shell_quote(pipe_in) + " -",
+        fs::path(), stdout_arc, stdout_arc_err);
+    std::vector<uint8_t> stdout_archive_bytes;
+    std::string stdout_archive_err;
+    const bool stdout_magic = read_bytes(stdout_arc, stdout_archive_bytes) && stdout_archive_bytes.size() > 4 &&
+                              stdout_archive_bytes[0] == 'P' && stdout_archive_bytes[1] == 'P' &&
+                              stdout_archive_bytes[2] == 'R' && stdout_archive_bytes[3] == '2';
+    expect(cstdout.rc == 0 && stdout_magic && read_text_file(stdout_arc_err, stdout_archive_err) &&
+               !stdout_archive_err.empty(),
+           "cli-compress-file-stdout-pure-ppr2");
+
+    const fs::path stdout_c_arc = cli / "stdout-c-flag.pipr";
+    CmdResult cflag = run_cmd_redirected(
+        pipr_cmd(pipr) + " c --mode fast --stdout " + shell_quote(pipe_in),
+        fs::path(), stdout_c_arc, cli / "stdout-c-flag.err");
+    const fs::path stdout_c_out = cli / "stdout-c-flag.out";
+    CmdResult cflag_d = run_pipr(pipr, "d " + shell_quote(stdout_c_arc) + " " + shell_quote(stdout_c_out));
+    expect(cflag.rc == 0 && cflag_d.rc == 0 && compare_files(pipe_in, stdout_c_out),
+           "cli-compress-c-flag-roundtrip");
+
+    const fs::path stdin_arc = cli / "stdin-archive.pipr";
+    CmdResult cstdin = run_cmd_redirected(
+        pipr_cmd(pipr) + " c --mode fast - " + shell_quote(stdin_arc),
+        pipe_in, cli / "stdin-archive.stdout", cli / "stdin-archive.err");
+    const fs::path stdin_arc_out = cli / "stdin-archive.roundtrip";
+    CmdResult cstdin_d = run_pipr(pipr, "d " + shell_quote(stdin_arc) + " " + shell_quote(stdin_arc_out));
+    expect(cstdin.rc == 0 && path_size(cli / "stdin-archive.stdout") == 0 && cstdin_d.rc == 0 &&
+               compare_files(pipe_in, stdin_arc_out),
+           "cli-compress-stdin-to-file");
+
+    const fs::path dec_from_stdin = cli / "decode-from-stdin.bin";
+    CmdResult dstdin = run_cmd_redirected(
+        pipr_cmd(pipr) + " d - " + shell_quote(dec_from_stdin),
+        stdout_arc, cli / "decode-stdin.stdout", cli / "decode-stdin.err");
+    expect(dstdin.rc == 0 && compare_files(pipe_in, dec_from_stdin), "cli-decode-stdin-to-file");
+
+    const fs::path dec_stdout = cli / "decode-stdout.bin";
+    CmdResult dstdout = run_cmd_redirected(
+        pipr_cmd(pipr) + " d " + shell_quote(stdout_arc) + " -",
+        fs::path(), dec_stdout, cli / "decode-stdout.err");
+    expect(dstdout.rc == 0 && compare_files(pipe_in, dec_stdout), "cli-decode-file-to-stdout");
+
+    const fs::path dec_stdout_c = cli / "decode-stdout-c.bin";
+    CmdResult dstdout_c = run_cmd_redirected(
+        pipr_cmd(pipr) + " d --stdout " + shell_quote(stdout_arc),
+        fs::path(), dec_stdout_c, cli / "decode-stdout-c.err");
+    expect(dstdout_c.rc == 0 && compare_files(pipe_in, dec_stdout_c), "cli-decode-c-flag-to-stdout");
+
+    CmdResult tstdin = run_cmd_redirected(
+        pipr_cmd(pipr) + " t -", stdout_arc,
+        cli / "test-stdin.stdout", cli / "test-stdin.err");
+    std::string test_stdin_err;
+    expect(tstdin.rc == 0 && read_text_file(cli / "test-stdin.err", test_stdin_err) &&
+               contains(test_stdin_err, "OK (SHA-256 verified)"),
+           "cli-test-archive-from-stdin");
+
+    CmdResult lstdin = run_cmd_redirected(
+        pipr_cmd(pipr) + " l -", stdout_arc,
+        cli / "list-stdin.stdout", cli / "list-stdin.err");
+    std::string list_stdin_out;
+    expect(lstdin.rc == 0 && read_text_file(cli / "list-stdin.stdout", list_stdin_out) &&
+               contains(list_stdin_out, "backend=fast"),
+           "cli-list-archive-from-stdin");
+
+    CmdResult info = run_cmd_redirected(
+        pipr_cmd(pipr) + " info " + shell_quote(stdout_arc), fs::path(),
+        cli / "info.stdout", cli / "info.stderr");
+    std::string info_out;
+    expect(info.rc == 0 && read_text_file(cli / "info.stdout", info_out) &&
+               contains(info_out, "container_version=") && contains(info_out, "backend=fast") &&
+               contains(info_out, "raw_size=") && contains(info_out, "archive_size=") &&
+               contains(info_out, "ratio_percent=") && contains(info_out, "bpb=") &&
+               contains(info_out, "solid=no") && contains(info_out, "filters=") &&
+               contains(info_out, "store_lane=") && contains(info_out, "sha256=") &&
+               contains(info_out, "crc32=0x") && contains(info_out, "file_count=1"),
+           "cli-info-structured-fields");
+
+    CmdResult list_alias = run_pipr(pipr, "list " + shell_quote(stdout_arc));
+    expect(list_alias.rc == 0 && contains(list_alias.output, "backend=fast"), "cli-list-alias-works");
+
+    const fs::path cli_solid_src = cli / "solid_src";
+    fs::create_directories(cli_solid_src / "nested");
+    write_text(cli_solid_src / "a.txt", "alpha alpha alpha\n");
+    write_text(cli_solid_src / "nested" / "b.bin", std::string("beta\0gamma", 10));
+    const fs::path cli_solid_arc = cli / "solid.pipr";
+    CmdResult csolid = run_pipr(pipr, "c --mode fast " + shell_quote(cli_solid_src) + " " + shell_quote(cli_solid_arc));
+    CmdResult dsolid_stdout = run_cmd_redirected(
+        pipr_cmd(pipr) + " d " + shell_quote(cli_solid_arc) + " -", fs::path(),
+        cli / "solid-stdout.bin", cli / "solid-stdout.err");
+    std::string solid_stdout_err;
+    expect(csolid.rc == 0 && dsolid_stdout.rc != 0 && path_size(cli / "solid-stdout.bin") == 0 &&
+               read_text_file(cli / "solid-stdout.err", solid_stdout_err) &&
+               contains(solid_stdout_err, "solid") && contains(solid_stdout_err, "stdout"),
+           "cli-solid-extract-stdout-rejected");
+
+    CmdResult solid_info = run_pipr(pipr, "info " + shell_quote(cli_solid_arc));
+    expect(solid_info.rc == 0 && contains(solid_info.output, "solid=yes") &&
+               contains(solid_info.output, "file_count=2"),
+           "cli-info-solid-file-count");
+
+    const fs::path overwrite_arc = cli / "overwrite.pipr";
+    write_text(overwrite_arc, "pre-existing junk");
+    CmdResult noforce_c = run_pipr(pipr, "c --mode fast " + shell_quote(pipe_in) + " " + shell_quote(overwrite_arc));
+    CmdResult force_c = run_pipr(pipr, "c --mode fast -f " + shell_quote(pipe_in) + " " + shell_quote(overwrite_arc));
+    CmdResult force_t = run_pipr(pipr, "t " + shell_quote(overwrite_arc));
+    expect(noforce_c.rc != 0 && contains(noforce_c.output, "use -f") && force_c.rc == 0 && force_t.rc == 0,
+           "cli-force-overwrites-regular-compress-output");
+
+    const fs::path overwrite_out = cli / "overwrite.out";
+    write_text(overwrite_out, "pre-existing junk");
+    CmdResult noforce_d = run_pipr(pipr, "d " + shell_quote(overwrite_arc) + " " + shell_quote(overwrite_out));
+    CmdResult force_d = run_pipr(pipr, "d -f " + shell_quote(overwrite_arc) + " " + shell_quote(overwrite_out));
+    expect(noforce_d.rc != 0 && contains(noforce_d.output, "use -f") && force_d.rc == 0 &&
+               compare_files(pipe_in, overwrite_out),
+           "cli-force-overwrites-regular-decode-output");
+
+    const fs::path victim_c = cli / "victim-compress.bin";
+    const std::string victim_text = "victim contents";
+    write_text(victim_c, victim_text);
+    const fs::path link_c = cli / "compress-output-link";
+    ::unlink(link_c.c_str());
+    ::symlink(victim_c.filename().c_str(), link_c.c_str());
+    CmdResult symlink_c = run_pipr(pipr, "c --mode fast -f " + shell_quote(pipe_in) + " " + shell_quote(link_c));
+    std::string victim_after_c;
+    expect(symlink_c.rc != 0 && contains(symlink_c.output, "symlink") &&
+               read_text_file(victim_c, victim_after_c) && victim_after_c == victim_text,
+           "cli-force-never-overwrites-compress-symlink");
+
+    const fs::path victim_d = cli / "victim-decode.bin";
+    write_text(victim_d, victim_text);
+    const fs::path link_d = cli / "decode-output-link";
+    ::unlink(link_d.c_str());
+    ::symlink(victim_d.filename().c_str(), link_d.c_str());
+    CmdResult symlink_d = run_pipr(pipr, "d -f " + shell_quote(overwrite_arc) + " " + shell_quote(link_d));
+    std::string victim_after_d;
+    expect(symlink_d.rc != 0 && contains(symlink_d.output, "symlink") &&
+               read_text_file(victim_d, victim_after_d) && victim_after_d == victim_text,
+           "cli-force-never-overwrites-decode-symlink");
+
+    const fs::path quiet_arc = cli / "quiet.pipr";
+    CmdResult quiet_c = run_cmd_redirected(
+        pipr_cmd(pipr) + " c --mode fast -q " + shell_quote(pipe_in) + " " + shell_quote(quiet_arc),
+        fs::path(), cli / "quiet.stdout", cli / "quiet.stderr");
+    expect(quiet_c.rc == 0 && path_size(cli / "quiet.stdout") == 0 && path_size(cli / "quiet.stderr") == 0,
+           "cli-quiet-compress-empty-output");
+    CmdResult quiet_t = run_cmd_redirected(
+        pipr_cmd(pipr) + " t -q " + shell_quote(quiet_arc), fs::path(),
+        cli / "quiet-test.stdout", cli / "quiet-test.stderr");
+    expect(quiet_t.rc == 0 && path_size(cli / "quiet-test.stdout") == 0 && path_size(cli / "quiet-test.stderr") == 0,
+           "cli-quiet-test-empty-output");
+
+    const fs::path defc = cli / "default_compress";
+    fs::create_directories(defc);
+    const fs::path def_in = defc / "foo.bin";
+    write_bytes(def_in, pipe_bytes);
+    CmdResult cdefault = run_pipr(pipr, "c --mode fast " + shell_quote(def_in));
+    const fs::path def_arc = defc / "foo.bin.pipr";
+    expect(cdefault.rc == 0 && fs::exists(def_arc), "cli-default-compress-output-name");
+
+    const fs::path defd = cli / "default_decode";
+    fs::create_directories(defd);
+    const fs::path defd_arc = defd / "foo.bin.pipr";
+    std::error_code copy_ec;
+    fs::copy_file(def_arc, defd_arc, fs::copy_options::none, copy_ec);
+    CmdResult ddefault = run_pipr(pipr, "d " + shell_quote(defd_arc));
+    expect(!copy_ec && ddefault.rc == 0 && compare_files(pipe_in, defd / "foo.bin"),
+           "cli-default-decode-output-name");
+
+    const fs::path defref = cli / "default_refuse";
+    fs::create_directories(defref);
+    const fs::path defref_arc = defref / "foo.bin.pipr";
+    fs::copy_file(def_arc, defref_arc, fs::copy_options::overwrite_existing, copy_ec);
+    write_text(defref / "foo.bin", "do not overwrite");
+    CmdResult drefuse = run_pipr(pipr, "d " + shell_quote(defref_arc));
+    CmdResult dforce_default = run_pipr(pipr, "d -f " + shell_quote(defref_arc));
+    expect(drefuse.rc != 0 && contains(drefuse.output, "use -f") && dforce_default.rc == 0 &&
+               compare_files(pipe_in, defref / "foo.bin"),
+           "cli-default-decode-refuses-then-force-overwrites");
 
     // Mach-O executable filter proof: filtered archive must be smaller and bit-exact.
     {

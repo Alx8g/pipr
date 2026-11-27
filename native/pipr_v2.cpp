@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <cstdint>
@@ -36,6 +37,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #include "pipr_filters.hpp"
 #include "pipr_solid.hpp"
@@ -56,6 +62,11 @@ static constexpr uint8_t FLAG_SOLID = 1u << 0;
 static constexpr uint8_t FLAG_FILTERS = 1u << 1;
 static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
 static constexpr unsigned BACKEND_SHIFT = 2;
+static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
 enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
@@ -195,19 +206,116 @@ inline bool read_file(const fs::path &path, std::vector<uint8_t> &out, std::stri
     return read_file_streaming(path, out, nullptr, nullptr, error);
 }
 
-inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data, std::string &error) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        error = "cannot write " + path.string();
+inline bool write_all_to_fd(int fd, const uint8_t *data, size_t len,
+                            std::string &error, const char *target) {
+    while (len > 0) {
+        const size_t chunk = std::min(len, (size_t)1024 * 1024);
+        const ssize_t n = ::write(fd, data, chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error = std::string("cannot write ") + target + ": " + std::strerror(errno);
+            return false;
+        }
+        if (n == 0) {
+            error = std::string("cannot write ") + target + ": write returned zero bytes";
+            return false;
+        }
+        data += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+inline bool write_stdout_bytes(const std::vector<uint8_t> &data, std::string &error) {
+    return write_all_to_fd(STDOUT_FILENO, data.data(), data.size(), error, "stdout");
+}
+
+inline bool validate_output_target(const fs::path &path, bool force, std::string &error) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            error = "refusing to overwrite symlink output: " + path.string();
+            return false;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            error = "output exists and is not a regular file: " + path.string();
+            return false;
+        }
+        if (!force) {
+            error = "refusing to overwrite existing output " + path.string() + " (use -f/--force)";
+            return false;
+        }
+        return true;
+    }
+    if (errno == ENOENT) return true;
+    error = "cannot inspect output " + path.string() + ": " + std::strerror(errno);
+    return false;
+}
+
+inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
+                       std::string &error, bool force = false) {
+    if (!validate_output_target(path, force, error)) return false;
+
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK;
+    if (force) flags |= O_TRUNC;
+    else flags |= O_EXCL;
+
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), flags, 0666);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (!force && errno == EEXIST) {
+            error = "refusing to overwrite existing output " + path.string() + " (use -f/--force)";
+        } else if (errno == ELOOP) {
+            error = "refusing to overwrite symlink output: " + path.string();
+        } else {
+            error = "cannot open output " + path.string() + ": " + std::strerror(errno);
+        }
         return false;
     }
-    if (!data.empty()) out.write((const char *)data.data(), (std::streamsize)data.size());
-    out.close();
-    if (!out) {
-        error = "cannot finish writing " + path.string();
+
+    struct stat fst {};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        error = "cannot inspect output " + path.string() + ": " + std::strerror(saved);
+        return false;
+    }
+    if (!S_ISREG(fst.st_mode)) {
+        ::close(fd);
+        error = "output is not a regular file: " + path.string();
+        return false;
+    }
+
+    if (!write_all_to_fd(fd, data.data(), data.size(), error, path.string().c_str())) {
+        ::close(fd);
+        return false;
+    }
+    if (::close(fd) != 0) {
+        error = "cannot finish writing " + path.string() + ": " + std::strerror(errno);
         return false;
     }
     return true;
+}
+
+inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error) {
+    out.clear();
+    std::array<uint8_t, 1024 * 1024> buf {};
+    while (true) {
+        const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error = std::string("cannot read stdin: ") + std::strerror(errno);
+            return false;
+        }
+        if (n == 0) return true;
+        if ((uint64_t)n > MAX_STDIN_INPUT_BYTES - (uint64_t)out.size()) {
+            error = "stdin input exceeds " + std::to_string(MAX_STDIN_INPUT_BYTES / (1024 * 1024)) + " MiB limit";
+            return false;
+        }
+        out.insert(out.end(), buf.data(), buf.data() + n);
+    }
 }
 
 inline void hash_memory(const std::vector<uint8_t> &data,
@@ -646,28 +754,28 @@ inline void print_compress_summary(const CompressStats &st, const std::string &o
     const double ratio = st.raw_size ? 100.0 * (double)st.archive_size / (double)st.raw_size : 0.0;
     const double bpb = st.raw_size ? 8.0 * (double)st.archive_size / (double)st.raw_size : 0.0;
     const double mbps = st.raw_size / std::max(st.seconds, 1e-9) / 1e6;
-    std::printf("pipr: wrote %s\n", outpath.c_str());
-    std::printf("  raw=%" PRIu64 " B  archive=%" PRIu64 " B  ratio=%.2f%%  bpb=%.4f\n",
-                st.raw_size, st.archive_size, ratio, bpb);
-    std::printf("  mode=%s  solid=%s  filters=%s%s  threads=%d  time=%.3fs  throughput=%.2f MB/s\n",
-                backend_name(st.backend), st.solid ? "yes" : "no", st.filters ? "yes" : "no",
-                st.filter_fallback ? " (compression-aware fallback)" : "", st.threads, st.seconds, mbps);
+    std::fprintf(stderr, "pipr: wrote %s\n", outpath.c_str());
+    std::fprintf(stderr, "  raw=%" PRIu64 " B  archive=%" PRIu64 " B  ratio=%.2f%%  bpb=%.4f\n",
+                 st.raw_size, st.archive_size, ratio, bpb);
+    std::fprintf(stderr, "  mode=%s  solid=%s  filters=%s%s  threads=%d  time=%.3fs  throughput=%.2f MB/s\n",
+                 backend_name(st.backend), st.solid ? "yes" : "no", st.filters ? "yes" : "no",
+                 st.filter_fallback ? " (compression-aware fallback)" : "", st.threads, st.seconds, mbps);
     if (st.solid) {
-        std::printf("  entries=%zu files, %zu directories\n", st.file_count, st.directory_count);
+        std::fprintf(stderr, "  entries=%zu files, %zu directories\n", st.file_count, st.directory_count);
     }
-    std::printf("  integrity=SHA-256+CRC-32\n");
+    std::fprintf(stderr, "  integrity=SHA-256+CRC-32\n");
 }
 
 inline void print_decode_summary(const DecodedArchive &dec, uint64_t archive_size, const char *verb) {
     const double ratio = dec.info.raw_size ? 100.0 * (double)archive_size / (double)dec.info.raw_size : 0.0;
     const double bpb = dec.info.raw_size ? 8.0 * (double)archive_size / (double)dec.info.raw_size : 0.0;
     const double mbps = dec.info.raw_size / std::max(dec.seconds, 1e-9) / 1e6;
-    std::printf("pipr: %s raw=%" PRIu64 " B  archive=%" PRIu64 " B  ratio=%.2f%%  bpb=%.4f\n",
-                verb, dec.info.raw_size, archive_size, ratio, bpb);
-    std::printf("  backend=%s  solid=%s  filters=%s  time=%.3fs  throughput=%.2f MB/s\n",
-                backend_name(dec.info.backend), dec.info.solid ? "yes" : "no",
-                dec.info.filters ? "yes" : "no", dec.seconds, mbps);
-    std::printf("  OK (SHA-256 verified), OK (CRC-32 verified)\n");
+    std::fprintf(stderr, "pipr: %s raw=%" PRIu64 " B  archive=%" PRIu64 " B  ratio=%.2f%%  bpb=%.4f\n",
+                 verb, dec.info.raw_size, archive_size, ratio, bpb);
+    std::fprintf(stderr, "  backend=%s  solid=%s  filters=%s  time=%.3fs  throughput=%.2f MB/s\n",
+                 backend_name(dec.info.backend), dec.info.solid ? "yes" : "no",
+                 dec.info.filters ? "yes" : "no", dec.seconds, mbps);
+    std::fprintf(stderr, "  OK (SHA-256 verified), OK (CRC-32 verified)\n");
 }
 
 struct CliOptions {
@@ -675,6 +783,10 @@ struct CliOptions {
     int threads = 0;
     bool no_filter = false;
     bool neural = false;
+    bool force = false;
+    bool quiet = false;
+    bool stdout_output = false;
+    bool help = false;
 };
 
 inline void usage(const char *argv0) {
@@ -684,8 +796,9 @@ inline void usage(const char *argv0) {
         "Usage:\n"
         "  %s c [options] <input> [more inputs...] <output.pipr>\n"
         "  %s c [options] <input> [more inputs...] -o <output.pipr>\n"
-        "  %s d [options] <archive.pipr> <output-path>\n"
-        "  %s l <archive.pipr>\n"
+        "  %s c [options] <input>                  # writes <input>.pipr\n"
+        "  %s d [options] <archive.pipr> [output-path]\n"
+        "  %s l|list|info <archive.pipr>\n"
         "  %s t [options] <archive.pipr>\n"
         "\n"
         "Compression modes:\n"
@@ -698,15 +811,23 @@ inline void usage(const char *argv0) {
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
         "      --no-filter       disable reversible executable/media/base64 filters\n"
         "      --neural          enable neural hook when available in this build\n"
+        "  -c, --stdout          write archive/output bytes to stdout (same as output '-')\n"
+        "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
+        "  -q, --quiet           suppress non-error status output on stderr\n"
         "  -h, --help            show this help\n"
         "\n"
-        "Archives are self-describing PPR2 files: decode auto-selects backend,\n"
-        "solid/single extraction, inverse filters, and verifies SHA-256 + CRC-32.\n",
-        argv0, argv0, argv0, argv0, argv0);
+        "Use '-' as an input or output path for stdin/stdout.  Binary stdout is kept\n"
+        "pure: normal status output always goes to stderr.  stdin input is streamed\n"
+        "in 1 MiB chunks with a 256 MiB safety bound.  Outputs are not overwritten\n"
+        "unless -f/--force is given.  Archives are self-describing PPR2 files: decode\n"
+        "auto-selects backend, solid/single extraction, inverse filters, and verifies\n"
+        "SHA-256 + CRC-32.\n",
+        argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
-                                std::string &error) {
+                                std::string &error, bool &matched) {
+    matched = false;
     const std::string a = argv[i];
     auto need_value = [&](const char *name) -> const char * {
         if (i + 1 >= argc) {
@@ -743,18 +864,28 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         opt.threads = (int)n;
     } else if (a == "--no-filter") opt.no_filter = true;
     else if (a == "--neural") opt.neural = true;
+    else if (a == "-f" || a == "--force") opt.force = true;
+    else if (a == "-q" || a == "--quiet") opt.quiet = true;
+    else if (a == "-c" || a == "--stdout") opt.stdout_output = true;
+    else if (a == "-h" || a == "--help") opt.help = true;
     else return true;
+    matched = true;
     return true;
 }
 
 inline bool is_option_token(const std::string &s) {
-    return !s.empty() && s[0] == '-';
+    return s.size() > 1 && s[0] == '-';
+}
+
+inline bool ends_with(const std::string &s, const std::string &suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 inline int cmd_compress(int argc, char **argv) {
     CliOptions opt;
     std::vector<std::string> positional;
     std::string output;
+    bool output_option = false;
     std::string error;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -763,40 +894,52 @@ inline int cmd_compress(int argc, char **argv) {
                 std::fprintf(stderr, "pipr: missing value for %s\n", a.c_str());
                 return 2;
             }
-            if (!output.empty()) {
+            if (output_option) {
                 std::fprintf(stderr, "pipr: output specified more than once\n");
                 return 2;
             }
+            output_option = true;
             output = argv[++i];
             continue;
         }
         if (is_option_token(a)) {
-            const int before = i;
-            if (!parse_common_option(i, argc, argv, opt, error)) {
+            bool matched = false;
+            if (!parse_common_option(i, argc, argv, opt, error, matched)) {
                 std::fprintf(stderr, "pipr: %s\n", error.c_str());
                 return 2;
             }
-            if (i == before && (a == "--mode" || a == "--threads" || a == "-T")) {
-                std::fprintf(stderr, "pipr: internal option parse error\n");
-                return 2;
-            }
-            if (a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode" || a == "--threads" ||
-                a == "-T" || a == "--no-filter" || a == "--neural") {
-                continue;
-            }
+            if (matched) continue;
             std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
             return 2;
         }
         positional.push_back(a);
     }
+    if (opt.help) {
+        usage(argv[0]);
+        return 0;
+    }
 
-    if (output.empty()) {
-        if (positional.size() < 2) {
-            std::fprintf(stderr, "pipr: compress requires at least one input and an output archive\n");
+    if (opt.stdout_output) {
+        if (output_option) {
+            std::fprintf(stderr, "pipr: cannot combine -c/--stdout with -o/--output\n");
             return 2;
         }
-        output = positional.back();
-        positional.pop_back();
+        output = "-";
+    } else if (!output_option) {
+        if (positional.empty()) {
+            std::fprintf(stderr, "pipr: compress requires at least one input\n");
+            return 2;
+        }
+        if (positional.size() == 1) {
+            if (positional[0] == "-") {
+                std::fprintf(stderr, "pipr: stdin compression requires an explicit output path or '-'\n");
+                return 2;
+            }
+            output = positional[0] + ".pipr";
+        } else {
+            output = positional.back();
+            positional.pop_back();
+        }
     }
     if (positional.empty()) {
         std::fprintf(stderr, "pipr: no input paths\n");
@@ -810,28 +953,49 @@ inline int cmd_compress(int argc, char **argv) {
         std::fprintf(stderr, "pipr: neural hook requested; neural weights are not merged in this build, using the ultra/balanced CM core\n");
     }
 
+    const bool output_stdout = output == "-";
+    const size_t stdin_inputs = (size_t)std::count(positional.begin(), positional.end(), "-");
+    if (stdin_inputs > 1 || (stdin_inputs == 1 && positional.size() != 1)) {
+        std::fprintf(stderr, "pipr: stdin input '-' cannot be combined with other input paths\n");
+        return 2;
+    }
+    const bool input_stdin = stdin_inputs == 1;
+
+    if (!output_stdout && !validate_output_target(output, opt.force, error)) {
+        std::fprintf(stderr, "pipr: %s\n", error.c_str());
+        return 1;
+    }
+
     std::vector<fs::path> inputs;
     inputs.reserve(positional.size());
     bool any_directory = false;
     bool any_multi = positional.size() > 1;
-    for (const std::string &s : positional) {
-        fs::path p(s);
-        bool is_file = false, is_dir = false;
-        if (!path_is_regular_file_no_symlink(p, is_file, is_dir, error)) {
-            std::fprintf(stderr, "pipr: %s\n", error.c_str());
-            return 1;
+    if (!input_stdin) {
+        for (const std::string &s : positional) {
+            fs::path p(s);
+            bool is_file = false, is_dir = false;
+            if (!path_is_regular_file_no_symlink(p, is_file, is_dir, error)) {
+                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                return 1;
+            }
+            any_directory = any_directory || is_dir;
+            inputs.push_back(p);
         }
-        any_directory = any_directory || is_dir;
-        inputs.push_back(p);
     }
 
-    const bool solid = any_directory || any_multi;
+    const bool solid = !input_stdin && (any_directory || any_multi);
     std::vector<uint8_t> raw;
     size_t file_count = 0;
     size_t dir_count = 0;
     uint64_t solid_bypass_size = 0;
     size_t solid_filtered_files = 0;
-    if (solid) {
+    if (input_stdin) {
+        if (!read_stdin_bounded(raw, error)) {
+            std::fprintf(stderr, "pipr: %s\n", error.c_str());
+            return 1;
+        }
+        file_count = 1;
+    } else if (solid) {
         pipr_solid::PackOptions solid_options;
         solid_options.per_file_filters = !opt.no_filter;
         pipr_solid::PackResult packed = pipr_solid::pack_inputs(inputs, solid_options);
@@ -865,18 +1029,29 @@ inline int cmd_compress(int argc, char **argv) {
     st.file_count = file_count;
     st.directory_count = dir_count;
     if (solid && !opt.no_filter && solid_filtered_files) st.filters = true;
-    if (!write_file(output, archive, error)) {
+    if (output_stdout) {
+        if (!write_stdout_bytes(archive, error)) {
+            std::fprintf(stderr, "pipr: %s\n", error.c_str());
+            return 1;
+        }
+    } else if (!write_file(output, archive, error, opt.force)) {
         std::fprintf(stderr, "pipr: %s\n", error.c_str());
         return 1;
     }
-    print_compress_summary(st, output);
+    if (!opt.quiet) print_compress_summary(st, output_stdout ? "<stdout>" : output);
     return 0;
 }
 
 inline bool load_and_decode(const std::string &archive_path, int threads,
                             std::vector<uint8_t> &archive, DecodedArchive &decoded) {
     std::string error;
-    if (!read_file(archive_path, archive, error)) {
+    const bool stdin_archive = archive_path == "-";
+    if (stdin_archive) {
+        if (!read_stdin_bounded(archive, error)) {
+            decoded.error = error;
+            return false;
+        }
+    } else if (!read_file(archive_path, archive, error)) {
         decoded.error = error;
         return false;
     }
@@ -891,53 +1066,100 @@ inline int cmd_decode(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (is_option_token(a)) {
-            if (!parse_common_option(i, argc, argv, opt, error)) {
+            bool matched = false;
+            if (!parse_common_option(i, argc, argv, opt, error, matched)) {
                 std::fprintf(stderr, "pipr: %s\n", error.c_str());
                 return 2;
             }
-            if (a == "--threads" || a == "-T" || a == "--neural" || a == "--no-filter" ||
-                a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode") {
-                continue;
-            }
+            if (matched) continue;
             std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
             return 2;
         }
         positional.push_back(a);
     }
-    if (positional.size() != 2) {
-        std::fprintf(stderr, "pipr: decode requires <archive.pipr> and <output-path>\n");
+    if (opt.help) {
+        usage(argv[0]);
+        return 0;
+    }
+
+    std::string archive_path;
+    std::string output;
+    bool output_default = false;
+    if (opt.stdout_output) {
+        if (positional.size() != 1) {
+            std::fprintf(stderr, "pipr: -c/--stdout decode requires exactly one archive argument\n");
+            return 2;
+        }
+        archive_path = positional[0];
+        output = "-";
+    } else if (positional.size() == 1) {
+        archive_path = positional[0];
+        const std::string suffix = ".pipr";
+        if (archive_path == "-" || !ends_with(archive_path, suffix)) {
+            std::fprintf(stderr, "pipr: decode requires <archive.pipr> and <output-path> unless the archive name ends in .pipr\n");
+            return 2;
+        }
+        output = archive_path.substr(0, archive_path.size() - suffix.size());
+        if (output.empty()) {
+            std::fprintf(stderr, "pipr: cannot derive default output path from %s\n", archive_path.c_str());
+            return 2;
+        }
+        output_default = true;
+    } else if (positional.size() == 2) {
+        archive_path = positional[0];
+        output = positional[1];
+    } else {
+        std::fprintf(stderr, "pipr: decode requires <archive.pipr> and optional <output-path>\n");
         return 2;
     }
 
+    const bool output_stdout = output == "-";
     std::vector<uint8_t> archive;
     DecodedArchive dec;
     int threads = opt.threads ? opt.threads : auto_threads(4ull * 1024 * 1024);
-    if (!load_and_decode(positional[0], threads, archive, dec)) {
+    if (!load_and_decode(archive_path, threads, archive, dec)) {
         std::fprintf(stderr, "pipr: decode failed: %s\n", dec.error.c_str());
         return 1;
     }
 
     if (dec.info.solid) {
-        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(dec.raw.data(), dec.raw.size(), positional[1]);
+        if (output_stdout) {
+            std::fprintf(stderr, "pipr: refusing to extract solid multi-file archive to stdout\n");
+            return 1;
+        }
+        if (output_default) {
+            std::fprintf(stderr, "pipr: solid archives require an explicit output directory\n");
+            return 1;
+        }
+        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(dec.raw.data(), dec.raw.size(), output);
         if (!ex.ok) {
             std::fprintf(stderr, "pipr: extraction refused/failed: %s\n", ex.error.c_str());
             return 1;
         }
-        print_decode_summary(dec, archive.size(), "extracted");
-        std::printf("  extracted=%zu files, %zu directories, %" PRIu64 " bytes\n",
-                    ex.files_written, ex.directories_written, ex.bytes_written);
+        if (!opt.quiet) {
+            print_decode_summary(dec, archive.size(), "extracted");
+            std::fprintf(stderr, "  extracted=%zu files, %zu directories, %" PRIu64 " bytes\n",
+                         ex.files_written, ex.directories_written, ex.bytes_written);
+        }
     } else {
-        const fs::path outpath(positional[1]);
-        std::error_code ec;
-        if (fs::is_directory(outpath, ec)) {
-            std::fprintf(stderr, "pipr: output path is a directory; single-file archives require a file path\n");
-            return 1;
+        if (output_stdout) {
+            if (!write_stdout_bytes(dec.raw, error)) {
+                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                return 1;
+            }
+        } else {
+            const fs::path outpath(output);
+            std::error_code ec;
+            if (fs::is_directory(outpath, ec)) {
+                std::fprintf(stderr, "pipr: output path is a directory; single-file archives require a file path\n");
+                return 1;
+            }
+            if (!write_file(outpath, dec.raw, error, opt.force)) {
+                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                return 1;
+            }
         }
-        if (!write_file(outpath, dec.raw, error)) {
-            std::fprintf(stderr, "pipr: %s\n", error.c_str());
-            return 1;
-        }
-        print_decode_summary(dec, archive.size(), "decoded");
+        if (!opt.quiet) print_decode_summary(dec, archive.size(), "decoded");
     }
     return 0;
 }
@@ -962,18 +1184,20 @@ inline int cmd_test(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (is_option_token(a)) {
-            if (!parse_common_option(i, argc, argv, opt, error)) {
+            bool matched = false;
+            if (!parse_common_option(i, argc, argv, opt, error, matched)) {
                 std::fprintf(stderr, "pipr: %s\n", error.c_str());
                 return 2;
             }
-            if (a == "--threads" || a == "-T" || a == "--neural" || a == "--no-filter" ||
-                a == "-1" || a == "-2" || a == "-3" || a == "-4" || a == "--mode") {
-                continue;
-            }
+            if (matched) continue;
             std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
             return 2;
         }
         positional.push_back(a);
+    }
+    if (opt.help) {
+        usage(argv[0]);
+        return 0;
     }
     if (positional.size() != 1) {
         std::fprintf(stderr, "pipr: test requires exactly one archive\n");
@@ -991,15 +1215,17 @@ inline int cmd_test(int argc, char **argv) {
         std::fprintf(stderr, "pipr: solid test failed: %s\n", error.c_str());
         return 1;
     }
-    print_decode_summary(dec, archive.size(), "tested");
-    if (dec.info.solid) {
-        std::printf("  solid manifest=%zu files, %zu directories (per-file CRC-32 verified)\n",
-                    parsed.manifest.file_count, parsed.manifest.directory_count);
+    if (!opt.quiet) {
+        print_decode_summary(dec, archive.size(), "tested");
+        if (dec.info.solid) {
+            std::fprintf(stderr, "  solid manifest=%zu files, %zu directories (per-file CRC-32 verified)\n",
+                         parsed.manifest.file_count, parsed.manifest.directory_count);
+        }
     }
     return 0;
 }
 
-inline int cmd_list(int argc, char **argv) {
+inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1014,13 +1240,13 @@ inline int cmd_list(int argc, char **argv) {
         positional.push_back(a);
     }
     if (positional.size() != 1) {
-        std::fprintf(stderr, "pipr: list requires exactly one archive\n");
+        std::fprintf(stderr, "pipr: %s requires exactly one archive\n", info_mode ? "info" : "list");
         return 2;
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
     if (!load_and_decode(positional[0], auto_threads(4ull * 1024 * 1024), archive, dec)) {
-        std::fprintf(stderr, "pipr: list failed: %s\n", dec.error.c_str());
+        std::fprintf(stderr, "pipr: %s failed: %s\n", info_mode ? "info" : "list", dec.error.c_str());
         return 1;
     }
     pipr_solid::ParseResult parsed;
@@ -1032,6 +1258,23 @@ inline int cmd_list(int argc, char **argv) {
 
     const double ratio = dec.info.raw_size ? 100.0 * (double)archive.size() / (double)dec.info.raw_size : 0.0;
     const double bpb = dec.info.raw_size ? 8.0 * (double)archive.size() / (double)dec.info.raw_size : 0.0;
+    const size_t file_count = dec.info.solid ? parsed.manifest.file_count : 1;
+    if (info_mode) {
+        std::printf("container_version=%u\n", (unsigned)dec.info.container_version);
+        std::printf("backend=%s\n", backend_name(dec.info.backend));
+        std::printf("raw_size=%" PRIu64 "\n", dec.info.raw_size);
+        std::printf("archive_size=%zu\n", archive.size());
+        std::printf("ratio_percent=%.2f\n", ratio);
+        std::printf("bpb=%.4f\n", bpb);
+        std::printf("solid=%s\n", dec.info.solid ? "yes" : "no");
+        std::printf("filters=%s\n", dec.info.filters ? "yes" : "no");
+        std::printf("store_lane=%s\n", dec.info.store_lane ? "yes" : "no");
+        std::printf("sha256=%s\n", pipr_solid::sha256_hex(dec.info.raw_sha256).c_str());
+        std::printf("crc32=0x%08x\n", (unsigned)dec.info.raw_crc32);
+        std::printf("file_count=%zu\n", file_count);
+        return 0;
+    }
+
     std::printf("Archive: %s\n", positional[0].c_str());
     std::printf("  kind=%s  backend=%s  filters=%s\n",
                 dec.info.solid ? "solid" : "single", backend_name(dec.info.backend),
@@ -1039,7 +1282,7 @@ inline int cmd_list(int argc, char **argv) {
     std::printf("  raw=%" PRIu64 " B  compressed=%zu B  ratio=%.2f%%  bpb=%.4f\n",
                 dec.info.raw_size, archive.size(), ratio, bpb);
     std::printf("  sha256=%s  crc32=%08x  OK (SHA-256 verified)\n",
-                pipr_solid::sha256_hex(dec.info.raw_sha256).c_str(), dec.info.raw_crc32);
+                pipr_solid::sha256_hex(dec.info.raw_sha256).c_str(), (unsigned)dec.info.raw_crc32);
     if (!dec.info.solid) {
         std::printf("  single-file payload: %" PRIu64 " B\n", dec.info.raw_size);
         return 0;
@@ -1070,7 +1313,8 @@ int main(int argc, char **argv) {
         }
         if (cmd == "c") return pipr_product::cmd_compress(argc, argv);
         if (cmd == "d") return pipr_product::cmd_decode(argc, argv);
-        if (cmd == "l") return pipr_product::cmd_list(argc, argv);
+        if (cmd == "l" || cmd == "list") return pipr_product::cmd_list(argc, argv, false);
+        if (cmd == "info") return pipr_product::cmd_list(argc, argv, true);
         if (cmd == "t") return pipr_product::cmd_test(argc, argv);
         std::fprintf(stderr, "pipr: unknown command %s (try --help)\n", cmd.c_str());
         return 2;
