@@ -53,6 +53,7 @@
 #include "exp_fastcm.cpp"
 #include "pipr_pcm.hpp"
 #include "pipr_hutter.hpp"
+#include "pipr_tcm.hpp"
 
 namespace pipr_product {
 
@@ -197,6 +198,7 @@ inline NeuralLaneConfig neural_config_for_mode(Mode mode) noexcept {
 }
 
 inline const char *fusion_neural_name(const uint8_t *data, size_t size) noexcept {
+    if (size >= 18 && std::memcmp(data, "PTCM", 4) == 0) return data[5] ? "tcm-lstm" : "tcm";
     if (size < 25 || std::memcmp(data, "PIPR", 4) != 0) return "none";
     const uint8_t flags = data[6];
     if ((flags & 8u) == 0) return "off";
@@ -701,6 +703,13 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
             }
             out.bytes = std::move(r.data);
             out.seconds = r.seconds;
+        } else if (mode == Mode::Max && pipr_tcm::text_like(input.data(), input.size()) &&
+                   input.size() <= 0xFFFFFFFFull) {
+            // Record-class text model: hashed bit-history context maps, word/line/
+            // nesting contexts, online LSTM and a three-layer gated mixer.
+            const auto t0 = std::chrono::steady_clock::now();
+            out.bytes = pipr_tcm::container_compress(input.data(), input.size());
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else {
             pipr_fusion::XfmConfig cfg;
             const int level = mode == Mode::Ultra ? 2 : (mode == Mode::Cmx ? pipr_fusion::CMX_LEVEL : 0);
@@ -756,6 +765,17 @@ inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_
             out.bytes = std::move(r.data);
             out.seconds = r.seconds;
         } else {
+            if (pipr_tcm::is_container(data, size)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::string err;
+                if (!pipr_tcm::container_decompress(data, size, out.bytes, err)) {
+                    out.error = "tcm backend decompression failed: " + err;
+                    return out;
+                }
+                out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                out.ok = true;
+                return out;
+            }
             pipr_fusion::DecompressResult r = pipr_fusion::decompress_buffer(data, size, threads);
             if (!r.ok) {
                 out.error = r.error.empty() ? "fusion backend decompression failed" : r.error;
