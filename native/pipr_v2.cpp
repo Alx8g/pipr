@@ -390,7 +390,15 @@ inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error) {
 }
 
 inline void hash_memory(const std::vector<uint8_t> &data,
-                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out) {
+                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out, bool allow_thread = false) {
+    // SHA-256 is one serial chain; CRC-32 runs beside it on a second thread
+    // for large buffers so the integrity pass costs max(SHA, CRC), not the sum.
+    if (allow_thread && data.size() >= (size_t{4} << 20)) {
+        std::thread crc_thread([&] { crc_out = pipr_solid::Crc32::compute(data.data(), data.size()); });
+        sha_out = pipr_solid::Sha256::compute(data.data(), data.size());
+        crc_thread.join();
+        return;
+    }
     pipr_solid::Sha256 sha;
     pipr_solid::Crc32 crc;
     constexpr size_t chunk = 1024 * 1024;
@@ -860,7 +868,7 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
 
     std::array<uint8_t, 32> sha{};
     uint32_t crc = 0;
-    hash_memory(raw, sha, crc);
+    hash_memory(raw, sha, crc, threads > 1);
     if (crc != out.info.raw_crc32) {
         out.error = "CRC-32 mismatch: archive integrity check failed";
         return out;

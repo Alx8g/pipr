@@ -8002,12 +8002,8 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     // keeps forged inner lengths subordinate to the archive's expansion caps.
     if (zip_le32(in) != pipr_bwt_detail::kMagic || in[4] != pipr_bwt_detail::kVersion ||
         zip_le64(in + 8) != raw_len || raw_len > pipr_bwt::kAbsoluteMaxOutputSize) return false;
-    std::vector<uint8_t> decoded;
     std::string err;
-    if (!pipr_bwt::decompress(in, in_len, decoded, std::max(1, threads), &err, raw_len)) return false;
-    if (decoded.size() != raw_len) return false;
-    if (raw_len) std::memcpy(out, decoded.data(), raw_len);
-    return true;
+    return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, threads), &err, raw_len);
 }
 
 static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1) {
