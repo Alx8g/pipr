@@ -13050,8 +13050,11 @@ static void race_candidates(std::vector<RaceCandidate> &cands) {
             est[i] = (double)cands[i].coder->emitted() * STEPS / step + (double)cands[i].header.size();
             if (best < 0.0 || est[i] < best) best = est[i];
         }
+        // Only the plain CM stream may be abandoned: a record transform
+        // reorders fields, so its early prefix is not representative of its
+        // total (numeric_table: qrecord looks worse at 1/4 and wins by 13%).
         for (size_t i = 0; i < cands.size(); ++i) {
-            if (cands[i].alive && est[i] > best * (1.0 + margin)) {
+            if (cands[i].alive && cands[i].method == METHOD_CM && est[i] > best * (1.0 + margin)) {
                 cands[i].alive = false;
                 cands[i].coder.reset();
             }
