@@ -28,7 +28,7 @@
 #define PIPR_R2D_SIGN_IB 1
 #endif
 #ifndef PIPR_R2D_ERRFEAT
-#define PIPR_R2D_ERRFEAT 1
+#define PIPR_R2D_ERRFEAT 0
 #endif
 #ifndef PIPR_R2D_ERRN_INIT1000
 #define PIPR_R2D_ERRN_INIT1000 0
@@ -138,6 +138,81 @@
 #ifndef PIPR_R2D_RLS_CLIP
 #define PIPR_R2D_RLS_CLIP 0
 #endif
+#ifndef PIPR_R2D_RC_FILTER
+#define PIPR_R2D_RC_FILTER 1
+#endif
+#ifndef PIPR_R2D_FILTER_IBITS
+#define PIPR_R2D_FILTER_IBITS 0
+#endif
+#ifndef PIPR_R2D_QUAD
+#define PIPR_R2D_QUAD 0
+#endif
+#ifndef PIPR_R2D_RC_IBITS
+#define PIPR_R2D_RC_IBITS 5
+#endif
+#ifndef PIPR_R2D_RC_ACTCTX
+#define PIPR_R2D_RC_ACTCTX 0
+#endif
+#ifndef PIPR_R2D_RC_MU1000
+#define PIPR_R2D_RC_MU1000 10
+#endif
+#ifndef PIPR_R2D_RC_EPS
+#define PIPR_R2D_RC_EPS 1024
+#endif
+#ifndef PIPR_R2D_RC_CLAMP
+#define PIPR_R2D_RC_CLAMP 2.0
+#endif
+#ifndef PIPR_R2D_RC_RLS
+#define PIPR_R2D_RC_RLS 0
+#endif
+#ifndef PIPR_R2D_RC_RLS_P0
+#define PIPR_R2D_RC_RLS_P0 4.0
+#endif
+#ifndef PIPR_R2D_RC_RLS_LAMBDA100000
+#define PIPR_R2D_RC_RLS_LAMBDA100000 100000
+#endif
+#ifndef PIPR_R2D_RC_RLS_NOISE
+#define PIPR_R2D_RC_RLS_NOISE 1.0
+#endif
+#ifndef PIPR_R2D_RC_RLS_UPDATEK
+#define PIPR_R2D_RC_RLS_UPDATEK 1
+#endif
+#ifndef PIPR_R2D_RC_UCLIP
+#define PIPR_R2D_RC_UCLIP 64
+#endif
+#ifndef PIPR_R2D_RC_UPDATEK
+#define PIPR_R2D_RC_UPDATEK 1
+#endif
+#ifndef PIPR_R2D_SCAN_MAXVAL
+#define PIPR_R2D_SCAN_MAXVAL 1
+#endif
+#ifndef PIPR_R2D_TEST_MINVAL
+#define PIPR_R2D_TEST_MINVAL 0
+#endif
+#ifndef PIPR_R2D_POSTCOL
+#define PIPR_R2D_POSTCOL 1
+#endif
+#ifndef PIPR_R2D_BACKOFF_ALPHA
+#define PIPR_R2D_BACKOFF_ALPHA 32
+#endif
+#ifndef PIPR_R2D_POSTCOL_SHIFT
+#define PIPR_R2D_POSTCOL_SHIFT 4
+#endif
+#ifndef PIPR_R2D_POSTCOL_GAIN1000
+#define PIPR_R2D_POSTCOL_GAIN1000 1000
+#endif
+#ifndef PIPR_R2D_POSTCOL_IBITS
+#define PIPR_R2D_POSTCOL_IBITS 0
+#endif
+#ifndef PIPR_R2D_POSTCOL_ADAPT
+#define PIPR_R2D_POSTCOL_ADAPT 1
+#endif
+#ifndef PIPR_R2D_POSTCOL_ADAPT_MU1000
+#define PIPR_R2D_POSTCOL_ADAPT_MU1000 50
+#endif
+#ifndef PIPR_R2D_POSTCOL_ADAPT_EPS
+#define PIPR_R2D_POSTCOL_ADAPT_EPS 256
+#endif
 
 #include <algorithm>
 #include <array>
@@ -156,9 +231,11 @@ namespace pipr_raster2d {
 
 struct Detection {
     bool valid = false;
-    uint8_t bpp = 0;       // bytes per pixel: 1 or 2
+    uint8_t bpp = 0;        // bytes per channel sample: 1 or 2
     bool big_endian = false;
     uint8_t byte_phase = 0; // byte alignment of the detector sample lattice
+    uint8_t channels = 1;   // interleaved channels per pixel (1, 3 or 4)
+    uint8_t channel_phase = 0;
     uint32_t base = 0;      // byte offset of the first row-aligned pixel
     uint32_t width = 0;     // pixels per row
     double score = 1.0;
@@ -361,14 +438,15 @@ static inline int quant_gradient(int v) {
 
 constexpr int kBaseFeatures = 20;
 constexpr int kErrFeatures = PIPR_R2D_ERRFEAT ? 5 : 0;
+constexpr int kQuadFeatures = PIPR_R2D_QUAD ? 8 : 0;
 constexpr int kInterceptFeatures = PIPR_R2D_INTERCEPT ? 1 : 0;
-constexpr int kNumFeatures = kBaseFeatures + kErrFeatures + kInterceptFeatures;
+constexpr int kNumFeatures = kBaseFeatures + kErrFeatures + kQuadFeatures + kInterceptFeatures;
 
 class RasterModel {
 public:
     RasterModel(uint32_t width, uint32_t pixels, uint32_t maxval)
         : width_(width), count_(pixels), rows_(width ? (pixels / width + (pixels % width != 0)) : 0), maxval_(maxval),
-          pix_(pixels, 0), err_(pixels, 0), colbias_(width, 0.0) {
+          pix_(pixels, 0), err_(pixels, 0), colbias_(width, 0.0), colpost_((size_t)width << PIPR_R2D_POSTCOL_IBITS, 0.0) {
 #if PIPR_R2D_JXLPRED
         size_t rowbuf = (size_t)width + 2;
         jxl_error_.assign(rowbuf * 2, 0);
@@ -381,6 +459,9 @@ public:
             f.w[21] = (double)PIPR_R2D_ERRN_INIT1000 / 1000.0;
             f.w[24] = (double)PIPR_R2D_ERRNN_INIT1000 / 1000.0;
 #endif
+        }
+        for (auto &rc : rc_filters_) {
+            for (int i = 0; i < 10; ++i) rc.p[(size_t)i * 10 + (size_t)i] = PIPR_R2D_RC_RLS_P0;
         }
 #if PIPR_R2D_RLS
         for (auto &st : rls_) {
@@ -436,12 +517,22 @@ public:
         int base_prediction = 0;
         int bias = 0;
         int adaptive_bias_index = 0;
+        int rc_context = 0;
+        int intensity_bin = 0;
+        int intensity_value = 0;
+        int filter_index = 0;
         double raw_prediction = 0.0;
         double corrected_prediction = 0.0;
         double nlms_prediction = 0.0;
         double jxl_prediction_value = 0.0;
         double jxl_alpha = 0.0;
+        double rc_correction = 0.0;
+        double postcol_correction = 0.0;
+        double postcol_base = 0.0;
+        double postcol_gain = 1.0;
+        double postcol_feature = 0.0;
         std::array<int, kNumFeatures> f{};
+        std::array<int, 10> rcf{};
         std::array<double, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1> rf{};
     };
 
@@ -457,7 +548,7 @@ public:
         p.y = y;
         int W, N, NW, NE, WW, NN, NWW, NNE, NNW, NNE2, NNN, WWW, NW2;
         int f4w, f4n, f3ne, f3nw;
-        int errw, errn, errnw, errne, errnn;
+        int errw, errn, errnw, errne, errnn, errnnn, errn4, errww, errnne;
         const bool interior = x >= 4 && x + 3 < (int)width_ && y >= 4;
         if (interior) {
             const int64_t base = (int64_t)pos;
@@ -475,6 +566,10 @@ public:
             errnw = err_[(size_t)(base - row - 1)];
             errne = err_[(size_t)(base - row + 1)];
             errnn = err_[(size_t)(base - 2 * row)];
+            errnnn = err_[(size_t)(base - 3 * row)];
+            errn4 = err_[(size_t)(base - 4 * row)];
+            errww = err_[(size_t)(base - 2)];
+            errnne = err_[(size_t)(base - row + 2)];
         } else {
             auto nb = [&](int dx, int dy) { return neighbor(x, y, dx, dy, cur); };
             W = nb(-1, 0); N = nb(0, -1); NW = nb(-1, -1); NE = nb(1, -1);
@@ -487,6 +582,10 @@ public:
             errnw = error_at(x - 1, y - 1, (uint32_t)cur);
             errne = error_at(x + 1, y - 1, (uint32_t)cur);
             errnn = error_at(x, y - 2, (uint32_t)cur);
+            errnnn = error_at(x, y - 3, (uint32_t)cur);
+            errn4 = error_at(x, y - 4, (uint32_t)cur);
+            errww = error_at(x - 2, y, (uint32_t)cur);
+            errnne = error_at(x + 2, y - 1, (uint32_t)cur);
         }
         p.W = W;
         p.N = N;
@@ -530,8 +629,23 @@ public:
         p.f[23] = errne;
         p.f[24] = errnn;
 #endif
+#if PIPR_R2D_QUAD
+        {
+            const int mean2 = (W + N + 1) >> 1;
+            const int qn = (int)(((int64_t)mean2 * 64) / (int64_t)(maxval_ + 1)) - 32;
+            constexpr int qi = kBaseFeatures + kErrFeatures;
+            p.f[qi + 0] = (qn * (N - W)) >> 5;
+            p.f[qi + 1] = (qn * (NW - W)) >> 5;
+            p.f[qi + 2] = (qn * (NE - W)) >> 5;
+            p.f[qi + 3] = (qn * (NN - W)) >> 5;
+            p.f[qi + 4] = (qn * (med - W)) >> 5;
+            p.f[qi + 5] = (qn * (gap - W)) >> 5;
+            p.f[qi + 6] = qn * 2;
+            p.f[qi + 7] = (qn * qn) >> 2;
+        }
+#endif
 #if PIPR_R2D_INTERCEPT
-        p.f[kBaseFeatures + kErrFeatures] = 64;
+        p.f[kBaseFeatures + kErrFeatures + kQuadFeatures] = 64;
 #endif
 
         int NNEAR = NNE;
@@ -562,6 +676,24 @@ public:
         p.bias_context = ((q1 * 7 + q2) * 7 + q3);
         if (p.bias_context < 0) p.bias_context = 0;
         if (p.bias_context >= (int)bias_.size()) p.bias_context = 0;
+#if PIPR_R2D_RC_FILTER
+        {
+            const int intensity = (W + N + NE + NN + WW + 2) / 5;
+            p.intensity_value = intensity;
+            constexpr int ibins = 1 << PIPR_R2D_RC_IBITS;
+            const uint32_t scale = maxval_ + 1;
+            int ib = (int)std::min<uint64_t>((uint64_t)ibins - 1,
+                ((uint64_t)(uint32_t)std::max(intensity, 0) * (uint64_t)ibins) / scale);
+#if PIPR_R2D_RC_ACTCTX
+            p.intensity_bin = ib;
+            p.rc_context = ib * 4 + actq;
+#else
+            p.intensity_bin = ib;
+            p.rc_context = ib;
+#endif
+            p.rcf = {errw, errn, errnw, errne, errnn, errnnn, errn4, errww, errnne, 16};
+        }
+#endif
 #if PIPR_R2D_RLS
         p.rf.fill(0.0);
         constexpr double rs = 1.0 / 64.0;
@@ -586,7 +718,18 @@ public:
     }
 
     inline int predict(Prep &p) {
-        Filter &f = filters_[(size_t)p.context];
+#if PIPR_R2D_FILTER_IBITS
+        {
+            constexpr int fibins = 1 << PIPR_R2D_FILTER_IBITS;
+            const uint32_t scale = maxval_ + 1;
+            const int fib = (int)std::min<uint64_t>((uint64_t)fibins - 1,
+                ((uint64_t)(uint32_t)std::max(p.intensity_value, 0) * (uint64_t)fibins) / scale);
+            p.filter_index = p.context * fibins + fib;
+        }
+#else
+        p.filter_index = p.context;
+#endif
+        Filter &f = filters_[(size_t)p.filter_index];
         double v = (double)p.W;
 #if PIPR_R2D_RLS
         RlsState &rst = rls_[(size_t)(PIPR_R2D_RLS_CTX ? p.context : 0)];
@@ -668,6 +811,36 @@ public:
             corrected = alpha * jp + (1.0 - alpha) * corrected;
         }
 #endif
+#if PIPR_R2D_RC_FILTER
+        {
+            const RcFilter &rc = rc_filters_[(size_t)p.rc_context];
+            double delta = 0.0;
+#if PIPR_R2D_RC_RLS
+            constexpr double rc_scale = 1.0 / 64.0;
+#else
+            constexpr double rc_scale = 1.0;
+#endif
+            for (size_t i = 0; i < p.rcf.size(); ++i) delta += rc.w[i] * ((double)p.rcf[i] * rc_scale);
+            p.rc_correction = delta;
+            corrected += delta;
+        }
+#endif
+#if PIPR_R2D_POSTCOL
+#if PIPR_R2D_POSTCOL_IBITS
+        const size_t pci = ((size_t)p.x << PIPR_R2D_POSTCOL_IBITS) + (size_t)std::min(p.intensity_bin, (1 << PIPR_R2D_POSTCOL_IBITS) - 1);
+#else
+        const size_t pci = (size_t)p.x;
+#endif
+        p.postcol_base = corrected;
+#if PIPR_R2D_POSTCOL_ADAPT
+        p.postcol_gain = colpost_gain_[(size_t)std::min(p.intensity_bin, (int)colpost_gain_.size() - 1)];
+#else
+        p.postcol_gain = (double)PIPR_R2D_POSTCOL_GAIN1000 / 1000.0;
+#endif
+        p.postcol_feature = colpost_[pci];
+        p.postcol_correction = p.postcol_feature * p.postcol_gain;
+        corrected += p.postcol_correction;
+#endif
         int base = (int)std::lrint(corrected);
         p.base_prediction = base;
 #if PIPR_R2D_USE_BIAS
@@ -678,11 +851,31 @@ public:
 #endif
         p.bias = bias;
         long long clipped = (long long)base + bias;
-        p.prediction = (int)std::clamp<long long>(clipped, 0, maxval_);
+        p.prediction = (int)std::clamp<long long>(clipped, (long long)PIPR_R2D_TEST_MINVAL, maxval_);
         return p.prediction;
     }
 
     inline void update(const Prep &p, int actual, int err) {
+#if PIPR_R2D_POSTCOL
+        {
+            double target = (double)err + p.postcol_correction;
+#if PIPR_R2D_POSTCOL_IBITS
+            const size_t pci = ((size_t)p.x << PIPR_R2D_POSTCOL_IBITS) + (size_t)std::min(p.intensity_bin, (1 << PIPR_R2D_POSTCOL_IBITS) - 1);
+#else
+            const size_t pci = (size_t)p.x;
+#endif
+            double &b = colpost_[pci];
+            b += (target - b) / (double)(1 << PIPR_R2D_POSTCOL_SHIFT);
+            b = std::clamp(b, -256.0, 256.0);
+#if PIPR_R2D_POSTCOL_ADAPT
+            double &g = colpost_gain_[(size_t)std::min(p.intensity_bin, (int)colpost_gain_.size() - 1)];
+            const double f = p.postcol_feature;
+            const double den = (double)PIPR_R2D_POSTCOL_ADAPT_EPS + f * f;
+            g += ((double)PIPR_R2D_POSTCOL_ADAPT_MU1000 / 1000.0) * (double)err * f / den;
+            g = std::clamp(g, -2.0, 2.0);
+#endif
+        }
+#endif
 #if PIPR_R2D_BIAS_SHIFT
         {
             double target = (double)actual - p.raw_prediction;
@@ -712,6 +905,62 @@ public:
         }
 #endif
         jxl_update(p.x, p.y, actual);
+#endif
+#if PIPR_R2D_RC_FILTER
+#if PIPR_R2D_RC_UPDATEK <= 1
+        constexpr bool do_rc_update = true;
+#else
+        const bool do_rc_update = (pos_ % (uint32_t)PIPR_R2D_RC_UPDATEK) == 0;
+#endif
+        if (do_rc_update) {
+            RcFilter &rc = rc_filters_[(size_t)p.rc_context];
+            uint64_t sumsq = 0;
+            for (int v : p.rcf) sumsq += (uint64_t)((int64_t)v * v);
+#if PIPR_R2D_RC_RLS
+            (void)sumsq;
+            if ((pos_ % (uint32_t)PIPR_R2D_RC_RLS_UPDATEK) == 0) {
+                constexpr double lambda = (double)PIPR_R2D_RC_RLS_LAMBDA100000 / 100000.0;
+                constexpr double noise = PIPR_R2D_RC_RLS_NOISE;
+                std::array<double, 10> x{};
+                std::array<double, 10> z{};
+                double phiz = 0.0;
+                for (size_t i = 0; i < x.size(); ++i) x[i] = (double)p.rcf[i] * (1.0 / 64.0);
+                for (size_t i = 0; i < x.size(); ++i) {
+                    double acc = 0.0;
+                    for (size_t j = 0; j < x.size(); ++j) acc += rc.p[i * x.size() + j] * x[j];
+                    z[i] = acc;
+                    phiz += x[i] * acc;
+                }
+                const double den = lambda * noise + phiz;
+                if (den > 1e-12) {
+                    std::array<double, 10> gain{};
+                    for (size_t i = 0; i < x.size(); ++i) gain[i] = z[i] / den;
+                    for (size_t i = 0; i < x.size(); ++i) {
+                        rc.w[i] = std::clamp(rc.w[i] + gain[i] * (double)err,
+                                             -64.0 * (double)PIPR_R2D_RC_CLAMP, 64.0 * (double)PIPR_R2D_RC_CLAMP);
+                    }
+                    for (size_t i = 0; i < x.size(); ++i) {
+                        for (size_t j = 0; j < x.size(); ++j) {
+                            rc.p[i * x.size() + j] = (rc.p[i * x.size() + j] - gain[i] * z[j]) / lambda;
+                        }
+                    }
+                }
+            }
+#else
+            const double den = (double)PIPR_R2D_RC_EPS + (double)sumsq;
+            constexpr double mu = (double)PIPR_R2D_RC_MU1000 / 1000.0;
+#if PIPR_R2D_RC_UCLIP
+            const double muerr = mu * (double)std::clamp(err, -PIPR_R2D_RC_UCLIP, PIPR_R2D_RC_UCLIP);
+#else
+            const double muerr = mu * (double)err;
+#endif
+            const double step = muerr / den;
+            for (size_t i = 0; i < p.rcf.size(); ++i) {
+                rc.w[i] = std::clamp(rc.w[i] + step * (double)p.rcf[i],
+                                     -(double)PIPR_R2D_RC_CLAMP, (double)PIPR_R2D_RC_CLAMP);
+            }
+#endif
+        }
 #endif
 #if PIPR_R2D_RLS
         if ((pos_ % (uint32_t)PIPR_R2D_RLS_UPDATEK) == 0) {
@@ -749,7 +998,7 @@ public:
         const bool do_nlms_update = (pos_ % (uint32_t)PIPR_R2D_NLMS_UPDATEK) == 0;
 #endif
         if (do_nlms_update) {
-            Filter &f = filters_[(size_t)p.context];
+            Filter &f = filters_[(size_t)p.filter_index];
             // Feature magnitudes are bounded 16-bit lattice differences/residuals,
             // so every integer square and their sum are exactly representable in
             // double.  Accumulating in integers is therefore bit-identical to the
@@ -761,7 +1010,7 @@ public:
             const double muerr = mu * (double)err;
 #if PIPR_R2D_HAVE_NEON
             const float64x2_t muerrv = vdupq_n_f64(muerr);
-            const float64x2_t denv = vdupq_n_f64(den);
+            const float64x2_t denv = vdupq_n_f64(1.0 / den);
             const float64x2_t minv = vdupq_n_f64(-8.0);
             const float64x2_t maxv = vdupq_n_f64(8.0);
             size_t i = 0;
@@ -770,17 +1019,17 @@ public:
                 const int64x2_t fi64 = vshll_n_s32(fi32, 0);
                 const float64x2_t fv = vcvtq_f64_s64(fi64);
                 float64x2_t delta = vmulq_f64(muerrv, fv);
-                delta = vdivq_f64(delta, denv);
+                delta = vmulq_f64(delta, denv);
                 float64x2_t wv = vaddq_f64(vld1q_f64(f.w.data() + i), delta);
                 wv = vminq_f64(vmaxq_f64(wv, minv), maxv);
                 vst1q_f64(f.w.data() + i, wv);
             }
             for (; i < p.f.size(); ++i) {
-                f.w[i] = std::clamp(f.w[i] + muerr * (double)p.f[i] / den, -8.0, 8.0);
+                f.w[i] = std::clamp(f.w[i] + (muerr / den) * (double)p.f[i], -8.0, 8.0);
             }
 #else
             for (size_t i = 0; i < p.f.size(); ++i) {
-                f.w[i] = std::clamp(f.w[i] + mu * err * p.f[i] / den, -8.0, 8.0);
+                f.w[i] = std::clamp(f.w[i] + (mu * err / den) * (double)p.f[i], -8.0, 8.0);
             }
 #endif
         }
@@ -901,6 +1150,10 @@ public:
     }
 
     inline uint32_t max_seen() const { return max_seen_; }
+    inline uint32_t max_value() const { return maxval_; }
+    inline double rc_weight(size_t ctx, size_t idx) const {
+        return ctx < rc_filters_.size() && idx < 10 ? rc_filters_[ctx].w[idx] : 0.0;
+    }
     inline const std::vector<int16_t> &errors() const { return err_; }
 
     inline int error_at(int x, int y, uint32_t cur) const {
@@ -913,6 +1166,10 @@ public:
 private:
     struct Filter {
         std::array<double, kNumFeatures> w{};
+    };
+    struct RcFilter {
+        std::array<double, 10> w{};
+        std::array<double, 100> p{};
     };
     struct RlsState {
         std::array<double, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1> w{};
@@ -927,10 +1184,14 @@ private:
     std::vector<int32_t> pix_;
     std::vector<int16_t> err_;
 #if PIPR_R2D_PHASECTX
-    std::array<Filter, 80> filters_{};
+    std::array<Filter, (size_t)80 * (PIPR_R2D_FILTER_IBITS ? (size_t)(1 << PIPR_R2D_FILTER_IBITS) : 1)> filters_{};
 #else
-    std::array<Filter, 20> filters_{};
+    std::array<Filter, (size_t)20 * (PIPR_R2D_FILTER_IBITS ? (size_t)(1 << PIPR_R2D_FILTER_IBITS) : 1)> filters_{};
 #endif
+    static constexpr size_t kRcFilterCount = PIPR_R2D_RC_FILTER
+        ? (size_t)(1 << PIPR_R2D_RC_IBITS) * (PIPR_R2D_RC_ACTCTX ? 4u : 1u)
+        : 1u;
+    std::array<RcFilter, kRcFilterCount> rc_filters_{};
     std::array<CalicBias, 343> bias_{};
     std::array<std::array<double,2>,20> blend_err_{};
     std::array<int64_t,4> jxl_prediction_{};
@@ -943,6 +1204,8 @@ private:
     std::array<double, kBiasEmaCount> bias_ema_{};
 #endif
     std::vector<double> colbias_;
+    std::vector<double> colpost_;
+    std::array<double, 32> colpost_gain_{};
 };
 
 class ResidualCoder {
@@ -968,17 +1231,25 @@ public:
     }
 
 #if PIPR_R2D_BACKOFF
-    inline void encode_pair(RangeEncoder &enc, BinModel &fine, BinModel &coarse, int bit) {
+    inline uint16_t pair_p16(BinModel &fine, BinModel &coarse) {
+#if PIPR_R2D_BACKOFF_ALPHA
+        const uint32_t n = fine.count();
+        const uint32_t alpha = (uint32_t)PIPR_R2D_BACKOFF_ALPHA;
+        const uint64_t num = (uint64_t)n * fine.p16() + (uint64_t)alpha * coarse.p16();
+        const uint32_t p = (uint32_t)(num / (uint64_t)(n + alpha));
+        return (uint16_t)std::clamp(p, 1u, 65535u);
+#else
         BinModel &m = fine.count() >= PIPR_R2D_BACKOFF_THRESH ? fine : coarse;
-        uint16_t p = m.p16();
-        enc.encode(bit, p);
+        return m.p16();
+#endif
+    }
+    inline void encode_pair(RangeEncoder &enc, BinModel &fine, BinModel &coarse, int bit) {
+        enc.encode(bit, pair_p16(fine, coarse));
         fine.update(bit);
         coarse.update(bit);
     }
     inline int decode_pair(RangeDecoder &dec, BinModel &fine, BinModel &coarse) {
-        BinModel &m = fine.count() >= PIPR_R2D_BACKOFF_THRESH ? fine : coarse;
-        uint16_t p = m.p16();
-        int bit = dec.decode(p);
+        int bit = dec.decode(pair_p16(fine, coarse));
         fine.update(bit);
         coarse.update(bit);
         return bit;
@@ -1160,7 +1431,7 @@ static inline ContextInfo context_info(const RasterModel &model, int x, int y, u
     ci.cn = qcat4(std::abs(en));
     ci.sw = (ew > 0) - (ew < 0);
     ci.sn = (en > 0) - (en < 0);
-    uint32_t scale = model.max_seen() + 1;
+    uint32_t scale = model.max_value() + 1;
     ci.ib = (int)std::min<uint32_t>((1u << PIPR_R2D_IBITS) - 1, ((uint32_t)std::max(pred, 0) << PIPR_R2D_IBITS) / scale);
     return ci;
 }
@@ -1313,6 +1584,123 @@ static uint32_t detect_row_phase(Get get, size_t n, uint32_t width) {
     return best;
 }
 
+
+static inline double vertical_byte_mean(const uint8_t *in, uint32_t len, uint32_t width) {
+    if (!width || len < (size_t)width * 6 + 16) return 1e100;
+    size_t start = std::min<size_t>(len / 8, (size_t)width * 3 + 128);
+    size_t end = std::min<size_t>(len, (size_t)width * 80 + 32768);
+    if (end <= start + width + 256) return 1e100;
+    double sum = 0.0;
+    uint32_t cnt = 0;
+    size_t step = std::max<size_t>(13, (end - start) / 8192);
+    for (size_t i = start + width; i < end; i += step) {
+        sum += std::abs((int)in[i] - (int)in[i - width]);
+        ++cnt;
+    }
+    return cnt ? sum / cnt : 1e100;
+}
+
+static inline double interleaved_phase_minmax(const uint8_t *in, uint32_t len, uint32_t channels) {
+    if (channels < 2 || len < 32768) return 1.0;
+    size_t begin = std::min<size_t>(4096, len / 8);
+    size_t end = std::min<size_t>(len - 1, begin + 131072);
+    std::array<double, 4> sums{};
+    std::array<uint32_t, 4> cnt{};
+    for (size_t i = begin + 1; i < end; ++i) {
+        uint32_t ph = (uint32_t)((i - 1) % channels);
+        sums[ph] += std::abs((int)in[i] - (int)in[i - 1]);
+        ++cnt[ph];
+    }
+    double lo = 1e100, hi = 0.0;
+    for (uint32_t c = 0; c < channels; ++c) {
+        if (!cnt[c]) return 1.0;
+        double m = sums[c] / cnt[c];
+        lo = std::min(lo, m);
+        hi = std::max(hi, m);
+    }
+    return (lo + 1.0) / (hi + 1.0);
+}
+
+static inline double interleaved_row_edge_strength(const uint8_t *in, uint32_t len, uint32_t width,
+                                                    uint32_t stride) {
+    if (!width || !stride || len < (size_t)width * stride * 8) return 1.0;
+    std::vector<double> sums(width, 0.0);
+    std::vector<uint32_t> cnt(width, 0);
+    size_t rowbytes = (size_t)width * stride;
+    size_t begin = rowbytes * 4 + stride;
+    size_t end = std::min<size_t>(len > stride ? len - stride : 0, rowbytes * 48 + 32768);
+    if (end <= begin + 1024) return 1.0;
+    for (size_t i = begin; i < end; ++i) {
+        uint32_t phase = (uint32_t)((i / stride) % width);
+        sums[phase] += std::abs((int)in[i] - (int)in[i - stride]);
+        ++cnt[phase];
+    }
+    std::vector<double> means(width, 0.0);
+    double best = 0.0;
+    for (uint32_t i = 0; i < width; ++i) {
+        means[i] = cnt[i] ? sums[i] / cnt[i] : 0.0;
+        best = std::max(best, means[i]);
+    }
+    std::sort(means.begin(), means.end());
+    return best / (means[width / 2] + 1e-9);
+}
+
+static inline uint32_t detect_row_phase_interleaved(const uint8_t *in, uint32_t len, uint32_t width,
+                                                    uint32_t stride) {
+    if (!width || !stride || len < (size_t)width * stride * 8) return 0;
+    std::vector<double> sums(width, 0.0);
+    std::vector<uint32_t> cnt(width, 0);
+    size_t rowbytes = (size_t)width * stride;
+    size_t begin = rowbytes * 4 + stride;
+    size_t end = std::min<size_t>(len > stride ? len - stride : 0, rowbytes * 48 + 32768);
+    if (end <= begin + 1024) return 0;
+    for (size_t i = begin; i < end; ++i) {
+        uint32_t phase = (uint32_t)((i / stride) % width);
+        sums[phase] += std::abs((int)in[i] - (int)in[i - stride]);
+        ++cnt[phase];
+    }
+    uint32_t best = 0;
+    double best_mean = 0.0;
+    std::vector<double> means(width, 0.0);
+    for (uint32_t i = 0; i < width; ++i) {
+        means[i] = cnt[i] ? sums[i] / cnt[i] : 0.0;
+        if (means[i] > best_mean) {
+            best_mean = means[i];
+            best = i;
+        }
+    }
+    std::vector<double> sorted = means;
+    std::sort(sorted.begin(), sorted.end());
+    double median = sorted[width / 2];
+    if (best_mean < median * 2.2 && best_mean < 24.0) return 0;
+    return best;
+}
+
+static inline double interleaved_same_channel_ratio(const uint8_t *in, uint32_t len, uint32_t width_bytes,
+                                                    uint32_t channels, uint32_t base) {
+    if (!channels || width_bytes < channels * 64 || len < (size_t)width_bytes * 12) return 1.0;
+    size_t begin = (size_t)base + (size_t)width_bytes * 4 + channels;
+    size_t end = std::min<size_t>(len - 2, (size_t)base + (size_t)width_bytes * 48 + 32768);
+    if (end <= begin + 1024) return 1.0;
+    double same = 0.0, cross = 0.0;
+    uint32_t ns = 0, nc = 0;
+    size_t step = std::max<size_t>(channels, (end - begin) / 8192);
+    step -= step % channels;
+    if (!step) step = channels;
+    for (size_t i = begin; i + channels < end; i += step) {
+        same += std::abs((int)in[i] - (int)in[i - channels]);
+        ++ns;
+        for (uint32_t k = 1; k < channels; ++k) {
+            cross += std::abs((int)in[i] - (int)in[i + k]);
+            ++nc;
+        }
+    }
+    if (!ns || !nc) return 1.0;
+    same /= ns;
+    cross /= nc;
+    return (same + 1.0) / (cross + 1.0);
+}
+
 } // namespace detail
 
 inline Detection detect_raster(const uint8_t *in, uint32_t len, uint32_t width_hint = 0) {
@@ -1448,7 +1836,57 @@ inline Detection detect_raster(const uint8_t *in, uint32_t len, uint32_t width_h
         if (q > maxq) q = 0;
         out.base = q;
     }
-    uint64_t bytes_per_row = (uint64_t)out.width * out.bpp;
+    if (out.bpp == 1) {
+        uint32_t best_channels = 1;
+        uint32_t best_rowbytes = out.width;
+        double best_ratio = 1.0;
+        double best_mean = 1e100;
+        for (uint32_t channels = 3; channels <= 4; ++channels) {
+            uint32_t rowbytes = 0;
+            double mean = 1e100;
+            double edge_strength = 0.0;
+            for (int delta = -8; delta <= 8; ++delta) {
+                int candi = (int)out.width + delta;
+                if (candi < (int)channels * 32 || (uint32_t)candi % channels) continue;
+                double strength = detail::interleaved_row_edge_strength(in, len, (uint32_t)candi / channels, channels);
+                if (strength > edge_strength) {
+                    edge_strength = strength;
+                    rowbytes = (uint32_t)candi;
+                    mean = detail::vertical_byte_mean(in, len, (uint32_t)candi);
+                }
+            }
+            if (!rowbytes) continue;
+            for (uint32_t div = 4; div >= 2; --div) {
+                if (rowbytes % div) continue;
+                uint32_t cand = rowbytes / div;
+                if (cand < channels * 32 || cand % channels) continue;
+                double cm = detail::vertical_byte_mean(in, len, cand);
+                double cs = detail::interleaved_row_edge_strength(in, len, cand / channels, channels);
+                if (cm <= mean * 1.15 && cs >= edge_strength * 0.90) {
+                    rowbytes = cand;
+                    mean = cm;
+                    break;
+                }
+            }
+            double ratio = detail::interleaved_phase_minmax(in, len, channels);
+            if (ratio < best_ratio || (ratio == best_ratio && mean < best_mean)) {
+                best_ratio = ratio;
+                best_channels = channels;
+                best_rowbytes = rowbytes;
+                best_mean = mean;
+            }
+        }
+        if (best_channels > 1 && best_ratio < 0.86) {
+            out.channels = (uint8_t)best_channels;
+            out.channel_phase = 0;
+            out.width = best_rowbytes / best_channels;
+            uint32_t q = detail::detect_row_phase_interleaved(in, len, out.width, best_channels);
+            uint64_t cand_base = (uint64_t)q * best_channels;
+            out.base = cand_base <= 1024 ? (uint32_t)cand_base : 0;
+        }
+    }
+    uint64_t pixel_stride = (uint64_t)out.bpp * out.channels;
+    uint64_t bytes_per_row = (uint64_t)out.width * pixel_stride;
     if (!out.width || out.base >= len || bytes_per_row == 0 || (uint64_t)(len - out.base) < bytes_per_row * 5) {
         out.valid = false;
         return out;
@@ -1462,25 +1900,211 @@ inline size_t encoded_size_upper_bound(const Detection &det, uint32_t len) {
     return (size_t)len + 64 + detail::uleb_size(det.width) + detail::uleb_size(det.base);
 }
 
+namespace detail {
+
+static inline int floor_div4(int v) {
+    return v >= 0 ? (v >> 2) : -(((-v) + 3) >> 2);
+}
+
+static inline int maxcat_for_range(uint32_t maxval) {
+    int bits = 0;
+    while ((1u << bits) <= maxval && bits < 30) ++bits;
+    return std::max(1, bits - 1);
+}
+
+} // namespace detail
+
+inline bool compress_raster_multi(const uint8_t *in, uint32_t len, const Detection &det,
+                                  std::vector<uint8_t> &payload) {
+    if (!det.valid || det.base > len || (det.bpp != 1 && det.bpp != 2) ||
+        (det.channels != 3 && det.channels != 4)) return false;
+    const uint32_t channels = det.channels;
+    const uint32_t sample_bytes = det.bpp;
+    const uint32_t stride = channels * sample_bytes;
+    uint32_t avail = len - det.base;
+    uint32_t pixels = avail / stride;
+    uint32_t trailing = avail % stride;
+    if (!det.width || det.width > pixels / 4) return false;
+
+    auto raw_sample = [&](uint32_t pix, uint32_t ch) -> int {
+        uint32_t sch = (ch + det.channel_phase) % channels;
+        size_t off = (size_t)det.base + (size_t)pix * stride + (size_t)sch * sample_bytes;
+        if (sample_bytes == 1) return in[off];
+        if (det.big_endian) return ((int)in[off] << 8) | in[off + 1];
+        return (int)in[off] | ((int)in[off + 1] << 8);
+    };
+
+    std::vector<int> planes((size_t)channels * pixels, 0);
+    const int bias = det.bpp == 2 ? 65535 : 255;
+    for (uint32_t i = 0; i < pixels; ++i) {
+        int a = raw_sample(i, 0);
+        int b = raw_sample(i, 1);
+        int c = raw_sample(i, 2);
+        int y = (a + 2 * b + c) >> 2;
+        int u = c - b + bias;
+        int v = a - b + bias;
+        planes[(size_t)i] = y;
+        planes[(size_t)pixels + i] = u;
+        planes[(size_t)2 * pixels + i] = v;
+        if (channels == 4) planes[(size_t)3 * pixels + i] = raw_sample(i, 3);
+    }
+    uint32_t maxval = 1;
+    for (int v : planes) if ((uint32_t)v > maxval) maxval = (uint32_t)v;
+
+    payload.clear();
+    payload.reserve(len / 2 + 32);
+    payload.push_back(3); // raster2d multi-channel stream version
+    payload.push_back(det.bpp);
+    payload.push_back(det.big_endian ? 1 : 0);
+    payload.push_back(det.channels);
+    payload.push_back(det.channel_phase);
+    detail::write_uleb(payload, det.width);
+    detail::write_uleb(payload, det.base);
+    detail::write_uleb(payload, maxval);
+
+    detail::RangeEncoder enc(payload);
+    detail::ByteTreeCoder bytes;
+    for (uint32_t i = 0; i < det.base; ++i) bytes.encode(enc, in[i]);
+
+    const int maxcat = detail::maxcat_for_range(maxval);
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        detail::RasterModel model(det.width, pixels, maxval);
+        detail::ResidualCoder coder(maxcat);
+        const int *plane = planes.data() + (size_t)ch * pixels;
+        int xpos = 0;
+        int ypos = 0;
+        for (uint32_t pos = 0; pos < pixels; ++pos) {
+            auto prep = model.prepare_xy(pos, xpos, ypos);
+            int pred = model.predict(prep);
+            int actual = plane[pos];
+            int err = actual - pred;
+            detail::ContextInfo ci = detail::context_info(model, xpos, ypos, pos, pred);
+            coder.encode(enc, err, ci.eb, ci.ib, ci.cw, ci.cn, ci.sw, ci.sn);
+            model.update(prep, actual, err);
+            model.finish_pixel(pos, actual, err);
+            if (++xpos == (int)det.width) {
+                xpos = 0;
+                ++ypos;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < trailing; ++i) bytes.encode(enc, in[len - trailing + i]);
+    enc.finish();
+    return true;
+}
+
+inline bool decompress_raster_multi(const uint8_t *in, size_t in_len, size_t &pos,
+                                    uint8_t *out, uint32_t raw_len) {
+    if (pos + 4 > in_len) return false;
+    uint8_t bpp = in[pos++];
+    bool big_endian = in[pos++] != 0;
+    uint8_t channels = in[pos++];
+    uint8_t channel_phase = in[pos++];
+    uint32_t width = 0, base = 0, maxval = 0;
+    if (!detail::read_uleb(in, in_len, pos, width)) return false;
+    if (!detail::read_uleb(in, in_len, pos, base)) return false;
+    if (!detail::read_uleb(in, in_len, pos, maxval)) return false;
+    if ((bpp != 1 && bpp != 2) || (channels != 3 && channels != 4) ||
+        channel_phase >= channels || !width || base > raw_len) return false;
+    const uint32_t stride = (uint32_t)channels * bpp;
+    uint32_t avail = raw_len - base;
+    uint32_t pixels = avail / stride;
+    uint32_t trailing = avail % stride;
+    if (width > pixels / 4) return false;
+    const uint32_t format_limit = bpp == 2 ? 131070u : 510u;
+    if (!maxval || maxval > format_limit) return false;
+
+    detail::RangeDecoder dec(in + pos, in_len - pos);
+    detail::ByteTreeCoder bytes;
+    for (uint32_t i = 0; i < base; ++i) out[i] = bytes.decode(dec);
+
+    std::vector<int> planes((size_t)channels * pixels, 0);
+    const int maxcat = detail::maxcat_for_range(maxval);
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        detail::RasterModel model(width, pixels, maxval);
+        detail::ResidualCoder coder(maxcat);
+        int *plane = planes.data() + (size_t)ch * pixels;
+        int xpos = 0;
+        int ypos = 0;
+        for (uint32_t pi = 0; pi < pixels; ++pi) {
+            auto prep = model.prepare_xy(pi, xpos, ypos);
+            int pred = model.predict(prep);
+            detail::ContextInfo ci = detail::context_info(model, xpos, ypos, pi, pred);
+            int err = coder.decode(dec, ci.eb, ci.ib, ci.cw, ci.cn, ci.sw, ci.sn);
+            int actual = std::clamp(pred + err, 0, (int)maxval);
+            model.update(prep, actual, err);
+            model.finish_pixel(pi, actual, err);
+            plane[pi] = actual;
+            if (++xpos == (int)width) {
+                xpos = 0;
+                ++ypos;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < trailing; ++i) out[raw_len - trailing + i] = bytes.decode(dec);
+    if (dec.failed()) return false;
+
+    const int bias = bpp == 2 ? 65535 : 255;
+    for (uint32_t i = 0; i < pixels; ++i) {
+        int y = planes[(size_t)i];
+        int ub = planes[(size_t)pixels + i] - bias;
+        int vb = planes[(size_t)2 * pixels + i] - bias;
+        int g = y - detail::floor_div4(ub + vb);
+        int a = vb + g;
+        int c = ub + g;
+        int vals[4] = {a, g, c, channels == 4 ? planes[(size_t)3 * pixels + i] : 0};
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            int v = vals[ch];
+            uint32_t sch = ((uint32_t)ch + channel_phase) % channels;
+            size_t off = (size_t)base + (size_t)i * stride + (size_t)sch * bpp;
+            uint32_t format_max = bpp == 2 ? 65535u : 255u;
+            if (v < 0 || (uint32_t)v > format_max) return false;
+            if (bpp == 1) {
+                out[off] = (uint8_t)v;
+            } else if (big_endian) {
+                out[off] = (uint8_t)(v >> 8);
+                out[off + 1] = (uint8_t)v;
+            } else {
+                out[off] = (uint8_t)v;
+                out[off + 1] = (uint8_t)(v >> 8);
+            }
+        }
+    }
+    return dec.bytes_read() == in_len - pos;
+}
+
 inline bool compress_raster(const uint8_t *in, uint32_t len, const Detection &det,
                             std::vector<uint8_t> &payload) {
+    if (det.valid && det.channels > 1) return compress_raster_multi(in, len, det, payload);
     if (!det.valid || det.base > len || (det.bpp != 1 && det.bpp != 2)) return false;
     uint32_t avail = len - det.base;
     uint32_t pixels = avail / det.bpp;
     uint32_t trailing = avail % det.bpp;
     if (!det.width || det.width > pixels / 4) return false;
     uint32_t maxval = det.bpp == 2 ? 65535u : 255u;
+#if PIPR_R2D_SCAN_MAXVAL
+    uint32_t observed_max = 0;
+    for (uint32_t i = 0; i < pixels; ++i) {
+        size_t off = (size_t)det.base + (size_t)i * det.bpp;
+        uint32_t v = det.bpp == 1 ? in[off]
+            : det.big_endian ? ((uint32_t)in[off] << 8) | in[off + 1]
+            : (uint32_t)in[off] | ((uint32_t)in[off + 1] << 8);
+        if (v > observed_max) observed_max = v;
+    }
+    maxval = std::max(1u, observed_max);
+#endif
 #if PIPR_R2D_TEST_MAXVAL
     maxval = PIPR_R2D_TEST_MAXVAL;
 #endif
 
     payload.clear();
     payload.reserve(len / 2 + 32);
-    payload.push_back(1); // raster2d stream version
+    payload.push_back(2); // raster2d stream version
     payload.push_back(det.bpp);
     payload.push_back(det.big_endian ? 1 : 0);
     detail::write_uleb(payload, det.width);
     detail::write_uleb(payload, det.base);
+    detail::write_uleb(payload, maxval);
 
     detail::RangeEncoder enc(payload);
     detail::ByteTreeCoder bytes;
@@ -1519,19 +2143,24 @@ inline bool compress_raster(const uint8_t *in, uint32_t len, const Detection &de
 inline bool decompress_raster(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
     if (!in || !out || in_len < 8) return false;
     size_t pos = 0;
-    if (in[pos++] != 1) return false;
+    const uint8_t version = in[pos++];
+    if (version != 2 && version != 3) return false;
+    if (version == 3) return decompress_raster_multi(in, in_len, pos, out, raw_len);
     if (pos + 2 > in_len) return false;
     uint8_t bpp = in[pos++];
     bool big_endian = in[pos++] != 0;
-    uint32_t width = 0, base = 0;
+    uint32_t width = 0, base = 0, stored_maxval = 0;
     if (!detail::read_uleb(in, in_len, pos, width)) return false;
     if (!detail::read_uleb(in, in_len, pos, base)) return false;
+    if (!detail::read_uleb(in, in_len, pos, stored_maxval)) return false;
     if ((bpp != 1 && bpp != 2) || !width || base > raw_len) return false;
     uint32_t avail = raw_len - base;
     uint32_t pixels = avail / bpp;
     uint32_t trailing = avail % bpp;
     if (width > pixels / 4) return false;
-    uint32_t maxval = bpp == 2 ? 65535u : 255u;
+    const uint32_t format_maxval = bpp == 2 ? 65535u : 255u;
+    if (!stored_maxval || stored_maxval > format_maxval) return false;
+    uint32_t maxval = stored_maxval;
 #if PIPR_R2D_TEST_MAXVAL
     maxval = PIPR_R2D_TEST_MAXVAL;
 #endif
