@@ -16,7 +16,127 @@
 #define PIPR_R2D_ENERGY2 0
 #endif
 #ifndef PIPR_R2D_HORIZON
-#define PIPR_R2D_HORIZON 512
+#define PIPR_R2D_HORIZON 1024
+#endif
+#ifndef PIPR_R2D_MANTBITS
+#define PIPR_R2D_MANTBITS 3
+#endif
+#ifndef PIPR_R2D_MANTTREE
+#define PIPR_R2D_MANTTREE 0
+#endif
+#ifndef PIPR_R2D_SIGN_IB
+#define PIPR_R2D_SIGN_IB 1
+#endif
+#ifndef PIPR_R2D_ERRFEAT
+#define PIPR_R2D_ERRFEAT 1
+#endif
+#ifndef PIPR_R2D_ERRN_INIT1000
+#define PIPR_R2D_ERRN_INIT1000 0
+#endif
+#ifndef PIPR_R2D_ERRNN_INIT1000
+#define PIPR_R2D_ERRNN_INIT1000 0
+#endif
+#ifndef PIPR_R2D_INTERCEPT
+#define PIPR_R2D_INTERCEPT 0
+#endif
+#ifndef PIPR_R2D_BIAS_SHIFT
+#define PIPR_R2D_BIAS_SHIFT 0
+#endif
+#ifndef PIPR_R2D_BIAS_GAIN
+#define PIPR_R2D_BIAS_GAIN 100
+#endif
+#ifndef PIPR_R2D_BIAS_IB
+#define PIPR_R2D_BIAS_IB 0
+#endif
+#ifndef PIPR_R2D_COLBIAS_SHIFT
+#define PIPR_R2D_COLBIAS_SHIFT 0
+#endif
+#ifndef PIPR_R2D_COLBIAS_GAIN
+#define PIPR_R2D_COLBIAS_GAIN 100
+#endif
+#ifndef PIPR_R2D_NLMS_MU1000
+#define PIPR_R2D_NLMS_MU1000 20
+#endif
+#ifndef PIPR_R2D_NLMS_EPS
+#define PIPR_R2D_NLMS_EPS 1024
+#endif
+#ifndef PIPR_R2D_NLMS_UPDATEK
+#define PIPR_R2D_NLMS_UPDATEK 1
+#endif
+#ifndef PIPR_R2D_CLAMP_NB
+#define PIPR_R2D_CLAMP_NB 4
+#endif
+#ifndef PIPR_R2D_EDGEPRED
+#define PIPR_R2D_EDGEPRED 0
+#endif
+#ifndef PIPR_R2D_EDGE_ACT_MIN
+#define PIPR_R2D_EDGE_ACT_MIN 3
+#endif
+#ifndef PIPR_R2D_EDGE_BLEND1000
+#define PIPR_R2D_EDGE_BLEND1000 500
+#endif
+#ifndef PIPR_R2D_RESN_FEED1000
+#define PIPR_R2D_RESN_FEED1000 0
+#endif
+#ifndef PIPR_R2D_RESNN_FEED1000
+#define PIPR_R2D_RESNN_FEED1000 0
+#endif
+#ifndef PIPR_R2D_RESW_FEED1000
+#define PIPR_R2D_RESW_FEED1000 0
+#endif
+#ifndef PIPR_R2D_PRED_OFFSET1000
+#define PIPR_R2D_PRED_OFFSET1000 0
+#endif
+#ifndef PIPR_R2D_TEST_MAXVAL
+#define PIPR_R2D_TEST_MAXVAL 0
+#endif
+#ifndef PIPR_R2D_JXLPRED
+#define PIPR_R2D_JXLPRED 1
+#endif
+#ifndef PIPR_R2D_JXL_BLEND1000
+#define PIPR_R2D_JXL_BLEND1000 350
+#endif
+#ifndef PIPR_R2D_JXL_MODE
+#define PIPR_R2D_JXL_MODE 1
+#endif
+#ifndef PIPR_R2D_JXL_ADAPT
+#define PIPR_R2D_JXL_ADAPT 0
+#endif
+#ifndef PIPR_R2D_JXL_ADAPT_SHIFT
+#define PIPR_R2D_JXL_ADAPT_SHIFT 5
+#endif
+#ifndef PIPR_R2D_JXL_ADAPT_POWER
+#define PIPR_R2D_JXL_ADAPT_POWER 1
+#endif
+#ifndef PIPR_R2D_BACKOFF
+#define PIPR_R2D_BACKOFF 1
+#endif
+#ifndef PIPR_R2D_BACKOFF_THRESH
+#define PIPR_R2D_BACKOFF_THRESH 32
+#endif
+#ifndef PIPR_R2D_RLS
+#define PIPR_R2D_RLS 0
+#endif
+#ifndef PIPR_R2D_RLS_N
+#define PIPR_R2D_RLS_N 10
+#endif
+#ifndef PIPR_R2D_RLS_CTX
+#define PIPR_R2D_RLS_CTX 0
+#endif
+#ifndef PIPR_R2D_RLS_UPDATEK
+#define PIPR_R2D_RLS_UPDATEK 2
+#endif
+#ifndef PIPR_R2D_RLS_LAMBDA10000
+#define PIPR_R2D_RLS_LAMBDA10000 9990
+#endif
+#ifndef PIPR_R2D_RLS_P0
+#define PIPR_R2D_RLS_P0 32.0
+#endif
+#ifndef PIPR_R2D_RLS_NOISE
+#define PIPR_R2D_RLS_NOISE 256.0
+#endif
+#ifndef PIPR_R2D_RLS_CLIP
+#define PIPR_R2D_RLS_CLIP 0
 #endif
 
 #include <algorithm>
@@ -25,6 +145,12 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define PIPR_R2D_HAVE_NEON 1
+#else
+#define PIPR_R2D_HAVE_NEON 0
+#endif
 
 namespace pipr_raster2d {
 
@@ -110,25 +236,21 @@ public:
         }
         return bit;
     }
-public:
     inline bool failed() const noexcept { return failed_; }
     inline size_t bytes_read() const noexcept { return pos_; }
-
 private:
     inline uint8_t read_byte() {
         if (pos_ < len_) return data_[pos_++];
-        ++overread_;
-        if (overread_ > 8) failed_ = true;
+        failed_ = true;
         return 0;
     }
     const uint8_t *data_;
     size_t len_;
     size_t pos_ = 0;
-    size_t overread_ = 0;
-    bool failed_ = false;
     uint32_t x1_ = 0;
     uint32_t x2_ = 0xffffffffu;
     uint32_t x_ = 0;
+    bool failed_ = false;
 };
 
 struct BinModel {
@@ -147,6 +269,7 @@ struct BinModel {
             n1 = (uint16_t)((n1 + 1) >> 1);
         }
     }
+    inline uint32_t count() const { return (uint32_t)n0 + n1; }
     uint16_t horizon_;
 };
 
@@ -236,12 +359,37 @@ static inline int quant_gradient(int v) {
     return v < 0 ? -q : q;
 }
 
+constexpr int kBaseFeatures = 20;
+constexpr int kErrFeatures = PIPR_R2D_ERRFEAT ? 5 : 0;
+constexpr int kInterceptFeatures = PIPR_R2D_INTERCEPT ? 1 : 0;
+constexpr int kNumFeatures = kBaseFeatures + kErrFeatures + kInterceptFeatures;
+
 class RasterModel {
 public:
     RasterModel(uint32_t width, uint32_t pixels, uint32_t maxval)
-        : width_(width), count_(pixels), rows_((pixels + width - 1) / width), maxval_(maxval),
-          pix_(pixels, 0), err_(pixels, 0) {
-        for (auto &f : filters_) f.w[0] = 1.0;
+        : width_(width), count_(pixels), rows_(width ? (pixels / width + (pixels % width != 0)) : 0), maxval_(maxval),
+          pix_(pixels, 0), err_(pixels, 0), colbias_(width, 0.0) {
+#if PIPR_R2D_JXLPRED
+        size_t rowbuf = (size_t)width + 2;
+        jxl_error_.assign(rowbuf * 2, 0);
+        for (auto &v : jxl_pred_errors_) v.assign(rowbuf * 2, 0);
+        for (auto &pair : blend_err_) { pair[0] = 8.0; pair[1] = 8.0; }
+#endif
+        for (auto &f : filters_) {
+            f.w[0] = 1.0;
+#if PIPR_R2D_ERRFEAT
+            f.w[21] = (double)PIPR_R2D_ERRN_INIT1000 / 1000.0;
+            f.w[24] = (double)PIPR_R2D_ERRNN_INIT1000 / 1000.0;
+#endif
+        }
+#if PIPR_R2D_RLS
+        for (auto &st : rls_) {
+            st.w.fill(0.0);
+            st.w[0] = 1.0;
+            for (auto &row : st.p) row.fill(0.0);
+            for (int i = 0; i < PIPR_R2D_RLS_N; ++i) st.p[(size_t)i][(size_t)i] = PIPR_R2D_RLS_P0;
+        }
+#endif
     }
 
     inline uint32_t width() const { return width_; }
@@ -270,41 +418,123 @@ public:
         int x = 0;
         int y = 0;
         int W = 0;
+        int N = 0;
+        int NW = 0;
+        int NE = 0;
+        int WW = 0;
+        int NN = 0;
+        int actq = 0;
+        int ori = 0;
+        int med_pred = 0;
+        int gap_pred = 0;
+        int calic_pred = 0;
+        int plane_pred = 0;
         int context = 0;
         int bias_context = 0;
         bool bias_flip = false;
         int prediction = 0;
         int base_prediction = 0;
         int bias = 0;
-        std::array<int, 20> f{};
+        int adaptive_bias_index = 0;
+        double raw_prediction = 0.0;
+        double corrected_prediction = 0.0;
+        double nlms_prediction = 0.0;
+        double jxl_prediction_value = 0.0;
+        double jxl_alpha = 0.0;
+        std::array<int, kNumFeatures> f{};
+        std::array<double, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1> rf{};
     };
 
     inline Prep prepare(uint32_t pos) {
+        return prepare_xy(pos, (int)(pos % width_), (int)(pos / width_));
+    }
+
+    inline Prep prepare_xy(uint32_t pos, int x, int y) {
         Prep p;
         pos_ = pos;
-        int x = (int)(pos % width_);
-        int y = (int)(pos / width_);
         int cur = (int)pos;
         p.x = x;
         p.y = y;
-        auto nb = [&](int dx, int dy) { return neighbor(x, y, dx, dy, cur); };
-        int W = nb(-1, 0), N = nb(0, -1), NW = nb(-1, -1), NE = nb(1, -1);
-        int WW = nb(-2, 0), NN = nb(0, -2), NWW = nb(-2, -1), NNE = nb(2, -1);
-        int NNW = nb(-1, -2), NNE2 = nb(1, -2), NNN = nb(0, -3), WWW = nb(-3, 0);
-        int NW2 = nb(-2, -2);
+        int W, N, NW, NE, WW, NN, NWW, NNE, NNW, NNE2, NNN, WWW, NW2;
+        int f4w, f4n, f3ne, f3nw;
+        int errw, errn, errnw, errne, errnn;
+        const bool interior = x >= 4 && x + 3 < (int)width_ && y >= 4;
+        if (interior) {
+            const int64_t base = (int64_t)pos;
+            const int64_t row = (int64_t)width_;
+            auto px = [&](int dx, int dy) -> int {
+                return pix_[(size_t)(base + (int64_t)dy * row + dx)];
+            };
+            W = px(-1, 0); N = px(0, -1); NW = px(-1, -1); NE = px(1, -1);
+            WW = px(-2, 0); NN = px(0, -2); NWW = px(-2, -1); NNE = px(2, -1);
+            NNW = px(-1, -2); NNE2 = px(1, -2); NNN = px(0, -3); WWW = px(-3, 0);
+            NW2 = px(-2, -2);
+            f4w = px(-4, 0); f4n = px(0, -4); f3ne = px(3, -1); f3nw = px(-3, -1);
+            errw = err_[(size_t)(base - 1)];
+            errn = err_[(size_t)(base - row)];
+            errnw = err_[(size_t)(base - row - 1)];
+            errne = err_[(size_t)(base - row + 1)];
+            errnn = err_[(size_t)(base - 2 * row)];
+        } else {
+            auto nb = [&](int dx, int dy) { return neighbor(x, y, dx, dy, cur); };
+            W = nb(-1, 0); N = nb(0, -1); NW = nb(-1, -1); NE = nb(1, -1);
+            WW = nb(-2, 0); NN = nb(0, -2); NWW = nb(-2, -1); NNE = nb(2, -1);
+            NNW = nb(-1, -2); NNE2 = nb(1, -2); NNN = nb(0, -3); WWW = nb(-3, 0);
+            NW2 = nb(-2, -2);
+            f4w = nb(-4, 0); f4n = nb(0, -4); f3ne = nb(3, -1); f3nw = nb(-3, -1);
+            errw = error_at(x - 1, y, (uint32_t)cur);
+            errn = error_at(x, y - 1, (uint32_t)cur);
+            errnw = error_at(x - 1, y - 1, (uint32_t)cur);
+            errne = error_at(x + 1, y - 1, (uint32_t)cur);
+            errnn = error_at(x, y - 2, (uint32_t)cur);
+        }
         p.W = W;
+        p.N = N;
+        p.NW = NW;
+        p.NE = NE;
+        p.WW = WW;
+        p.NN = NN;
         int med = median3(W, N, NW);
         int gap = W + N - NW;
         int calic = ((W + N) / 2) + ((NE - NW) / 4);
         int plane = (2 * W + 2 * N - WW - NN) / 2;
-        p.f = {
-            N - W, NW - W, NE - W, WW - W, NN - W, NWW - W,
-            NNE - W, NNW - W, NNE2 - W, NNN - W, WWW - W, NW2 - W,
-            med - W, gap - W, calic - W, plane - W,
-            nb(-4, 0) - W, nb(0, -4) - W, nb(3, -1) - W, nb(-3, -1) - W
-        };
+        p.med_pred = med;
+        p.gap_pred = gap;
+        p.calic_pred = calic;
+        p.plane_pred = plane;
+        p.f.fill(0);
+        p.f[0] = N - W;
+        p.f[1] = NW - W;
+        p.f[2] = NE - W;
+        p.f[3] = WW - W;
+        p.f[4] = NN - W;
+        p.f[5] = NWW - W;
+        p.f[6] = NNE - W;
+        p.f[7] = NNW - W;
+        p.f[8] = NNE2 - W;
+        p.f[9] = NNN - W;
+        p.f[10] = WWW - W;
+        p.f[11] = NW2 - W;
+        p.f[12] = med - W;
+        p.f[13] = gap - W;
+        p.f[14] = calic - W;
+        p.f[15] = plane - W;
+        p.f[16] = f4w - W;
+        p.f[17] = f4n - W;
+        p.f[18] = f3ne - W;
+        p.f[19] = f3nw - W;
+#if PIPR_R2D_ERRFEAT
+        p.f[20] = errw;
+        p.f[21] = errn;
+        p.f[22] = errnw;
+        p.f[23] = errne;
+        p.f[24] = errnn;
+#endif
+#if PIPR_R2D_INTERCEPT
+        p.f[kBaseFeatures + kErrFeatures] = 64;
+#endif
 
-        int NNEAR = nb(2, -1);
+        int NNEAR = NNE;
         int dh = std::abs(W - WW) + std::abs(N - NW) + std::abs(N - NE);
         int dv = std::abs(W - NW) + std::abs(N - NN) + std::abs(NE - NNEAR);
         int d = dv - dh;
@@ -316,6 +546,8 @@ public:
         else if (d < -80) ori = 2;
         else if (d < -8) ori = 3;
         else ori = 4;
+        p.actq = actq;
+        p.ori = ori;
         p.context = ori * 4 + actq;
 #if PIPR_R2D_PHASECTX
         p.context += 20 * (y & 3);
@@ -330,14 +562,113 @@ public:
         p.bias_context = ((q1 * 7 + q2) * 7 + q3);
         if (p.bias_context < 0) p.bias_context = 0;
         if (p.bias_context >= (int)bias_.size()) p.bias_context = 0;
+#if PIPR_R2D_RLS
+        p.rf.fill(0.0);
+        constexpr double rs = 1.0 / 64.0;
+        if constexpr (PIPR_R2D_RLS_N > 0) p.rf[0] = (N - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 1) p.rf[1] = (NW - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 2) p.rf[2] = (NE - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 3) p.rf[3] = (WW - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 4) p.rf[4] = (NN - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 5) p.rf[5] = (NWW - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 6) p.rf[6] = (NNE - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 7) p.rf[7] = (NNW - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 8) p.rf[8] = (med - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 9) p.rf[9] = (gap - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 10) p.rf[10] = (calic - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 11) p.rf[11] = (plane - W) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 12) p.rf[12] = error_at(x, y - 1, (uint32_t)cur) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 13) p.rf[13] = error_at(x - 1, y, (uint32_t)cur) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 14) p.rf[14] = error_at(x, y - 2, (uint32_t)cur) * rs;
+        if constexpr (PIPR_R2D_RLS_N > 15) p.rf[15] = 0.25;
+#endif
         return p;
     }
 
     inline int predict(Prep &p) {
         Filter &f = filters_[(size_t)p.context];
         double v = (double)p.W;
+#if PIPR_R2D_RLS
+        RlsState &rst = rls_[(size_t)(PIPR_R2D_RLS_CTX ? p.context : 0)];
+        for (int i = 0; i < PIPR_R2D_RLS_N; ++i) v += rst.w[(size_t)i] * p.rf[(size_t)i];
+#else
         for (size_t i = 0; i < p.f.size(); ++i) v += f.w[i] * p.f[i];
-        int base = (int)std::lrint(v);
+#endif
+        p.raw_prediction = v;
+        double corrected = v;
+#if PIPR_R2D_BIAS_SHIFT
+        int ib0 = 0;
+#if PIPR_R2D_BIAS_IB
+        {
+            long long iv = std::clamp<long long>((long long)std::lrint(v), 0, (long long)maxval_);
+            uint32_t scale = max_seen_ + 1;
+            ib0 = (int)std::min<uint32_t>((1u << PIPR_R2D_IBITS) - 1, ((uint32_t)iv << PIPR_R2D_IBITS) / scale);
+        }
+#endif
+        int bc = p.context * (PIPR_R2D_BIAS_IB ? (1 << PIPR_R2D_IBITS) : 1) + ib0;
+        p.adaptive_bias_index = bc;
+        corrected += bias_ema_[(size_t)bc] * ((double)PIPR_R2D_BIAS_GAIN / 100.0);
+#endif
+#if PIPR_R2D_COLBIAS_SHIFT
+        corrected += colbias_[(size_t)p.x] * ((double)PIPR_R2D_COLBIAS_GAIN / 100.0);
+#endif
+#if PIPR_R2D_PRED_OFFSET1000
+        corrected += (double)PIPR_R2D_PRED_OFFSET1000 / 1000.0;
+#endif
+#if PIPR_R2D_RESN_FEED1000 || PIPR_R2D_RESNN_FEED1000 || PIPR_R2D_RESW_FEED1000
+        corrected += ((double)PIPR_R2D_RESN_FEED1000 / 1000.0) * error_at(p.x, p.y - 1, pos_);
+        corrected += ((double)PIPR_R2D_RESNN_FEED1000 / 1000.0) * error_at(p.x, p.y - 2, pos_);
+        corrected += ((double)PIPR_R2D_RESW_FEED1000 / 1000.0) * error_at(p.x - 1, p.y, pos_);
+#endif
+#if PIPR_R2D_EDGEPRED
+        if (p.actq >= PIPR_R2D_EDGE_ACT_MIN) {
+            double ep = corrected;
+#if PIPR_R2D_EDGEPRED == 1
+            ep = p.med_pred;
+#elif PIPR_R2D_EDGEPRED == 2
+            ep = p.gap_pred;
+#elif PIPR_R2D_EDGEPRED == 3
+            ep = p.calic_pred;
+#elif PIPR_R2D_EDGEPRED == 4
+            ep = p.plane_pred;
+#elif PIPR_R2D_EDGEPRED == 5
+            ep = 0.5 * p.med_pred + 0.5 * p.gap_pred;
+#elif PIPR_R2D_EDGEPRED == 6
+            ep = ((double)p.med_pred + p.gap_pred + p.calic_pred) / 3.0;
+#endif
+            double alpha = (double)PIPR_R2D_EDGE_BLEND1000 / 1000.0;
+            corrected = alpha * ep + (1.0 - alpha) * corrected;
+        }
+#endif
+        p.corrected_prediction = corrected;
+#if PIPR_R2D_CLAMP_NB
+        int nlo = std::min({p.W, p.N, p.NW, p.NE, p.WW, p.NN});
+        int nhi = std::max({p.W, p.N, p.NW, p.NE, p.WW, p.NN});
+        corrected = std::clamp(corrected, (double)nlo - PIPR_R2D_CLAMP_NB, (double)nhi + PIPR_R2D_CLAMP_NB);
+#endif
+#if PIPR_R2D_JXLPRED
+        {
+            int jp = jxl_predict(p.x, p.y);
+            double alpha = (double)PIPR_R2D_JXL_BLEND1000 / 1000.0;
+#if PIPR_R2D_JXL_ADAPT
+            double &ea = blend_err_[(size_t)p.context][0];
+            double &eb = blend_err_[(size_t)p.context][1];
+            double aa = std::max(ea, 1.0);
+            double bb = std::max(eb, 1.0);
+#if PIPR_R2D_JXL_ADAPT_POWER == 2
+            aa *= aa;
+            bb *= bb;
+#endif
+            alpha = aa / (aa + bb);
+            alpha = std::clamp(alpha, 0.0, 1.0);
+#endif
+            p.jxl_alpha = alpha;
+            p.nlms_prediction = corrected;
+            p.jxl_prediction_value = jp;
+            corrected = alpha * jp + (1.0 - alpha) * corrected;
+        }
+#endif
+        int base = (int)std::lrint(corrected);
         p.base_prediction = base;
 #if PIPR_R2D_USE_BIAS
         int bias = bias_[(size_t)p.bias_context].c;
@@ -352,13 +683,108 @@ public:
     }
 
     inline void update(const Prep &p, int actual, int err) {
-        Filter &f = filters_[(size_t)p.context];
-        double den = 1024.0;
-        for (int v : p.f) den += (double)v * v;
-        constexpr double mu = 0.03;
-        for (size_t i = 0; i < p.f.size(); ++i) {
-            f.w[i] = std::clamp(f.w[i] + mu * err * p.f[i] / den, -8.0, 8.0);
+#if PIPR_R2D_BIAS_SHIFT
+        {
+            double target = (double)actual - p.raw_prediction;
+            double &b = bias_ema_[(size_t)p.adaptive_bias_index];
+            b += (target - b) / (double)(1 << PIPR_R2D_BIAS_SHIFT);
+            b = std::clamp(b, -128.0, 128.0);
         }
+#endif
+#if PIPR_R2D_COLBIAS_SHIFT
+        {
+            double target = (double)actual - p.raw_prediction;
+            double &b = colbias_[(size_t)p.x];
+            b += (target - b) / (double)(1 << PIPR_R2D_COLBIAS_SHIFT);
+            b = std::clamp(b, -96.0, 96.0);
+        }
+#endif
+#if PIPR_R2D_JXLPRED
+#if PIPR_R2D_JXL_ADAPT
+        {
+            double e0 = std::abs((double)actual - p.nlms_prediction);
+            double e1 = std::abs((double)actual - p.jxl_prediction_value);
+            double shiftscale = 1.0 / (double)(1 << PIPR_R2D_JXL_ADAPT_SHIFT);
+            double &ea = blend_err_[(size_t)p.context][0];
+            double &eb = blend_err_[(size_t)p.context][1];
+            ea += (e0 - ea) * shiftscale;
+            eb += (e1 - eb) * shiftscale;
+        }
+#endif
+        jxl_update(p.x, p.y, actual);
+#endif
+#if PIPR_R2D_RLS
+        if ((pos_ % (uint32_t)PIPR_R2D_RLS_UPDATEK) == 0) {
+            RlsState &st = rls_[(size_t)(PIPR_R2D_RLS_CTX ? p.context : 0)];
+            constexpr int n = PIPR_R2D_RLS_N;
+            constexpr double lambda = (double)PIPR_R2D_RLS_LAMBDA10000 / 10000.0;
+            std::array<double, n> z{};
+            double phiz = 0.0;
+            for (int i = 0; i < n; ++i) {
+                double acc = 0.0;
+                for (int j = 0; j < n; ++j) acc += st.p[(size_t)i][(size_t)j] * p.rf[(size_t)j];
+                z[(size_t)i] = acc;
+                phiz += p.rf[(size_t)i] * acc;
+            }
+            double den = lambda * PIPR_R2D_RLS_NOISE + phiz;
+            if (den > 1e-12) {
+                std::array<double, n> gain{};
+                for (int i = 0; i < n; ++i) gain[(size_t)i] = z[(size_t)i] / den;
+                double uerr = (double)err;
+#if PIPR_R2D_RLS_CLIP
+                uerr = std::clamp(uerr, -(double)PIPR_R2D_RLS_CLIP, (double)PIPR_R2D_RLS_CLIP);
+#endif
+                for (int i = 0; i < n; ++i) st.w[(size_t)i] = std::clamp(st.w[(size_t)i] + gain[(size_t)i] * uerr, -8.0, 8.0);
+                for (int i = 0; i < n; ++i) {
+                    for (int j = 0; j < n; ++j) {
+                        st.p[(size_t)i][(size_t)j] = (st.p[(size_t)i][(size_t)j] - gain[(size_t)i] * z[(size_t)j]) / lambda;
+                    }
+                }
+            }
+        }
+#else
+#if PIPR_R2D_NLMS_UPDATEK <= 1
+        constexpr bool do_nlms_update = true;
+#else
+        const bool do_nlms_update = (pos_ % (uint32_t)PIPR_R2D_NLMS_UPDATEK) == 0;
+#endif
+        if (do_nlms_update) {
+            Filter &f = filters_[(size_t)p.context];
+            // Feature magnitudes are bounded 16-bit lattice differences/residuals,
+            // so every integer square and their sum are exactly representable in
+            // double.  Accumulating in integers is therefore bit-identical to the
+            // original ordered double sum while avoiding repeated conversions.
+            uint64_t sumsq = 0;
+            for (int v : p.f) sumsq += (uint64_t)((int64_t)v * v);
+            const double den = (double)PIPR_R2D_NLMS_EPS + (double)sumsq;
+            constexpr double mu = (double)PIPR_R2D_NLMS_MU1000 / 1000.0;
+            const double muerr = mu * (double)err;
+#if PIPR_R2D_HAVE_NEON
+            const float64x2_t muerrv = vdupq_n_f64(muerr);
+            const float64x2_t denv = vdupq_n_f64(den);
+            const float64x2_t minv = vdupq_n_f64(-8.0);
+            const float64x2_t maxv = vdupq_n_f64(8.0);
+            size_t i = 0;
+            for (; i + 1 < p.f.size(); i += 2) {
+                const int32x2_t fi32 = vld1_s32(p.f.data() + i);
+                const int64x2_t fi64 = vshll_n_s32(fi32, 0);
+                const float64x2_t fv = vcvtq_f64_s64(fi64);
+                float64x2_t delta = vmulq_f64(muerrv, fv);
+                delta = vdivq_f64(delta, denv);
+                float64x2_t wv = vaddq_f64(vld1q_f64(f.w.data() + i), delta);
+                wv = vminq_f64(vmaxq_f64(wv, minv), maxv);
+                vst1q_f64(f.w.data() + i, wv);
+            }
+            for (; i < p.f.size(); ++i) {
+                f.w[i] = std::clamp(f.w[i] + muerr * (double)p.f[i] / den, -8.0, 8.0);
+            }
+#else
+            for (size_t i = 0; i < p.f.size(); ++i) {
+                f.w[i] = std::clamp(f.w[i] + mu * err * p.f[i] / den, -8.0, 8.0);
+            }
+#endif
+        }
+#endif
 #if PIPR_R2D_USE_BIAS
         int berr = actual - p.base_prediction;
         if (p.bias_flip) berr = -berr;
@@ -368,6 +794,106 @@ public:
 #endif
     }
 
+#if PIPR_R2D_JXLPRED
+    static inline int32_t jxl_addbits(int32_t v) { return v << 3; }
+    inline uint32_t jxl_error_weight(uint32_t x, uint32_t maxweight) const {
+        static constexpr uint32_t divlookup[64] = {
+            16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
+            1864135, 1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
+            986895, 932067, 883011, 838860, 798915, 762600, 729444, 699050,
+            671088, 645277, 621378, 599186, 578524, 559240, 541200, 524288,
+            508400, 493447, 479349, 466033, 453438, 441505, 430185, 419430,
+            409200, 399457, 390167, 381300, 372827, 364722, 356962, 349525,
+            342392, 335544, 328965, 322638, 316551, 310689, 305040, 299593,
+            294337, 289262, 284359, 279620, 275036, 270600, 266305, 262144};
+        uint32_t xp = x + 1;
+        int fl = 31 - __builtin_clz(xp);
+        int shift = fl - 5;
+        if (shift < 0) shift = 0;
+        return 4 + ((maxweight * divlookup[x >> shift]) >> shift);
+    }
+    inline int32_t jxl_predict(int x, int y) {
+        size_t rowbuf = (size_t)width_ + 2;
+        size_t cur_row = (y & 1) ? 0 : rowbuf;
+        size_t prev_row = (y & 1) ? rowbuf : 0;
+        size_t pos_n = prev_row + (size_t)x;
+        size_t pos_ne = x + 1 < (int)width_ ? pos_n + 1 : pos_n;
+        size_t pos_nw = x > 0 ? pos_n - 1 : pos_n;
+        static constexpr uint32_t divlookup[64] = {
+            16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
+            1864135, 1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
+            986895, 932067, 883011, 838860, 798915, 762600, 729444, 699050,
+            671088, 645277, 621378, 599186, 578524, 559240, 541200, 524288,
+            508400, 493447, 479349, 466033, 453438, 441505, 430185, 419430,
+            409200, 399457, 390167, 381300, 372827, 364722, 356962, 349525,
+            342392, 335544, 328965, 322638, 316551, 310689, 305040, 299593,
+            294337, 289262, 284359, 279620, 275036, 270600, 266305, 262144};
+        int p1C=16,p2C=10,p3Ca=7,p3Cb=7,p3Cc=7,p3Cd=0,p3Ce=0;
+        uint32_t mw[4]={13,12,12,12};
+#if PIPR_R2D_JXL_MODE == 1
+        p1C=8;p2C=8;p3Ca=4;p3Cb=0;p3Cc=3;p3Cd=23;p3Ce=2;mw[3]=11;
+#elif PIPR_R2D_JXL_MODE == 2
+        p1C=10;p2C=9;p3Ca=7;p3Cb=0;p3Cc=0;p3Cd=16;p3Ce=9;mw[1]=12;mw[2]=13;
+#elif PIPR_R2D_JXL_MODE == 3
+        p1C=16;p2C=8;p3Ca=0;p3Cb=16;p3Cc=0;p3Cd=23;p3Ce=0;mw[1]=13;
+#elif PIPR_R2D_JXL_MODE == 4
+        p1C=10;p2C=10;p3Ca=5;p3Cb=5;p3Cc=5;p3Cd=12;p3Ce=4;
+#endif
+        std::array<uint32_t,4> weights{};
+        for (int i = 0; i < 4; ++i) {
+            uint32_t sum = jxl_pred_errors_[(size_t)i][pos_n] + jxl_pred_errors_[(size_t)i][pos_ne] + jxl_pred_errors_[(size_t)i][pos_nw];
+            weights[(size_t)i] = jxl_error_weight(sum, mw[i]);
+        }
+        int cur = (int)pos_;
+        int N = neighbor(x, y, 0, -1, cur), W = neighbor(x, y, -1, 0, cur);
+        int NE = neighbor(x, y, 1, -1, cur), NW = neighbor(x, y, -1, -1, cur), NN = neighbor(x, y, 0, -2, cur);
+        int32_t teW = x == 0 ? 0 : jxl_error_[cur_row + (size_t)x - 1];
+        int32_t teN = jxl_error_[pos_n];
+        int32_t teNW = jxl_error_[pos_nw];
+        int32_t teNE = jxl_error_[pos_ne];
+        int32_t sumWN = teN + teW;
+        int64_t nq = (int64_t)N << 3, wq = (int64_t)W << 3, neq = (int64_t)NE << 3, nwq = (int64_t)NW << 3, nnq = (int64_t)NN << 3;
+        jxl_prediction_[0] = wq + neq - nq;
+        jxl_prediction_[1] = nq - ((((int64_t)sumWN + teNE) * p1C) >> 5);
+        jxl_prediction_[2] = wq - ((((int64_t)sumWN + teNW) * p2C) >> 5);
+        jxl_prediction_[3] = nq - (((int64_t)teNW * p3Ca + (int64_t)teN * p3Cb + (int64_t)teNE * p3Cc + (nnq - nq) * p3Cd + (nwq - wq) * p3Ce) >> 5);
+        uint32_t weight_sum = 0;
+        for (uint32_t wt : weights) weight_sum += wt;
+        uint32_t log_weight = weight_sum ? 31 - __builtin_clz(weight_sum) : 0;
+        std::array<uint32_t,4> sw = weights;
+        weight_sum = 0;
+        for (int i = 0; i < 4; ++i) {
+            sw[(size_t)i] >>= log_weight > 4 ? log_weight - 4 : 0;
+            weight_sum += sw[(size_t)i];
+        }
+        if (!weight_sum) weight_sum = 1;
+        int64_t sum = ((int64_t)weight_sum >> 1) - 1;
+        for (int i = 0; i < 4; ++i) sum += jxl_prediction_[(size_t)i] * sw[(size_t)i];
+        int64_t pred = (sum * divlookup[weight_sum - 1]) >> 24;
+        if (((teN ^ teW) | (teN ^ teNW)) <= 0) {
+            int64_t mx = std::max(wq, std::max(neq, nq));
+            int64_t mn = std::min(wq, std::min(neq, nq));
+            pred = std::clamp(pred, mn, mx);
+        }
+        jxl_pred_q3_ = pred;
+        return (int)((pred + 3) >> 3);
+    }
+    inline void jxl_update(int x, int y, int actual) {
+        size_t rowbuf = (size_t)width_ + 2;
+        size_t cur_row = (y & 1) ? 0 : rowbuf;
+        size_t prev_row = (y & 1) ? rowbuf : 0;
+        int64_t val = (int64_t)actual << 3;
+        jxl_error_[cur_row + (size_t)x] = (int32_t)(jxl_pred_q3_ - val);
+        for (int i = 0; i < 4; ++i) {
+            int64_t d = jxl_prediction_[(size_t)i] - val;
+            uint32_t ae = (uint32_t)((std::abs(d) + 3) >> 3);
+            jxl_pred_errors_[(size_t)i][cur_row + (size_t)x] = ae;
+            size_t idx = prev_row + (size_t)x + 1;
+            if (idx < jxl_pred_errors_[(size_t)i].size()) jxl_pred_errors_[(size_t)i][idx] += ae;
+        }
+    }
+#endif
+
     inline void finish_pixel(uint32_t pos, int value, int err) {
         if ((uint32_t)value > max_seen_) max_seen_ = (uint32_t)value;
         pix_[pos] = value;
@@ -375,6 +901,7 @@ public:
     }
 
     inline uint32_t max_seen() const { return max_seen_; }
+    inline const std::vector<int16_t> &errors() const { return err_; }
 
     inline int error_at(int x, int y, uint32_t cur) const {
         if (x < 0 || y < 0 || x >= (int)width_) return 0;
@@ -385,7 +912,11 @@ public:
 
 private:
     struct Filter {
-        std::array<double, 20> w{};
+        std::array<double, kNumFeatures> w{};
+    };
+    struct RlsState {
+        std::array<double, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1> w{};
+        std::array<std::array<double, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1>, PIPR_R2D_RLS ? PIPR_R2D_RLS_N : 1> p{};
     };
     uint32_t width_;
     uint32_t count_;
@@ -401,17 +932,58 @@ private:
     std::array<Filter, 20> filters_{};
 #endif
     std::array<CalicBias, 343> bias_{};
+    std::array<std::array<double,2>,20> blend_err_{};
+    std::array<int64_t,4> jxl_prediction_{};
+    int64_t jxl_pred_q3_ = 0;
+    std::vector<int32_t> jxl_error_;
+    std::array<std::vector<uint32_t>,4> jxl_pred_errors_{};
+    std::array<RlsState, PIPR_R2D_RLS ? (PIPR_R2D_RLS_CTX ? 20 : 1) : 1> rls_{};
+    static constexpr size_t kBiasEmaCount = (size_t)20 * (PIPR_R2D_BIAS_IB ? (size_t)(1 << PIPR_R2D_IBITS) : 1);
+#if PIPR_R2D_BIAS_SHIFT
+    std::array<double, kBiasEmaCount> bias_ema_{};
+#endif
+    std::vector<double> colbias_;
 };
 
 class ResidualCoder {
 public:
     explicit ResidualCoder(int maxcat) : maxcat_(maxcat) {
         zero_.assign(32 * 4 * 4, BinModel(PIPR_R2D_HORIZON));
+#if PIPR_R2D_SIGN_IB
+        sign_.assign(32 * 4 * 4 * (1 << PIPR_R2D_IBITS), BinModel(PIPR_R2D_HORIZON));
+#else
         sign_.assign(32 * 4 * 4, BinModel(PIPR_R2D_HORIZON));
+#endif
         cat_.assign(32 * (1 << PIPR_R2D_IBITS) * 16, BinModel(PIPR_R2D_HORIZON));
-        mant_.assign(32 * (1 << PIPR_R2D_IBITS) * 16 * 3, BinModel(PIPR_R2D_HORIZON));
+#if PIPR_R2D_MANTTREE
+        mant_.assign(32 * (1 << PIPR_R2D_IBITS) * 16 * ((1 << PIPR_R2D_MANTBITS) - 1), BinModel(PIPR_R2D_HORIZON));
+#else
+        mant_.assign(32 * (1 << PIPR_R2D_IBITS) * 16 * PIPR_R2D_MANTBITS, BinModel(PIPR_R2D_HORIZON));
+#endif
+#if PIPR_R2D_BACKOFF
+        sign_coarse_.assign(32 * 4 * 4, BinModel(PIPR_R2D_HORIZON));
+        cat_coarse_.assign(32 * 16, BinModel(PIPR_R2D_HORIZON));
+        mant_coarse_.assign(16 * PIPR_R2D_MANTBITS, BinModel(PIPR_R2D_HORIZON));
+#endif
     }
 
+#if PIPR_R2D_BACKOFF
+    inline void encode_pair(RangeEncoder &enc, BinModel &fine, BinModel &coarse, int bit) {
+        BinModel &m = fine.count() >= PIPR_R2D_BACKOFF_THRESH ? fine : coarse;
+        uint16_t p = m.p16();
+        enc.encode(bit, p);
+        fine.update(bit);
+        coarse.update(bit);
+    }
+    inline int decode_pair(RangeDecoder &dec, BinModel &fine, BinModel &coarse) {
+        BinModel &m = fine.count() >= PIPR_R2D_BACKOFF_THRESH ? fine : coarse;
+        uint16_t p = m.p16();
+        int bit = dec.decode(p);
+        fine.update(bit);
+        coarse.update(bit);
+        return bit;
+    }
+#endif
     inline void encode(RangeEncoder &enc, int err, int eb, int ib, int cw, int cn, int sw, int sn) {
         int zctx = (eb * 4 + cw) * 4 + cn;
         bool zero = err == 0;
@@ -421,35 +993,63 @@ public:
         if (zero) return;
 
         int sbit = err < 0;
+#if PIPR_R2D_SIGN_IB
+        int sctx = (((eb * 4 + (sw + 1)) * 4 + (sn + 1)) * (1 << PIPR_R2D_IBITS) + ib);
+#else
         int sctx = ((eb * 4 + (sw + 1)) * 4 + (sn + 1));
+#endif
         BinModel &sm = sign_[(size_t)sctx];
+#if PIPR_R2D_BACKOFF
+        int sctxc = ((eb * 4 + (sw + 1)) * 4 + (sn + 1));
+        encode_pair(enc, sm, sign_coarse_[(size_t)sctxc], sbit);
+#else
         enc.encode(sbit, sm.p16());
         sm.update(sbit);
+#endif
 
         int mag = sbit ? -err : err;
         int cat = cat_of(mag);
         for (int k = 0; k < cat && k < maxcat_; ++k) {
             int ctx = (eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + k;
             BinModel &m = cat_[(size_t)ctx];
+#if PIPR_R2D_BACKOFF
+            encode_pair(enc, m, cat_coarse_[(size_t)(eb * 16 + k)], 0);
+#else
             enc.encode(0, m.p16());
             m.update(0);
+#endif
         }
         if (cat < maxcat_) {
             int ctx = (eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat;
             BinModel &m = cat_[(size_t)ctx];
+#if PIPR_R2D_BACKOFF
+            encode_pair(enc, m, cat_coarse_[(size_t)(eb * 16 + cat)], 1);
+#else
             enc.encode(1, m.p16());
             m.update(1);
+#endif
         }
 
-        for (int pos = 0; pos < 3 && pos < cat; ++pos) {
+        int prefix = 0;
+        for (int pos = 0; pos < PIPR_R2D_MANTBITS && pos < cat; ++pos) {
             int j = cat - 1 - pos;
             int bit = (mag >> j) & 1;
-            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * 3 + pos;
+#if PIPR_R2D_MANTTREE
+            int node = ((1 << pos) - 1) + prefix;
+            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * ((1 << PIPR_R2D_MANTBITS) - 1) + node;
+#else
+            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * PIPR_R2D_MANTBITS + pos;
+#endif
             BinModel &m = mant_[(size_t)mctx];
+#if PIPR_R2D_BACKOFF
+            encode_pair(enc, m, mant_coarse_[(size_t)(cat * PIPR_R2D_MANTBITS + pos)], bit);
+#else
             enc.encode(bit, m.p16());
             m.update(bit);
+#endif
+            prefix = (prefix << 1) | bit;
         }
-        for (int j = cat - 4; j >= 0; --j) enc.encode((mag >> j) & 1, 32768);
+        for (int j = cat - PIPR_R2D_MANTBITS - 1; j >= 0; --j) enc.encode((mag >> j) & 1, 32768);
     }
 
     inline int decode(RangeDecoder &dec, int eb, int ib, int cw, int cn, int sw, int sn) {
@@ -459,29 +1059,53 @@ public:
         zm.update(zero);
         if (zero) return 0;
 
+#if PIPR_R2D_SIGN_IB
+        int sctx = (((eb * 4 + (sw + 1)) * 4 + (sn + 1)) * (1 << PIPR_R2D_IBITS) + ib);
+#else
         int sctx = ((eb * 4 + (sw + 1)) * 4 + (sn + 1));
+#endif
         BinModel &sm = sign_[(size_t)sctx];
+#if PIPR_R2D_BACKOFF
+        int sctxc = ((eb * 4 + (sw + 1)) * 4 + (sn + 1));
+        int sbit = decode_pair(dec, sm, sign_coarse_[(size_t)sctxc]);
+#else
         int sbit = dec.decode(sm.p16());
         sm.update(sbit);
+#endif
 
         int cat = maxcat_;
         for (int k = 0; k < maxcat_; ++k) {
             int ctx = (eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + k;
             BinModel &m = cat_[(size_t)ctx];
+#if PIPR_R2D_BACKOFF
+            int term = decode_pair(dec, m, cat_coarse_[(size_t)(eb * 16 + k)]);
+#else
             int term = dec.decode(m.p16());
             m.update(term);
+#endif
             if (term) { cat = k; break; }
         }
         int mag = 1 << cat;
-        for (int pos = 0; pos < 3 && pos < cat; ++pos) {
+        int prefix = 0;
+        for (int pos = 0; pos < PIPR_R2D_MANTBITS && pos < cat; ++pos) {
             int j = cat - 1 - pos;
-            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * 3 + pos;
+#if PIPR_R2D_MANTTREE
+            int node = ((1 << pos) - 1) + prefix;
+            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * ((1 << PIPR_R2D_MANTBITS) - 1) + node;
+#else
+            int mctx = ((eb * (1 << PIPR_R2D_IBITS) + ib) * 16 + cat) * PIPR_R2D_MANTBITS + pos;
+#endif
             BinModel &m = mant_[(size_t)mctx];
+#if PIPR_R2D_BACKOFF
+            int bit = decode_pair(dec, m, mant_coarse_[(size_t)(cat * PIPR_R2D_MANTBITS + pos)]);
+#else
             int bit = dec.decode(m.p16());
             m.update(bit);
+#endif
+            prefix = (prefix << 1) | bit;
             if (bit) mag |= 1 << j;
         }
-        for (int j = cat - 4; j >= 0; --j) {
+        for (int j = cat - PIPR_R2D_MANTBITS - 1; j >= 0; --j) {
             if (dec.decode(32768)) mag |= 1 << j;
         }
         return sbit ? -mag : mag;
@@ -493,6 +1117,11 @@ private:
     std::vector<BinModel> sign_;
     std::vector<BinModel> cat_;
     std::vector<BinModel> mant_;
+#if PIPR_R2D_BACKOFF
+    std::vector<BinModel> sign_coarse_;
+    std::vector<BinModel> cat_coarse_;
+    std::vector<BinModel> mant_coarse_;
+#endif
 };
 
 struct ContextInfo {
@@ -505,12 +1134,24 @@ struct ContextInfo {
 };
 
 static inline ContextInfo context_info(const RasterModel &model, int x, int y, uint32_t cur, int pred) {
-    int ew = model.error_at(x - 1, y, cur);
-    int en = model.error_at(x, y - 1, cur);
-    int enw = model.error_at(x - 1, y - 1, cur);
-    int ene = model.error_at(x + 1, y - 1, cur);
-    int eww = model.error_at(x - 2, y, cur);
-    int enn = model.error_at(x, y - 2, cur);
+    int ew, en, enw, ene, eww, enn;
+    if (x >= 2 && x + 1 < (int)model.width() && y >= 2) {
+        const std::vector<int16_t> &errs = model.errors();
+        const uint32_t w = model.width();
+        ew = errs[(size_t)cur - 1];
+        en = errs[(size_t)cur - w];
+        enw = errs[(size_t)cur - w - 1];
+        ene = errs[(size_t)cur - w + 1];
+        eww = errs[(size_t)cur - 2];
+        enn = errs[(size_t)cur - 2 * w];
+    } else {
+        ew = model.error_at(x - 1, y, cur);
+        en = model.error_at(x, y - 1, cur);
+        enw = model.error_at(x - 1, y - 1, cur);
+        ene = model.error_at(x + 1, y - 1, cur);
+        eww = model.error_at(x - 2, y, cur);
+        enn = model.error_at(x, y - 2, cur);
+    }
     int energy = (2 * std::abs(ew) + 2 * std::abs(en) + std::abs(enw) +
                   std::abs(ene) + std::abs(eww) + std::abs(enn) + 3) / 7;
     ContextInfo ci;
@@ -528,6 +1169,7 @@ struct GeometryScore {
     uint32_t width = 0;
     double score = 1.0;
     double mean = 0.0;
+    double combined_score = 1.0;
 };
 
 template <typename Get>
@@ -557,6 +1199,90 @@ static GeometryScore scan_widths(Get get, size_t n, uint32_t minw, uint32_t maxw
         }
     }
     return best;
+}
+
+template <typename GetValue, typename GetHigh>
+static GeometryScore scan_widths16_combined(GetValue getv, GetHigh geth, size_t n, uint32_t minw, uint32_t maxw) {
+    GeometryScore best;
+    if (n < (size_t)maxw * 4 + 16) return best;
+    size_t start = (size_t)maxw * 3;
+    size_t avail = n > start + 4096 ? n - start - 8 : 0;
+    size_t step = std::max<size_t>(17, avail / 1536);
+    for (uint32_t w = minw; w <= maxw; ++w) {
+        double d0 = 0, dm = 0, dp = 0;
+        double h0 = 0, hm = 0, hp = 0;
+        uint32_t cnt = 0;
+        for (size_t i = start + w; i + 2 < n; i += step) {
+            int v = getv(i);
+            int hv = geth(i);
+            d0 += std::abs(v - getv(i - w));
+            dm += std::abs(v - getv(i - w + 1));
+            dp += std::abs(v - getv(i - w - 1));
+            h0 += std::abs(hv - geth(i - w));
+            hm += std::abs(hv - geth(i - w + 1));
+            hp += std::abs(hv - geth(i - w - 1));
+            ++cnt;
+        }
+        if (cnt < 32) continue;
+        d0 /= cnt; dm /= cnt; dp /= cnt;
+        h0 /= cnt; hm /= cnt; hp /= cnt;
+        double vscore = d0 / ((dm + dp) * 0.5 + 1.0);
+        double hscore = h0 / ((hm + hp) * 0.5 + 1.0);
+        double combined = vscore * hscore;
+        if (combined < best.combined_score) {
+            best.score = vscore;
+            best.combined_score = combined;
+            best.width = w;
+            best.mean = d0;
+        }
+    }
+    return best;
+}
+
+template <typename GetValue, typename GetHigh>
+static double width16_combined_score(GetValue getv, GetHigh geth, size_t n, uint32_t w, uint32_t maxw) {
+    if (!w || n < (size_t)maxw * 4 + 16) return 1.0;
+    size_t start = (size_t)maxw * 3;
+    size_t avail = n > start + 4096 ? n - start - 8 : 0;
+    size_t step = std::max<size_t>(17, avail / 1536);
+    double d0 = 0, dm = 0, dp = 0;
+    double h0 = 0, hm = 0, hp = 0;
+    uint32_t cnt = 0;
+    for (size_t i = start + w; i + 2 < n; i += step) {
+        int v = getv(i);
+        int hv = geth(i);
+        d0 += std::abs(v - getv(i - w));
+        dm += std::abs(v - getv(i - w + 1));
+        dp += std::abs(v - getv(i - w - 1));
+        h0 += std::abs(hv - geth(i - w));
+        hm += std::abs(hv - geth(i - w + 1));
+        hp += std::abs(hv - geth(i - w - 1));
+        ++cnt;
+    }
+    if (cnt < 32) return 1.0;
+    d0 /= cnt; dm /= cnt; dp /= cnt;
+    h0 /= cnt; hm /= cnt; hp /= cnt;
+    double vscore = d0 / ((dm + dp) * 0.5 + 1.0);
+    double hscore = h0 / ((hm + hp) * 0.5 + 1.0);
+    return vscore * hscore;
+}
+
+static inline void byte_parity_stats(const uint8_t *in, uint32_t len, uint32_t phase,
+                                     double &even_diff, double &odd_diff) {
+    even_diff = 0.0;
+    odd_diff = 0.0;
+    if (len < 8192) return;
+    size_t begin = std::min<size_t>(1024 + phase, len / 8);
+    size_t end = std::min<size_t>(len, begin + 131072);
+    uint32_t ne = 0, no = 0;
+    for (size_t off = begin + 3; off + 1 < end; off += 4) {
+        even_diff += std::abs((int)in[off - 1] - (int)in[off + 1]);
+        odd_diff += std::abs((int)in[off] - (int)in[off + 2]);
+        ++ne;
+        ++no;
+    }
+    if (ne) even_diff /= ne;
+    if (no) odd_diff /= no;
 }
 
 template <typename Get>
@@ -589,7 +1315,7 @@ static uint32_t detect_row_phase(Get get, size_t n, uint32_t width) {
 
 } // namespace detail
 
-inline Detection detect_raster(const uint8_t *in, uint32_t len) {
+inline Detection detect_raster(const uint8_t *in, uint32_t len, uint32_t width_hint = 0) {
     Detection out;
     if (!in || len < 24576) return out;
 
@@ -617,7 +1343,13 @@ inline Detection detect_raster(const uint8_t *in, uint32_t len) {
             size_t n = (len - phase) / 2;
             uint32_t maxw = (uint32_t)std::min<size_t>(4096, n / 8);
             if (maxw < 32) continue;
-            detail::GeometryScore gs = detail::scan_widths(get, n, 32, maxw);
+            uint32_t minw = 32;
+            if (width_hint >= 32) {
+                minw = width_hint > 24 ? width_hint - 24 : 32;
+                maxw = std::min(maxw, width_hint + 24);
+                if (maxw < minw) continue;
+            }
+            detail::GeometryScore gs = detail::scan_widths(get, n, minw, maxw);
             if (gs.width && gs.score < 0.985 && gs.mean < best_vertical) {
                 best_vertical = gs.mean;
                 gs16 = gs;
@@ -640,8 +1372,55 @@ inline Detection detect_raster(const uint8_t *in, uint32_t len) {
     detail::GeometryScore gs8;
     if (maxw8 >= 32) gs8 = detail::scan_widths(get8, len, 32, maxw8);
 
+    // True 16-bit rasters have alternating low/high byte planes with very
+    // different horizontal difference magnitudes.  An 8-bit image paired into
+    // spurious 16-bit samples has statistically identical even/odd byte lanes.
+    // This parity test is therefore much more reliable than using the width
+    // score alone to decide whether a byte-oriented harmonic is real.
+    double even0 = 0.0, odd0 = 0.0, even1 = 0.0, odd1 = 0.0;
+    detail::byte_parity_stats(in, len, 0, even0, odd0);
+    detail::byte_parity_stats(in, len, 1, even1, odd1);
+    double ratio0 = (std::max(even0, odd0) + 1.0) / (std::min(even0, odd0) + 1.0);
+    double ratio1 = (std::max(even1, odd1) + 1.0) / (std::min(even1, odd1) + 1.0);
+    bool strong16 = std::max(ratio0, ratio1) > 8.0;
+
+    if (strong16 && gs16.width) {
+        auto gethigh = [&](size_t i) -> int {
+            size_t off = (size_t)cc.phase + 2 * i + (cc.be ? 0u : 1u);
+            return off < len ? in[off] : 0;
+        };
+        uint32_t maxw16 = (uint32_t)std::min<size_t>(4096, n16 / 8);
+        uint32_t minw16 = 32;
+        if (width_hint >= 32) {
+            minw16 = width_hint > 24 ? width_hint - 24 : 32;
+            maxw16 = std::min(maxw16, width_hint + 24);
+        }
+        detail::GeometryScore refined = minw16 <= maxw16
+            ? detail::scan_widths16_combined(get16, gethigh, n16, minw16, maxw16)
+            : detail::GeometryScore{};
+        if (refined.width) {
+            // Noiseless or very smooth high-byte planes often make exact row
+            // harmonics (2w/3w/...) marginally better than the fundamental
+            // width under pointwise normalized scores.  Prefer a divisor when
+            // it is nearly as good; the causal predictor benefits from the
+            // smaller vertical reach and the compression difference is real.
+            for (uint32_t div = 4; div >= 2; --div) {
+                if (refined.width % div) continue;
+                uint32_t cand = refined.width / div;
+                if (cand < 32) continue;
+                double cs = detail::width16_combined_score(get16, gethigh, n16, cand, maxw16);
+                if (cs <= refined.combined_score * 1.15) {
+                    refined.width = cand;
+                    refined.combined_score = cs;
+                    break;
+                }
+            }
+            gs16 = refined;
+        }
+    }
+
     bool harmonic16 = gs16.width && gs8.width && gs8.width + 4 >= 2 * gs16.width && gs8.width <= 2 * gs16.width + 4 && gs16.score < 0.96;
-    bool use16 = gs16.width && gs16.score < 0.94 && (harmonic16 || gs16.score <= gs8.score + 0.015);
+    bool use16 = strong16 && gs16.width && (harmonic16 || gs16.score < 0.985);
     if (!use16 && !(gs8.width && gs8.score < 0.90)) return out;
 
     if (use16) {
@@ -689,8 +1468,11 @@ inline bool compress_raster(const uint8_t *in, uint32_t len, const Detection &de
     uint32_t avail = len - det.base;
     uint32_t pixels = avail / det.bpp;
     uint32_t trailing = avail % det.bpp;
-    if (!det.width || pixels < det.width * 4) return false;
+    if (!det.width || det.width > pixels / 4) return false;
     uint32_t maxval = det.bpp == 2 ? 65535u : 255u;
+#if PIPR_R2D_TEST_MAXVAL
+    maxval = PIPR_R2D_TEST_MAXVAL;
+#endif
 
     payload.clear();
     payload.reserve(len / 2 + 32);
@@ -713,17 +1495,21 @@ inline bool compress_raster(const uint8_t *in, uint32_t len, const Detection &de
         return (int)in[off] | ((int)in[off + 1] << 8);
     };
 
+    int xpos = 0;
+    int ypos = 0;
     for (uint32_t pos = 0; pos < pixels; ++pos) {
-        auto prep = model.prepare(pos);
+        auto prep = model.prepare_xy(pos, xpos, ypos);
         int pred = model.predict(prep);
         int actual = sample(pos);
         int err = actual - pred;
-        int x = (int)(pos % det.width);
-        int y = (int)(pos / det.width);
-        detail::ContextInfo ci = detail::context_info(model, x, y, pos, pred);
+        detail::ContextInfo ci = detail::context_info(model, xpos, ypos, pos, pred);
         coder.encode(enc, err, ci.eb, ci.ib, ci.cw, ci.cn, ci.sw, ci.sn);
         model.update(prep, actual, err);
         model.finish_pixel(pos, actual, err);
+        if (++xpos == (int)det.width) {
+            xpos = 0;
+            ++ypos;
+        }
     }
     for (uint32_t i = 0; i < trailing; ++i) bytes.encode(enc, in[len - trailing + i]);
     enc.finish();
@@ -744,8 +1530,11 @@ inline bool decompress_raster(const uint8_t *in, size_t in_len, uint8_t *out, ui
     uint32_t avail = raw_len - base;
     uint32_t pixels = avail / bpp;
     uint32_t trailing = avail % bpp;
-    if (pixels < width * 4) return false;
+    if (width > pixels / 4) return false;
     uint32_t maxval = bpp == 2 ? 65535u : 255u;
+#if PIPR_R2D_TEST_MAXVAL
+    maxval = PIPR_R2D_TEST_MAXVAL;
+#endif
 
     detail::RangeDecoder dec(in + pos, in_len - pos);
     detail::ByteTreeCoder bytes;
@@ -753,16 +1542,20 @@ inline bool decompress_raster(const uint8_t *in, size_t in_len, uint8_t *out, ui
 
     detail::RasterModel model(width, pixels, maxval);
     detail::ResidualCoder coder(bpp == 2 ? 15 : 7);
+    int xpos = 0;
+    int ypos = 0;
     for (uint32_t pi = 0; pi < pixels; ++pi) {
-        auto prep = model.prepare(pi);
+        auto prep = model.prepare_xy(pi, xpos, ypos);
         int pred = model.predict(prep);
-        int x = (int)(pi % width);
-        int y = (int)(pi / width);
-        detail::ContextInfo ci = detail::context_info(model, x, y, pi, pred);
+        detail::ContextInfo ci = detail::context_info(model, xpos, ypos, pi, pred);
         int err = coder.decode(dec, ci.eb, ci.ib, ci.cw, ci.cn, ci.sw, ci.sn);
         int actual = std::clamp(pred + err, 0, (int)maxval);
         model.update(prep, actual, err);
         model.finish_pixel(pi, actual, err);
+        if (++xpos == (int)width) {
+            xpos = 0;
+            ++ypos;
+        }
         size_t off = (size_t)base + (size_t)pi * bpp;
         if (bpp == 1) {
             out[off] = (uint8_t)actual;

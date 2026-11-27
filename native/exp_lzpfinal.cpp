@@ -24,6 +24,8 @@
 #include <string_view>
 #include "nctr_deflate.hpp"
 #include "pipr_qrecord.hpp"
+#include "pipr_raster2d.hpp"
+#include "pipr_varrec.hpp"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define LZPFINAL_HAVE_NEON 1
@@ -215,12 +217,20 @@ typedef Ppmd_Ref_Type(Byte)        CPpmd_Byte_Ref;
 
 #else
 
+  Z7_FORCE_INLINE static UInt32 Ppmd_LoadSuccessor32(const CPpmd_State *s) {
+    UInt32 v;
+    memcpy(&v, &s->Successor_0, sizeof(v));
+    return v;
+  }
+  Z7_FORCE_INLINE static void Ppmd_StoreSuccessor32(CPpmd_State *s, UInt32 v) {
+    memcpy(&s->Successor_0, &v, sizeof(v));
+  }
+
   #define Ppmd_GET_SUCCESSOR(p) \
-    ( (CPpmd_Void_Ref) ((p)->Successor_0 | ((UInt32)(p)->Successor_1 << 16)) )
+    ( (CPpmd_Void_Ref) Ppmd_LoadSuccessor32(p) )
 
   #define Ppmd_SET_SUCCESSOR(p, v) { \
-    (p)->Successor_0 = (UInt16)((UInt32)(v) /* & 0xFFFF */); \
-    (p)->Successor_1 = (UInt16)(((UInt32)(v) >> 16) /* & 0xFFFF */); }
+    Ppmd_StoreSuccessor32((p), (UInt32)(v)); }
 
 #endif
 
@@ -334,6 +344,8 @@ typedef struct
   Byte ExpEscape[16];
   CPpmd_See DummySee, See[24][32];
   UInt16 BinSumm[25][64];
+  UInt32 MaskTag[256];
+  UInt32 MaskGeneration;
 
 } CPpmd8;
 
@@ -351,9 +363,9 @@ void Ppmd8_Init(CPpmd8 *p, unsigned maxOrder, unsigned restoreMethod);
 #define Ppmd8_GetContext(p, ptr) Ppmd_GetPtr_Type(p, ptr, CPpmd8_Context)
 #define Ppmd8_GetStats(p, ctx)   Ppmd_GetPtr_Type(p, (ctx)->Union4.Stats, CPpmd_State)
 
-void Ppmd8_Update1(CPpmd8 *p);
-void Ppmd8_Update1_0(CPpmd8 *p);
-void Ppmd8_Update2(CPpmd8 *p);
+Z7_FORCE_INLINE static void Ppmd8_Update1(CPpmd8 *p);
+Z7_FORCE_INLINE static void Ppmd8_Update1_0(CPpmd8 *p);
+Z7_FORCE_INLINE static void Ppmd8_Update2(CPpmd8 *p);
 
 
 
@@ -367,7 +379,7 @@ void Ppmd8_Update2(CPpmd8 *p);
     + p->MinContext->Flags ]
 
 
-CPpmd_See *Ppmd8_MakeEscFreq(CPpmd8 *p, unsigned numMasked, UInt32 *scale);
+Z7_FORCE_INLINE static CPpmd_See *Ppmd8_MakeEscFreq(CPpmd8 *p, unsigned numMasked, UInt32 *scale);
 
 
 /* 20.01: the original PPMdI encoder and decoder probably could work incorrectly in some rare cases,
@@ -395,7 +407,7 @@ out:
 
 BoolInt Ppmd8_Init_RangeDec(CPpmd8 *p);
 #define Ppmd8_RangeDec_IsFinishedOK(p) ((p)->Code == 0)
-int Ppmd8_DecodeSymbol(CPpmd8 *p);
+int Ppmd8_DecodeSymbol(CPpmd8 *__restrict p);
 
 
 
@@ -408,7 +420,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p);
 
 #define Ppmd8_Init_RangeEnc(p) { (p)->Low = 0; (p)->Range = 0xFFFFFFFF; }
 void Ppmd8_Flush_RangeEnc(CPpmd8 *p);
-void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol);
+void Ppmd8_EncodeSymbol(CPpmd8 *__restrict p, int symbol);
 
 
 EXTERN_C_END
@@ -445,6 +457,16 @@ static const UInt16 PPMD8_kInitBinEsc[] = { 0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64
 #define STATS(ctx) Ppmd8_GetStats(p, ctx)
 #define ONE_STATE(ctx) Ppmd8Context_OneState(ctx)
 #define SUFFIX(ctx) CTX((ctx)->Suffix)
+
+Z7_FORCE_INLINE static UInt32 Ppmd8_REFB(const Byte *base, const void *ptr) {
+  return (UInt32)((const Byte *)ptr - base);
+}
+Z7_FORCE_INLINE static CPpmd8_Context *Ppmd8_CTXB(Byte *base, CPpmd8_Context_Ref ref) {
+  return (CPpmd8_Context *)(void *)(base + ref);
+}
+Z7_FORCE_INLINE static CPpmd_State *Ppmd8_STATSB(Byte *base, CPpmd8_Context *ctx) {
+  return (CPpmd_State *)(void *)(base + ctx->Union4.Stats);
+}
 
 typedef CPpmd8_Context * PPMD8_CTX_PTR;
 
@@ -491,6 +513,8 @@ void Ppmd8_Construct(CPpmd8 *p)
   }
 
   memcpy(p->ExpEscape, PPMD8_kExpEscape, 16);
+  memset(p->MaskTag, 0, sizeof(p->MaskTag));
+  p->MaskGeneration = 0;
 }
 
 
@@ -1003,11 +1027,20 @@ static void Refresh(CPpmd8 *p, PPMD8_CTX_PTR ctx, unsigned oldNU, unsigned scale
 }
 
 
-static void SWAP_STATES(CPpmd_State *t1, CPpmd_State *t2)
+Z7_FORCE_INLINE static void SWAP_STATES(CPpmd_State *t1, CPpmd_State *t2)
 {
-  CPpmd_State tmp = *t1;
-  *t1 = *t2;
-  *t2 = tmp;
+  UInt32 a0;
+  UInt16 a1;
+  UInt32 b0;
+  UInt16 b1;
+  memcpy(&a0, t1, 4);
+  memcpy(&a1, (Byte *)t1 + 4, 2);
+  memcpy(&b0, t2, 4);
+  memcpy(&b1, (Byte *)t2 + 4, 2);
+  memcpy(t1, &b0, 4);
+  memcpy((Byte *)t1 + 4, &b1, 2);
+  memcpy(t2, &a0, 4);
+  memcpy((Byte *)t2 + 4, &a1, 2);
 }
 
 
@@ -1273,9 +1306,10 @@ static void RestoreModel(CPpmd8 *p, PPMD8_CTX_PTR ctxError
 
 
 Z7_NO_INLINE
-static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State *s1, PPMD8_CTX_PTR c)
+static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *__restrict p, BoolInt skip, CPpmd_State *s1, PPMD8_CTX_PTR c)
 {
 
+  Byte *const base = p->Base;
   CPpmd_Byte_Ref upBranch = (CPpmd_Byte_Ref)SUCCESSOR(p->FoundState);
   Byte newSym, newFreq, flags;
   unsigned numPs = 0;
@@ -1288,13 +1322,13 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
   {
     CPpmd_Void_Ref successor;
     CPpmd_State *s;
-    c = SUFFIX(c);
+    c = Ppmd8_CTXB(base, c->Suffix);
     
     if (s1) { s = s1; s1 = NULL; }
     else if (c->NumStats != 0)
     {
       Byte sym = p->FoundState->Symbol;
-      for (s = STATS(c); s->Symbol != sym; s++);
+      for (s = Ppmd8_STATSB(base, c); s->Symbol != sym; s++);
       if (s->Freq < MAX_FREQ - 9) { s->Freq++; c->Union2.SummFreq++; }
     }
     else
@@ -1306,7 +1340,7 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
     if (successor != upBranch)
     {
 
-      c = CTX(successor);
+      c = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)successor);
       if (numPs == 0)
       {
         
@@ -1322,7 +1356,7 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
   
   
   
-  newSym = *(const Byte *)Ppmd8_GetPtr(p, upBranch);
+  newSym = *(const Byte *)(void *)(base + upBranch);
   upBranch++;
   flags = (Byte)(PPMD8_HiBitsFlag_4(p->FoundState->Symbol) + PPMD8_HiBitsFlag_3(newSym));
   
@@ -1332,7 +1366,7 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
   {
     UInt32 cf, s0;
     CPpmd_State *s;
-    for (s = STATS(c); s->Symbol != newSym; s++);
+    for (s = Ppmd8_STATSB(base, c); s->Symbol != newSym; s++);
     cf = (UInt32)s->Freq - 1;
     s0 = (UInt32)c->Union2.SummFreq - c->NumStats - cf;
     /*
@@ -1361,13 +1395,24 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
       if (!c1)
         return NULL;
     }
+    #ifdef MY_CPU_BE
     c1->Flags = flags;
     c1->NumStats = 0;
     c1->Union2.State2.Symbol = newSym;
     c1->Union2.State2.Freq = newFreq;
     Ppmd8State_SetSuccessor(ONE_STATE(c1), upBranch);
     c1->Suffix = REF(c);
-    Ppmd8State_SetSuccessor(ps[--numPs], REF(c1));
+    #else
+    {
+      const UInt32 w0 = ((UInt32)flags << 8) | ((UInt32)newSym << 16) | ((UInt32)newFreq << 24);
+      const UInt32 w1 = (UInt32)upBranch;
+      const UInt32 w2 = Ppmd8_REFB(base, c);
+      memcpy(c1, &w0, 4);
+      memcpy((Byte *)c1 + 4, &w1, 4);
+      memcpy((Byte *)c1 + 8, &w2, 4);
+    }
+    #endif
+    Ppmd8State_SetSuccessor(ps[--numPs], Ppmd8_REFB(base, c1));
     c = c1;
   }
   while (numPs != 0);
@@ -1482,19 +1527,21 @@ static PPMD8_CTX_PTR ReduceOrder(CPpmd8 *p, CPpmd_State *s1, PPMD8_CTX_PTR c)
 
 void Ppmd8_UpdateModel(CPpmd8 *p);
 Z7_NO_INLINE
-void Ppmd8_UpdateModel(CPpmd8 *p)
+void Ppmd8_UpdateModel(CPpmd8 *__restrict p)
 {
+  Byte *const base = p->Base;
+  CPpmd8_Context *const minContext = p->MinContext;
   CPpmd_Void_Ref maxSuccessor, minSuccessor = SUCCESSOR(p->FoundState);
   PPMD8_CTX_PTR c;
   unsigned s0, ns, fFreq = p->FoundState->Freq;
   Byte flag, fSymbol = p->FoundState->Symbol;
   {
   CPpmd_State *s = NULL;
-  if (p->FoundState->Freq < MAX_FREQ / 4 && p->MinContext->Suffix != 0)
+  if (p->FoundState->Freq < MAX_FREQ / 4 && minContext->Suffix != 0)
   {
     /* Update Freqs in Suffix Context */
 
-    c = SUFFIX(p->MinContext);
+    c = Ppmd8_CTXB(base, minContext->Suffix);
     
     if (c->NumStats == 0)
     {
@@ -1505,7 +1552,7 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
     else
     {
       Byte sym = p->FoundState->Symbol;
-      s = STATS(c);
+      s = Ppmd8_STATSB(base, c);
 
       if (s->Symbol != sym)
       {
@@ -1571,7 +1618,7 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
     }
     minSuccessor = REF(cs);
   }
-  else if ((Byte *)Ppmd8_GetPtr(p, minSuccessor) < p->UnitsStart)
+  else if ((const Byte *)(void *)(base + minSuccessor) < p->UnitsStart)
   {
     PPMD8_CTX_PTR cs = Ppmd8_CreateSuccessors(p, False, s, p->MinContext);
     if (!cs)
@@ -1625,9 +1672,9 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
   
   
   flag = (Byte)(PPMD8_HiBitsFlag_3(fSymbol));
-  s0 = p->MinContext->Union2.SummFreq - (ns = p->MinContext->NumStats) - fFreq;
+  s0 = minContext->Union2.SummFreq - (ns = minContext->NumStats) - fFreq;
   
-  for (; c != p->MinContext; c = SUFFIX(c))
+  for (; c != minContext; c = Ppmd8_CTXB(base, c->Suffix))
   {
     unsigned ns1;
     UInt32 sum;
@@ -1648,10 +1695,10 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
             RESTORE_MODEL(c, CTX(minSuccessor));
             return;
           }
-          oldPtr = STATS(c);
+          oldPtr = Ppmd8_STATSB(base, c);
           MEM_12_CPY(ptr, oldPtr, oldNU)
           Ppmd8_InsertNode(p, oldPtr, i);
-          c->Union4.Stats = STATS_REF(ptr);
+          c->Union4.Stats = (CPpmd_State_Ref)Ppmd8_REFB(base, ptr);
         }
       }
       sum = c->Union2.SummFreq;
@@ -1679,7 +1726,7 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
         s->Successor_1 = c->Union4.State4.Successor_1;
         // Ppmd8State_SetSuccessor(s, c->Union4.Stats);  // call it only for debug purposes to check the order of
                                               // (Successor_0 and Successor_1) in LE/BE.
-        c->Union4.Stats = REF(s);
+        c->Union4.Stats = (CPpmd_State_Ref)Ppmd8_REFB(base, s);
         if (freq < MAX_FREQ / 4 - 1)
           freq <<= 1;
         else
@@ -1692,7 +1739,7 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
     }
 
     {
-      CPpmd_State *s = STATS(c) + ns1 + 1;
+      CPpmd_State *s = Ppmd8_STATSB(base, c) + ns1 + 1;
       UInt32 cf = 2 * (sum + 6) * (UInt32)fFreq;
       UInt32 sf = (UInt32)s0 + sum;
       s->Symbol = fSymbol;
@@ -1716,7 +1763,7 @@ void Ppmd8_UpdateModel(CPpmd8 *p)
     }
 
   }
-  p->MaxContext = p->MinContext = CTX(minSuccessor);
+  p->MaxContext = p->MinContext = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)minSuccessor);
 }
   
 
@@ -1844,7 +1891,7 @@ static void Ppmd8_Rescale(CPpmd8 *p)
 }
 
 
-CPpmd_See *Ppmd8_MakeEscFreq(CPpmd8 *p, unsigned numMasked1, UInt32 *escFreq)
+Z7_FORCE_INLINE static CPpmd_See *Ppmd8_MakeEscFreq(CPpmd8 *p, unsigned numMasked1, UInt32 *escFreq)
 {
   CPpmd_See *see;
   const CPpmd8_Context *mc = p->MinContext;
@@ -1874,7 +1921,7 @@ CPpmd_See *Ppmd8_MakeEscFreq(CPpmd8 *p, unsigned numMasked1, UInt32 *escFreq)
 }
 
  
-static void Ppmd8_NextContext(CPpmd8 *p)
+Z7_FORCE_INLINE static void Ppmd8_NextContext(CPpmd8 *p)
 {
   PPMD8_CTX_PTR c = CTX(SUCCESSOR(p->FoundState));
   if (p->OrderFall == 0 && (const Byte *)c >= p->UnitsStart)
@@ -1884,7 +1931,7 @@ static void Ppmd8_NextContext(CPpmd8 *p)
 }
  
 
-void Ppmd8_Update1(CPpmd8 *p)
+Z7_FORCE_INLINE static void Ppmd8_Update1(CPpmd8 *p)
 {
   CPpmd_State *s = p->FoundState;
   unsigned freq = s->Freq;
@@ -1902,7 +1949,7 @@ void Ppmd8_Update1(CPpmd8 *p)
 }
 
 
-void Ppmd8_Update1_0(CPpmd8 *p)
+Z7_FORCE_INLINE static void Ppmd8_Update1_0(CPpmd8 *p)
 {
   CPpmd_State *s = p->FoundState;
   CPpmd8_Context *mc = p->MinContext;
@@ -1930,7 +1977,7 @@ void Ppmd8_UpdateBin(CPpmd8 *p)
 }
 */
 
-void Ppmd8_Update2(CPpmd8 *p)
+Z7_FORCE_INLINE static void Ppmd8_Update2(CPpmd8 *p)
 {
   CPpmd_State *s = p->FoundState;
   unsigned freq = s->Freq;
@@ -1993,16 +2040,35 @@ This code is based on:
 
 
 
+struct Ppmd8_RangeLocalState {
+  UInt32 Range;
+  UInt32 Low;
+  UInt32 Code;
+};
+
+struct Ppmd8_RangeLocalStore {
+  CPpmd8 *p;
+  Ppmd8_RangeLocalState *s;
+  ~Ppmd8_RangeLocalStore() {
+    p->Range = s->Range;
+    p->Low = s->Low;
+    p->Code = s->Code;
+  }
+};
+
 #define kTop ((UInt32)1 << 24)
 #define kBot ((UInt32)1 << 15)
 
-#define WRITE_BYTE(p) IByteOut_Write(p->Stream.Out, (Byte)(p->Low >> 24))
+#define WRITE_BYTE(pp) IByteOut_Write((pp)->Stream.Out, (Byte)(R->Low >> 24))
 
 void Ppmd8_Flush_RangeEnc(CPpmd8 *p)
 {
+  Ppmd8_RangeLocalState rc_obj{p->Range, p->Low, p->Code};
+  Ppmd8_RangeLocalState *rc = &rc_obj;
+  Ppmd8_RangeLocalStore rc_store{p, rc};
   unsigned i;
-  for (i = 0; i < 4; i++, p->Low <<= 8 )
-    WRITE_BYTE(p);
+  for (i = 0; i < 4; i++, rc->Low <<= 8 )
+    IByteOut_Write(p->Stream.Out, (Byte)(rc->Low >> 24));
 }
 
 
@@ -2010,10 +2076,10 @@ void Ppmd8_Flush_RangeEnc(CPpmd8 *p)
 
 
 
-#define RC_NORM(p) \
-  while ((p->Low ^ (p->Low + p->Range)) < kTop \
-    || (p->Range < kBot && ((p->Range = (0 - p->Low) & (kBot - 1)), 1))) \
-    { WRITE_BYTE(p); p->Range <<= 8; p->Low <<= 8; }
+#define RC_NORM(pp) \
+  while ((R->Low ^ (R->Low + R->Range)) < kTop \
+    || (R->Range < kBot && ((R->Range = (0 - R->Low) & (kBot - 1)), 1))) \
+    { WRITE_BYTE(pp); R->Range <<= 8; R->Low <<= 8; }
 
 
 
@@ -2034,18 +2100,18 @@ void Ppmd8_Flush_RangeEnc(CPpmd8 *p)
 // #define RC_PRE(total) p->Range /= total;
 // #define RC_PRE(total)
 
-#define R p
+#define R rc
 
 
 
 
 Z7_FORCE_INLINE
 // Z7_NO_INLINE
-static void Ppmd8_RangeEnc_Encode(CPpmd8 *p, UInt32 start, UInt32 size, UInt32 total)
+static void Ppmd8_RangeEnc_Encode(Ppmd8_RangeLocalState *rc, UInt32 start, UInt32 size, UInt32 total)
 {
   R->Low += start * (R->Range /= total);
   R->Range *= size;
-  RC_NORM_LOCAL(R)
+  RC_NORM_LOCAL(p)
 }
 
 
@@ -2057,7 +2123,7 @@ static void Ppmd8_RangeEnc_Encode(CPpmd8 *p, UInt32 start, UInt32 size, UInt32 t
 
 
 
-#define RC_Encode(start, size, total)  Ppmd8_RangeEnc_Encode(p, start, size, total);
+#define RC_Encode(start, size, total)  Ppmd8_RangeEnc_Encode(rc, start, size, total);
 #define RC_EncodeFinal(start, size, total)  RC_Encode(start, size, total)  RC_NORM_REMOTE(p)
 
 #define CTX(ref) ((CPpmd8_Context *)Ppmd8_GetContext(p, ref))
@@ -2067,22 +2133,26 @@ static void Ppmd8_RangeEnc_Encode(CPpmd8 *p, UInt32 start, UInt32 size, UInt32 t
 
 void Ppmd8_UpdateModel(CPpmd8 *p);
 
-#define MASK(sym)  ((Byte *)charMask)[sym]
+#define MASK(sym)  ((Byte)(0 - (p->MaskTag[(sym)] != p->MaskGeneration)))
+#define MASK0(sym) (p->MaskTag[(sym)] = p->MaskGeneration)
 
 // Z7_FORCE_INLINE
 // static
-void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
+void Ppmd8_EncodeSymbol(CPpmd8 *__restrict p, int symbol)
 {
-  size_t charMask[256 / sizeof(size_t)];
+  Ppmd8_RangeLocalState rc_obj{p->Range, p->Low, p->Code};
+  Ppmd8_RangeLocalState *rc = &rc_obj;
+  Ppmd8_RangeLocalStore rc_store{p, rc};
+  Byte *const base = p->Base;
   
   if (p->MinContext->NumStats != 0)
   {
-    CPpmd_State *s = Ppmd8_GetStats(p, p->MinContext);
+    CPpmd_State *s = Ppmd8_STATSB(base, p->MinContext);
     UInt32 sum;
     unsigned i;
     UInt32 summFreq = p->MinContext->Union2.SummFreq;
     
-    PPMD8_CORRECT_SUM_RANGE(p, summFreq)
+    PPMD8_CORRECT_SUM_RANGE(rc, summFreq)
 
     // RC_PRE(summFreq);
 
@@ -2115,20 +2185,20 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
     RC_Encode(sum, summFreq - sum, summFreq)
     
     
-    PPMD_SetAllBitsIn256Bytes(charMask)
+    p->MaskGeneration++;
     // MASK(s->Symbol) = 0;
     // i = p->MinContext->NumStats;
     // do { MASK((--s)->Symbol) = 0; } while (--i);
     {
-      CPpmd_State *s2 = Ppmd8_GetStats(p, p->MinContext);
-      MASK(s->Symbol) = 0;
+      CPpmd_State *s2 = Ppmd8_STATSB(base, p->MinContext);
+      MASK0(s->Symbol);
       do
       {
         const unsigned sym0 = s2[0].Symbol;
         const unsigned sym1 = s2[1].Symbol;
         s2 += 2;
-        MASK(sym0) = 0;
-        MASK(sym1) = 0;
+        MASK0(sym0);
+        MASK0(sym1);
       }
       while (s2 < s);
     }
@@ -2145,13 +2215,13 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
       *prob = (UInt16)(pr + (1 << PPMD_INT_BITS));
       // RangeEnc_EncodeBit_0(p, bound);
       R->Range = bound;
-      RC_NORM(R)
+      RC_NORM(p)
 
       // p->FoundState = s;
       // Ppmd8_UpdateBin(p);
       {
         const unsigned freq = s->Freq;
-        CPpmd8_Context *c = CTX(SUCCESSOR(s));
+        CPpmd8_Context *c = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)SUCCESSOR(s));
         p->FoundState = s;
         p->PrevSuccess = 1;
         p->RunLength++;
@@ -2170,10 +2240,10 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
     // RangeEnc_EncodeBit_1(p, bound);
     R->Low += bound;
     R->Range = (R->Range & ~((UInt32)PPMD_BIN_SCALE - 1)) - bound;
-    RC_NORM_LOCAL(R)
+    RC_NORM_LOCAL(p)
 
-    PPMD_SetAllBitsIn256Bytes(charMask)
-    MASK(s->Symbol) = 0;
+    p->MaskGeneration++;
+    MASK0(s->Symbol);
     p->PrevSuccess = 0;
   }
 
@@ -2195,7 +2265,7 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
       p->OrderFall++;
       if (!mc->Suffix)
         return; /* EndMarker (symbol = -1) */
-      mc = Ppmd8_GetContext(p, mc->Suffix);
+      mc = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)mc->Suffix);
 
     }
     while (mc->NumStats == numMasked);
@@ -2227,7 +2297,7 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
     
     
     
-    s = Ppmd8_GetStats(p, p->MinContext);
+    s = Ppmd8_STATSB(base, p->MinContext);
     sum = 0;
     i = (unsigned)p->MinContext->NumStats + 1;
 
@@ -2261,7 +2331,7 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
           while (--num2);
         }
 
-        PPMD8_CORRECT_SUM_RANGE(p, sum)
+        PPMD8_CORRECT_SUM_RANGE(rc, sum)
 
         RC_EncodeFinal(low, freq, sum)
         Ppmd8_Update2(p);
@@ -2275,22 +2345,22 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
     {
       UInt32 total = sum + escFreq;
       see->Summ = (UInt16)(see->Summ + total);
-      PPMD8_CORRECT_SUM_RANGE(p, total)
+      PPMD8_CORRECT_SUM_RANGE(rc, total)
 
       RC_Encode(sum, total - sum, total)
     }
 
     {
-      const CPpmd_State *s2 = Ppmd8_GetStats(p, p->MinContext);
+      const CPpmd_State *s2 = Ppmd8_STATSB(base, p->MinContext);
       s--;
-      MASK(s->Symbol) = 0;
+      MASK0(s->Symbol);
       do
       {
         const unsigned sym0 = s2[0].Symbol;
         const unsigned sym1 = s2[1].Symbol;
         s2 += 2;
-        MASK(sym0) = 0;
-        MASK(sym1) = 0;
+        MASK0(sym0);
+        MASK0(sym1);
       }
       while (s2 < s);
     }
@@ -2320,6 +2390,7 @@ void Ppmd8_EncodeSymbol(CPpmd8 *p, int symbol)
 #undef CTX
 #undef SUCCESSOR
 #undef MASK
+#undef MASK0
 /* Ppmd8Dec.c -- Ppmd8 (PPMdI) Decoder
 2023-09-07 : Igor Pavlov : Public domain
 This code is based on:
@@ -2345,31 +2416,31 @@ BoolInt Ppmd8_Init_RangeDec(CPpmd8 *p)
   return (p->Code < 0xFFFFFFFF);
 }
 
-#define RC_NORM(p) \
-  while ((p->Low ^ (p->Low + p->Range)) < kTop \
-    || (p->Range < kBot && ((p->Range = (0 - p->Low) & (kBot - 1)), 1))) { \
-      p->Code = (p->Code << 8) | READ_BYTE(p); \
-      p->Range <<= 8; p->Low <<= 8; }
+#define RC_NORM(pp) \
+  while ((R->Low ^ (R->Low + R->Range)) < kTop \
+    || (R->Range < kBot && ((R->Range = (0 - R->Low) & (kBot - 1)), 1))) { \
+      R->Code = (R->Code << 8) | READ_BYTE(pp); \
+      R->Range <<= 8; R->Low <<= 8; }
 
 // we must use only one type of Normalization from two: LOCAL or REMOTE
 #define RC_NORM_LOCAL(p)    // RC_NORM(p)
 #define RC_NORM_REMOTE(p)   RC_NORM(p)
 
-#define R p
+#define R rc
 
 Z7_FORCE_INLINE
 // Z7_NO_INLINE
-static void Ppmd8_RD_Decode(CPpmd8 *p, UInt32 start, UInt32 size)
+static void Ppmd8_RD_Decode(Ppmd8_RangeLocalState *rc, UInt32 start, UInt32 size)
 {
   start *= R->Range;
   R->Low += start;
   R->Code -= start;
   R->Range *= size;
-  RC_NORM_LOCAL(R)
+  RC_NORM_LOCAL(rc)
 }
 
-#define RC_Decode(start, size)  Ppmd8_RD_Decode(p, start, size);
-#define RC_DecodeFinal(start, size)  RC_Decode(start, size)  RC_NORM_REMOTE(R)
+#define RC_Decode(start, size)  Ppmd8_RD_Decode(rc, start, size);
+#define RC_DecodeFinal(start, size)  RC_Decode(start, size)  RC_NORM_REMOTE(p)
 #define RC_GetThreshold(total)  (R->Code / (R->Range /= (total)))
 
 
@@ -2378,21 +2449,25 @@ static void Ppmd8_RD_Decode(CPpmd8 *p, UInt32 start, UInt32 size)
 #define SUCCESSOR(p) Ppmd_GET_SUCCESSOR(p)
 void Ppmd8_UpdateModel(CPpmd8 *p);
 
-#define MASK(sym)  ((Byte *)charMask)[sym]
+#define MASK(sym)  ((Byte)(0 - (p->MaskTag[(sym)] != p->MaskGeneration)))
+#define MASK0(sym) (p->MaskTag[(sym)] = p->MaskGeneration)
 
 
-int Ppmd8_DecodeSymbol(CPpmd8 *p)
+int Ppmd8_DecodeSymbol(CPpmd8 *__restrict p)
 {
-  size_t charMask[256 / sizeof(size_t)];
+  Ppmd8_RangeLocalState rc_obj{p->Range, p->Low, p->Code};
+  Ppmd8_RangeLocalState *rc = &rc_obj;
+  Ppmd8_RangeLocalStore rc_store{p, rc};
+  Byte *const base = p->Base;
 
   if (p->MinContext->NumStats != 0)
   {
-    CPpmd_State *s = Ppmd8_GetStats(p, p->MinContext);
+    CPpmd_State *s = Ppmd8_STATSB(base, p->MinContext);
     unsigned i;
     UInt32 count, hiCnt;
     UInt32 summFreq = p->MinContext->Union2.SummFreq;
 
-    PPMD8_CORRECT_SUM_RANGE(p, summFreq)
+    PPMD8_CORRECT_SUM_RANGE(rc, summFreq)
 
 
     count = RC_GetThreshold(summFreq);
@@ -2432,19 +2507,19 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
     RC_Decode(hiCnt, summFreq - hiCnt)
     
     
-    PPMD_SetAllBitsIn256Bytes(charMask)
+    p->MaskGeneration++;
     // i = p->MinContext->NumStats - 1;
     // do { MASK((--s)->Symbol) = 0; } while (--i);
     {
-      CPpmd_State *s2 = Ppmd8_GetStats(p, p->MinContext);
-      MASK(s->Symbol) = 0;
+      CPpmd_State *s2 = Ppmd8_STATSB(base, p->MinContext);
+      MASK0(s->Symbol);
       do
       {
         const unsigned sym0 = s2[0].Symbol;
         const unsigned sym1 = s2[1].Symbol;
         s2 += 2;
-        MASK(sym0) = 0;
-        MASK(sym1) = 0;
+        MASK0(sym0);
+        MASK0(sym1);
       }
       while (s2 < s);
     }
@@ -2464,7 +2539,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
       
       // RangeDec_DecodeBit0(size0);
       R->Range = size0;
-      RC_NORM(R)
+      RC_NORM(p)
       
       
         
@@ -2472,7 +2547,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
       // Ppmd8_UpdateBin(p);
       {
         unsigned freq = s->Freq;
-        CPpmd8_Context *c = CTX(SUCCESSOR(s));
+        CPpmd8_Context *c = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)SUCCESSOR(s));
         sym = s->Symbol;
         p->FoundState = s;
         p->PrevSuccess = 1;
@@ -2494,10 +2569,10 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
     R->Low += size0;
     R->Code -= size0;
     R->Range = (R->Range & ~((UInt32)PPMD_BIN_SCALE - 1)) - size0;
-    RC_NORM_LOCAL(R)
+    RC_NORM_LOCAL(p)
     
-    PPMD_SetAllBitsIn256Bytes(charMask)
-    MASK(Ppmd8Context_OneState(p->MinContext)->Symbol) = 0;
+    p->MaskGeneration++;
+    MASK0(Ppmd8Context_OneState(p->MinContext)->Symbol);
     p->PrevSuccess = 0;
   }
   
@@ -2509,7 +2584,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
     CPpmd_See *see;
     CPpmd8_Context *mc;
     unsigned numMasked;
-    RC_NORM_REMOTE(R)
+    RC_NORM_REMOTE(p)
     mc = p->MinContext;
     numMasked = mc->NumStats;
     
@@ -2518,11 +2593,11 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
       p->OrderFall++;
       if (!mc->Suffix)
         return PPMD8_SYM_END;
-      mc = Ppmd8_GetContext(p, mc->Suffix);
+      mc = Ppmd8_CTXB(base, (CPpmd8_Context_Ref)mc->Suffix);
     }
     while (mc->NumStats == numMasked);
     
-    s = Ppmd8_GetStats(p, mc);
+    s = Ppmd8_STATSB(base, mc);
 
     {
       unsigned num = (unsigned)mc->NumStats + 1;
@@ -2556,7 +2631,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
     {
       Byte sym;
       // Ppmd_See_UPDATE(see) // new (see->Summ) value can overflow over 16-bits in some rare cases
-      s = Ppmd8_GetStats(p, p->MinContext);
+      s = Ppmd8_STATSB(base, p->MinContext);
       hiCnt = count;
 
       
@@ -2587,11 +2662,11 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
     // new (see->Summ) value can overflow over 16-bits in some rare cases
     see->Summ = (UInt16)(see->Summ + freqSum);
     
-    s = Ppmd8_GetStats(p, p->MinContext);
+    s = Ppmd8_STATSB(base, p->MinContext);
     s2 = s + p->MinContext->NumStats + 1;
     do
     {
-      MASK(s->Symbol) = 0;
+      MASK0(s->Symbol);
       s++;
     }
     while (s != s2);
@@ -2613,6 +2688,7 @@ int Ppmd8_DecodeSymbol(CPpmd8 *p)
 #undef CTX
 #undef SUCCESSOR
 #undef MASK
+#undef MASK0
 
 // ---------------------------------------------------------------------------
 // Memory and byte-stream adapters for the embedded PPMd core.
@@ -2667,6 +2743,8 @@ static constexpr uint8_t METHOD_ZIPRECOMP = 9;
 static constexpr uint8_t METHOD_COLUMNAR = 10;
 static constexpr uint8_t METHOD_PPM_WARM = 11;
 static constexpr uint8_t METHOD_QRECORD = 12;
+static constexpr uint8_t METHOD_RASTER2D = 13;
+static constexpr uint8_t METHOD_VARREC = 14;
 
 struct EncodedBlock {
     uint8_t method;
@@ -5378,6 +5456,19 @@ static bool decompress_u16raster_block(const uint8_t *in, size_t in_len, uint8_t
 }
 
 
+static inline std::vector<uint8_t> compress_raster2d_block(const uint8_t *in, uint32_t len, uint32_t width_hint) {
+    const pipr_raster2d::Detection det = pipr_raster2d::detect_raster(in, len, width_hint);
+    if (!det.valid) return {};
+    std::vector<uint8_t> payload;
+    if (!pipr_raster2d::compress_raster(in, len, det, payload)) return {};
+    return payload;
+}
+
+static inline bool decompress_raster2d_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    return pipr_raster2d::decompress_raster(in, in_len, out, raw_len);
+}
+
+
 // ---------------------------------------------------------------------------
 // Generalized scientific fixed-record lane.  The transform itself lives in
 // pipr_fusion::qrecord so the balanced and fast embedded engines share exactly
@@ -5457,7 +5548,7 @@ static bool decompress_qrecord_fastcm(const uint8_t *in, size_t in_len, uint8_t 
         out[i] = (uint8_t)b;
         prev = b;
     }
-    return true;
+    return dec.finished_exactly();
 }
 
 static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len,
@@ -5532,6 +5623,154 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
     if (!ok) return false;
     return qr::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
                                  info.fields, out);
+}
+
+// ---------------------------------------------------------------------------
+// Variable-length binary-record lane.  The generalized framing/schema transform
+// is shared with the balanced tier.  Its transposed planes have a different
+// statistical shape from qrecord's sparse varints: exact-order-1 and quantized
+// byte contexts each win in different regions.  A tiny deterministic adaptive
+// linear mixer (updated identically after encode/decode) captures that without
+// paying for a full neural CM.  Shift/rate constants are wire-format fixed.
+// ---------------------------------------------------------------------------
+
+static inline int varrec_clamp_mixer_weight(int w) noexcept {
+    return std::max(0, std::min(4096, w));
+}
+
+static inline int varrec_mix_probability(uint32_t p1, uint32_t p2, int w) noexcept {
+    const int diff = (int)p2 - (int)p1;
+    const int pm = (int)p1 + ((w * diff) >> 12);
+    return std::max(16, std::min(4080, pm));
+}
+
+static inline void varrec_update_mixer(int16_t &ww, uint32_t p1, uint32_t p2,
+                                       unsigned bit, int pm) noexcept {
+    const int diff = (int)p2 - (int)p1;
+    const int err = ((int)(1 - bit) << 12) - pm;
+    ww = (int16_t)varrec_clamp_mixer_weight((int)ww + ((err * diff) >> 13));
+}
+
+static std::vector<uint8_t> compress_varrec_fastcm(const uint8_t *in, uint32_t len) {
+    FastRangeEnc enc;
+    std::vector<uint16_t> full_ctx(256 * 255, 2048);
+    std::vector<uint16_t> class_ctx(64 * 255, 2048);
+    std::vector<int16_t> mixer_w(256 * 255, 2048);
+    unsigned prev = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint8_t b = in[i];
+        const unsigned pc = qrecord_byte_class(prev);
+        int prefix = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const unsigned bit = (b >> (7 - bp)) & 1u;
+            const int node = qrecord_bit_node(bp, prefix);
+            const size_t fi = (size_t)prev * 255 + node;
+            uint16_t &full = full_ctx[fi];
+            uint16_t &cls = class_ctx[pc * 255 + node];
+            const uint32_t p1 = full, p2 = cls;
+            const int pm = varrec_mix_probability(p1, p2, mixer_w[fi]);
+            enc.encode_bit_p((uint32_t)pm, bit);
+            varrec_update_mixer(mixer_w[fi], p1, p2, bit, pm);
+            fast_adapt_bit(full, bit, 5);
+            fast_adapt_bit(cls, bit, 5);
+            prefix = (prefix << 1) | (int)bit;
+        }
+        prev = b;
+    }
+    enc.finish();
+    return std::move(enc.out);
+}
+
+static bool decompress_varrec_fastcm(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    FastRangeDec dec(in, in_len);
+    std::vector<uint16_t> full_ctx(256 * 255, 2048);
+    std::vector<uint16_t> class_ctx(64 * 255, 2048);
+    std::vector<int16_t> mixer_w(256 * 255, 2048);
+    unsigned prev = 0;
+    for (uint32_t i = 0; i < raw_len; ++i) {
+        const unsigned pc = qrecord_byte_class(prev);
+        int prefix = 0;
+        unsigned b = 0;
+        for (int bp = 0; bp < 8; ++bp) {
+            const int node = qrecord_bit_node(bp, prefix);
+            const size_t fi = (size_t)prev * 255 + node;
+            uint16_t &full = full_ctx[fi];
+            uint16_t &cls = class_ctx[pc * 255 + node];
+            const uint32_t p1 = full, p2 = cls;
+            const int pm = varrec_mix_probability(p1, p2, mixer_w[fi]);
+            const unsigned bit = dec.decode_bit_p((uint32_t)pm);
+            varrec_update_mixer(mixer_w[fi], p1, p2, bit, pm);
+            fast_adapt_bit(full, bit, 5);
+            fast_adapt_bit(cls, bit, 5);
+            b = (b << 1) | bit;
+            prefix = (prefix << 1) | (int)bit;
+        }
+        out[i] = (uint8_t)b;
+        prev = b;
+    }
+    return dec.finished_exactly();
+}
+
+static std::vector<uint8_t> compress_varrec_block(const uint8_t *in, uint32_t len) {
+    namespace vr = pipr_fusion::varrec;
+    vr::Detected det = vr::detect(in, len);
+    if (det.frames.empty()) return {};
+    std::vector<uint8_t> xfm;
+    if (!vr::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
+
+    std::vector<uint8_t> cm = compress_varrec_fastcm(xfm.data(), (uint32_t)xfm.size());
+    if (cm.empty()) return {};
+    std::vector<uint8_t> best = std::move(cm);
+    uint8_t codec = 1;
+
+    // Plane transposition exposes long multi-byte grammar repetitions on some
+    // tagged formats.  The cheap exact order-1 entropy statistic reliably
+    // separates that regime from noisy numeric databases, so only the former
+    // pays for the order-16 PPM candidate.
+    const double h1 = pipr_fusion::qrecord::order1_entropy_bytes(xfm.data(), xfm.size());
+    if (h1 * 20.0 < (double)xfm.size() * 9.0) {
+        std::vector<uint8_t> ppmx = compress_ppm_block(xfm.data(), (uint32_t)xfm.size(), 16);
+        if (!ppmx.empty() && ppmx.size() < best.size()) {
+            best = std::move(ppmx);
+            codec = 3;
+        }
+    }
+    if (best.size() * 4 > xfm.size() * 3) {
+        std::vector<uint8_t> lzx = compress_lz_block_chain(xfm.data(), (uint32_t)xfm.size(), 16);
+        if (!lzx.empty() && lzx.size() < best.size()) {
+            best = std::move(lzx);
+            codec = 2;
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(best.size() + 16 + det.ops.size() * 24);
+    out.push_back(codec);
+    vr::serialize_header(out, det, (uint32_t)xfm.size());
+    out.insert(out.end(), best.begin(), best.end());
+    return out;
+}
+
+static bool decompress_varrec_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    namespace vr = pipr_fusion::varrec;
+    if (!in || in_len < 4) return false;
+    const uint8_t codec = in[0];
+    vr::PayloadInfo info;
+    if (!vr::parse_header(in + 1, in_len - 1, info)) return false;
+    const size_t payload_off = 1 + info.header_len;
+    if (payload_off >= in_len || info.row_count > raw_len) return false;
+    const uint64_t max_xfm = (uint64_t)raw_len * 4 + 4096;
+    if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
+    std::vector<uint8_t> xfm(info.xfm_len);
+    const uint8_t *payload = in + payload_off;
+    const size_t payload_len = in_len - payload_off;
+    bool ok = false;
+    if (codec == 1) ok = decompress_varrec_fastcm(payload, payload_len, xfm.data(), info.xfm_len);
+    else if (codec == 2) ok = decompress_lz_block(payload, payload_len, xfm.data(), info.xfm_len);
+    else if (codec == 3) ok = decompress_ppm_block(payload, payload_len, xfm.data(), info.xfm_len, 16);
+    else return false;
+    if (!ok) return false;
+    return vr::inverse_transform(xfm.data(), xfm.size(), raw_len, info, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -7569,7 +7808,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
 
     size_t best_size = len;
     uint8_t best_method = METHOD_STORE;
-    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r, columnar, qrecord;
+    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r, columnar, qrecord, raster2d, varrec;
 
     const U16DetectResult u16det = detect_u16_raster(in, len);
 
@@ -7590,9 +7829,19 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         analyze_block_sample(in + zstart, zend - zstart, zentropy, znul, zctrl, zbranch);
     }
     const bool fast_container = has_zip && (uint64_t)(zend - zstart) * 3 >= (uint64_t)len && zentropy > 7.3;
+    bool varrec_lock = false;
+    if (len >= 12288 && !u16det.ok && !fast_container && !random_like && !text_like) {
+        varrec = compress_varrec_block(in, len);
+        varrec_lock = !varrec.empty() && varrec.size() * 4 < len;
+        if (varrec_lock) {
+            best_size = varrec.size();
+            best_method = METHOD_VARREC;
+        }
+    }
+
     bool qrecord_lock = false;
     double qrecord_h1_ratio = 0.0;
-    if (len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
+    if (!varrec_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
         const pipr_fusion::qrecord::Detected qdet = pipr_fusion::qrecord::detect_phase(in, len);
         if (qdet.stride) {
             qrecord = compress_qrecord_block(in, len, qdet, &qrecord_h1_ratio);
@@ -7612,7 +7861,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
                                      (qrecord_lock && qrecord_h1_ratio > 0.70 &&
                                       qrecord.size() * 5 < (size_t)len * 3);
     bool columnar_lock = false;
-    if (!qrecord_smooth_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
+    if (!varrec_lock && !qrecord_smooth_lock && len >= 8192 && !u16det.ok && !fast_container && !random_like && !text_like) {
         const ColumnarDetect coldet = detect_columnar_records(in, len);
         if (coldet.stride) {
             columnar = compress_columnar_block(in, len, coldet);
@@ -7623,7 +7872,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
             }
         }
     }
-    const bool need_ppm = !u16det.ok && !fast_container && !random_like && !columnar_lock && !qrecord_lock;
+    const bool need_ppm = !u16det.ok && !fast_container && !random_like && !columnar_lock && !qrecord_lock && !varrec_lock;
     if (need_ppm) {
         ppm = compress_ppm_block(in, len);
         if (ppm.size() < best_size) {
@@ -7649,9 +7898,14 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         best_method = METHOD_QRECORD;
     }
 
+    if (!varrec.empty() && !varrec_lock && varrec.size() < best_size) {
+        best_size = varrec.size();
+        best_method = METHOD_VARREC;
+    }
+
     const bool ziprecomp_active = best_method == METHOD_ZIPRECOMP;
 
-    const bool try_lz = !ziprecomp_active && !qrecord_lock && !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
+    const bool try_lz = !ziprecomp_active && !qrecord_lock && !varrec_lock && !random_like && (fast_container || entropy > 7.5 || branch_frac > 0.005);
     if (len >= 4096 && try_lz) {
         lz = compress_lz_block(in, len);
         if (!lz.empty() && lz.size() < best_size) {
@@ -7668,7 +7922,26 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         }
     }
 
-    if (u16det.ok) {
+    bool raster2d_lock = false;
+    if (len >= 24576 && !fast_container && !random_like && !text_like && !qrecord_lock && !columnar_lock && !varrec_lock) {
+        // The legacy u16 detector is a cheap strong wake-up for 16-bit medical
+        // rasters.  For other binary inputs the full geometry scan is still
+        // general, but structured record locks above suppress the expensive
+        // scan on database/table streams where a byte lattice is meaningless.
+        const uint32_t width_hint = u16det.ok && u16det.width > 0 ? (uint32_t)u16det.width : 0;
+        raster2d = compress_raster2d_block(in, len, width_hint);
+        if (!raster2d.empty() && raster2d.size() < best_size) {
+            best_size = raster2d.size();
+            best_method = METHOD_RASTER2D;
+            // A sub-45% raster payload is a high-confidence causal-image regime.
+            // In that regime the older split low/high-byte residual lane is
+            // statistically redundant, so retain exact competition only for
+            // marginal detections and keep the fast-tier encode fast.
+            raster2d_lock = raster2d.size() * 20 < (size_t)len * 9;
+        }
+    }
+
+    if (u16det.ok && !raster2d_lock) {
         u16r = compress_u16raster_block(in, len, u16det);
         if (!u16r.empty() && u16r.size() < best_size) {
             best_size = u16r.size();
@@ -7704,6 +7977,8 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
     if (best_method == METHOD_U16RASTER) return EncodedBlock{METHOD_U16RASTER, std::move(u16r)};
     if (best_method == METHOD_COLUMNAR) return EncodedBlock{METHOD_COLUMNAR, std::move(columnar)};
     if (best_method == METHOD_QRECORD) return EncodedBlock{METHOD_QRECORD, std::move(qrecord)};
+    if (best_method == METHOD_RASTER2D) return EncodedBlock{METHOD_RASTER2D, std::move(raster2d)};
+    if (best_method == METHOD_VARREC) return EncodedBlock{METHOD_VARREC, std::move(varrec)};
     if (best_method == METHOD_PPM) return EncodedBlock{METHOD_PPM, std::move(ppm)};
     return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
 }
@@ -7817,17 +8092,31 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     } else if (fsize > 0 && threads > 1) {
         uint64_t max_blk = std::max<uint64_t>(1, fsize / (1024 * 1024));
         data_blocks = (uint32_t)std::min<uint64_t>(threads, max_blk);
+#ifndef PIPR_FAST_FANOUT_NUM
+#define PIPR_FAST_FANOUT_NUM 3
+#endif
+#ifndef PIPR_FAST_FANOUT_DEN
+#define PIPR_FAST_FANOUT_DEN 4
+#endif
         // A shared seeded block is serial on both sides.  Using three quarters
         // of the worker count for payload blocks recovers most of the lost
         // parallelism while keeping the per-block contexts large enough that
         // the warm-model ratio gain dominates the extra serial seed cost.
-        if (data_blocks >= 4) data_blocks = std::max<uint32_t>(1, (data_blocks * 3) / 4);
+        data_blocks = std::max<uint32_t>(1, (uint32_t)((data_blocks * (uint64_t)PIPR_FAST_FANOUT_NUM) / PIPR_FAST_FANOUT_DEN));
         double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
         analyze_block_sample(input_data, (uint32_t)std::min<uint64_t>(fsize, 65536),
                              entropy, nul_frac, ctrl_frac, branch_frac);
         const bool text_like = nul_frac == 0.0 && ctrl_frac < 0.02 && entropy < 7.2;
         if (text_like && data_blocks > 1 && fsize >= (8u << 20)) {
-            seed_len = (uint32_t)(fsize / 10);
+#ifndef PIPR_FAST_SEED_PCT
+#define PIPR_FAST_SEED_PCT 5
+#endif
+            // A modest shared warm-up prefix recovers most of the cross-block
+            // adaptation loss on large text corpora.  The fanout is limited to
+            // three quarters of the workers: that slightly enlarges each payload
+            // block and is required to stay inside the strict ns_corpus ratio
+            // guardrail, at a measurable but bounded parallel-speed cost.
+            seed_len = (uint32_t)((fsize * (uint64_t)PIPR_FAST_SEED_PCT) / 100u);
             if (seed_len >= 65536 && (fsize - seed_len) / data_blocks >= 262144) {
                 seeded_layout = true;
                 nblocks = data_blocks + 1;
@@ -8060,7 +8349,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
         const uint8_t method = *hp++;
-        if (method > METHOD_QRECORD || (method == METHOD_STORE && cl64 != rl64) ||
+        if (method > METHOD_VARREC || (method == METHOD_STORE && cl64 != rl64) ||
             (method != METHOD_STORE && method != METHOD_RLE && !entropy_block_geometry_valid((uint32_t)rl64, (uint32_t)cl64)) ||
             rl64 > raw_size - roff) {
             std::fprintf(stderr, "corrupt archive block table\n");
@@ -8160,6 +8449,12 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         } else if (m.method == METHOD_QRECORD) {
             ok = decompress_qrecord_block(comp + m.comp_off, m.comp_len,
                                           out + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_RASTER2D) {
+            ok = decompress_raster2d_block(comp + m.comp_off, m.comp_len,
+                                           out + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_VARREC) {
+            ok = decompress_varrec_block(comp + m.comp_off, m.comp_len,
+                                         out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_SUBWORD_PPM) {
             ok = decompress_subword_ppm_block(comp + m.comp_off, m.comp_len,
                                               out + m.raw_off, m.raw_len);
