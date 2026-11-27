@@ -10074,7 +10074,7 @@ public:
     static constexpr int NEXP = 5 + (((FUS_CONF_MODE & 32) != 0) ? 1 : 0);
     static constexpr int Q15 = 32768;
     static constexpr int CONFN = (FUS_CONF_MODE & 1) ? 4 : 1;
-    static constexpr int NCXT = 8 * 4 * 5 * CONFN;
+    static constexpr int NCXT = ((FUS_CONF_MODE & 64) ? 256 : 8) * 4 * 5 * CONFN;
 
     struct Row {
 #if FUS_FINALMIX_KIND == 1
@@ -11938,7 +11938,7 @@ public:
 #else
         const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
 #endif
-        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, conf_bin_, fp);
+        p_final = finalmix_.predict(((FUS_CONF_MODE & 64) ? c0_ : bit_idx), surp_bin, mstate_, conf_bin_, fp);
 #else
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
         constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
@@ -12521,7 +12521,7 @@ public:
 #else
         const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
 #endif
-        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, conf_bin_, fp);
+        p_final = finalmix_.predict(((FUS_CONF_MODE & 64) ? c0_ : bit_idx), surp_bin, mstate_, conf_bin_, fp);
 #else
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
         constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
