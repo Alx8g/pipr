@@ -4396,7 +4396,7 @@ namespace nctrvirt {
 #endif
 
 
-static inline void encode_byte_dispatch(Predictor &pred, RangeEncoder &enc, uint8_t b) {
+[[maybe_unused]] static inline void encode_byte_dispatch(Predictor &pred, RangeEncoder &enc, uint8_t b) {
     for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
         const int bit = (b >> (7 - bit_idx)) & 1;
         const uint16_t p = pred.predict_bit(bit_idx);
@@ -4405,7 +4405,7 @@ static inline void encode_byte_dispatch(Predictor &pred, RangeEncoder &enc, uint
     }
 }
 
-static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
+[[maybe_unused]] static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
     uint8_t b = 0;
     for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
         const uint16_t p = pred.predict_bit(bit_idx);

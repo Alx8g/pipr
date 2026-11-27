@@ -53,6 +53,7 @@
 #include "exp_fastcm.cpp"
 #include "pipr_pcm.hpp"
 #include "pipr_hutter.hpp"
+#include "pipr_lcm.hpp"
 #include "pipr_tcm.hpp"
 
 namespace pipr_product {
@@ -74,8 +75,8 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #define O_NOFOLLOW 0
 #endif
 
-enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Hutter = 5 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6, Cmx = 7 };
+enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Swift = 4, Hutter = 5 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6, Cmx = 7, Swift = 8 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -98,6 +99,7 @@ struct EncodedPayload {
     std::string error;
     std::vector<uint8_t> bytes;
     double seconds = 0.0;
+    int backend = -1; // >= 0 when the encoder chose a backend other than the mode default
 };
 
 struct DecodedArchive {
@@ -148,6 +150,7 @@ inline const char *backend_name(Backend b) noexcept {
         case Backend::Balanced: return "balanced";
         case Backend::Ultra: return "ultra";
         case Backend::Turbo: return "turbo";
+        case Backend::Swift: return "swift";
         case Backend::Hutter: return "hutter";
     }
     return "unknown";
@@ -163,6 +166,7 @@ inline const char *mode_name(Mode mode) noexcept {
         case Mode::Pcm: return "pcm";
         case Mode::Hutter: return "hutter";
         case Mode::Cmx: return "cmx";
+        case Mode::Swift: return "swift";
     }
     return "unknown";
 }
@@ -222,6 +226,7 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         case Mode::Pcm: return Backend::Turbo;
         case Mode::Hutter: return Backend::Hutter;
         case Mode::Cmx: return Backend::Balanced;
+        case Mode::Swift: return Backend::Swift;
     }
     return Backend::Balanced;
 }
@@ -231,6 +236,11 @@ inline int auto_threads(uint64_t raw_size, bool solid = false, Mode mode = Mode:
     // training state.  Keep the automatic policy single-threaded rather than
     // multiplying that state across independent block workers.
     if (mode == Mode::Max) return 1;
+    if (mode == Mode::Swift) {
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 1;
+        return (int)std::min<unsigned>(8, hw);
+    }
     if (mode == Mode::Pcm) {
         if (raw_size < 2ull * 1024ull * 1024ull) return 1;
         unsigned hwp = std::thread::hardware_concurrency();
@@ -645,6 +655,11 @@ struct StageTimer {
 
 inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
     EncodedPayload out;
+    if (mode == Mode::Swift) {
+        out.bytes = pipr_lcm::store(input.data(), input.size());
+        out.ok = true;
+        return out;
+    }
     if (mode == Mode::Pcm) {
         out.bytes = pipr_pcm::compress_stored(input.data(), input.size());
         out.ok = true;
@@ -685,10 +700,36 @@ inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t>
     return out;
 }
 
+// Cheap text test for swift routing: share of printable/UTF-8 bytes in a sample.
+inline bool swift_looks_like_text(const std::vector<uint8_t> &in) noexcept {
+    if (in.empty()) return true;
+    const size_t n = std::min<size_t>(in.size(), 1u << 16);
+    const size_t stride = std::max<size_t>(1, in.size() / n);
+    size_t texty = 0, seen = 0;
+    for (size_t i = 0; i < in.size() && seen < n; i += stride, ++seen) {
+        const uint8_t c = in[i];
+        if ((c >= 32 && c < 127) || c == '\n' || c == '\r' || c == '\t' || c >= 0x80) ++texty;
+    }
+    return texty * 100 >= seen * 97;
+}
+
 inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &input, int threads) {
     EncodedPayload out;
     try {
-        if (mode == Mode::Fast) {
+        if (mode == Mode::Swift) {
+            const auto t0 = std::chrono::steady_clock::now();
+            pipr_lcm::Params prm;
+            prm.lanes = std::max(1, std::min(64, threads));
+            out.bytes = pipr_lcm::compress(input.data(), input.size(), prm);
+            if (!swift_looks_like_text(input)) {
+                pipr_lzp::CompressResult r = pipr_lzp::compress_buffer(input.data(), input.size(), threads, 0);
+                if (r.ok && r.archive.size() < out.bytes.size()) {
+                    out.bytes = std::move(r.archive);
+                    out.backend = (int)Backend::Fast;
+                }
+            }
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else if (mode == Mode::Fast) {
             pipr_lzp::CompressResult r = pipr_lzp::compress_buffer(input.data(), input.size(), threads, 0);
             if (!r.ok) {
                 out.error = r.error.empty() ? "fast backend compression failed" : r.error;
@@ -751,7 +792,15 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
 inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_t size, int threads) {
     EncodedPayload out;
     try {
-        if (backend == Backend::Fast) {
+        if (backend == Backend::Swift) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string err;
+            if (!pipr_lcm::decompress(data, size, out.bytes, err, threads)) {
+                out.error = err.empty() ? "swift backend decompression failed" : err;
+                return out;
+            }
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else if (backend == Backend::Fast) {
             pipr_lzp::DecompressResult r = pipr_lzp::decompress_buffer(data, size, threads);
             if (!r.ok) {
                 out.error = r.error.empty() ? "fast backend decompression failed" : r.error;
@@ -829,7 +878,7 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
         return false;
     }
     const unsigned backend_bits = ((flags >> BACKEND_SHIFT) & 3u) | ((flags & FLAG_BACKEND_EXT) ? 4u : 0u);
-    if (backend_bits > 3 && backend_bits != (unsigned)Backend::Hutter) {
+    if (backend_bits > 5) {
         error = "unsupported PPR2 backend id";
         return false;
     }
@@ -1024,6 +1073,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     ArchiveInfo info;
     info.solid = solid;
     info.backend = stats.backend;
+    if ((uint8_t)info.backend >= 4u) info.container_version = FORMAT_VERSION_LANES;
     info.raw_size = raw.size();
     if (precomputed_sha && precomputed_crc) {
         info.raw_sha256 = *precomputed_sha;
@@ -1135,8 +1185,12 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
     // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
     stt.mark("enc-filters");
-    if (!split_store_lane && enable_filters && !solid && !use_filters &&
-        mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) {
+    // pcm: the transform cuts CM work by the symbol count (enwik8 -39%) and bytes
+    // (enwik8 8 lanes wide 20,684,600 -> 20,341,550), so it is kept without a second raw pass.
+    // On 1 MB files at 8 lanes it loses (enwik1m 250,195 -> 255,675), hence the 16 MB floor.
+    const bool wrt_try = (mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) ||
+                         (mode == Mode::Pcm && raw.size() >= 16u * 1024u * 1024u);
+    if (!split_store_lane && enable_filters && !solid && !use_filters && wrt_try) {
         pipr_wrt::Options wopt = pipr_wrt::backend_options(false);
         wopt.threads = std::max(1, threads);
         std::vector<uint8_t> wbuf;
@@ -1189,7 +1243,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
             // Cheap gate for inputs below the trial size: when the transform removes
             // more than a quarter of the symbols the input is word-dominated text and
             // the transformed encode wins (enwik8 -4%); skip the raw comparison encode.
-            if (!have_encoded && wbuf.size() < raw.size() / 4u * 3u) skip_raw_trial = true;
+            if (!have_encoded && (mode == Mode::Pcm || wbuf.size() < raw.size() / 4u * 3u)) skip_raw_trial = true;
             if (skip_raw_trial) {
                 engine_input = std::move(wbuf);
                 engine_data = &engine_input;
@@ -1208,7 +1262,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 have_encoded = true;
                 stt.mark("enc-raw-backend");
             }
-            if (!skip_raw_trial && wenc.bytes.size() + 4 < encoded.bytes.size()) {
+            if (!skip_raw_trial && !(use_filters && mode == Mode::Pcm) && wenc.bytes.size() + 4 < encoded.bytes.size()) {
                 engine_input = std::move(wbuf);
                 engine_data = &engine_input;
                 filter_meta.assign({'W', 'R', 'T', 'F'});
@@ -1227,6 +1281,11 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         }
     }
 
+    if (encoded.backend >= 0) {
+        info.backend = (Backend)encoded.backend;
+        stats.backend = info.backend;
+        if ((uint8_t)info.backend < 4u && !info.store_lane) info.container_version = FORMAT_VERSION;
+    }
     info.filters = use_filters;
     info.filtered_size = split_store_lane ? raw.size() : engine_data->size();
     info.filter_meta_size = filter_meta.size();
@@ -1306,6 +1365,7 @@ inline void usage(const char *argv0) {
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
         "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
         "  -6, --mode hutter     word transform + 8 parallel context-mixing lanes (large text)\n"
+        "      --mode swift      lockstep context mixing: one shared model, 8 parallel lanes\n"
         "      --mode cmx        compact symmetric CM (balanced pipeline, far fewer instructions)\n"
         "\n"
         "Options:\n"
@@ -1355,6 +1415,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         else if (m == "turbo") opt.mode = Mode::Turbo;
         else if (m == "pcm") opt.mode = Mode::Pcm;
         else if (m == "hutter") opt.mode = Mode::Hutter;
+        else if (m == "swift") opt.mode = Mode::Swift;
         else if (m == "cmx") opt.mode = Mode::Cmx;
         else {
             error = "unknown mode: " + m;

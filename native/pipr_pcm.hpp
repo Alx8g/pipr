@@ -44,6 +44,9 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #ifndef PCM_MIXSETS
 #define PCM_MIXSETS 1280
@@ -185,6 +188,8 @@ struct APM {
 struct Params {
     int hbits = 22;    // log2 buckets in the shared hashed table (16 B each)
     int mbits = 22;    // log2 match index entries
+    bool has_mask = false;  // extra word-context characters (e.g. WRT code bytes)
+    U8 wmask[32] = {0};
 };
 
 // Mixer kernels over NI inputs (multiple of 4): x int32 (stretch units),
@@ -222,10 +227,21 @@ static inline void trainn(const int *x, int *w, int err) {
 struct ABuf {
     U8 *p = nullptr;
     size_t n = 0;
-    explicit ABuf(size_t sz) : p((U8 *)::operator new(sz, std::align_val_t(64))), n(sz) { std::memset(p, 0, sz); }
-    ABuf(const ABuf &o) : p((U8 *)::operator new(o.n, std::align_val_t(64))), n(o.n) { std::memcpy(p, o.p, n); }
+    static constexpr size_t kHuge = (size_t)2 << 20;
+    static size_t al(size_t sz) { return sz >= 2 * kHuge ? kHuge : 64; }
+    static U8 *alloc(size_t sz) {
+        size_t a = al(sz);
+        size_t rs = (sz + a - 1) / a * a;
+        U8 *q = (U8 *)::operator new(rs, std::align_val_t(a));
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(PCM_NO_THP)
+        if (a == kHuge) madvise(q, rs, MADV_HUGEPAGE);
+#endif
+        return q;
+    }
+    explicit ABuf(size_t sz) : p(alloc(sz)), n(sz) { std::memset(p, 0, sz); }
+    ABuf(const ABuf &o) : p(alloc(o.n)), n(o.n) { std::memcpy(p, o.p, n); }
     ABuf &operator=(const ABuf &) = delete;
-    ~ABuf() { ::operator delete(p, std::align_val_t(64)); }
+    ~ABuf() { ::operator delete(p, std::align_val_t(al(n))); }
 };
 
 template <bool W>
@@ -240,6 +256,11 @@ public:
           ht_(((size_t)16 << prm.hbits) + 64), t2_((size_t)65536 * 17 * 16 + 64),
           t1_((size_t)256 * 17 * 16 + 64), t0_((size_t)17 * 16), mht_((size_t)1 << prm.mbits, 0),
           w_((size_t)PCM_MIXSETS * NI), w2_((size_t)64 * NI), a1_(256), a2_(65536) {
+        for (int c = 0; c < 256; ++c) {
+            bool w = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128;
+            if (prm.has_mask && ((prm.wmask[c >> 3] >> (c & 7)) & 1)) w = true;
+            wl_[c] = w ? (U16)(0x100 | ((c >= 'A' && c <= 'Z') ? c + 32 : c)) : 0;
+        }
         htb_ = ht_.p;
         t2b_ = t2_.p;
         t1b_ = t1_.p;
@@ -320,14 +341,16 @@ public:
             c8_ = (c8_ << 8) | (c4_ >> 24);
             c4_ = (c4_ << 8) | c;
             c0_ = 1; bitpos_ = 0;
-            byte_update_contexts();
+            byte_update_ahead(y);
             set_slots_nibble0();
         } else if (bp == 4) {
-            set_slots_nibble1();
+            set_slots_nibble1(y);
         } else {
             int k = bp & 3;
             U32 node = (bp < 4) ? c0 : ((1u << k) | (c0 & ((1u << k) - 1)));
             for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + node;
+            if (bp == 3) ahead_nib(c0);
+            else if (bp == 7) ahead_byte(c0);
         }
         predict();
     }
@@ -358,29 +381,64 @@ private:
         __builtin_prefetch(htb_ + (size_t)(idx & ~3u) * 16);
     }
 
-    void byte_update_contexts() {
-        U32 c = c4_ & 255;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128) {
-            U32 lc = (c >= 'A' && c <= 'Z') ? c + 32 : c;
-            w0_ = hc(w0_ + lc, 0x1234567u);
-        } else if (w0_) {
-            w1_ = w0_; w0_ = 0;
+    inline void word_step(U32 c, U32 &w0, U32 &w1) const {
+        if (U32 t = wl_[c]) {
+            w0 = hc(w0 + (t & 255), 0x1234567u);
+        } else if (w0) {
+            w1 = w0; w0 = 0;
         }
+    }
+    static inline void calc_h(U32 c4, U32 c8, U32 w0, U32 w1, U32 *h) {
+        U32 c = c4 & 255;
         if constexpr (W) {
-            h_[0] = hc(c4_ & 0xffffff, 3);
-            h_[1] = hc(c4_, 4);
-            h_[2] = hc(c4_, (c8_ & 0xff) | 0x500);
-            h_[3] = hc(c4_, (c8_ & 0xffff) | 0x60000);
-            h_[4] = hc(hc(c4_, c8_), 8);
-            h_[5] = hc(w0_, w0_ ? 9 : (0x100 | c));
-            h_[6] = hc(w0_ ^ hc(w1_, 11), w0_ ? 10 : (0x200 | c));
+            h[0] = hc(c4 & 0xffffff, 3);
+            h[1] = hc(c4, 4);
+            h[2] = hc(c4, (c8 & 0xff) | 0x500);
+            h[3] = hc(c4, (c8 & 0xffff) | 0x60000);
+            h[4] = hc(hc(c4, c8), 8);
+            h[5] = hc(w0, w0 ? 9 : (0x100 | c));
+            h[6] = hc(w0 ^ hc(w1, 11), w0 ? 10 : (0x200 | c));
         } else {
-            h_[0] = hc(c4_ & 0xffffff, 3);
-            h_[1] = hc(c4_, 4);
-            h_[2] = hc(c4_, (c8_ & 0xffff) | 0x60000);
-            h_[3] = hc(w0_, w0_ ? 9 : (0x100 | c));
+            h[0] = hc(c4 & 0xffffff, 3);
+            h[1] = hc(c4, 4);
+            h[2] = hc(c4, (c8 & 0xffff) | 0x60000);
+            h[3] = hc(w0, w0 ? 9 : (0x100 | c));
         }
+    }
+    // bit 7 known: hash both possible next bytes and start their misses now.
+    inline void ahead_byte(U32 c0) {
+        for (U32 b = 0; b < 2; ++b) {
+            U32 c = ((c0 << 1) | b) & 255;
+            U32 c4 = (c4_ << 8) | c, c8 = (c8_ << 8) | (c4_ >> 24);
+            U32 w0 = w0_, w1 = w1_;
+            word_step(c, w0, w1);
+            wn_[b][0] = w0; wn_[b][1] = w1;
+            calc_h(c4, c8, w0, w1, hn_[b]);
+            for (int i = 0; i < NH; ++i) prefetch_h(hn_[b][i]);
+            __builtin_prefetch(t2b_ + (size_t)(c4 & 0xffff) * (17 * 16));
+            __builtin_prefetch(mht_.data() + (hc(c4, c8 & 0xffff) >> (32 - mbits_)));
+        }
+    }
+    // bit 3 known: hash both possible high nibbles.
+    inline void ahead_nib(U32 c0) {
+        for (U32 b = 0; b < 2; ++b) {
+            U32 nib = ((c0 << 1) | b) & 15;
+            for (int i = 0; i < NH; ++i) { hn1_[b][i] = hc(h_[i], nib + 16); prefetch_h(hn1_[b][i]); }
+        }
+    }
+    void byte_update_contexts() {
+        word_step(c4_ & 255, w0_, w1_);
+        calc_h(c4_, c8_, w0_, w1_, h_);
         for (int i = 0; i < NH; ++i) prefetch_h(h_[i]);
+        byte_update_rest();
+    }
+    void byte_update_ahead(int y) {
+        w0_ = wn_[y][0]; w1_ = wn_[y][1];
+        for (int i = 0; i < NH; ++i) h_[i] = hn_[y][i];
+        byte_update_rest();
+    }
+    void byte_update_rest() {
+        U32 c = c4_ & 255;
         b1_ = t1b_ + (size_t)c * (17 * 16);
         b2_ = t2b_ + (size_t)(c4_ & 0xffff) * (17 * 16);
         if (mlen_ > 0) {
@@ -408,10 +466,9 @@ private:
         for (int i = 0; i < NH; ++i) slot_[ND + i] = find(h_[i]);
         for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + 1;
     }
-    void set_slots_nibble1() {
+    void set_slots_nibble1(int y) {
         U32 nib = c0_ & 15;
-        U32 hh[NH];
-        for (int i = 0; i < NH; ++i) { hh[i] = hc(h_[i], nib + 16); prefetch_h(hh[i]); }
+        const U32 *hh = hn1_[y];
         if constexpr (W) { slot_[0] = t0b_ + 16 * (1 + nib); slot_[1] = b1_ + 16 * (1 + nib); slot_[2] = b2_ + 16 * (1 + nib); }
         else { slot_[0] = b1_ + 16 * (1 + nib); slot_[1] = b2_ + 16 * (1 + nib); }
         for (int i = 0; i < NH; ++i) slot_[ND + i] = find(hh[i]);
@@ -479,6 +536,8 @@ private:
     U8 *cp_[NC];
     int st_[NC];
     U32 h_[NH];
+    U16 wl_[256];
+    U32 hn_[2][NH], hn1_[2][NH], wn_[2][2];
     U32 smt_[NC][256];
     U32 smm_[64];
     int mcx_ = 0;
@@ -585,7 +644,7 @@ inline void run_lanes(int lanes, F &&fn) {
 // threads: number of lanes (one thread each).  head_bytes: serial warm-up span
 // whose trained model seeds every lane.
 template <bool W>
-inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, size_t head_bytes) {
+inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, size_t head_bytes, const U8 *wmask) {
     using Model = pipr_pcm::Model<W>;
     std::vector<U8> out;
     out.insert(out.end(), {'P', 'C', 'M', '1', 2});
@@ -602,10 +661,12 @@ inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, 
     prm.mbits = std::min(22, std::max(16, hbits));
     out.push_back((U8)lanes);
     out.push_back((U8)prm.hbits);
-    out.push_back((U8)(prm.mbits | (W ? 0x80 : 0)));
+    if (lanes > 0 && wmask) { prm.has_mask = true; std::memcpy(prm.wmask, wmask, 32); }
+    out.push_back((U8)(prm.mbits | (W ? 0x80 : 0) | (prm.has_mask ? 0x40 : 0)));
     put64(out, n);
     put64(out, L.head);
     if (lanes == 0) return out;
+    if (prm.has_mask) out.insert(out.end(), prm.wmask, prm.wmask + 32);
     const size_t H = (size_t)L.head;
     std::vector<std::vector<U8>> bufs(lanes);
     for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
@@ -635,11 +696,25 @@ inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, 
     return out;
 }
 
+// If the input is a pipr_wrt stream (mode 1), its code bytes become word-context
+// characters (the mask is stored in the pcm header, so decode does not depend on it).
+inline bool wrt_mask(const U8 *in, size_t n, U8 *mask) {
+    if (n < 22 || std::memcmp(in, "WRT1", 4) != 0 || in[4] != 1) return false;
+    size_t K = in[13], at = 21 + ((in[20] & 2) ? 1 : 0);
+    if (at + K > n) return false;
+    std::memset(mask, 0, 32);
+    for (size_t i = 0; i < K; ++i) mask[in[at + i] >> 3] |= (U8)(1u << (in[at + i] & 7));
+    return true;
+}
+
 // wide: 12-input context set (best bytes); lean: 8 inputs (about 1.4x faster).
 inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, bool wide = PCM_DEFAULT_WIDE, int hbits = 0,
-                                size_t head_bytes = 0) {
+                                size_t head_bytes = 0, const U8 *wmask = nullptr) {
     if (head_bytes == 0) head_bytes = wide ? PCM_HEAD_WIDE : PCM_HEAD;
-    return wide ? compress_t<true>(in, n, lanes, hbits, head_bytes) : compress_t<false>(in, n, lanes, hbits, head_bytes);
+    U8 m[32];
+    if (!wmask && wrt_mask(in, n, m)) wmask = m;
+    return wide ? compress_t<true>(in, n, lanes, hbits, head_bytes, wmask)
+                : compress_t<false>(in, n, lanes, hbits, head_bytes, wmask);
 }
 
 inline bool is_pcm(const U8 *src, size_t slen) {
@@ -663,7 +738,8 @@ inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     L.lanes = src[5];
     Params prm;
     prm.hbits = src[6];
-    prm.mbits = src[7] & 0x7f;
+    prm.mbits = src[7] & 0x3f;
+    prm.has_mask = (src[7] & 0x40) != 0;
     if (prm.hbits < 10 || prm.hbits > 28 || prm.mbits < 10 || prm.mbits > 28) throw std::runtime_error("pcm: bad params");
     L.n = get64(src + 8);
     L.head = get64(src + 16);
@@ -674,11 +750,13 @@ inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     std::vector<U8> out((size_t)L.n);
     if (L.head > L.n) throw std::runtime_error("pcm: bad head");
     const int lanes = L.lanes;
-    size_t hdr = 24 + 8 * (size_t)(lanes + 1);
+    const size_t base = 24 + (prm.has_mask ? 32 : 0);
+    size_t hdr = base + 8 * (size_t)(lanes + 1);
     if (slen < hdr) throw std::runtime_error("pcm: truncated");
+    if (prm.has_mask) std::memcpy(prm.wmask, src + 24, 32);
     std::vector<U64> len(lanes + 1), off(lanes + 1);
     U64 o = hdr;
-    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + 24 + 8 * i); off[i] = o; o += len[i]; }
+    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + base + 8 * i); off[i] = o; o += len[i]; }
     if (o > slen) throw std::runtime_error("pcm: truncated");
     const size_t H = (size_t)L.head;
     std::vector<std::vector<U8>> bufs(lanes);

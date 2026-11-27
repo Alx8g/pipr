@@ -902,7 +902,7 @@ int main(int argc, char **argv) {
     write_bytes(small / "empty.bin", {});
     write_text(small / "one.bin", "A");
     write_text(small / "hello.txt", "hello hello hello hello hello\n");
-    for (const std::string mode : {"fast", "balanced", "ultra", "turbo", "hutter"}) {
+    for (const std::string mode : {"fast", "balanced", "ultra", "turbo", "hutter", "swift"}) {
         for (const std::string name : {"empty.bin", "one.bin", "hello.txt"}) {
             const fs::path in = small / name;
             const fs::path arc = small / (name + "." + mode + ".pipr");
@@ -1029,7 +1029,7 @@ int main(int argc, char **argv) {
     pipe_bytes[pipe_bytes.size() / 2] = 0;
     const fs::path pipe_in = cli / "pipe.bin";
     expect(write_bytes(pipe_in, pipe_bytes), "cli-pipe-fixture-write");
-    for (const std::string mode : {"fast", "turbo", "balanced"}) {
+    for (const std::string mode : {"fast", "turbo", "balanced", "swift"}) {
         const fs::path out = cli / ("pipe." + mode + ".out");
         const fs::path cerr = cli / ("pipe." + mode + ".c.err");
         const fs::path derr = cli / ("pipe." + mode + ".d.err");
@@ -1378,7 +1378,7 @@ int main(int argc, char **argv) {
     std::vector<StandardRow> rows;
     const fs::path standard_dir = root / "standard";
     fs::create_directories(standard_dir);
-    for (const std::string mode : {"fast", "balanced", "turbo", "hutter"}) {
+    for (const std::string mode : {"fast", "balanced", "turbo", "hutter", "swift"}) {
         for (const std::string &name : standard_names) {
             const fs::path in = inputs / name;
             const fs::path arc = standard_dir / (name + "." + mode + ".pipr");
@@ -1392,8 +1392,10 @@ int main(int argc, char **argv) {
             expect(exists && c.rc == 0 && d.rc == 0 && cmp, "standard-cmp-" + mode + "-" + name);
             expect(t.rc == 0 && contains(t.output, "OK (SHA-256 verified)"),
                    "standard-test-" + mode + "-" + name);
-            expect(l.rc == 0 && contains(l.output, "backend=" + mode),
-                   "standard-list-" + mode + "-" + name);
+            // swift keeps the fast engine's archive for non-text input when it is smaller
+            const bool backend_ok = contains(l.output, "backend=" + mode) ||
+                                    (mode == "swift" && contains(l.output, "backend=fast"));
+            expect(l.rc == 0 && backend_ok, "standard-list-" + mode + "-" + name);
             rows.push_back({name, mode, exists ? path_size(in) : 0, path_size(arc), c.seconds});
         }
     }
