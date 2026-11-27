@@ -14,6 +14,7 @@
 
 #include "pipr_jpeg.hpp"
 #include "pipr_pdf_flate.hpp"
+#include "pipr_gif.hpp"
 
 namespace pipr_filters {
 
@@ -60,6 +61,10 @@ struct Stats {
     size_t raw_image2_items = 0;
     size_t raw_image2_bytes = 0;
     size_t pdf_flate_streams_excluded = 0;
+    size_t gif_items = 0;
+    size_t gif_bytes = 0;
+    size_t gif_images = 0;
+    size_t gif_pixels = 0;
     size_t json_items = 0;
     size_t json_regular_items = 0;
     size_t json_value_columns = 0;
@@ -91,6 +96,7 @@ static constexpr uint64_t OP_AUDIO_V3 = 12;
 static constexpr uint64_t OP_HEX = 13;
 static constexpr uint64_t OP_RAW_IMAGE2 = 14;
 static constexpr uint64_t OP_EMBED_FLATE = 15;
+static constexpr uint64_t OP_GIF = 16;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -3073,6 +3079,281 @@ inline bool audio_v3_parse_record(const uint8_t *&p, const uint8_t *end, AudioV3
     return total == frames_total;
 }
 
+
+// Standalone GIF87a/GIF89a super-filter.  The byte-exact LZW splitter in
+// pipr_gif.hpp exposes raster palette indices; this filter then applies a
+// deterministic luminance-order palette bijection and a causal 2D residual
+// transform.  The output intentionally has a simple whole-file layout:
+//   [exact GIF skeleton][transformed pixel planes]
+// while the op metadata stores sizes, per-image spatial modes, and a CRC-32 of
+// the original GIF.  The skeleton still contains every non-LZW byte and the
+// exact greedy-encoder parameters, so pipr_gif::rebuild is a strict inverse.
+static constexpr uint64_t GIF_FILTER_MAX_INPUT = 256ull * 1024ull * 1024ull;
+
+inline uint32_t gif_crc32(const uint8_t *d, size_t n) {
+    static constexpr std::array<uint32_t, 256> table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (unsigned k = 0; k < 8; ++k) c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ d[i]) & 0xffu] ^ (crc >> 8);
+    return crc ^ 0xffffffffu;
+}
+
+struct GifPaletteOrder {
+    std::array<uint8_t, 256> rank{};
+    std::array<uint8_t, 256> back{};
+
+    inline void build(const uint8_t *pal, uint32_t pal_n) {
+        std::array<std::pair<uint32_t, uint32_t>, 256> key{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint32_t lum = (pal && i < pal_n)
+                ? 77u * pal[3 * i] + 150u * pal[3 * i + 1] + 29u * pal[3 * i + 2]
+                : (1u << 20) + i;
+            key[i] = {lum, i};
+        }
+        std::stable_sort(key.begin(), key.end());
+        for (uint32_t r = 0; r < 256; ++r) {
+            rank[key[r].second] = (uint8_t)r;
+            back[r] = (uint8_t)key[r].second;
+        }
+    }
+};
+
+inline bool gif_palette_bounds(const std::vector<uint8_t> &skeleton, const pipr_gif::ImageInfo &im) {
+    if (!im.pal_n) return true;
+    if (im.pal_off > skeleton.size()) return false;
+    const size_t need = (size_t)im.pal_n * 3;
+    return need / 3 == im.pal_n && need <= skeleton.size() - im.pal_off;
+}
+
+inline uint8_t gif_med8(uint8_t a, uint8_t b, uint8_t c) {
+    const uint8_t mn = std::min(a, b);
+    const uint8_t mx = std::max(a, b);
+    if (c >= mx) return mn;
+    if (c <= mn) return mx;
+    return (uint8_t)((unsigned)a + (unsigned)b - (unsigned)c);
+}
+
+inline bool gif_spatial_forward(const uint8_t *plane, uint32_t w, uint32_t h, unsigned mode,
+                                std::vector<uint8_t> &out) {
+    if (!plane || mode > 3 || !w || !h || (uint64_t)w * h > pipr_gif::MAX_PIXELS_PER_IMAGE) return false;
+    const size_t n = (size_t)w * h;
+    out.resize(n);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t i = (size_t)y * w + x;
+            uint8_t pred = 0;
+            if (mode == 1) {
+                pred = x ? plane[i - 1] : 0;
+            } else if (mode == 2) {
+                pred = y ? plane[i - w] : 0;
+            } else if (mode == 3) {
+                if (x && y) pred = gif_med8(plane[i - 1], plane[i - w], plane[i - w - 1]);
+                else if (x) pred = plane[i - 1];
+                else if (y) pred = plane[i - w];
+            }
+            out[i] = (uint8_t)(plane[i] - pred);
+        }
+    }
+    return true;
+}
+
+inline bool gif_spatial_inverse(const uint8_t *residual, uint32_t w, uint32_t h, unsigned mode,
+                                std::vector<uint8_t> &out) {
+    if (!residual || mode > 3 || !w || !h || (uint64_t)w * h > pipr_gif::MAX_PIXELS_PER_IMAGE) return false;
+    const size_t n = (size_t)w * h;
+    out.assign(n, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t i = (size_t)y * w + x;
+            uint8_t pred = 0;
+            if (mode == 1) {
+                pred = x ? out[i - 1] : 0;
+            } else if (mode == 2) {
+                pred = y ? out[i - w] : 0;
+            } else if (mode == 3) {
+                if (x && y) pred = gif_med8(out[i - 1], out[i - w], out[i - w - 1]);
+                else if (x) pred = out[i - 1];
+                else if (y) pred = out[i - w];
+            }
+            out[i] = (uint8_t)(residual[i] + pred);
+        }
+    }
+    return true;
+}
+
+inline double gif_entropy_estimate(const std::vector<uint8_t> &v) {
+    if (v.empty()) return 0.0;
+    std::array<uint32_t, 256> zero{};
+    std::vector<uint32_t> pair(256u * 256u, 0);
+    unsigned prev = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const unsigned b = v[i];
+        ++zero[b];
+        ++pair[prev * 256u + b];
+        prev = b;
+    }
+    double zero_bits = 0.0;
+    const double n = (double)v.size();
+    for (uint32_t c : zero) {
+        if (c) zero_bits += (double)c * std::log2(n / (double)c);
+    }
+    double order1_bits = 0.0;
+    for (unsigned ctx = 0; ctx < 256; ++ctx) {
+        uint32_t total = 0;
+        for (unsigned b = 0; b < 256; ++b) total += pair[ctx * 256u + b];
+        if (!total) continue;
+        for (unsigned b = 0; b < 256; ++b) {
+            const uint32_t c = pair[ctx * 256u + b];
+            if (c) order1_bits += (double)c * std::log2((double)total / (double)c);
+        }
+    }
+    // A predominantly first-order estimate approximates the LZ/context backends;
+    // the zero-order component keeps residual magnitude dispersion honest.
+    return order1_bits + 0.20 * zero_bits;
+}
+
+inline bool gif_filter_inverse_core(const uint8_t *data, size_t size,
+                                    const uint8_t *payload, size_t payload_len,
+                                    std::vector<uint8_t> &out) {
+    if (!data || !payload) return false;
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_len;
+    uint64_t version = 0, original_size = 0, skeleton_size = 0, pixel_size = 0, image_count = 0, crc = 0;
+    if (!get_uvar(p, end, version) || !get_uvar(p, end, original_size) ||
+        !get_uvar(p, end, skeleton_size) || !get_uvar(p, end, pixel_size) ||
+        !get_uvar(p, end, image_count) || !get_uvar(p, end, crc) ||
+        version != 1 || !original_size || original_size > GIF_FILTER_MAX_INPUT ||
+        original_size > (uint64_t)std::numeric_limits<size_t>::max() ||
+        skeleton_size > size || pixel_size != size - (size_t)skeleton_size ||
+        !image_count || image_count > pixel_size || image_count > 4096 ||
+        crc > 0xffffffffu) return false;
+    std::vector<unsigned> modes((size_t)image_count, 0);
+    for (unsigned &mode : modes) {
+        uint64_t v = 0;
+        if (!get_uvar(p, end, v) || v > 3) return false;
+        mode = (unsigned)v;
+    }
+    if (p != end) return false;
+
+    const uint8_t *skeleton = data;
+    const size_t skeleton_len = (size_t)skeleton_size;
+    std::vector<pipr_gif::ImageInfo> images;
+    if (!pipr_gif::skeleton_images(skeleton, skeleton_len, images) || images.size() != image_count) return false;
+    uint64_t total_pixels = 0;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const uint64_t np = (uint64_t)images[i].w * images[i].h;
+        if (!np || images[i].pix_off != total_pixels || np > pipr_gif::MAX_PIXELS_PER_IMAGE ||
+            total_pixels > pixel_size || np > pixel_size - total_pixels) return false;
+        total_pixels += np;
+    }
+    if (total_pixels != pixel_size || pixel_size > pipr_gif::MAX_PIXELS_TOTAL) return false;
+
+    // palette bounds need the skeleton as a vector only for the tiny helper above;
+    // perform the strict range check directly here without copying the skeleton.
+    for (const pipr_gif::ImageInfo &im : images) {
+        if (!im.pal_n) continue;
+        const uint64_t need = (uint64_t)im.pal_n * 3;
+        if (im.pal_off > skeleton_len || need / 3 != im.pal_n || need > skeleton_len - im.pal_off) return false;
+    }
+
+    std::vector<uint8_t> pixels((size_t)pixel_size);
+    for (size_t ii = 0; ii < images.size(); ++ii) {
+        const pipr_gif::ImageInfo &im = images[ii];
+        const size_t np = (size_t)im.w * im.h;
+        const uint8_t *src = data + skeleton_len + im.pix_off;
+        std::vector<uint8_t> ranked;
+        if (!gif_spatial_inverse(src, im.w, im.h, modes[ii], ranked) || ranked.size() != np) return false;
+        GifPaletteOrder order;
+        const uint8_t *pal = im.pal_n ? skeleton + im.pal_off : nullptr;
+        order.build(pal, im.pal_n);
+        for (size_t i = 0; i < np; ++i) pixels[im.pix_off + i] = order.back[ranked[i]];
+    }
+    if (!pipr_gif::rebuild(skeleton, skeleton_len, pixels.data(), pixels.size(), out)) return false;
+    if (out.size() != original_size || gif_crc32(out.data(), out.size()) != (uint32_t)crc) return false;
+    return true;
+}
+
+inline bool gif_filter_forward_core(const uint8_t *data, size_t size,
+                                    std::vector<uint8_t> &out, std::vector<uint8_t> &payload) {
+    out.clear();
+    payload.clear();
+    if (!data || size < 14 || size > GIF_FILTER_MAX_INPUT) return false;
+    pipr_gif::Split split;
+    if (!pipr_gif::split(data, size, split) || split.images.empty() ||
+        split.skeleton.size() > size || split.pixels.size() > pipr_gif::MAX_PIXELS_TOTAL) return false;
+    uint64_t expect_off = 0;
+    for (const pipr_gif::ImageInfo &im : split.images) {
+        const uint64_t np = (uint64_t)im.w * im.h;
+        if (!np || im.pix_off != expect_off || np > pipr_gif::MAX_PIXELS_PER_IMAGE ||
+            expect_off > split.pixels.size() || np > split.pixels.size() - expect_off) return false;
+        if (im.pal_n) {
+            const uint64_t need = (uint64_t)im.pal_n * 3;
+            if (im.pal_off > split.skeleton.size() || need / 3 != im.pal_n ||
+                need > split.skeleton.size() - im.pal_off) return false;
+        }
+        expect_off += np;
+    }
+    if (expect_off != split.pixels.size()) return false;
+
+    std::vector<unsigned> modes;
+    std::vector<std::vector<uint8_t>> planes;
+    modes.reserve(split.images.size());
+    planes.reserve(split.images.size());
+    for (const pipr_gif::ImageInfo &im : split.images) {
+        const size_t np = (size_t)im.w * im.h;
+        GifPaletteOrder order;
+        const uint8_t *pal = im.pal_n ? split.skeleton.data() + im.pal_off : nullptr;
+        order.build(pal, im.pal_n);
+        std::vector<uint8_t> ranked(np);
+        for (size_t i = 0; i < np; ++i) ranked[i] = order.rank[split.pixels[im.pix_off + i]];
+        unsigned best_mode = 0;
+        double best_cost = std::numeric_limits<double>::max();
+        std::vector<uint8_t> best_plane;
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            std::vector<uint8_t> residual;
+            if (!gif_spatial_forward(ranked.data(), im.w, im.h, mode, residual) || residual.size() != np) return false;
+            const double cost = gif_entropy_estimate(residual);
+            if (cost + 0.5 < best_cost) {
+                best_cost = cost;
+                best_mode = mode;
+                best_plane = std::move(residual);
+            }
+        }
+        modes.push_back(best_mode);
+        planes.push_back(std::move(best_plane));
+    }
+
+    out = split.skeleton;
+    out.reserve(split.skeleton.size() + split.pixels.size());
+    for (const std::vector<uint8_t> &plane : planes) out.insert(out.end(), plane.begin(), plane.end());
+    if (out.size() != split.skeleton.size() + split.pixels.size()) return false;
+
+    put_uvar(payload, 1);
+    put_uvar(payload, size);
+    put_uvar(payload, split.skeleton.size());
+    put_uvar(payload, split.pixels.size());
+    put_uvar(payload, split.images.size());
+    put_uvar(payload, gif_crc32(data, size));
+    for (unsigned mode : modes) put_uvar(payload, mode);
+    return true;
+}
+
+inline bool gif_filter_forward_verified(const uint8_t *data, size_t size,
+                                        std::vector<uint8_t> &out, std::vector<uint8_t> &payload) {
+    if (!gif_filter_forward_core(data, size, out, payload)) return false;
+    std::vector<uint8_t> verify;
+    if (!gif_filter_inverse_core(out.data(), out.size(), payload.data(), payload.size(), verify) ||
+        verify.size() != size || (size && std::memcmp(verify.data(), data, size) != 0)) return false;
+    return true;
+}
+
 struct RgbRec {
     uint64_t start = 0;
     uint64_t len = 0;
@@ -3321,6 +3602,21 @@ static constexpr uint64_t RAW_FORMAT_TGA = 3;
 static constexpr uint64_t RAW_FORMAT_BMP = 10;
 static constexpr uint64_t RAW_FORMAT_TIFF = 11;
 static constexpr uint64_t RAW_PRED_MED = 4;
+static constexpr uint64_t RAW_COLOR_SUBGREEN = 0;
+static constexpr uint64_t RAW_COLOR_RGB = 1;
+static constexpr uint64_t RAW_COLOR_YCOCG_R = 2;
+
+inline bool raw_mode_valid(uint64_t mode) {
+    return (mode & 15u) == RAW_PRED_MED && (mode >> 4) <= 2 && (mode >> 6) == 0;
+}
+
+inline uint64_t raw_color_from_mode(uint64_t mode) {
+    return mode >> 4;
+}
+
+inline uint64_t raw_make_mode(uint64_t color) {
+    return RAW_PRED_MED | (color << 4);
+}
 
 inline bool raw_ascii_ws(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
@@ -3464,6 +3760,112 @@ inline uint16_t med16(uint16_t a, uint16_t b, uint16_t c) {
     return (uint16_t)((uint32_t)a + (uint32_t)b - (uint32_t)c);
 }
 
+
+inline int32_t raw_signed_center8(uint8_t x) {
+    return x < 128 ? (int32_t)x : (int32_t)x - 256;
+}
+
+inline void raw_color_forward_px(uint8_t r, uint8_t g, uint8_t b, uint64_t color,
+                                 uint8_t &c0, uint8_t &c1, uint8_t &c2) {
+    if (color == RAW_COLOR_RGB) {
+        c0 = r;
+        c1 = g;
+        c2 = b;
+    } else if (color == RAW_COLOR_YCOCG_R) {
+        const uint8_t co = (uint8_t)(r - b);
+        const int32_t sco = raw_signed_center8(co);
+        const uint8_t t = (uint8_t)(b + wav2_floor_div2(sco));
+        const uint8_t cg = (uint8_t)(g - t);
+        const int32_t scg = raw_signed_center8(cg);
+        const uint8_t y = (uint8_t)(t + wav2_floor_div2(scg));
+        c0 = y;
+        c1 = co;
+        c2 = cg;
+    } else {
+        c0 = g;
+        c1 = (uint8_t)(r - g);
+        c2 = (uint8_t)(b - g);
+    }
+}
+
+inline void raw_color_inverse_px(uint8_t c0, uint8_t c1, uint8_t c2, uint64_t color,
+                                 uint8_t &r, uint8_t &g, uint8_t &b) {
+    if (color == RAW_COLOR_RGB) {
+        r = c0;
+        g = c1;
+        b = c2;
+    } else if (color == RAW_COLOR_YCOCG_R) {
+        const uint8_t y = c0, co = c1, cg = c2;
+        const int32_t sco = raw_signed_center8(co);
+        const int32_t scg = raw_signed_center8(cg);
+        const uint8_t t = (uint8_t)(y - wav2_floor_div2(scg));
+        g = (uint8_t)(cg + t);
+        b = (uint8_t)(t - wav2_floor_div2(sco));
+        r = (uint8_t)(co + b);
+    } else {
+        g = c0;
+        r = (uint8_t)(c1 + g);
+        b = (uint8_t)(c2 + g);
+    }
+}
+
+inline void raw_decode_rgb_px(const uint8_t *px, uint64_t format, uint8_t &r, uint8_t &g, uint8_t &b) {
+    if (format == RAW_FORMAT_PPM || format == RAW_FORMAT_TIFF) {
+        r = px[0];
+        g = px[1];
+        b = px[2];
+    } else {
+        b = px[0];
+        g = px[1];
+        r = px[2];
+    }
+}
+
+inline uint64_t raw_color_spatial_cost(const uint8_t *src, size_t len, size_t width, size_t height,
+                                       size_t channels, uint64_t format, size_t stride, uint64_t color) {
+    const size_t rowbytes = width * channels;
+    if (!src || channels < 3 || !width || !height || stride < rowbytes ||
+        height > len / stride) return std::numeric_limits<uint64_t>::max();
+    std::vector<std::array<uint8_t, 3>> prev(width), cur(width);
+    uint64_t cost = 0;
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            const uint8_t *px = src + y * stride + x * channels;
+            uint8_t r = 0, g = 0, b = 0;
+            raw_decode_rgb_px(px, format, r, g, b);
+            uint8_t c0 = 0, c1 = 0, c2 = 0;
+            raw_color_forward_px(r, g, b, color, c0, c1, c2);
+            cur[x] = {c0, c1, c2};
+            for (unsigned c = 0; c < 3; ++c) {
+                uint8_t pred = 0;
+                if (x && y) pred = med8(cur[x - 1][c], prev[x][c], prev[x - 1][c]);
+                else if (x) pred = cur[x - 1][c];
+                else if (y) pred = prev[x][c];
+                const uint8_t res = (uint8_t)(cur[x][c] - pred);
+                cost += wav2_zigzag_bits(raw_signed_center8(res));
+            }
+        }
+        prev.swap(cur);
+    }
+    return cost;
+}
+
+inline uint64_t raw_choose_color_mode(const uint8_t *src, size_t len, size_t width, size_t height,
+                                      size_t channels, uint64_t format, size_t stride) {
+    if (channels < 3) return raw_make_mode(RAW_COLOR_SUBGREEN);
+    static constexpr uint64_t colors[3] = {RAW_COLOR_SUBGREEN, RAW_COLOR_YCOCG_R, RAW_COLOR_RGB};
+    uint64_t best_color = colors[0];
+    uint64_t best_cost = std::numeric_limits<uint64_t>::max();
+    for (uint64_t color : colors) {
+        const uint64_t cost = raw_color_spatial_cost(src, len, width, height, channels, format, stride, color);
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_color = color;
+        }
+    }
+    return raw_make_mode(best_color);
+}
+
 inline bool raw_image_geometry_valid_ex(uint64_t width, uint64_t height, uint64_t channels,
                                         uint64_t bits, uint64_t format, uint64_t len, bool allow_v2) {
     if (!raw_image_len_exact(width, height, channels, bits, len)) return false;
@@ -3484,7 +3886,7 @@ inline bool raw_image_geometry_valid(uint64_t width, uint64_t height, uint64_t c
 inline bool raw_image_forward_core_ex(const uint8_t *src, size_t len, size_t width, size_t height,
                                       size_t channels, unsigned bits, uint64_t format, uint64_t mode,
                                       std::vector<uint8_t> &out, bool allow_v2) {
-    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
+    if (!src || !raw_mode_valid(mode) || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
     const size_t pixels = width * height;
     out.assign(len, 0);
     if (bits == 16) {
@@ -3523,9 +3925,11 @@ inline bool raw_image_forward_core_ex(const uint8_t *src, size_t len, size_t wid
                 r = px[2];
             }
             if (channels == 4) a = px[3];
-            planes[i] = g;
-            planes[pixels + i] = (uint8_t)(r - g);
-            planes[pixels * 2 + i] = (uint8_t)(b - g);
+            uint8_t c0 = 0, c1 = 0, c2 = 0;
+            raw_color_forward_px(r, g, b, raw_color_from_mode(mode), c0, c1, c2);
+            planes[i] = c0;
+            planes[pixels + i] = c1;
+            planes[pixels * 2 + i] = c2;
             if (channels == 4) planes[pixels * 3 + i] = a;
         }
     } else {
@@ -3557,7 +3961,7 @@ inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width,
 inline bool raw_image_inverse_core_ex(const uint8_t *src, size_t len, size_t width, size_t height,
                                       size_t channels, unsigned bits, uint64_t format, uint64_t mode,
                                       std::vector<uint8_t> &out, bool allow_v2) {
-    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
+    if (!src || !raw_mode_valid(mode) || !raw_image_geometry_valid_ex(width, height, channels, bits, format, len, allow_v2)) return false;
     const size_t pixels = width * height;
     out.assign(len, 0);
     if (bits == 16) {
@@ -3600,9 +4004,9 @@ inline bool raw_image_inverse_core_ex(const uint8_t *src, size_t len, size_t wid
     }
     if (channels >= 3) {
         for (size_t i = 0; i < pixels; ++i) {
-            const uint8_t g = planes[i];
-            const uint8_t r = (uint8_t)(planes[pixels + i] + g);
-            const uint8_t b = (uint8_t)(planes[pixels * 2 + i] + g);
+            uint8_t r = 0, g = 0, b = 0;
+            raw_color_inverse_px(planes[i], planes[pixels + i], planes[pixels * 2 + i],
+                                 raw_color_from_mode(mode), r, g, b);
             uint8_t *px = out.data() + i * channels;
             if (format == RAW_FORMAT_PPM || format == RAW_FORMAT_TIFF) {
                 px[0] = r;
@@ -3630,6 +4034,9 @@ inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width,
 inline bool raw_image_forward_file(std::vector<uint8_t> &data, RawImageRec &rec) {
     if (!detect_raw_image(data.data(), data.size(), rec)) return false;
     if (!add_leq(rec.start, rec.len, data.size()) || rec.len > std::numeric_limits<size_t>::max()) return false;
+    rec.mode = raw_choose_color_mode(data.data() + rec.start, (size_t)rec.len, (size_t)rec.width,
+                                     (size_t)rec.height, (size_t)rec.channels, rec.format,
+                                     (size_t)rec.width * (size_t)rec.channels);
     std::vector<uint8_t> transformed;
     if (!raw_image_forward_core(data.data() + rec.start, (size_t)rec.len, (size_t)rec.width,
                                 (size_t)rec.height, (size_t)rec.channels, (unsigned)rec.bits,
@@ -3660,7 +4067,7 @@ struct RawImage2Rec {
 inline bool raw_image2_layout_valid(uint64_t width, uint64_t height, uint64_t channels,
                                     uint64_t bits, uint64_t format, uint64_t mode,
                                     uint64_t stride, uint64_t len) {
-    if (mode != RAW_PRED_MED || bits != 8 ||
+    if (!raw_mode_valid(mode) || bits != 8 ||
         (format != RAW_FORMAT_BMP && format != RAW_FORMAT_TIFF) ||
         (channels != 1 && channels != 3 && channels != 4) ||
         !raw_dimensions_valid(width, height, channels, bits)) return false;
@@ -5688,6 +6095,10 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                     tmp.size() != r.len) return false;
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
+        } else if (op.type == OP_GIF) {
+            std::vector<uint8_t> expanded;
+            if (!gif_filter_inverse_core(cur.data(), cur.size(), op.payload, op.len, expanded)) return false;
+            cur.swap(expanded);
         } else if (op.type == OP_HEX) {
             std::vector<uint8_t> expanded;
             if (!expand_hex_inverse(cur, op.payload, op.len, expanded)) return false;
@@ -5713,6 +6124,30 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
     if (size) result.data.assign(data, data + size);
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ops;
     bool skip_generic_jpeg_container = false;
+    bool gif_whole_file = false;
+
+    if (options.enable_media && result.data.size() >= 14 && pipr_gif::is_gif(result.data.data(), result.data.size())) {
+        std::vector<uint8_t> transformed;
+        std::vector<uint8_t> payload;
+        if (gif_filter_forward_verified(result.data.data(), result.data.size(), transformed, payload)) {
+            uint64_t version = 0, original_size = 0, skeleton_size = 0, pixel_size = 0, image_count = 0, crc = 0;
+            const uint8_t *qp = payload.data();
+            const uint8_t *qe = payload.data() + payload.size();
+            if (get_uvar(qp, qe, version) && get_uvar(qp, qe, original_size) &&
+                get_uvar(qp, qe, skeleton_size) && get_uvar(qp, qe, pixel_size) &&
+                get_uvar(qp, qe, image_count) && get_uvar(qp, qe, crc) && version == 1) {
+                result.stats.gif_items = 1;
+                result.stats.gif_bytes = size;
+                result.stats.gif_images = (size_t)image_count;
+                result.stats.gif_pixels = (size_t)pixel_size;
+                result.stats.media_items += 1;
+                result.stats.media_bytes += size;
+            }
+            result.data = std::move(transformed);
+            ops.push_back({OP_GIF, std::move(payload)});
+            gif_whole_file = true;
+        }
+    }
 
     if (ops.empty() && options.enable_media && result.data.size() >= 4096) {
         std::vector<uint8_t> payload;
@@ -5778,7 +6213,7 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_hex && result.data.size() >= 256) {
+    if (!gif_whole_file && options.enable_hex && result.data.size() >= 256) {
         std::vector<HexSpanRec> spans;
         std::vector<uint8_t> masks;
         const uint64_t pre_size = result.data.size();
@@ -5803,7 +6238,7 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_base64 && result.data.size() >= options.min_base64_chars) {
+    if (!gif_whole_file && options.enable_base64 && result.data.size() >= options.min_base64_chars) {
         std::vector<B64V2SpanRec> spans;
         const uint64_t pre_size = result.data.size();
         if (transform_base64_forward_v2(result.data, spans, options.min_base64_chars)) {
@@ -5826,7 +6261,7 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_executable && result.data.size() >= 16) {
+    if (!gif_whole_file && options.enable_executable && result.data.size() >= 16) {
         const std::vector<ExecRangeRec> ranges = scan_executable_ranges(result.data.data(), result.data.size());
         std::vector<ExecRangeRec> used;
         for (ExecRangeRec r : ranges) {
@@ -5866,7 +6301,7 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_media && result.data.size() >= 32) {
+    if (!gif_whole_file && options.enable_media && result.data.size() >= 32) {
         const std::vector<MediaItem> items = scan_media_items(result.data.data(), result.data.size());
         std::vector<AudioV3Rec> audios;
         std::vector<RawImage2Rec> raw2s;
@@ -5888,7 +6323,10 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
                     result.stats.media_bytes += it.audio.len;
                 }
             } else if (it.kind == 2) {
-                const RawImage2Rec r = it.raw2;
+                RawImage2Rec r = it.raw2;
+                r.mode = raw_choose_color_mode(result.data.data() + r.start, (size_t)r.len,
+                                               (size_t)r.width, (size_t)r.height, (size_t)r.channels,
+                                               r.format, (size_t)r.stride);
                 std::vector<uint8_t> tmp;
                 if (raw_image2_forward_verified(result.data.data() + r.start, (size_t)r.len, r, tmp) &&
                     tmp.size() == r.len) {

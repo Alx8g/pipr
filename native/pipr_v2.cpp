@@ -500,6 +500,8 @@ inline bool fast_gate_header_signal(const uint8_t *d, size_t n) noexcept {
     static constexpr uint8_t tiff_be[] = {'M', 'M', 0, 42};
     static constexpr uint8_t ppm[] = {'P', '6'};
     static constexpr uint8_t pgm[] = {'P', '5'};
+    static constexpr uint8_t gif87[] = {'G', 'I', 'F', '8', '7', 'a'};
+    static constexpr uint8_t gif89[] = {'G', 'I', 'F', '8', '9', 'a'};
     static constexpr uint8_t ustar[] = {'u', 's', 't', 'a', 'r'};
     static constexpr uint8_t elf[] = {0x7f, 'E', 'L', 'F'};
     static constexpr uint8_t mz[] = {'M', 'Z'};
@@ -517,6 +519,8 @@ inline bool fast_gate_header_signal(const uint8_t *d, size_t n) noexcept {
         fast_gate_magic_at(d, n, 0, tiff_be, sizeof(tiff_be)) ||
         fast_gate_magic_at(d, n, 0, ppm, sizeof(ppm)) ||
         fast_gate_magic_at(d, n, 0, pgm, sizeof(pgm)) ||
+        fast_gate_magic_at(d, n, 0, gif87, sizeof(gif87)) ||
+        fast_gate_magic_at(d, n, 0, gif89, sizeof(gif89)) ||
         fast_gate_magic_at(d, n, 257, ustar, sizeof(ustar)) ||
         fast_gate_magic_at(d, n, 0, elf, sizeof(elf)) ||
         fast_gate_magic_at(d, n, 0, mz, sizeof(mz)) ||
@@ -1124,7 +1128,8 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 (uint64_t)filtered.stats.jpeg_bytes +
                 (uint64_t)filtered.stats.embedded_jpeg_bytes +
                 (uint64_t)filtered.stats.raw_image_bytes +
-                (uint64_t)filtered.stats.raw_image2_bytes;
+                (uint64_t)filtered.stats.raw_image2_bytes +
+                (uint64_t)filtered.stats.gif_bytes;
             const uint64_t size_delta = filtered.data.size() > raw.size()
                 ? (uint64_t)(filtered.data.size() - raw.size())
                 : (uint64_t)(raw.size() - filtered.data.size());

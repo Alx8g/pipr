@@ -2086,6 +2086,128 @@ static void test_jpeg_allocation_bomb() {
     CHECK(inv == std::vector<uint8_t>(bomb, bomb + sizeof(bomb)), "jpeg bomb filter fallback bit-exact");
 }
 
+
+static void gif_le16(std::vector<uint8_t> &v, uint16_t x) {
+    v.push_back((uint8_t)x); v.push_back((uint8_t)(x >> 8));
+}
+static std::vector<uint8_t> make_gif_fixture(unsigned w, unsigned h, bool interlaced) {
+    std::vector<uint8_t> raster((size_t)w * h);
+    for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x)
+        raster[(size_t)y*w+x] = (uint8_t)(((x/5)*7+(y/3)*13+((x/11)==(y/7)?3:0))&63);
+    std::vector<uint8_t> storage = raster;
+    if (interlaced && h > 1) {
+        std::vector<uint32_t> order; pipr_gif::interlace_rows(h, order);
+        for (uint32_t k = 0; k < h; ++k)
+            std::memcpy(storage.data()+(size_t)k*w, raster.data()+(size_t)order[k]*w, w);
+    }
+    std::vector<uint8_t> lzw, v;
+    pipr_gif::lzw_encode(storage.data(), storage.size(), 8, true, 0, lzw);
+    v.insert(v.end(), {'G','I','F','8','9','a'});
+    gif_le16(v,(uint16_t)w); gif_le16(v,(uint16_t)h);
+    v.insert(v.end(), {0x87,0,0});
+    for (unsigned i=0;i<256;++i) {
+        v.push_back((uint8_t)(i*5+20)); v.push_back((uint8_t)(i*11+40)); v.push_back((uint8_t)(i*17+80));
+    }
+    v.push_back(0x2c); gif_le16(v,0); gif_le16(v,0); gif_le16(v,(uint16_t)w); gif_le16(v,(uint16_t)h);
+    v.push_back(interlaced?0x40:0); v.push_back(8);
+    for (size_t pos=0;pos<lzw.size();) {
+        const size_t n=std::min<size_t>(255,lzw.size()-pos); v.push_back((uint8_t)n);
+        v.insert(v.end(),lzw.begin()+(ptrdiff_t)pos,lzw.begin()+(ptrdiff_t)(pos+n)); pos+=n;
+    }
+    v.push_back(0); v.push_back(0x3b); return v;
+}
+static void test_gif_filter() {
+    const std::vector<std::pair<std::string,std::vector<uint8_t>>> fixtures={
+        {"gif raster",make_gif_fixture(43,31,false)}, {"gif interlaced",make_gif_fixture(37,29,true)},
+        {"gif edge",make_gif_fixture(1,1,false)} };
+    std::vector<uint8_t> out;
+    for (const auto &f:fixtures) {
+        pipr_filters::ApplyResult r=pipr_filters::apply(f.second);
+        CHECK(r.active()&&r.stats.gif_items==1&&r.stats.gif_pixels!=0,f.first.c_str());
+        CHECK(pipr_filters::invert(r.data,r.metadata,out)&&out==f.second,"gif bit-exact roundtrip");
+    }
+    for (unsigned mode=0;mode<4;++mode) {
+        Rng rng(0x611f+mode); std::vector<uint8_t> plane(29*23),coded,inv;
+        for (size_t i=0;i<plane.size();++i) plane[i]=(uint8_t)((rng.u32()%17)+(i%3==0?40:0));
+        CHECK(pipr_filters::detail::gif_spatial_forward(plane.data(),29,23,mode,coded),"gif spatial forward");
+        CHECK(pipr_filters::detail::gif_spatial_inverse(coded.data(),29,23,mode,inv)&&inv==plane,"gif spatial inverse");
+    }
+    std::vector<uint8_t> bad=fixtures[0].second; bad[0]^=0x20;
+    pipr_filters::ApplyResult rb=pipr_filters::apply(bad);
+    CHECK(rb.stats.gif_items==0&&pipr_filters::invert(rb.data,rb.metadata,out)&&out==bad,"corrupt gif exact fallback");
+    for (unsigned len=0;len<96;len+=7) {
+        std::vector<uint8_t> tr(fixtures[0].second.begin(),fixtures[0].second.begin()+std::min(len,(unsigned)fixtures[0].second.size()));
+        pipr_filters::ApplyResult rt=pipr_filters::apply(tr);
+        CHECK(pipr_filters::invert(rt.data,rt.metadata,out)&&out==tr,"truncated gif exact fallback");
+    }
+    pipr_filters::ApplyResult seed=pipr_filters::apply(fixtures[1].second); CHECK(seed.active(),"gif fuzz seed active");
+    Rng rng(0x6166);
+    for (int t=0;t<360;++t) {
+        std::vector<uint8_t> data=seed.data,meta=seed.metadata;
+        if(!meta.empty())meta[rng.below(meta.size())]^=(uint8_t)rng.next();
+        if((rng.next()&3)==0&&!meta.empty())meta.resize(rng.below(meta.size()+1));
+        if((rng.next()&7)==0&&!data.empty())data.resize(rng.below(data.size()+1));
+        (void)pipr_filters::invert(data.data(),data.size(),meta.data(),meta.size(),out);
+    }
+    for (int t=0;t<220;++t) {
+        std::vector<uint8_t> v=fixtures[rng.below(fixtures.size())].second;
+        for(unsigned k=0,nm=1+(unsigned)rng.below(5);k<nm&&!v.empty();++k)v[rng.below(v.size())]^=(uint8_t)rng.next();
+        if((rng.next()&3)==0&&!v.empty())v.resize(rng.below(v.size()+1));
+        pipr_filters::ApplyResult r=pipr_filters::apply(v);
+        CHECK(pipr_filters::invert(r.data,r.metadata,out)&&out==v,"hostile gif mutation roundtrip");
+    }
+    std::vector<uint8_t> payload;
+    for(uint64_t x:{1ull,uint64_t(1)<<32,0ull,0ull,1ull,0ull,0ull})pipr_filters::detail::put_uvar(payload,x);
+    const std::vector<uint8_t> meta=pipr_filters::detail::make_envelope(uint64_t(1)<<32,{{pipr_filters::detail::OP_GIF,payload}});
+    const auto t0=std::chrono::steady_clock::now();
+    const bool ok=pipr_filters::invert(nullptr,0,meta.data(),meta.size(),out);
+    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    CHECK(!ok&&ms<20.0,"gif allocation bomb rejected before allocation");
+}
+static void test_raw_color_transforms() {
+    Rng rng(0xc010c); bool exact=true;
+    for(unsigned t=0;t<200000;++t){
+        const uint8_t r=(uint8_t)rng.u32(),g=(uint8_t)rng.u32(),b=(uint8_t)rng.u32();
+        for(uint64_t color:{0ull,1ull,2ull}){uint8_t c0,c1,c2,rr,gg,bb;
+            pipr_filters::detail::raw_color_forward_px(r,g,b,color,c0,c1,c2);
+            pipr_filters::detail::raw_color_inverse_px(c0,c1,c2,color,rr,gg,bb);
+            exact&=rr==r&&gg==g&&bb==b;}
+    }
+    CHECK(exact,"rgb/subgreen/ycocg-r color bijection");
+    const unsigned w=37,h=29;
+    for(unsigned channels:{3u,4u}){
+        std::vector<uint8_t> pix((size_t)w*h*channels); Rng prng(0x1234+channels);
+        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){const size_t q=((size_t)y*w+x)*channels;
+            pix[q]=(uint8_t)(x*2+y+(prng.u32()&7));pix[q+1]=(uint8_t)(x+y*3+(prng.u32()&3));
+            pix[q+2]=(uint8_t)(x*4+y*2+(prng.u32()&15));if(channels==4)pix[q+3]=(uint8_t)(128+((x*y)&63));}
+        for(uint64_t color:{0ull,1ull,2ull}){
+            const uint64_t mode=pipr_filters::detail::raw_make_mode(color);std::vector<uint8_t> coded,inv;
+            CHECK(pipr_filters::detail::raw_image_forward_core_ex(pix.data(),pix.size(),w,h,channels,8,pipr_filters::detail::RAW_FORMAT_TIFF,mode,coded,true),"raw color forward");
+            CHECK(pipr_filters::detail::raw_image_inverse_core_ex(coded.data(),coded.size(),w,h,channels,8,pipr_filters::detail::RAW_FORMAT_TIFF,mode,inv,true)&&inv==pix,"raw color inverse");
+        }
+    }
+    std::vector<uint8_t> topdown=make_bmp_v5(24,41,35);put32(topdown,22,(uint32_t)(int32_t)-35);
+    pipr_filters::ApplyResult r=pipr_filters::apply(topdown);std::vector<uint8_t> out;
+    CHECK(r.active()&&pipr_filters::invert(r.data,r.metadata,out)&&out==topdown,"top-down BMP bit-exact");
+}
+static void test_audio_edge_cases() {
+    for(unsigned bits:{16u,24u})for(unsigned channels:{1u,2u}){
+        const unsigned bytes=bits/8;std::vector<uint8_t> pcm((size_t)channels*bytes*2000,0);
+        std::vector<pipr_filters::detail::AudioV3BlockParams> blocks;std::vector<uint8_t> coded,inv;
+        CHECK(pipr_filters::detail::audio_v3_forward_core_verified(pcm.data(),pcm.size(),channels,bits,0,blocks,coded),"silent pcm forward");
+        CHECK(pipr_filters::detail::audio_v3_inverse_core(coded.data(),coded.size(),channels,bits,0,blocks,inv)&&inv==pcm,"silent pcm inverse");
+        for(size_t i=0;i<pcm.size();i+=bytes){const bool phase=(i/bytes)&1;
+            if(bits==16){const int16_t x=phase?32767:(int16_t)-32768;pcm[i]=(uint8_t)x;pcm[i+1]=(uint8_t)(x>>8);}
+            else{const int32_t x=phase?8388607:-8388608;pcm[i]=(uint8_t)x;pcm[i+1]=(uint8_t)(x>>8);pcm[i+2]=(uint8_t)(x>>16);}}
+        blocks.clear();
+        CHECK(pipr_filters::detail::audio_v3_forward_core_verified(pcm.data(),pcm.size(),channels,bits,0,blocks,coded),"clipping pcm forward");
+        CHECK(pipr_filters::detail::audio_v3_inverse_core(coded.data(),coded.size(),channels,bits,0,blocks,inv)&&inv==pcm,"clipping pcm inverse");
+    }
+    std::vector<uint8_t> wav3=make_wav_ex(16,2,1000);wav3[22]=3;wav3[23]=0;
+    pipr_filters::ApplyResult r=pipr_filters::apply(wav3);
+    CHECK(r.stats.wav2_blocks==0,"three-channel wav rejected");
+}
+
 int main() {
     test_primitive_filters();
     test_media_primitives();
@@ -2107,6 +2229,9 @@ int main() {
     test_raw_image_filter();
     test_embedded_jpeg_filter();
     test_jpeg_allocation_bomb();
+    test_gif_filter();
+    test_raw_color_transforms();
+    test_audio_edge_cases();
     std::printf("test_filters: checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures == 0) std::printf("PASS\n");
     return g_failures ? 1 : 0;
