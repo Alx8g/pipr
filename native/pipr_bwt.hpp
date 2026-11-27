@@ -1776,6 +1776,26 @@ inline bool lzp_encode_chunk(const uint8_t *in, size_t n, uint8_t esc, int min_l
     return true;
 }
 
+// Cheap deterministic probe for large blocks whose long-match density is
+// effectively zero (notably WRT-transformed enwik8).  Three fixed windows are
+// encoded with the same match length/hash parameters; if even their aggregate
+// savings is below 0.1%, the full scan is skipped.  The probe is deliberately
+// conservative: useful LZP streams measured here save roughly 2-19%.
+inline bool lzp_worth_scanning(const uint8_t *in, size_t n, int min_len, int ht_bits) noexcept {
+    if (n < (size_t{16} << 20)) return true;
+    constexpr size_t kProbeLen = 256 * 1024;
+    size_t positions[3] = {0, n / 2, n >= kProbeLen ? n - kProbeLen : 0};
+    size_t plain = 0, coded = 0;
+    for (size_t pos : positions) {
+        if (pos + kProbeLen > n) continue;
+        std::vector<uint8_t> tmp;
+        const bool ok = lzp_encode_chunk(in + pos, kProbeLen, 0, min_len, ht_bits, tmp);
+        plain += kProbeLen;
+        coded += ok ? tmp.size() : kProbeLen;
+    }
+    return plain == 0 || coded * 1024 + plain < plain * 1024;
+}
+
 inline LzpResult lzp_encode(const uint8_t *in, size_t n, int min_len, int ht_bits, int threads = 1) {
     LzpResult res;
     if (n < 1024) return res;
@@ -1986,9 +2006,13 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
     const uint32_t count = aux_count_for(n, r);
     if (count == 0 || count > kMaxAuxIndexes) return false;
     // Free space after the n-entry suffix array lets libsais use larger
-    // bucket tables in the 32-bit recursion; n/4 is a good speed/memory point.
+    // bucket tables in the 32-bit recursion.  Very large free regions are
+    // not needed by the byte-alphabet entry point and cost cache/memory
+    // bandwidth; n/64 (with a small floor) matched n/4 in direct measurements
+    // while allocating hundreds of MiB less on whole-file enwik9 blocks.
     const size_t fs_cap = (size_t)std::numeric_limits<int32_t>::max() - n - 1;
-    const int32_t fs = (int32_t)std::min(n / 4, fs_cap);
+    const size_t fs_want = std::max(n / 64, size_t{1} << 20);
+    const int32_t fs = (int32_t)std::min({fs_want, n / 4, fs_cap});
     std::unique_ptr<int32_t[]> A(new int32_t[n + (size_t)fs]);
     std::vector<int32_t> I(count, 0);
     // libsais' in-block parallel induced sorting synchronises every ~200K
@@ -2151,7 +2175,7 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
         LzpResult lzp;
         const uint8_t *work_input = in;
         size_t work_len = len;
-        if (opt.use_lzp) {
+        if (opt.use_lzp && lzp_worth_scanning(in, len, opt.lzp_min_len, opt.lzp_ht_bits)) {
             lzp = lzp_encode(in, len, opt.lzp_min_len, opt.lzp_ht_bits, threads);
             if (lzp.applied) {
                 work_input = lzp.data.data();
