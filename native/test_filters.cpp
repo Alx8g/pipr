@@ -551,6 +551,263 @@ static void test_base64_matrix() {
     }
 }
 
+
+static std::vector<uint8_t> make_wav_ex(unsigned bits, unsigned channels, unsigned frames) {
+    const unsigned bytes = bits / 8;
+    const unsigned align = channels * bytes;
+    const uint32_t data_len = frames * align;
+    std::vector<uint8_t> v(44 + data_len, 0);
+    std::memcpy(v.data(), "RIFF", 4);
+    put32(v, 4, (uint32_t)v.size() - 8);
+    std::memcpy(v.data() + 8, "WAVE", 4);
+    std::memcpy(v.data() + 12, "fmt ", 4);
+    put32(v, 16, 16);
+    put16(v, 20, 1);
+    put16(v, 22, channels);
+    put32(v, 24, 44100);
+    put32(v, 28, 44100 * align);
+    put16(v, 32, align);
+    put16(v, 34, bits);
+    std::memcpy(v.data() + 36, "data", 4);
+    put32(v, 40, data_len);
+    Rng rng(1000 + bits * 10 + channels);
+    const double scale = bits == 16 ? 19000.0 : 6800000.0;
+    for (unsigned f = 0; f < frames; ++f) {
+        const double t = (double)f / 44100.0;
+        int32_t l = (int32_t)(scale * (0.55 * std::sin(2.0 * 3.141592653589793 * 220.0 * t) +
+                                       0.24 * std::sin(2.0 * 3.141592653589793 * 941.0 * t + 0.7) +
+                                       0.08 * std::sin(2.0 * 3.141592653589793 * 2710.0 * t)) +
+                            ((int)(rng.u32() & 63) - 32));
+        int32_t r = channels == 2 ? (int32_t)(l * 0.78 + scale * 0.06 * std::sin(2.0 * 3.141592653589793 * 61.0 * t)) : 0;
+        for (unsigned c = 0; c < channels; ++c) {
+            const int32_t x = c ? r : l;
+            size_t q = 44 + (size_t)f * align + c * bytes;
+            v[q] = (uint8_t)x;
+            v[q + 1] = (uint8_t)(x >> 8);
+            if (bytes == 3) v[q + 2] = (uint8_t)(x >> 16);
+        }
+    }
+    return v;
+}
+
+static std::vector<uint8_t> make_ndjson_fixture(bool irregular) {
+    std::string s;
+    for (int i = 0; i < 96; ++i) {
+        if (irregular && i == 31) {
+            s += "this is not json and must stay verbatim\n";
+            continue;
+        }
+        if (irregular && i == 62) {
+            s += "{\"ts\":\"2026-11-27T00:00:00Z\",\"level\":\"DEBUG\",\"host\":\"other\",\"lat\":-7.25,\"ok\":false,\"nested\":{\"x\":1,\"s\":\"different shape\"}}\n";
+            continue;
+        }
+        const std::string sp1(i % 3 == 0 ? " " : "");
+        const std::string sp2(i % 5 == 0 ? "  " : "");
+        s += "{\"ts\":" + sp1 + "\"2026-11-27T10:00:" + (i < 10 ? "0" : "") + std::to_string(i) +
+             "Z\",\"level\":" + sp2 + "\"INFO\",\"host\":\"web-" + std::to_string(i % 7) +
+             "\",\"lat\":" + std::to_string(20 + i % 5) + ".125000000,\"ok\":true,\"nested\":{\"x\":" +
+             std::to_string(i * 17) + ",\"s\":\"abc\\\"def\\nunicode\\u0041\"}}\n";
+    }
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+static std::vector<uint8_t> make_json_array_fixture() {
+    std::string s = " \t[\n";
+    for (int i = 0; i < 72; ++i) {
+        s += "  { \"id\": " + std::to_string(1000 + i) + ", \"name\": \"sensor-" + std::to_string(i % 9) +
+             "\", \"vals\": [1, 2, " + std::to_string(i) + "], \"ok\": false, \"note\": \"escaped\\\\slashes\\t\" }";
+        if (i + 1 != 72) s += ",";
+        s += "\n";
+    }
+    s += "] \n";
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+static void test_wav2_adaptive() {
+    Rng rng(8181);
+    for (unsigned bits : {16u, 24u}) {
+        for (unsigned channels : {1u, 2u}) {
+            const unsigned bytes = bits / 8;
+            const size_t len = channels * bytes * 9001;
+            std::vector<uint8_t> a(len), f, inv;
+            for (uint8_t &x : a) x = (uint8_t)rng.next();
+            std::vector<pipr_filters::detail::Wav2BlockParams> blocks;
+            CHECK(pipr_filters::detail::wav2_forward_core(a.data(), a.size(), channels, bits, blocks, f), "wav2 random forward");
+            CHECK(blocks.size() == 3, "wav2 multiblock count");
+            CHECK(pipr_filters::detail::wav2_inverse_core(f.data(), f.size(), channels, bits, blocks, inv), "wav2 random inverse");
+            CHECK(inv == a, "wav2 random multiblock roundtrip");
+
+            std::vector<uint8_t> wav = make_wav_ex(bits, channels, 9000);
+            pipr_filters::ApplyResult r = pipr_filters::apply(wav);
+            std::vector<uint8_t> out;
+            CHECK(pipr_filters::invert(r.data, r.metadata, out) && out == wav, "wav2 apply fixture roundtrip");
+            CHECK(r.active(), "wav2 apply fixture active");
+            CHECK(r.stats.wav2_blocks == 3, "wav2 stats blocks");
+        }
+    }
+    for (unsigned bits : {16u, 24u}) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            for (int l = -128; l <= 128; l += 17) {
+                for (int r = -111; r <= 111; r += 19) {
+                    int32_t a = 0, b = 0, l2 = 0, r2 = 0;
+                    pipr_filters::detail::wav2_stereo_forward_pair(mode, l, r, bits, a, b);
+                    pipr_filters::detail::wav2_stereo_inverse_pair(mode, a, b, bits, l2, r2);
+                    CHECK(l2 == l && r2 == r, "wav2 stereo bijection");
+                }
+            }
+        }
+    }
+}
+
+static void test_base64_v2_matrix() {
+    Rng rng(9917);
+    for (unsigned width : {0u, 32u, 64u, 76u, 80u}) {
+        for (unsigned nl = 0; nl <= 2; ++nl) {
+            if ((width == 0) != (nl == 0)) continue;
+            for (unsigned url = 0; url <= 1; ++url) {
+                for (unsigned pad = 0; pad <= 1; ++pad) {
+                    for (unsigned len = 192; len < 430; len += 37) {
+                        std::vector<uint8_t> payload(len);
+                        for (uint8_t &x : payload) x = (uint8_t)rng.next();
+                        std::vector<uint8_t> enc = pipr_filters::detail::b64_encode_v2(
+                            payload.data(), payload.size(), width, nl, url != 0, pad != 0);
+                        std::string pre = width ? "prefix\n" : "prefix:";
+                        std::string post = width ? "\n:suffix" : ":suffix";
+                        std::vector<uint8_t> doc(pre.begin(), pre.end());
+                        doc.insert(doc.end(), enc.begin(), enc.end());
+                        doc.insert(doc.end(), post.begin(), post.end());
+                        CHECK(roundtrip_apply(doc, "base64 v2 matrix roundtrip", len >= 192), "base64 v2 matrix fixture");
+                    }
+                }
+            }
+        }
+    }
+    const std::string good = std::string(296, 'A') + "AA==";
+    const std::string badbits = std::string(296, 'A') + "AB==";
+    const std::string badlen = std::string(297, 'A');
+    pipr_filters::detail::B64V2SpanRec rec;
+    CHECK(pipr_filters::detail::validate_b64_span_v2((const uint8_t *)good.data(), 0, good.size(), 0, 0, 256, rec), "base64 canonical accepted");
+    CHECK(!pipr_filters::detail::validate_b64_span_v2((const uint8_t *)badbits.data(), 0, badbits.size(), 0, 0, 256, rec), "base64 noncanonical trailing bits rejected");
+    CHECK(!pipr_filters::detail::validate_b64_span_v2((const uint8_t *)badlen.data(), 0, badlen.size(), 0, 0, 256, rec), "base64 invalid length rejected");
+}
+
+static void test_json_filter() {
+    const std::vector<uint8_t> nd = make_ndjson_fixture(false);
+    pipr_filters::ApplyResult rnd = pipr_filters::apply(nd);
+    std::vector<uint8_t> out;
+    CHECK(pipr_filters::invert(rnd.data, rnd.metadata, out) && out == nd, "ndjson roundtrip");
+    CHECK(rnd.active() && rnd.stats.json_regular_items == 96 && rnd.stats.json_value_columns > 10, "ndjson filter active stats");
+
+    const std::vector<uint8_t> irr = make_ndjson_fixture(true);
+    pipr_filters::ApplyResult ri = pipr_filters::apply(irr);
+    CHECK(pipr_filters::invert(ri.data, ri.metadata, out) && out == irr, "ndjson irregular roundtrip");
+    CHECK(ri.active() && ri.stats.json_items == 96 && ri.stats.json_regular_items == 95, "ndjson irregular stats");
+
+    const std::vector<uint8_t> arr = make_json_array_fixture();
+    pipr_filters::ApplyResult ra = pipr_filters::apply(arr);
+    CHECK(pipr_filters::invert(ra.data, ra.metadata, out) && out == arr, "json array whitespace roundtrip");
+    CHECK(ra.active() && ra.stats.json_regular_items == 72, "json array active stats");
+
+    CHECK(roundtrip_apply(nd, "ndjson wrapper fixture", true), "ndjson wrapper fixture");
+    CHECK(roundtrip_apply(arr, "json array wrapper fixture", true), "json array wrapper fixture");
+
+    for (unsigned url = 0; url <= 1; ++url) {
+        for (unsigned padded = 0; padded <= 1; ++padded) {
+            std::string doc;
+            for (int i = 0; i < 48; ++i) {
+                std::vector<uint8_t> bin((size_t)(204 + (i % 3)));
+                Rng brng(5000 + i + url * 100 + padded * 200);
+                for (uint8_t &x : bin) x = (uint8_t)brng.next();
+                const std::vector<uint8_t> enc = pipr_filters::detail::b64_encode_v2(
+                    bin.data(), bin.size(), 0, 0, url != 0, padded != 0);
+                doc += "{\"id\":" + std::to_string(i) + ",\"blob\":\"";
+                doc.insert(doc.end(), enc.begin(), enc.end());
+                doc += "\",\"ok\":true}\n";
+            }
+            const std::vector<uint8_t> jv(doc.begin(), doc.end());
+            pipr_filters::ApplyResult rj = pipr_filters::apply(jv);
+            CHECK(pipr_filters::invert(rj.data, rj.metadata, out) && out == jv, "json embedded base64 roundtrip");
+            CHECK(rj.active() && rj.stats.json_regular_items == 48, "json embedded base64 active");
+        }
+    }
+}
+
+static void test_legacy_filter_compat() {
+    Rng rng(424242);
+    std::vector<uint8_t> payload(300);
+    for (uint8_t &x : payload) x = (uint8_t)rng.next();
+    const std::vector<uint8_t> enc = pipr_filters::detail::b64_encode(payload.data(), payload.size(), 76, 1);
+    std::vector<uint8_t> original;
+    const std::string pre = "prefix\n", post = "\nsuffix";
+    original.insert(original.end(), pre.begin(), pre.end());
+    original.insert(original.end(), enc.begin(), enc.end());
+    original.insert(original.end(), post.begin(), post.end());
+    std::vector<uint8_t> transformed = original;
+    std::vector<pipr_filters::detail::B64SpanRec> spans;
+    CHECK(pipr_filters::detail::transform_base64_forward(transformed, spans, 256), "legacy base64 forward seed");
+    std::vector<uint8_t> b64payload;
+    pipr_filters::detail::put_uvar(b64payload, spans.size());
+    for (const auto &sp : spans) {
+        pipr_filters::detail::put_uvar(b64payload, sp.start);
+        pipr_filters::detail::put_uvar(b64payload, sp.encoded_len);
+        pipr_filters::detail::put_uvar(b64payload, sp.decoded_len);
+        pipr_filters::detail::put_uvar(b64payload, sp.width);
+        pipr_filters::detail::put_uvar(b64payload, sp.newline_style);
+    }
+    const std::vector<uint8_t> meta = pipr_filters::detail::make_envelope(
+        original.size(), {{pipr_filters::detail::OP_BASE64, b64payload}});
+    std::vector<uint8_t> out;
+    CHECK(pipr_filters::invert(transformed, meta, out) && out == original, "legacy OP_BASE64 archive decodes");
+
+    const std::vector<uint8_t> wav = make_wav_ex(16, 2, 1000);
+    pipr_filters::detail::WavRec wr;
+    CHECK(pipr_filters::detail::parse_wav_at(wav.data(), wav.size(), 0, wr), "legacy wav parse seed");
+    std::vector<uint8_t> wt = wav, wtmp;
+    CHECK(pipr_filters::detail::wav_forward_core(wt.data() + wr.start, (size_t)wr.len,
+                                                 (unsigned)wr.channels, (unsigned)wr.bits,
+                                                 (unsigned)wr.mode, wtmp) && wtmp.size() == wr.len,
+          "legacy wav forward seed");
+    std::memcpy(wt.data() + wr.start, wtmp.data(), wtmp.size());
+    std::vector<uint8_t> wpayload;
+    pipr_filters::detail::put_uvar(wpayload, 1);
+    pipr_filters::detail::put_uvar(wpayload, wr.start);
+    pipr_filters::detail::put_uvar(wpayload, wr.len);
+    pipr_filters::detail::put_uvar(wpayload, wr.channels);
+    pipr_filters::detail::put_uvar(wpayload, wr.bits);
+    pipr_filters::detail::put_uvar(wpayload, wr.mode);
+    const std::vector<uint8_t> wmeta = pipr_filters::detail::make_envelope(
+        wav.size(), {{pipr_filters::detail::OP_WAV, wpayload}});
+    CHECK(pipr_filters::invert(wt, wmeta, out) && out == wav, "legacy OP_WAV archive decodes");
+}
+
+static void test_crafted_bombs() {
+    const std::vector<uint8_t> nd = make_ndjson_fixture(false);
+    pipr_filters::ApplyResult jr = pipr_filters::apply(nd);
+    CHECK(jr.active(), "json bomb seed active");
+    Rng rng(0xdeadbeef);
+    for (int t = 0; t < 500; ++t) {
+        std::vector<uint8_t> v = jr.data;
+        if (!v.empty()) v[rng.below(v.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 3) == 0 && !v.empty()) v.resize(rng.below(v.size() + 1));
+        std::vector<uint8_t> out;
+        (void)pipr_filters::detail::json_inverse(v.data(), v.size(), out);
+    }
+    const uint8_t tiny_json[] = {'P', 'J', 'S', '1', 0xff, 0xff, 0xff, 0xff, 0x7f};
+    std::vector<uint8_t> out;
+    CHECK(!pipr_filters::detail::json_inverse(tiny_json, sizeof(tiny_json), out), "json truncated bomb rejected");
+
+    const std::vector<uint8_t> wav = make_wav_ex(16, 2, 5000);
+    pipr_filters::ApplyResult wr = pipr_filters::apply(wav);
+    CHECK(wr.active(), "wav bomb seed active");
+    for (int t = 0; t < 500; ++t) {
+        std::vector<uint8_t> data = wr.data;
+        std::vector<uint8_t> meta = wr.metadata;
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 3) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+}
+
 static void test_fuzz() {
     Rng rng(0xfeedfaceULL);
     for (int t = 0; t < 2400; ++t) {
@@ -665,6 +922,11 @@ int main() {
     test_media_primitives();
     test_format_fixtures();
     test_base64_matrix();
+    test_base64_v2_matrix();
+    test_wav2_adaptive();
+    test_json_filter();
+    test_legacy_filter_compat();
+    test_crafted_bombs();
     test_fuzz();
     test_speed_probe();
     test_jpeg_allocation_bomb();

@@ -24,6 +24,7 @@ struct Options {
     bool enable_base64 = true;
     bool enable_executable = true;
     bool enable_media = true;
+    bool enable_json = true;
     bool arm64_adrp = PIPR_FILTERS_ARM_ADRP_DEFAULT != 0;
     bool self_verify = true;
     size_t min_base64_chars = 256;
@@ -44,6 +45,11 @@ struct Stats {
     size_t jpeg_bytes = 0;
     size_t csv_rows = 0;
     size_t csv_columns = 0;
+    size_t wav2_blocks = 0;
+    size_t wav2_lpc12_blocks = 0;
+    size_t json_items = 0;
+    size_t json_regular_items = 0;
+    size_t json_value_columns = 0;
 };
 
 struct ApplyResult {
@@ -63,6 +69,9 @@ static constexpr uint64_t OP_WAV = 3;
 static constexpr uint64_t OP_RGB = 4;
 static constexpr uint64_t OP_CSV = 5;
 static constexpr uint64_t OP_JPEG = 6;
+static constexpr uint64_t OP_JSON = 7;
+static constexpr uint64_t OP_B64V2 = 8;
+static constexpr uint64_t OP_WAV2 = 9;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -491,6 +500,447 @@ inline bool expand_base64_inverse(const std::vector<uint8_t> &cur, const uint8_t
         op += s.encoded_len;
     }
     if ((uint64_t)(cur.size() - ip) != original_size - op) return false;
+    std::memcpy(out.data() + op, cur.data() + ip, cur.size() - ip);
+    return true;
+}
+
+struct B64V2SpanRec {
+    uint64_t start = 0;
+    uint64_t encoded_len = 0;
+    uint64_t decoded_len = 0;
+    uint64_t width = 0;
+    uint64_t newline_style = 0;
+    uint8_t alphabet = 0; // 0=standard +/, 1=URL-safe -_
+    uint8_t padded = 0;
+};
+
+inline int b64_value_v2(uint8_t c, bool urlsafe) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (!urlsafe && c == '+') return 62;
+    if (!urlsafe && c == '/') return 63;
+    if (urlsafe && c == '-') return 62;
+    if (urlsafe && c == '_') return 63;
+    return -1;
+}
+
+inline bool b64_any_core_char(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_';
+}
+
+inline uint64_t b64_core_len_v2(uint64_t decoded_len, bool padded) {
+    const uint64_t q = decoded_len / 3;
+    const uint64_t rem = decoded_len - q * 3;
+    if (q > (std::numeric_limits<uint64_t>::max() - 4) / 4) return 0;
+    return q * 4 + (rem ? (padded ? 4 : rem + 1) : 0);
+}
+
+inline uint64_t b64_encoded_len_v2(uint64_t decoded_len, uint64_t width,
+                                   uint64_t newline_style, bool padded) {
+    const uint64_t chars = b64_core_len_v2(decoded_len, padded);
+    if (!chars) return 0;
+    if (!width) return newline_style == 0 ? chars : 0;
+    if (newline_style != 1 && newline_style != 2) return 0;
+    const uint64_t lines = chars / width + (chars % width != 0);
+    if ((lines - 1) > (std::numeric_limits<uint64_t>::max() - chars) / newline_style) return 0;
+    return chars + (lines - 1) * newline_style;
+}
+
+inline void append_b64_encoded_v2(std::vector<uint8_t> &out, const uint8_t *data, size_t len,
+                                  uint64_t width, uint64_t newline_style,
+                                  bool urlsafe, bool padded) {
+    const char *alphabet = urlsafe ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                                   : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t col = 0;
+    auto newline = [&]() {
+        if (newline_style == 1) out.push_back('\n');
+        else if (newline_style == 2) {
+            out.push_back('\r');
+            out.push_back('\n');
+        }
+        col = 0;
+    };
+    auto putch = [&](char c) {
+        if (width && col == (size_t)width) newline();
+        out.push_back((uint8_t)c);
+        ++col;
+    };
+    size_t i = 0;
+    while (i + 3 <= len) {
+        const uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
+        putch(alphabet[(v >> 18) & 63]);
+        putch(alphabet[(v >> 12) & 63]);
+        putch(alphabet[(v >> 6) & 63]);
+        putch(alphabet[v & 63]);
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        const bool two = i + 1 < len;
+        if (two) v |= (uint32_t)data[i + 1] << 8;
+        putch(alphabet[(v >> 18) & 63]);
+        putch(alphabet[(v >> 12) & 63]);
+        if (two) {
+            putch(alphabet[(v >> 6) & 63]);
+            if (padded) putch('=');
+        } else {
+            if (padded) {
+                putch('=');
+                putch('=');
+            }
+        }
+    }
+}
+
+inline std::vector<uint8_t> b64_encode_v2(const uint8_t *data, size_t len,
+                                          uint64_t width, uint64_t newline_style,
+                                          bool urlsafe, bool padded) {
+    std::vector<uint8_t> out;
+    out.reserve((size_t)b64_encoded_len_v2(len, width, newline_style, padded));
+    append_b64_encoded_v2(out, data, len, width, newline_style, urlsafe, padded);
+    return out;
+}
+
+inline bool b64_decode_v2(const uint8_t *chars, size_t n, bool urlsafe,
+                          std::vector<uint8_t> &out, bool &padded) {
+    if (!n) return false;
+    size_t pad = 0;
+    while (pad < n && pad < 3 && chars[n - 1 - pad] == '=') ++pad;
+    if (pad > 2) return false;
+    padded = pad != 0;
+    out.clear();
+    if (padded) {
+        if ((n & 3) != 0) return false;
+        for (size_t i = 0; i + pad < n; ++i) {
+            if (chars[i] == '=') return false;
+        }
+    } else if ((n & 3) == 1) {
+        return false;
+    }
+    out.reserve(n / 4 * 3 + 3);
+    const size_t full = padded ? n / 4 : n / 4;
+    for (size_t g = 0; g < full; ++g) {
+        const size_t i = g * 4;
+        const bool last = padded && g + 1 == full;
+        const unsigned this_pad = last ? (unsigned)pad : 0;
+        int v[4] = {0, 0, 0, 0};
+        for (unsigned j = 0; j < 4; ++j) {
+            if (this_pad && j >= 4 - this_pad) continue;
+            v[j] = b64_value_v2(chars[i + j], urlsafe);
+            if (v[j] < 0) return false;
+        }
+        const uint32_t x = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) |
+                           ((uint32_t)v[2] << 6) | (uint32_t)v[3];
+        out.push_back((uint8_t)(x >> 16));
+        if (this_pad < 2) out.push_back((uint8_t)(x >> 8));
+        if (this_pad < 1) out.push_back((uint8_t)x);
+    }
+    if (!padded) {
+        const size_t rem = n & 3;
+        if (rem) {
+            const size_t i = n - rem;
+            int v0 = b64_value_v2(chars[i], urlsafe);
+            int v1 = b64_value_v2(chars[i + 1], urlsafe);
+            if (v0 < 0 || v1 < 0) return false;
+            uint32_t x = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12);
+            if (rem == 3) {
+                const int v2 = b64_value_v2(chars[i + 2], urlsafe);
+                if (v2 < 0) return false;
+                x |= (uint32_t)v2 << 6;
+                out.push_back((uint8_t)(x >> 16));
+                out.push_back((uint8_t)(x >> 8));
+            } else {
+                out.push_back((uint8_t)(x >> 16));
+            }
+        }
+    }
+    return true;
+}
+
+inline bool validate_b64_span_v2(const uint8_t *d, size_t start, size_t end,
+                                 uint64_t width, uint64_t newline_style,
+                                 size_t min_chars, B64V2SpanRec &rec) {
+    if (end <= start || width > 4096 || (width == 0 && newline_style != 0) ||
+        (width != 0 && newline_style != 1 && newline_style != 2)) return false;
+    bool has_std = false;
+    bool has_url = false;
+    std::vector<uint8_t> chars;
+    chars.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        const uint8_t c = d[i];
+        if (c == '\n' || c == '\r') continue;
+        if (c == '+' || c == '/') has_std = true;
+        if (c == '-' || c == '_') has_url = true;
+        chars.push_back(c);
+    }
+    if (chars.size() < min_chars || (has_std && has_url)) return false;
+    const bool urlsafe = has_url;
+    std::vector<uint8_t> decoded;
+    bool padded = false;
+    if (!b64_decode_v2(chars.data(), chars.size(), urlsafe, decoded, padded)) return false;
+    if (b64_encoded_len_v2(decoded.size(), width, newline_style, padded) != end - start) return false;
+    std::vector<uint8_t> respanned = b64_encode_v2(decoded.data(), decoded.size(), width,
+                                                   newline_style, urlsafe, padded);
+    if (respanned.size() != end - start || std::memcmp(respanned.data(), d + start, end - start) != 0) return false;
+    rec.start = start;
+    rec.encoded_len = end - start;
+    rec.decoded_len = decoded.size();
+    rec.width = width;
+    rec.newline_style = newline_style;
+    rec.alphabet = urlsafe ? 1 : 0;
+    rec.padded = padded ? 1 : 0;
+    return true;
+}
+
+struct B64V2Line {
+    size_t start = 0;
+    size_t end = 0;
+    uint8_t newline = 0;
+    bool fullcore = false;
+    bool terminal = false;
+};
+
+inline bool b64_terminal_shape_v2(const uint8_t *d, size_t start, size_t end) {
+    const size_t n = end - start;
+    if (!n) return false;
+    size_t pad = 0;
+    while (pad < n && pad < 3 && d[end - 1 - pad] == '=') ++pad;
+    if (pad > 2) return false;
+    for (size_t i = start; i + pad < end; ++i) {
+        if (!b64_any_core_char(d[i]) || d[i] == '=') return false;
+    }
+    return true;
+}
+
+inline std::vector<B64V2Line> scan_lines_v2(const uint8_t *d, size_t n) {
+    std::vector<B64V2Line> lines;
+    size_t pos = 0;
+    while (pos < n) {
+        const size_t start = pos;
+        while (pos < n && d[pos] != '\n' && !(d[pos] == '\r' && pos + 1 < n && d[pos + 1] == '\n')) ++pos;
+        const size_t end = pos;
+        uint8_t nl = 0;
+        if (pos < n) {
+            if (d[pos] == '\r') {
+                nl = 2;
+                pos += 2;
+            } else {
+                nl = 1;
+                ++pos;
+            }
+        }
+        B64V2Line line{start, end, nl, true, false};
+        for (size_t i = start; i < end; ++i) {
+            if (!b64_any_core_char(d[i])) {
+                line.fullcore = false;
+                break;
+            }
+        }
+        if (end == start) line.fullcore = false;
+        line.terminal = b64_terminal_shape_v2(d, start, end);
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+inline std::vector<B64V2SpanRec> find_base64_spans_v2(const uint8_t *d, size_t n, size_t min_chars) {
+    struct Candidate {
+        B64V2SpanRec rec;
+        uint64_t savings = 0;
+    };
+    std::vector<Candidate> candidates;
+
+    for (size_t i = 0; i < n;) {
+        if (!b64_any_core_char(d[i])) {
+            ++i;
+            continue;
+        }
+        const size_t start = i;
+        while (i < n && b64_any_core_char(d[i])) ++i;
+        size_t end = i;
+        unsigned pad = 0;
+        while (end < n && d[end] == '=' && pad < 2) {
+            ++end;
+            ++pad;
+        }
+        if (end - start >= min_chars) {
+            B64V2SpanRec rec;
+            if (validate_b64_span_v2(d, start, end, 0, 0, min_chars, rec) &&
+                rec.encoded_len > rec.decoded_len) {
+                candidates.push_back({rec, rec.encoded_len - rec.decoded_len});
+            }
+        }
+    }
+
+    const std::vector<B64V2Line> lines = scan_lines_v2(d, n);
+    size_t li = 0;
+    while (li < lines.size()) {
+        const size_t first_len = lines[li].end - lines[li].start;
+        if (!lines[li].fullcore || first_len < 4 || first_len > 4096) {
+            ++li;
+            continue;
+        }
+        const size_t width = first_len;
+        size_t run_end = li;
+        while (run_end < lines.size() && lines[run_end].fullcore &&
+               (size_t)(lines[run_end].end - lines[run_end].start) == width) {
+            ++run_end;
+        }
+        const size_t full_lines = run_end - li;
+        bool has_final = false;
+        size_t final_len = 0;
+        if (run_end < lines.size() && lines[run_end].terminal) {
+            final_len = lines[run_end].end - lines[run_end].start;
+            has_final = final_len > 0 && final_len <= width;
+        }
+        const size_t max_start = std::min<size_t>(4, full_lines);
+        for (size_t so = 0; so < max_start; ++so) {
+            const size_t si = li + so;
+            for (size_t trim = 0; trim < 3 && trim < full_lines - so; ++trim) {
+                const size_t end_full_exclusive = run_end - trim;
+                if (end_full_exclusive <= si) continue;
+                const size_t line_count_full = end_full_exclusive - si;
+                const uint64_t chars_full = (uint64_t)line_count_full * width;
+                if (chars_full >= min_chars) {
+                    const uint8_t nl = lines[si].newline;
+                    if (nl == 1 || nl == 2) {
+                        B64V2SpanRec rec;
+                        const size_t span_end = lines[end_full_exclusive - 1].end;
+                        if (validate_b64_span_v2(d, lines[si].start, span_end, width, nl,
+                                                 min_chars, rec) && rec.encoded_len > rec.decoded_len) {
+                            candidates.push_back({rec, rec.encoded_len - rec.decoded_len});
+                        }
+                    }
+                }
+                if (trim == 0 && has_final && run_end >= si) {
+                    const uint64_t chars_total = (uint64_t)(run_end - si) * width + final_len;
+                    if (chars_total >= min_chars) {
+                        const uint8_t nl = lines[si].newline;
+                        if (nl == 1 || nl == 2) {
+                            B64V2SpanRec rec;
+                            const size_t span_end = lines[run_end].end;
+                            if (validate_b64_span_v2(d, lines[si].start, span_end, width, nl,
+                                                     min_chars, rec) && rec.encoded_len > rec.decoded_len) {
+                                candidates.push_back({rec, rec.encoded_len - rec.decoded_len});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        li = run_end > li ? run_end : li + 1;
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.savings != b.savings) return a.savings > b.savings;
+        return a.rec.start < b.rec.start;
+    });
+    std::vector<B64V2SpanRec> selected;
+    for (const Candidate &c : candidates) {
+        const uint64_t cs = c.rec.start;
+        const uint64_t ce = c.rec.start + c.rec.encoded_len;
+        bool overlap = false;
+        for (const B64V2SpanRec &s : selected) {
+            const uint64_t ss = s.start;
+            const uint64_t se = s.start + s.encoded_len;
+            if (cs < se && ss < ce) {
+                overlap = true;
+                break;
+            }
+        }
+        if (!overlap) selected.push_back(c.rec);
+    }
+    std::sort(selected.begin(), selected.end(), [](const B64V2SpanRec &a, const B64V2SpanRec &b) {
+        return a.start < b.start;
+    });
+    return selected;
+}
+
+inline bool transform_base64_forward_v2(std::vector<uint8_t> &cur, std::vector<B64V2SpanRec> &spans,
+                                        size_t min_chars) {
+    spans = find_base64_spans_v2(cur.data(), cur.size(), min_chars);
+    if (spans.empty()) return false;
+    std::vector<uint8_t> out;
+    out.reserve(cur.size());
+    size_t src = 0;
+    for (const B64V2SpanRec &s : spans) {
+        if (s.start < src || s.start + s.encoded_len > cur.size()) return false;
+        out.insert(out.end(), cur.begin() + (ptrdiff_t)src, cur.begin() + (ptrdiff_t)s.start);
+        std::vector<uint8_t> chars;
+        const size_t end = (size_t)s.start + (size_t)s.encoded_len;
+        for (size_t i = (size_t)s.start; i < end; ++i) {
+            if (cur[i] != '\n' && cur[i] != '\r') chars.push_back(cur[i]);
+        }
+        std::vector<uint8_t> decoded;
+        bool padded = false;
+        if (!b64_decode_v2(chars.data(), chars.size(), s.alphabet != 0, decoded, padded) ||
+            padded != (s.padded != 0) || decoded.size() != s.decoded_len) return false;
+        out.insert(out.end(), decoded.begin(), decoded.end());
+        src = end;
+    }
+    out.insert(out.end(), cur.begin() + (ptrdiff_t)src, cur.end());
+    cur.swap(out);
+    return true;
+}
+
+inline bool expand_base64_inverse_v2(const std::vector<uint8_t> &cur, const uint8_t *payload,
+                                     size_t payload_len, std::vector<uint8_t> &out) {
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_len;
+    uint64_t pre_size = 0;
+    uint64_t count = 0;
+    if (!get_uvar(p, end, pre_size) || !get_uvar(p, end, count) || count > 1000000 ||
+        pre_size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    std::vector<B64V2SpanRec> spans((size_t)count);
+    uint64_t prev_end = 0;
+    uint64_t delta_sum = 0;
+    uint64_t decoded_sum = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        B64V2SpanRec &s = spans[(size_t)i];
+        uint64_t alphabet, padded;
+        if (!get_uvar(p, end, s.start) || !get_uvar(p, end, s.encoded_len) ||
+            !get_uvar(p, end, s.decoded_len) || !get_uvar(p, end, s.width) ||
+            !get_uvar(p, end, s.newline_style) || !get_uvar(p, end, alphabet) ||
+            !get_uvar(p, end, padded)) return false;
+        if (alphabet > 1 || padded > 1 || s.width > 4096 ||
+            (s.width == 0 && s.newline_style != 0) ||
+            (s.width != 0 && s.newline_style != 1 && s.newline_style != 2)) return false;
+        s.alphabet = (uint8_t)alphabet;
+        s.padded = (uint8_t)padded;
+        if (s.decoded_len == 0 || s.decoded_len >= s.encoded_len) return false;
+        if (b64_encoded_len_v2(s.decoded_len, s.width, s.newline_style, s.padded != 0) != s.encoded_len) return false;
+        if (s.start < prev_end || !add_leq(s.start, s.encoded_len, pre_size)) return false;
+        const uint64_t delta = s.encoded_len - s.decoded_len;
+        if (delta > pre_size - delta_sum) return false;
+        delta_sum += delta;
+        if (s.decoded_len > (uint64_t)cur.size() - decoded_sum) return false;
+        decoded_sum += s.decoded_len;
+        prev_end = s.start + s.encoded_len;
+    }
+    if (p != end) return false;
+    if (pre_size < delta_sum || pre_size - delta_sum != cur.size()) return false;
+    out.clear();
+    out.resize((size_t)pre_size);
+    size_t ip = 0;
+    uint64_t op = 0;
+    for (const B64V2SpanRec &s : spans) {
+        if (s.start < op || s.start - op > cur.size() - ip) return false;
+        const size_t gap = (size_t)(s.start - op);
+        std::memcpy(out.data() + op, cur.data() + ip, gap);
+        ip += gap;
+        op += gap;
+        if (s.decoded_len > cur.size() - ip) return false;
+        std::vector<uint8_t> enc = b64_encode_v2(cur.data() + ip, (size_t)s.decoded_len,
+                                                 s.width, s.newline_style,
+                                                 s.alphabet != 0, s.padded != 0);
+        if (enc.size() != s.encoded_len || s.encoded_len > pre_size - op) return false;
+        std::memcpy(out.data() + op, enc.data(), enc.size());
+        ip += (size_t)s.decoded_len;
+        op += s.encoded_len;
+    }
+    if ((uint64_t)(cur.size() - ip) != pre_size - op) return false;
     std::memcpy(out.data() + op, cur.data() + ip, cur.size() - ip);
     return true;
 }
@@ -1227,6 +1677,437 @@ inline bool parse_wav_at(const uint8_t *d, size_t n, size_t pos, WavRec &rec) {
     return true;
 }
 
+static constexpr size_t WAV2_BLOCK_FRAMES = 4096;
+
+struct Wav2ChannelParams {
+    uint8_t order = 0;
+    uint8_t shift = 0;
+    std::array<int16_t, 12> coef{};
+};
+
+struct Wav2BlockParams {
+    uint8_t stereo_mode = 0; // 0=L/R, 1=Mid/Side, 2=Left/Side, 3=Right/Side
+    std::array<Wav2ChannelParams, 2> ch{};
+};
+
+struct Wav2Rec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t channels = 0;
+    uint64_t bits = 0;
+    std::vector<Wav2BlockParams> blocks;
+};
+
+struct Wav2Choice {
+    uint64_t cost_bits = std::numeric_limits<uint64_t>::max();
+    Wav2ChannelParams params;
+};
+
+inline bool wav2_valid_order(unsigned order) {
+    switch (order) {
+        case 0: case 1: case 2: case 4: case 6: case 8: case 10: case 12: return true;
+        default: return false;
+    }
+}
+
+inline int64_t wav2_floor_shift(int64_t x, unsigned shift) {
+    if (!shift || x >= 0) return x >> shift;
+    const int64_t step = int64_t(1) << shift;
+    return -((-x + step - 1) >> shift);
+}
+
+inline int32_t wav2_wrap_u32(uint32_t x, unsigned bits) {
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    return sign_extend_bits(x & mask, bits);
+}
+
+inline int32_t wav2_wrap_add(int32_t a, int64_t b, unsigned bits) {
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    return sign_extend_bits(((uint32_t)a + (uint32_t)b) & mask, bits);
+}
+
+inline int32_t wav2_wrap_sub(int32_t a, int64_t b, unsigned bits) {
+    const uint32_t mask = bits == 16 ? 0xffffu : 0xffffffu;
+    return sign_extend_bits(((uint32_t)a - (uint32_t)b) & mask, bits);
+}
+
+inline int32_t wav2_floor_div2(int32_t x) {
+    return x >= 0 ? x / 2 : -(int32_t)(((int64_t)-x + 1) / 2);
+}
+
+inline unsigned wav2_zigzag_bits(int32_t x) {
+    uint32_t z = wav_zigzag_encode(x);
+    unsigned n = 1;
+    while (z >>= 1) ++n;
+    return n;
+}
+
+inline int64_t wav2_predict(const int32_t *x, size_t i, const Wav2ChannelParams &p) {
+    int64_t acc = 0;
+    for (unsigned j = 0; j < p.order; ++j) acc += (int64_t)p.coef[j] * x[i - j - 1];
+    return wav2_floor_shift(acc, p.shift);
+}
+
+inline uint64_t wav2_evaluate_lpc(const int32_t *x, size_t n, unsigned bits,
+                                  const Wav2ChannelParams &p) {
+    uint64_t cost = p.order ? 40ull + 13ull * p.order : 8ull;
+    for (size_t i = 0; i < n; ++i) {
+        int32_t residual;
+        if (i < p.order) {
+            residual = x[i];
+        } else {
+            residual = wav2_wrap_sub(x[i], wav2_predict(x, i, p), bits);
+        }
+        cost += wav2_zigzag_bits(residual);
+    }
+    return cost;
+}
+
+inline void wav2_levinson(const std::array<double, 13> &r,
+                          std::array<std::array<double, 12>, 13> &lpc) {
+    for (auto &row : lpc) row.fill(0.0);
+    if (!(r[0] > 0.0) || !std::isfinite(r[0])) return;
+    lpc[1][0] = r[1] / r[0];
+    double err = r[0] - r[1] * lpc[1][0];
+    for (unsigned m = 1; m < 12; ++m) {
+        if (!(err > r[0] * 1e-14) || !std::isfinite(err)) break;
+        double num = r[m + 1];
+        for (unsigned j = 0; j < m; ++j) num -= lpc[m][j] * r[m - j];
+        const double alpha = num / err;
+        if (!std::isfinite(alpha) || std::fabs(alpha) >= 1.0) break;
+        lpc[m + 1][m] = alpha;
+        for (unsigned j = 0; j < m; ++j) {
+            lpc[m + 1][j] = lpc[m][j] - alpha * lpc[m][m - 1 - j];
+        }
+        err *= 1.0 - alpha * alpha;
+    }
+}
+
+inline bool wav2_quantize_order(const std::array<std::array<double, 12>, 13> &lpc,
+                                unsigned order, Wav2ChannelParams &p) {
+    if (!wav2_valid_order(order) || order > 12) return false;
+    p.order = (uint8_t)order;
+    p.shift = 0;
+    p.coef.fill(0);
+    if (!order) return true;
+    double maxabs = 0.0;
+    for (unsigned j = 0; j < order; ++j) maxabs = std::max(maxabs, std::fabs(lpc[order][j]));
+    if (!(maxabs > 0.0) || !std::isfinite(maxabs)) {
+        p.order = 0;
+        return true;
+    }
+    unsigned shift = 0;
+    while (shift < 15 && maxabs * std::ldexp(1.0, (int)shift + 1) <= 2047.0) ++shift;
+    bool nonzero = false;
+    for (unsigned j = 0; j < order; ++j) {
+        const double scaled = std::ldexp(lpc[order][j], (int)shift);
+        int64_t q = (int64_t)std::llround(scaled);
+        q = std::max<int64_t>(-2048, std::min<int64_t>(2047, q));
+        p.coef[j] = (int16_t)q;
+        nonzero |= q != 0;
+    }
+    if (!nonzero) {
+        p.order = 0;
+        p.shift = 0;
+        p.coef.fill(0);
+    } else {
+        p.shift = (uint8_t)shift;
+    }
+    return true;
+}
+
+inline Wav2Choice wav2_analyze_channel(const int32_t *x, size_t n, unsigned bits) {
+    Wav2Choice best;
+    Wav2ChannelParams raw;
+    best.params = raw;
+    best.cost_bits = wav2_evaluate_lpc(x, n, bits, raw);
+    if (n < 8 || n > WAV2_BLOCK_FRAMES) return best;
+
+    std::array<double, WAV2_BLOCK_FRAMES> windowed{};
+    const double pi2 = 6.283185307179586476925287;
+    const double denom = n > 1 ? (double)(n - 1) : 1.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(pi2 * (double)i / denom);
+        windowed[i] = (double)x[i] * w;
+    }
+    std::array<double, 13> r{};
+    for (unsigned lag = 0; lag <= 12; ++lag) {
+        double sum = 0.0;
+        for (size_t i = lag; i < n; ++i) sum += windowed[i] * windowed[i - lag];
+        r[lag] = sum;
+    }
+    std::array<std::array<double, 12>, 13> lpc;
+    wav2_levinson(r, lpc);
+    static constexpr unsigned orders[7] = {1, 2, 4, 6, 8, 10, 12};
+    for (unsigned order : orders) {
+        if (order >= n) continue;
+        Wav2ChannelParams p;
+        if (!wav2_quantize_order(lpc, order, p)) continue;
+        const uint64_t cost = wav2_evaluate_lpc(x, n, bits, p);
+        if (cost < best.cost_bits) {
+            best.cost_bits = cost;
+            best.params = p;
+        }
+    }
+    return best;
+}
+
+inline void wav2_stereo_forward_pair(unsigned mode, int32_t l, int32_t r, unsigned bits,
+                                     int32_t &a, int32_t &b) {
+    const int32_t side = wav2_wrap_sub(l, r, bits);
+    switch (mode) {
+        case 1: {
+            const int32_t mid = wav2_wrap_add(r, wav2_floor_div2(side), bits);
+            a = mid;
+            b = side;
+            break;
+        }
+        case 2:
+            a = l;
+            b = side;
+            break;
+        case 3:
+            a = side;
+            b = r;
+            break;
+        default:
+            a = l;
+            b = r;
+            break;
+    }
+}
+
+inline void wav2_stereo_inverse_pair(unsigned mode, int32_t a, int32_t b, unsigned bits,
+                                     int32_t &l, int32_t &r) {
+    switch (mode) {
+        case 1: {
+            r = wav2_wrap_sub(a, wav2_floor_div2(b), bits);
+            l = wav2_wrap_add(b, r, bits);
+            break;
+        }
+        case 2:
+            l = a;
+            r = wav2_wrap_sub(a, b, bits);
+            break;
+        case 3:
+            r = b;
+            l = wav2_wrap_add(a, r, bits);
+            break;
+        default:
+            l = a;
+            r = b;
+            break;
+    }
+}
+
+inline bool wav2_forward_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                              std::vector<Wav2BlockParams> &blocks, std::vector<uint8_t> &out) {
+    if ((channels != 1 && channels != 2) || (bits != 16 && bits != 24)) return false;
+    const unsigned bytes = bits / 8;
+    size_t frames = 0;
+    std::vector<uint32_t> v;
+    if (!wav_load_samples(src, len, channels, bits, v, frames)) return false;
+    const size_t block_count = (frames + WAV2_BLOCK_FRAMES - 1) / WAV2_BLOCK_FRAMES;
+    blocks.clear();
+    blocks.reserve(block_count);
+    out.assign(len, 0);
+
+    for (size_t bi = 0; bi < block_count; ++bi) {
+        const size_t begin = bi * WAV2_BLOCK_FRAMES;
+        const size_t n = std::min(WAV2_BLOCK_FRAMES, frames - begin);
+        std::array<int32_t, WAV2_BLOCK_FRAMES> left{};
+        std::array<int32_t, WAV2_BLOCK_FRAMES> right{};
+        std::array<int32_t, WAV2_BLOCK_FRAMES> mid{};
+        std::array<int32_t, WAV2_BLOCK_FRAMES> side{};
+        for (size_t i = 0; i < n; ++i) {
+            left[i] = sign_extend_bits(v[(begin + i) * channels], bits);
+            if (channels == 2) {
+                right[i] = sign_extend_bits(v[(begin + i) * channels + 1], bits);
+                wav2_stereo_forward_pair(1, left[i], right[i], bits, mid[i], side[i]);
+            }
+        }
+
+        Wav2Choice cl = wav2_analyze_channel(left.data(), n, bits);
+        Wav2Choice cr, cm, cs;
+        if (channels == 2) {
+            cr = wav2_analyze_channel(right.data(), n, bits);
+            cm = wav2_analyze_channel(mid.data(), n, bits);
+            cs = wav2_analyze_channel(side.data(), n, bits);
+        }
+
+        Wav2BlockParams bp;
+        if (channels == 1) {
+            bp.stereo_mode = 0;
+            bp.ch[0] = cl.params;
+        } else {
+            const uint64_t costs[4] = {
+                cl.cost_bits + cr.cost_bits,
+                cm.cost_bits + cs.cost_bits,
+                cl.cost_bits + cs.cost_bits,
+                cr.cost_bits + cs.cost_bits
+            };
+            unsigned best_mode = 0;
+            for (unsigned mode = 1; mode < 4; ++mode) {
+                if (costs[mode] < costs[best_mode]) best_mode = mode;
+            }
+            bp.stereo_mode = (uint8_t)best_mode;
+            switch (best_mode) {
+                case 1:
+                    bp.ch[0] = cm.params;
+                    bp.ch[1] = cs.params;
+                    break;
+                case 2:
+                    bp.ch[0] = cl.params;
+                    bp.ch[1] = cs.params;
+                    break;
+                case 3:
+                    bp.ch[0] = cs.params;
+                    bp.ch[1] = cr.params;
+                    break;
+                default:
+                    bp.ch[0] = cl.params;
+                    bp.ch[1] = cr.params;
+                    break;
+            }
+        }
+        blocks.push_back(bp);
+
+        std::array<int32_t, WAV2_BLOCK_FRAMES> ta{};
+        std::array<int32_t, WAV2_BLOCK_FRAMES> tb{};
+        for (size_t i = 0; i < n; ++i) {
+            if (channels == 2) wav2_stereo_forward_pair(bp.stereo_mode, left[i], right[i], bits, ta[i], tb[i]);
+            else ta[i] = left[i];
+        }
+        for (unsigned c = 0; c < channels; ++c) {
+            const Wav2ChannelParams &p = bp.ch[c];
+            const int32_t *x = c ? tb.data() : ta.data();
+            for (size_t i = 0; i < n; ++i) {
+                int32_t residual;
+                if (i < p.order) residual = x[i];
+                else residual = wav2_wrap_sub(x[i], wav2_predict(x, i, p), bits);
+                const uint32_t z = wav_zigzag_encode(residual);
+                const size_t frame = begin + i;
+                for (unsigned b = 0; b < bytes; ++b) {
+                    out[((size_t)c * bytes + b) * frames + frame] = (uint8_t)(z >> (8 * b));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+inline bool wav2_inverse_core(const uint8_t *src, size_t len, unsigned channels, unsigned bits,
+                              const std::vector<Wav2BlockParams> &blocks, std::vector<uint8_t> &out) {
+    if ((channels != 1 && channels != 2) || (bits != 16 && bits != 24)) return false;
+    const unsigned bytes = bits / 8;
+    const size_t frame_bytes = (size_t)channels * bytes;
+    if (!frame_bytes || len % frame_bytes != 0) return false;
+    const size_t frames = len / frame_bytes;
+    if (!frames) return false;
+    const size_t block_count = (frames + WAV2_BLOCK_FRAMES - 1) / WAV2_BLOCK_FRAMES;
+    if (blocks.size() != block_count) return false;
+    out.assign(len, 0);
+
+    for (size_t bi = 0; bi < block_count; ++bi) {
+        const size_t begin = bi * WAV2_BLOCK_FRAMES;
+        const size_t n = std::min(WAV2_BLOCK_FRAMES, frames - begin);
+        const Wav2BlockParams &bp = blocks[bi];
+        if (channels == 1 && bp.stereo_mode != 0) return false;
+        if (bp.stereo_mode > 3) return false;
+        std::array<int32_t, WAV2_BLOCK_FRAMES> ta{};
+        std::array<int32_t, WAV2_BLOCK_FRAMES> tb{};
+        for (unsigned c = 0; c < channels; ++c) {
+            const Wav2ChannelParams &p = bp.ch[c];
+            if (!wav2_valid_order(p.order) || p.shift > 15) return false;
+            int32_t *x = c ? tb.data() : ta.data();
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t z = 0;
+                const size_t frame = begin + i;
+                for (unsigned b = 0; b < bytes; ++b) {
+                    z |= (uint32_t)src[((size_t)c * bytes + b) * frames + frame] << (8 * b);
+                }
+                const int32_t residual = wav_zigzag_decode(z);
+                if (i < p.order) x[i] = wav2_wrap_u32((uint32_t)residual, bits);
+                else x[i] = wav2_wrap_add(residual, wav2_predict(x, i, p), bits);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            int32_t vals[2] = {ta[i], 0};
+            if (channels == 2) {
+                int32_t l = 0, r = 0;
+                wav2_stereo_inverse_pair(bp.stereo_mode, ta[i], tb[i], bits, l, r);
+                vals[0] = l;
+                vals[1] = r;
+            }
+            for (unsigned c = 0; c < channels; ++c) {
+                uint8_t *dst = out.data() + (begin + i) * frame_bytes + c * bytes;
+                const uint32_t x = (uint32_t)vals[c];
+                dst[0] = (uint8_t)x;
+                dst[1] = (uint8_t)(x >> 8);
+                if (bytes == 3) dst[2] = (uint8_t)(x >> 16);
+            }
+        }
+    }
+    return true;
+}
+
+inline void wav2_append_record(std::vector<uint8_t> &payload, const Wav2Rec &r) {
+    put_uvar(payload, r.start);
+    put_uvar(payload, r.len);
+    put_uvar(payload, r.channels);
+    put_uvar(payload, r.bits);
+    put_uvar(payload, r.blocks.size());
+    for (const Wav2BlockParams &b : r.blocks) {
+        put_uvar(payload, b.stereo_mode);
+        for (unsigned c = 0; c < r.channels; ++c) {
+            const Wav2ChannelParams &p = b.ch[c];
+            put_uvar(payload, p.order);
+            put_uvar(payload, p.shift);
+            for (unsigned j = 0; j < p.order; ++j) {
+                put_uvar(payload, wav_zigzag_encode((int32_t)p.coef[j]));
+            }
+        }
+    }
+}
+
+inline bool wav2_parse_record(const uint8_t *&p, const uint8_t *end, Wav2Rec &r) {
+    uint64_t block_count;
+    if (!get_uvar(p, end, r.start) || !get_uvar(p, end, r.len) ||
+        !get_uvar(p, end, r.channels) || !get_uvar(p, end, r.bits) ||
+        !get_uvar(p, end, block_count)) return false;
+    if ((r.channels != 1 && r.channels != 2) || (r.bits != 16 && r.bits != 24) ||
+        !r.len || r.len > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    const uint64_t frame_bytes = r.channels * (r.bits / 8);
+    if (!frame_bytes || r.len % frame_bytes != 0) return false;
+    const uint64_t frames = r.len / frame_bytes;
+    if (!frames) return false;
+    const uint64_t expected_blocks = (frames + WAV2_BLOCK_FRAMES - 1) / WAV2_BLOCK_FRAMES;
+    if (block_count != expected_blocks || block_count > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    r.blocks.clear();
+    r.blocks.resize((size_t)block_count);
+    for (Wav2BlockParams &b : r.blocks) {
+        uint64_t stereo;
+        if (!get_uvar(p, end, stereo) || stereo > 3 || (r.channels == 1 && stereo != 0)) return false;
+        b.stereo_mode = (uint8_t)stereo;
+        for (unsigned c = 0; c < r.channels; ++c) {
+            uint64_t order, shift;
+            if (!get_uvar(p, end, order) || !get_uvar(p, end, shift) ||
+                !wav2_valid_order((unsigned)order) || shift > 15) return false;
+            b.ch[c].order = (uint8_t)order;
+            b.ch[c].shift = (uint8_t)shift;
+            b.ch[c].coef.fill(0);
+            for (unsigned j = 0; j < order; ++j) {
+                uint64_t z;
+                if (!get_uvar(p, end, z) || z > 8192) return false;
+                const int32_t coef = wav_zigzag_decode((uint32_t)z);
+                if (coef < -2048 || coef > 2047) return false;
+                b.ch[c].coef[j] = (int16_t)coef;
+            }
+        }
+    }
+    return true;
+}
+
 struct RgbRec {
     uint64_t start = 0;
     uint64_t len = 0;
@@ -1752,6 +2633,758 @@ inline bool csv_inverse(const uint8_t *d, size_t n, std::vector<uint8_t> &out) {
     return out.size() == original_len;
 }
 
+struct JsonScalarRef {
+    size_t off = 0;
+    size_t len = 0;
+};
+
+struct JsonShapeParse {
+    bool ok = false;
+    size_t end = 0;
+    std::vector<JsonScalarRef> values;
+    std::vector<uint8_t> skeleton;
+};
+
+inline bool json_is_ws(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline bool json_hex(uint8_t c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+inline bool json_scan_string(const uint8_t *d, size_t end, size_t pos, size_t &after) {
+    if (pos >= end || d[pos] != '"') return false;
+    ++pos;
+    while (pos < end) {
+        const uint8_t c = d[pos++];
+        if (c == '"') {
+            after = pos;
+            return true;
+        }
+        if (c < 0x20) return false;
+        if (c == '\\') {
+            if (pos >= end) return false;
+            const uint8_t e = d[pos++];
+            if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') continue;
+            if (e != 'u' || pos + 4 > end) return false;
+            for (unsigned k = 0; k < 4; ++k) {
+                if (!json_hex(d[pos + k])) return false;
+            }
+            pos += 4;
+        }
+    }
+    return false;
+}
+
+inline bool json_scan_number(const uint8_t *d, size_t end, size_t pos, size_t &after) {
+    size_t p = pos;
+    if (p < end && d[p] == '-') ++p;
+    if (p >= end) return false;
+    if (d[p] == '0') {
+        ++p;
+    } else if (d[p] >= '1' && d[p] <= '9') {
+        while (p < end && d[p] >= '0' && d[p] <= '9') ++p;
+    } else {
+        return false;
+    }
+    if (p < end && d[p] == '.') {
+        ++p;
+        if (p >= end || d[p] < '0' || d[p] > '9') return false;
+        while (p < end && d[p] >= '0' && d[p] <= '9') ++p;
+    }
+    if (p < end && (d[p] == 'e' || d[p] == 'E')) {
+        ++p;
+        if (p < end && (d[p] == '+' || d[p] == '-')) ++p;
+        if (p >= end || d[p] < '0' || d[p] > '9') return false;
+        while (p < end && d[p] >= '0' && d[p] <= '9') ++p;
+    }
+    after = p;
+    return true;
+}
+
+inline void json_shape_append(JsonShapeParse &r, const uint8_t *d, size_t a, size_t b) {
+    if (b > a) r.skeleton.insert(r.skeleton.end(), d + a, d + b);
+}
+
+inline void json_shape_ws(const uint8_t *d, size_t end, size_t &p, JsonShapeParse &r) {
+    const size_t start = p;
+    while (p < end && json_is_ws(d[p])) ++p;
+    r.values.push_back({start, p - start});
+    r.skeleton.push_back(0);
+}
+
+inline bool json_parse_value_shape(const uint8_t *d, size_t end, size_t &p,
+                                   JsonShapeParse &r, unsigned depth);
+
+inline bool json_parse_object_shape(const uint8_t *d, size_t end, size_t &p,
+                                    JsonShapeParse &r, unsigned depth) {
+    if (depth > 128 || p >= end || d[p] != '{') return false;
+    r.skeleton.push_back('{');
+    ++p;
+    json_shape_ws(d, end, p, r);
+    if (p < end && d[p] == '}') {
+        r.skeleton.push_back('}');
+        ++p;
+        return true;
+    }
+    while (true) {
+        size_t key_end = 0;
+        const size_t key_start = p;
+        if (!json_scan_string(d, end, p, key_end)) return false;
+        json_shape_append(r, d, key_start, key_end);
+        p = key_end;
+        json_shape_ws(d, end, p, r);
+        if (p >= end || d[p] != ':') return false;
+        r.skeleton.push_back(':');
+        ++p;
+        json_shape_ws(d, end, p, r);
+        if (!json_parse_value_shape(d, end, p, r, depth + 1)) return false;
+        json_shape_ws(d, end, p, r);
+        if (p < end && d[p] == ',') {
+            r.skeleton.push_back(',');
+            ++p;
+            json_shape_ws(d, end, p, r);
+            continue;
+        }
+        if (p < end && d[p] == '}') {
+            r.skeleton.push_back('}');
+            ++p;
+            return true;
+        }
+        return false;
+    }
+}
+
+inline bool json_parse_array_shape(const uint8_t *d, size_t end, size_t &p,
+                                   JsonShapeParse &r, unsigned depth) {
+    if (depth > 128 || p >= end || d[p] != '[') return false;
+    r.skeleton.push_back('[');
+    ++p;
+    json_shape_ws(d, end, p, r);
+    if (p < end && d[p] == ']') {
+        r.skeleton.push_back(']');
+        ++p;
+        return true;
+    }
+    while (true) {
+        if (!json_parse_value_shape(d, end, p, r, depth + 1)) return false;
+        json_shape_ws(d, end, p, r);
+        if (p < end && d[p] == ',') {
+            r.skeleton.push_back(',');
+            ++p;
+            json_shape_ws(d, end, p, r);
+            continue;
+        }
+        if (p < end && d[p] == ']') {
+            r.skeleton.push_back(']');
+            ++p;
+            return true;
+        }
+        return false;
+    }
+}
+
+inline bool json_parse_value_shape(const uint8_t *d, size_t end, size_t &p,
+                                   JsonShapeParse &r, unsigned depth) {
+    if (p >= end) return false;
+    if (d[p] == '{') return json_parse_object_shape(d, end, p, r, depth + 1);
+    if (d[p] == '[') return json_parse_array_shape(d, end, p, r, depth + 1);
+    const size_t start = p;
+    size_t after = 0;
+    bool scalar = false;
+    if (d[p] == '"') {
+        scalar = json_scan_string(d, end, p, after);
+    } else if (d[p] == '-' || (d[p] >= '0' && d[p] <= '9')) {
+        scalar = json_scan_number(d, end, p, after);
+    } else if (p + 4 <= end && std::memcmp(d + p, "true", 4) == 0) {
+        after = p + 4;
+        scalar = true;
+    } else if (p + 5 <= end && std::memcmp(d + p, "false", 5) == 0) {
+        after = p + 5;
+        scalar = true;
+    } else if (p + 4 <= end && std::memcmp(d + p, "null", 4) == 0) {
+        after = p + 4;
+        scalar = true;
+    }
+    if (!scalar) return false;
+    r.values.push_back({start, after - start});
+    r.skeleton.push_back(0);
+    p = after;
+    return true;
+}
+
+inline bool json_parse_object_exact(const uint8_t *d, size_t end, size_t pos,
+                                    JsonShapeParse &r) {
+    r = JsonShapeParse();
+    size_t p = pos;
+    if (!json_parse_object_shape(d, end, p, r, 0)) return false;
+    r.end = p;
+    r.ok = true;
+    return true;
+}
+
+struct JsonItemInfo {
+    size_t start = 0;
+    size_t end = 0;
+    bool valid_object = false;
+    bool regular = false;
+    std::vector<JsonScalarRef> values;
+};
+
+struct JsonByteSpan {
+    size_t off = 0;
+    size_t len = 0;
+};
+
+struct JsonCandidate {
+    unsigned kind = 0; // 1=array of objects, 2=NDJSON
+    std::vector<JsonItemInfo> items;
+    std::vector<uint32_t> regular_indices;
+    std::vector<uint32_t> irregular_indices;
+    std::vector<uint8_t> skeleton;
+    size_t slots = 0;
+    JsonByteSpan leading;
+    JsonByteSpan after_open;
+    JsonByteSpan close_ws;
+    JsonByteSpan trailing;
+    std::vector<JsonByteSpan> separators;
+    std::vector<JsonByteSpan> terminators;
+};
+
+inline JsonByteSpan json_span(size_t a, size_t b) {
+    return {a, b >= a ? b - a : 0};
+}
+
+inline void json_note_shape(JsonCandidate &c, JsonItemInfo &item, JsonShapeParse &shape,
+                            bool &have_reference) {
+    item.valid_object = true;
+    item.values = std::move(shape.values);
+    if (!have_reference) {
+        c.skeleton = std::move(shape.skeleton);
+        c.slots = item.values.size();
+        item.regular = true;
+        have_reference = true;
+        return;
+    }
+    item.regular = shape.skeleton == c.skeleton && item.values.size() == c.slots;
+    if (!item.regular) item.values.clear();
+}
+
+inline bool json_detect_array(const uint8_t *d, size_t n, JsonCandidate &c) {
+    c = JsonCandidate();
+    c.kind = 1;
+    size_t p = 0;
+    while (p < n && json_is_ws(d[p])) ++p;
+    c.leading = json_span(0, p);
+    if (p >= n || d[p] != '[') return false;
+    ++p;
+    const size_t after_open_start = p;
+    while (p < n && json_is_ws(d[p])) ++p;
+    c.after_open = json_span(after_open_start, p);
+    if (p >= n || d[p] != '{') return false;
+    bool have_reference = false;
+    bool closed = false;
+    while (p < n) {
+        if (c.items.size() >= 1000000) return false;
+        JsonItemInfo item;
+        item.start = p;
+        JsonShapeParse shape;
+        if (!json_parse_object_exact(d, n, p, shape)) return false;
+        item.end = shape.end;
+        json_note_shape(c, item, shape, have_reference);
+        c.items.push_back(std::move(item));
+        p = shape.end;
+        const size_t sep_start = p;
+        while (p < n && json_is_ws(d[p])) ++p;
+        if (p < n && d[p] == ',') {
+            ++p;
+            while (p < n && json_is_ws(d[p])) ++p;
+            c.separators.push_back(json_span(sep_start, p));
+            if (p >= n || d[p] != '{') return false;
+            continue;
+        }
+        if (p < n && d[p] == ']') {
+            c.close_ws = json_span(sep_start, p);
+            ++p;
+            closed = true;
+            break;
+        }
+        return false;
+    }
+    if (!closed) return false;
+    const size_t trailing_start = p;
+    while (p < n && json_is_ws(d[p])) ++p;
+    if (p != n) return false;
+    c.trailing = json_span(trailing_start, n);
+    if (c.items.size() != c.separators.size() + 1) return false;
+    for (uint32_t i = 0; i < c.items.size(); ++i) {
+        if (c.items[i].regular) c.regular_indices.push_back(i);
+        else c.irregular_indices.push_back(i);
+    }
+    return have_reference;
+}
+
+inline bool json_detect_ndjson(const uint8_t *d, size_t n, JsonCandidate &c) {
+    c = JsonCandidate();
+    c.kind = 2;
+    size_t pos = 0;
+    bool have_reference = false;
+    while (pos < n) {
+        if (c.items.size() >= 1000000) return false;
+        const size_t start = pos;
+        while (pos < n && d[pos] != '\n') ++pos;
+        size_t content_end = pos;
+        size_t term_end = pos;
+        if (pos < n) {
+            ++pos;
+            term_end = pos;
+            if (content_end > start && d[content_end - 1] == '\r') --content_end;
+        }
+        JsonItemInfo item;
+        item.start = start;
+        item.end = content_end;
+        JsonShapeParse shape;
+        if (content_end > start && d[start] == '{' && json_parse_object_exact(d, content_end, start, shape) &&
+            shape.end == content_end) {
+            json_note_shape(c, item, shape, have_reference);
+        }
+        c.items.push_back(std::move(item));
+        c.terminators.push_back(json_span(content_end, term_end));
+    }
+    if (!have_reference || c.items.empty()) return false;
+    for (uint32_t i = 0; i < c.items.size(); ++i) {
+        if (c.items[i].regular) c.regular_indices.push_back(i);
+        else c.irregular_indices.push_back(i);
+    }
+    return true;
+}
+
+inline bool json_decode_b64_string(const uint8_t *raw, size_t len, size_t min_chars,
+                                   std::vector<uint8_t> &decoded, uint8_t &type) {
+    type = 0;
+    if (len < 2 || raw[0] != '"' || raw[len - 1] != '"' || len - 2 < min_chars) return false;
+    const uint8_t *s = raw + 1;
+    const size_t n = len - 2;
+    bool has_std = false;
+    bool has_url = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '+' || s[i] == '/') has_std = true;
+        if (s[i] == '-' || s[i] == '_') has_url = true;
+    }
+    if (has_std && has_url) return false;
+    const bool urlsafe = has_url;
+    bool padded = false;
+    if (!b64_decode_v2(s, n, urlsafe, decoded, padded)) return false;
+    std::vector<uint8_t> canonical = b64_encode_v2(decoded.data(), decoded.size(), 0, 0, urlsafe, padded);
+    if (canonical.size() != n || std::memcmp(canonical.data(), s, n) != 0) return false;
+    type = urlsafe ? (padded ? 4 : 3) : (padded ? 1 : 2);
+    return true;
+}
+
+inline void json_append_span_bytes(std::vector<uint8_t> &out, const uint8_t *d, JsonByteSpan s) {
+    put_uvar(out, s.len);
+    if (s.len) out.insert(out.end(), d + s.off, d + s.off + s.len);
+}
+
+inline bool json_serialize_candidate(const uint8_t *d, size_t n, const JsonCandidate &c,
+                                     size_t min_b64, std::vector<uint8_t> &out) {
+    if (!c.slots || c.slots > 16384 || c.regular_indices.size() < 32 ||
+        c.regular_indices.size() + c.irregular_indices.size() != c.items.size()) return false;
+    if ((uint64_t)c.regular_indices.size() * c.slots > 4000000) return false;
+    size_t nul_count = 0;
+    for (uint8_t x : c.skeleton) nul_count += x == 0;
+    if (nul_count != c.slots) return false;
+
+    out.clear();
+    out.insert(out.end(), {'P', 'J', 'S', '1'});
+    put_uvar(out, n);
+    put_uvar(out, c.kind);
+    put_uvar(out, c.items.size());
+    put_uvar(out, c.regular_indices.size());
+    put_uvar(out, c.irregular_indices.size());
+    put_uvar(out, c.slots);
+    put_uvar(out, c.skeleton.size());
+    out.insert(out.end(), c.skeleton.begin(), c.skeleton.end());
+
+    if (c.kind == 1) {
+        json_append_span_bytes(out, d, c.leading);
+        json_append_span_bytes(out, d, c.after_open);
+        json_append_span_bytes(out, d, c.close_ws);
+        json_append_span_bytes(out, d, c.trailing);
+        bool uniform = true;
+        for (size_t i = 1; i < c.separators.size(); ++i) {
+            const JsonByteSpan a = c.separators[i];
+            const JsonByteSpan b = c.separators[0];
+            if (a.len != b.len || (a.len && std::memcmp(d + a.off, d + b.off, a.len) != 0)) {
+                uniform = false;
+                break;
+            }
+        }
+        put_uvar(out, uniform ? 1 : 0);
+        if (uniform) {
+            if (!c.separators.empty()) json_append_span_bytes(out, d, c.separators[0]);
+        } else {
+            for (JsonByteSpan s : c.separators) json_append_span_bytes(out, d, s);
+        }
+    } else {
+        bool uniform = true;
+        for (size_t i = 1; i < c.terminators.size(); ++i) {
+            const JsonByteSpan a = c.terminators[i];
+            const JsonByteSpan b = c.terminators[0];
+            if (a.len != b.len || (a.len && std::memcmp(d + a.off, d + b.off, a.len) != 0)) {
+                uniform = false;
+                break;
+            }
+        }
+        put_uvar(out, uniform ? 1 : 0);
+        if (uniform) {
+            if (!c.terminators.empty()) json_append_span_bytes(out, d, c.terminators[0]);
+        } else {
+            for (JsonByteSpan s : c.terminators) json_append_span_bytes(out, d, s);
+        }
+    }
+
+    uint32_t prev_irregular = 0;
+    for (uint32_t idx : c.irregular_indices) {
+        put_uvar(out, idx - prev_irregular);
+        prev_irregular = idx;
+    }
+
+    for (size_t slot = 0; slot < c.slots; ++slot) {
+        std::vector<uint8_t> types;
+        std::vector<uint8_t> bytes;
+        std::vector<uint32_t> lengths;
+        types.reserve(c.regular_indices.size());
+        lengths.reserve(c.regular_indices.size());
+        for (uint32_t item_index : c.regular_indices) {
+            const JsonItemInfo &item = c.items[item_index];
+            if (!item.regular || slot >= item.values.size()) return false;
+            const JsonScalarRef ref = item.values[slot];
+            if (ref.off > n || ref.len > n - ref.off || ref.len > std::numeric_limits<uint32_t>::max()) return false;
+            const uint8_t *raw = d + ref.off;
+            std::vector<uint8_t> decoded;
+            uint8_t type = 0;
+            if (json_decode_b64_string(raw, ref.len, min_b64, decoded, type)) {
+                if (decoded.size() > std::numeric_limits<uint32_t>::max()) return false;
+                lengths.push_back((uint32_t)decoded.size());
+                bytes.insert(bytes.end(), decoded.begin(), decoded.end());
+            } else {
+                type = 0;
+                lengths.push_back((uint32_t)ref.len);
+                bytes.insert(bytes.end(), raw, raw + ref.len);
+            }
+            types.push_back(type);
+        }
+        bool all_type_zero = true;
+        bool all_type_same = true;
+        for (size_t i = 0; i < types.size(); ++i) {
+            all_type_zero &= types[i] == 0;
+            all_type_same &= types[i] == types[0];
+        }
+        unsigned type_mode = all_type_zero ? 0 : (all_type_same ? 1 : 2);
+        bool uniform_len = true;
+        for (uint32_t len : lengths) uniform_len &= len == lengths[0];
+        bool constant_content = uniform_len && type_mode != 2;
+        if (constant_content && lengths[0]) {
+            size_t pos = 0;
+            for (size_t i = 0; i < lengths.size(); ++i) {
+                if (pos + lengths[i] > bytes.size() ||
+                    std::memcmp(bytes.data(), bytes.data() + pos, lengths[i]) != 0) {
+                    constant_content = false;
+                    break;
+                }
+                pos += lengths[i];
+            }
+        }
+        const unsigned len_mode = constant_content ? 2 : (uniform_len ? 1 : 0);
+        put_uvar(out, type_mode);
+        put_uvar(out, len_mode);
+        if (type_mode == 1) out.push_back(types[0]);
+        else if (type_mode == 2) out.insert(out.end(), types.begin(), types.end());
+        if (len_mode == 0) {
+            for (uint32_t len : lengths) put_uvar(out, len);
+            put_uvar(out, bytes.size());
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        } else {
+            put_uvar(out, lengths[0]);
+            if (len_mode == 1) {
+                put_uvar(out, bytes.size());
+                out.insert(out.end(), bytes.begin(), bytes.end());
+            } else {
+                put_uvar(out, lengths[0]);
+                out.insert(out.end(), bytes.begin(), bytes.begin() + (ptrdiff_t)lengths[0]);
+            }
+        }
+    }
+
+    for (uint32_t idx : c.irregular_indices) {
+        const JsonItemInfo &item = c.items[idx];
+        if (item.end < item.start) return false;
+        put_uvar(out, item.end - item.start);
+        out.insert(out.end(), d + item.start, d + item.end);
+    }
+    return true;
+}
+
+inline bool json_forward(const uint8_t *d, size_t n, std::vector<uint8_t> &out,
+                         size_t min_b64, Stats *stats) {
+    if (!d || n < 512 || n > (256ull << 20)) return false;
+    size_t p = 0;
+    while (p < n && json_is_ws(d[p])) ++p;
+    JsonCandidate c;
+    bool detected = false;
+    if (p < n && d[p] == '[') {
+        detected = json_detect_array(d, n, c);
+    } else {
+        detected = json_detect_ndjson(d, n, c);
+    }
+    if (!detected || c.regular_indices.size() < 32 || !c.slots) return false;
+    std::vector<uint8_t> candidate;
+    if (!json_serialize_candidate(d, n, c, min_b64, candidate)) return false;
+    const size_t saving = n > candidate.size() ? n - candidate.size() : 0;
+    if (saving < std::max<size_t>(128, n / 100)) return false;
+    if (stats) {
+        stats->json_items = c.items.size();
+        stats->json_regular_items = c.regular_indices.size();
+        stats->json_value_columns = c.slots;
+    }
+    out.swap(candidate);
+    return true;
+}
+
+struct JsonInvSpan {
+    size_t off = 0;
+    size_t len = 0;
+};
+
+inline bool json_read_span(const uint8_t *&p, const uint8_t *end, JsonInvSpan &s) {
+    uint64_t len;
+    if (!get_uvar(p, end, len) || len > (uint64_t)(end - p)) return false;
+    s.off = 0;
+    s.len = (size_t)len;
+    return true;
+}
+
+inline bool json_inverse(const uint8_t *d, size_t n, std::vector<uint8_t> &out) {
+    if (!d || n < 16 || n > (256ull << 20) || std::memcmp(d, "PJS1", 4) != 0) return false;
+    const uint8_t *p = d + 4;
+    const uint8_t *end = d + n;
+    uint64_t original_len, kind, item_count, regular_count, irregular_count, slots, skeleton_len;
+    if (!get_uvar(p, end, original_len) || !get_uvar(p, end, kind) ||
+        !get_uvar(p, end, item_count) || !get_uvar(p, end, regular_count) ||
+        !get_uvar(p, end, irregular_count) || !get_uvar(p, end, slots) ||
+        !get_uvar(p, end, skeleton_len)) return false;
+    const uint64_t expansion_limit = (uint64_t)n > ((uint64_t)std::numeric_limits<size_t>::max() - 1024) / 64
+        ? (uint64_t)std::numeric_limits<size_t>::max()
+        : (uint64_t)n * 64 + 1024;
+    if (original_len == 0 || original_len > (256ull << 20) || original_len > expansion_limit ||
+        original_len > (uint64_t)std::numeric_limits<size_t>::max() ||
+        (kind != 1 && kind != 2) || !item_count || item_count > 1000000 ||
+        regular_count < 32 || regular_count > item_count || irregular_count > item_count ||
+        regular_count + irregular_count != item_count || !slots || slots > 16384 ||
+        skeleton_len > (uint64_t)(end - p)) return false;
+    if ((uint64_t)regular_count * slots > 4000000) return false;
+    const uint8_t *skeleton = p;
+    p += (size_t)skeleton_len;
+    size_t nul_count = 0;
+    for (size_t i = 0; i < skeleton_len; ++i) nul_count += skeleton[i] == 0;
+    if (nul_count != slots) return false;
+
+    auto read_bytespan = [&](JsonInvSpan &s) -> bool {
+        uint64_t len;
+        if (!get_uvar(p, end, len) || len > (uint64_t)(end - p)) return false;
+        s.off = (size_t)(p - d);
+        s.len = (size_t)len;
+        p += (size_t)len;
+        return true;
+    };
+
+    JsonInvSpan leading{0, 0}, after_open{0, 0}, close_ws{0, 0}, trailing{0, 0};
+    std::vector<JsonInvSpan> separators;
+    std::vector<JsonInvSpan> terminators;
+    if (kind == 1) {
+        if (!read_bytespan(leading) || !read_bytespan(after_open) ||
+            !read_bytespan(close_ws) || !read_bytespan(trailing)) return false;
+        uint64_t uniform;
+        if (!get_uvar(p, end, uniform) || uniform > 1) return false;
+        separators.resize((size_t)item_count - 1);
+        if (uniform) {
+            JsonInvSpan proto{0, 0};
+            if (!read_bytespan(proto)) return false;
+            for (JsonInvSpan &s : separators) s = proto;
+        } else {
+            for (JsonInvSpan &s : separators) {
+                if (!read_bytespan(s)) return false;
+            }
+        }
+    } else {
+        uint64_t uniform;
+        if (!get_uvar(p, end, uniform) || uniform > 1) return false;
+        terminators.resize((size_t)item_count);
+        if (uniform) {
+            JsonInvSpan proto{0, 0};
+            if (!read_bytespan(proto)) return false;
+            for (JsonInvSpan &s : terminators) s = proto;
+        } else {
+            for (JsonInvSpan &s : terminators) {
+                if (!read_bytespan(s)) return false;
+            }
+        }
+    }
+
+    std::vector<uint32_t> irregular_indices((size_t)irregular_count);
+    uint32_t currow = 0;
+    for (uint64_t i = 0; i < irregular_count; ++i) {
+        uint64_t delta;
+        if (!get_uvar(p, end, delta) || delta > item_count || currow + delta >= item_count) return false;
+        currow += (uint32_t)delta;
+        if (i && currow <= irregular_indices[(size_t)i - 1]) return false;
+        irregular_indices[(size_t)i] = currow;
+    }
+
+    struct Column {
+        const uint8_t *types = nullptr;
+        uint8_t constant_type = 0;
+        std::vector<uint32_t> lengths;
+        std::vector<uint32_t> offsets;
+        const uint8_t *bytes = nullptr;
+        size_t bytes_len = 0;
+    };
+    std::vector<Column> columns((size_t)slots);
+    for (size_t slot = 0; slot < slots; ++slot) {
+        uint64_t type_mode, len_mode;
+        if (!get_uvar(p, end, type_mode) || !get_uvar(p, end, len_mode) ||
+            type_mode > 2 || len_mode > 2) return false;
+        if (len_mode == 2 && type_mode == 2) return false;
+        Column &col = columns[slot];
+        if (type_mode == 1) {
+            if (p >= end || *p == 0 || *p > 4) return false;
+            col.constant_type = *p++;
+        } else if (type_mode == 2) {
+            if ((uint64_t)regular_count > (uint64_t)(end - p)) return false;
+            col.types = p;
+            for (size_t i = 0; i < regular_count; ++i) {
+                if (p[i] > 4) return false;
+            }
+            p += (size_t)regular_count;
+        }
+        col.lengths.resize((size_t)regular_count);
+        col.offsets.resize((size_t)regular_count);
+        uint64_t expected = 0;
+        if (len_mode == 0) {
+            uint64_t sum = 0;
+            for (size_t i = 0; i < regular_count; ++i) {
+                uint64_t len;
+                if (!get_uvar(p, end, len) || len > n) return false;
+                if (len > std::numeric_limits<uint32_t>::max() || sum > std::numeric_limits<uint32_t>::max()) return false;
+                col.offsets[i] = (uint32_t)sum;
+                col.lengths[i] = (uint32_t)len;
+                sum += len;
+                if (sum > (uint64_t)(end - p)) return false;
+            }
+            expected = sum;
+        } else {
+            uint64_t len;
+            if (!get_uvar(p, end, len) || len > n || len > std::numeric_limits<uint32_t>::max()) return false;
+            expected = len_mode == 1 ? len * regular_count : len;
+            if (expected > (uint64_t)std::numeric_limits<uint32_t>::max() || expected > (uint64_t)(end - p)) return false;
+            for (size_t i = 0; i < regular_count; ++i) {
+                col.lengths[i] = (uint32_t)len;
+                col.offsets[i] = len_mode == 1 ? (uint32_t)(len * i) : 0;
+            }
+        }
+        uint64_t bytes_len;
+        if (!get_uvar(p, end, bytes_len) || bytes_len != expected || bytes_len > (uint64_t)(end - p)) return false;
+        col.bytes = p;
+        col.bytes_len = (size_t)bytes_len;
+        p += (size_t)bytes_len;
+    }
+
+    std::vector<JsonInvSpan> irregular((size_t)irregular_count);
+    for (size_t i = 0; i < irregular_count; ++i) {
+        if (!read_bytespan(irregular[i])) return false;
+    }
+    if (p != end) return false;
+
+    std::vector<int32_t> regular_map((size_t)item_count, -1);
+    std::vector<int32_t> irregular_map((size_t)item_count, -1);
+    for (size_t i = 0; i < irregular_count; ++i) irregular_map[irregular_indices[i]] = (int32_t)i;
+    uint32_t next_regular = 0;
+    for (size_t i = 0; i < item_count; ++i) {
+        if (irregular_map[i] < 0) regular_map[i] = (int32_t)next_regular++;
+    }
+    if (next_regular != regular_count) return false;
+
+    std::vector<std::vector<uint8_t>> regular_objects((size_t)regular_count);
+    for (size_t r = 0; r < regular_count; ++r) {
+        std::vector<uint8_t> obj;
+        obj.reserve((size_t)skeleton_len + 64);
+        size_t slot = 0;
+        for (size_t i = 0; i < skeleton_len; ++i) {
+            if (skeleton[i] != 0) {
+                obj.push_back(skeleton[i]);
+                continue;
+            }
+            if (slot >= slots) return false;
+            const Column &col = columns[slot++];
+            const uint32_t stored_len = col.lengths[r];
+            const uint32_t before = col.offsets[r];
+            if ((uint64_t)before + stored_len > col.bytes_len) return false;
+            const uint8_t *bytes = col.bytes + before;
+            const uint8_t type = col.types ? col.types[r] : col.constant_type;
+            if (!type) {
+                obj.insert(obj.end(), bytes, bytes + stored_len);
+            } else {
+                const bool urlsafe = type >= 3;
+                const bool padded = (type == 1 || type == 4);
+                std::vector<uint8_t> enc = b64_encode_v2(bytes, stored_len, 0, 0, urlsafe, padded);
+                obj.push_back('"');
+                obj.insert(obj.end(), enc.begin(), enc.end());
+                obj.push_back('"');
+            }
+        }
+        if (slot != slots) return false;
+        regular_objects[r] = std::move(obj);
+    }
+
+    out.clear();
+    out.reserve((size_t)original_len);
+    auto append_invspan = [&](const JsonInvSpan &s) -> bool {
+        if (s.off > n || s.len > n - s.off) return false;
+        out.insert(out.end(), d + s.off, d + s.off + s.len);
+        return true;
+    };
+    if (kind == 1) {
+        if (!append_invspan(leading)) return false;
+        out.push_back('[');
+        if (!append_invspan(after_open)) return false;
+        for (size_t i = 0; i < item_count; ++i) {
+            if (irregular_map[i] >= 0) {
+                if (!append_invspan(irregular[(size_t)irregular_map[i]])) return false;
+            } else {
+                const std::vector<uint8_t> &obj = regular_objects[(size_t)regular_map[i]];
+                out.insert(out.end(), obj.begin(), obj.end());
+            }
+            if (i + 1 < item_count && !append_invspan(separators[i])) return false;
+        }
+        if (!append_invspan(close_ws)) return false;
+        out.push_back(']');
+        if (!append_invspan(trailing)) return false;
+    } else {
+        for (size_t i = 0; i < item_count; ++i) {
+            if (irregular_map[i] >= 0) {
+                if (!append_invspan(irregular[(size_t)irregular_map[i]])) return false;
+            } else {
+                const std::vector<uint8_t> &obj = regular_objects[(size_t)regular_map[i]];
+                out.insert(out.end(), obj.begin(), obj.end());
+            }
+            if (!append_invspan(terminators[i])) return false;
+        }
+    }
+    return out.size() == original_len;
+}
+
 struct MediaItem {
     uint64_t kind = 0;
     WavRec wav;
@@ -1936,6 +3569,19 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
             if (q != qe) return false;
+        } else if (op.type == OP_WAV2) {
+            uint64_t count;
+            if (!get_uvar(q, qe, count) || count > 100000) return false;
+            for (uint64_t i = 0; i < count; ++i) {
+                Wav2Rec r;
+                if (!wav2_parse_record(q, qe, r)) return false;
+                if (!add_leq(r.start, r.len, cur.size())) return false;
+                std::vector<uint8_t> tmp;
+                if (!wav2_inverse_core(cur.data() + r.start, (size_t)r.len, (unsigned)r.channels,
+                                       (unsigned)r.bits, r.blocks, tmp) || tmp.size() != r.len) return false;
+                std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
+            }
+            if (q != qe) return false;
         } else if (op.type == OP_RGB) {
             uint64_t count;
             if (!get_uvar(q, qe, count) || count > 100000) return false;
@@ -1952,6 +3598,11 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
                 std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
             }
             if (q != qe) return false;
+        } else if (op.type == OP_JSON) {
+            if (op.len != 0) return false;
+            std::vector<uint8_t> expanded;
+            if (!json_inverse(cur.data(), cur.size(), expanded)) return false;
+            cur.swap(expanded);
         } else if (op.type == OP_CSV) {
             if (op.len != 0) return false;
             std::vector<uint8_t> expanded;
@@ -1960,6 +3611,10 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
         } else if (op.type == OP_JPEG) {
             std::vector<uint8_t> expanded;
             if (!expand_jpeg_inverse(cur, op.payload, op.len, expanded)) return false;
+            cur.swap(expanded);
+        } else if (op.type == OP_B64V2) {
+            std::vector<uint8_t> expanded;
+            if (!expand_base64_inverse_v2(cur, op.payload, op.len, expanded)) return false;
             cur.swap(expanded);
         } else if (op.type == OP_BASE64) {
             std::vector<uint8_t> expanded;
@@ -1978,7 +3633,16 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
     if (size) result.data.assign(data, data + size);
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ops;
 
-    if (options.enable_media && size >= 256) {
+    if (ops.empty() && options.enable_json && size >= 512) {
+        std::vector<uint8_t> json;
+        if (json_forward(result.data.data(), result.data.size(), json,
+                         options.min_base64_chars, &result.stats)) {
+            result.data = std::move(json);
+            ops.push_back({OP_JSON, {}});
+        }
+    }
+
+    if (ops.empty() && options.enable_media && size >= 256) {
         std::vector<uint8_t> csv;
         if (csv_forward(result.data.data(), result.data.size(), csv)) {
             result.data = std::move(csv);
@@ -1992,22 +3656,26 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_base64 && size >= options.min_base64_chars) {
-        std::vector<B64SpanRec> spans;
-        if (transform_base64_forward(result.data, spans, options.min_base64_chars)) {
+    if (options.enable_base64 && result.data.size() >= options.min_base64_chars) {
+        std::vector<B64V2SpanRec> spans;
+        const uint64_t pre_size = result.data.size();
+        if (transform_base64_forward_v2(result.data, spans, options.min_base64_chars)) {
             std::vector<uint8_t> payload;
+            put_uvar(payload, pre_size);
             put_uvar(payload, spans.size());
-            for (const B64SpanRec &s : spans) {
+            for (const B64V2SpanRec &s : spans) {
                 put_uvar(payload, s.start);
                 put_uvar(payload, s.encoded_len);
                 put_uvar(payload, s.decoded_len);
                 put_uvar(payload, s.width);
                 put_uvar(payload, s.newline_style);
+                put_uvar(payload, s.alphabet);
+                put_uvar(payload, s.padded);
                 ++result.stats.base64_spans;
                 result.stats.base64_encoded_bytes += s.encoded_len;
                 result.stats.base64_decoded_bytes += s.decoded_len;
             }
-            ops.push_back({OP_BASE64, std::move(payload)});
+            ops.push_back({OP_B64V2, std::move(payload)});
         }
     }
 
@@ -2053,18 +3721,24 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
 
     if (options.enable_media && result.data.size() >= 32) {
         const std::vector<MediaItem> items = scan_media_items(result.data.data(), result.data.size());
-        std::vector<WavRec> wavs;
+        std::vector<Wav2Rec> wavs;
         std::vector<RgbRec> rgbs;
         for (const MediaItem &it : items) {
             if (it.kind == 1) {
-                WavRec r = it.wav;
-                r.mode = wav_choose_mode(result.data.data() + r.start, (size_t)r.len,
-                                         (unsigned)r.channels, (unsigned)r.bits);
+                Wav2Rec r;
+                r.start = it.wav.start;
+                r.len = it.wav.len;
+                r.channels = it.wav.channels;
+                r.bits = it.wav.bits;
                 std::vector<uint8_t> tmp;
-                if (wav_forward_core(result.data.data() + r.start, (size_t)r.len, (unsigned)r.channels,
-                                     (unsigned)r.bits, (unsigned)r.mode, tmp) && tmp.size() == r.len) {
+                if (wav2_forward_core(result.data.data() + r.start, (size_t)r.len, (unsigned)r.channels,
+                                      (unsigned)r.bits, r.blocks, tmp) && tmp.size() == r.len) {
                     std::memcpy(result.data.data() + r.start, tmp.data(), tmp.size());
-                    wavs.push_back(r);
+                    result.stats.wav2_blocks += r.blocks.size();
+                    for (const Wav2BlockParams &b : r.blocks) {
+                        if (b.ch[0].order == 12 || b.ch[1].order == 12) ++result.stats.wav2_lpc12_blocks;
+                    }
+                    wavs.push_back(std::move(r));
                     ++result.stats.media_items;
                     result.stats.media_bytes += r.len;
                 }
@@ -2084,14 +3758,8 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         if (!wavs.empty()) {
             std::vector<uint8_t> payload;
             put_uvar(payload, wavs.size());
-            for (const WavRec &r : wavs) {
-                put_uvar(payload, r.start);
-                put_uvar(payload, r.len);
-                put_uvar(payload, r.channels);
-                put_uvar(payload, r.bits);
-                put_uvar(payload, r.mode);
-            }
-            ops.push_back({OP_WAV, std::move(payload)});
+            for (const Wav2Rec &r : wavs) wav2_append_record(payload, r);
+            ops.push_back({OP_WAV2, std::move(payload)});
         }
         if (!rgbs.empty()) {
             std::vector<uint8_t> payload;
