@@ -12983,8 +12983,8 @@ private:
     uint64_t bh_[12] = {};
     bool ppmd_skip_ = false;
     int conf_bin_ = 0;
-    int conf_q12_ = 0;
-    int conf_sym_ = 0;
+    [[maybe_unused]] int conf_q12_ = 0;
+    [[maybe_unused]] int conf_sym_ = 0;
     inline uint32_t sse_key4_eff() const noexcept {
         return ((FUS_CONF_MODE & 4) != 0) ? (sse_key4_ ^ ((uint32_t)conf_bin_ << 12)) : sse_key4_;
     }
