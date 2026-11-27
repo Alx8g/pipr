@@ -51,6 +51,7 @@
 #include "exp_fusion.cpp"
 #include "exp_lzpfinal.cpp"
 #include "exp_fastcm.cpp"
+#include "pipr_pcm.hpp"
 
 namespace pipr_product {
 
@@ -70,7 +71,7 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #endif
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -154,6 +155,7 @@ inline const char *mode_name(Mode mode) noexcept {
         case Mode::Ultra: return "ultra";
         case Mode::Turbo: return "turbo";
         case Mode::Max: return "max";
+        case Mode::Pcm: return "pcm";
     }
     return "unknown";
 }
@@ -208,6 +210,8 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         case Mode::Ultra: return Backend::Ultra;
         case Mode::Turbo: return Backend::Turbo;
         case Mode::Max: return Backend::Ultra;
+        // PCM payloads carry their own "PCM1" magic; the turbo decoder dispatches on it.
+        case Mode::Pcm: return Backend::Turbo;
     }
     return Backend::Balanced;
 }
@@ -217,6 +221,11 @@ inline int auto_threads(uint64_t raw_size, bool solid = false, Mode mode = Mode:
     // training state.  Keep the automatic policy single-threaded rather than
     // multiplying that state across independent block workers.
     if (mode == Mode::Max) return 1;
+    if (mode == Mode::Pcm) {
+        if (raw_size < 2ull * 1024ull * 1024ull) return 1;
+        unsigned hwp = std::thread::hardware_concurrency();
+        return (int)std::max<unsigned>(1, std::min<unsigned>(8, hwp));
+    }
     if (raw_size < 1536ull * 1024ull) return 1;
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;
@@ -606,6 +615,11 @@ inline bool fast_large_filter_gate(const uint8_t *data, size_t size) noexcept {
 
 inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
     EncodedPayload out;
+    if (mode == Mode::Pcm) {
+        out.bytes = pipr_pcm::compress_stored(input.data(), input.size());
+        out.ok = true;
+        return out;
+    }
     if (mode == Mode::Fast) {
         out.bytes.reserve(input.size() + 16);
         out.bytes.insert(out.bytes.end(), {'E', 'Z', 4, 0});
@@ -648,6 +662,10 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
             }
             out.bytes = std::move(r.archive);
             out.seconds = r.total_seconds;
+        } else if (mode == Mode::Pcm) {
+            auto t0 = std::chrono::steady_clock::now();
+            out.bytes = pipr_pcm::compress(input.data(), input.size(), std::max(1, threads));
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else if (mode == Mode::Turbo) {
             pipr_fastcm::CompressResult r;
             if (!pipr_fastcm::compress_memory(input.data(), input.size(), threads, r)) {
@@ -690,6 +708,10 @@ inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_
             }
             out.bytes = std::move(r.data);
             out.seconds = r.total_seconds;
+        } else if (backend == Backend::Turbo && pipr_pcm::is_pcm(data, size)) {
+            auto t0 = std::chrono::steady_clock::now();
+            out.bytes = pipr_pcm::decompress(data, size);
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else if (backend == Backend::Turbo) {
             pipr_fastcm::DecompressResult r;
             if (!pipr_fastcm::decompress_memory(data, size, threads, r)) {
@@ -1153,6 +1175,7 @@ inline void usage(const char *argv0) {
         "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"
         "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
+        "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
@@ -1188,6 +1211,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     else if (a == "-3" || a == "-7" || a == "-8") opt.mode = Mode::Ultra;
     else if (a == "-9") opt.mode = Mode::Max;
     else if (a == "-4") opt.mode = Mode::Turbo;
+    else if (a == "-5") opt.mode = Mode::Pcm;
     else if (a == "--mode") {
         const char *v = need_value("--mode");
         if (!v) return false;
@@ -1197,6 +1221,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         else if (m == "ultra") opt.mode = Mode::Ultra;
         else if (m == "max") opt.mode = Mode::Max;
         else if (m == "turbo") opt.mode = Mode::Turbo;
+        else if (m == "pcm") opt.mode = Mode::Pcm;
         else {
             error = "unknown mode: " + m;
             return false;
