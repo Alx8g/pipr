@@ -1419,6 +1419,61 @@ inline bool read_uint_values(const uint8_t *&p, const uint8_t *end, size_t count
     return true;
 }
 
+
+// Dictionary index planes often repeat exactly across independently typed
+// columns (for example an integer key and its decimal string rendering).  A
+// sentinel index equal to dict_count, followed by a prior stream number,
+// represents such a repeated plane in a few bytes.  Ordinary indexes remain
+// strict dictionary members, so malformed references are bounded and rejected
+// without any schema-specific knowledge.
+inline void write_dict_index_stream(std::vector<uint8_t> &out, const std::vector<uint32_t> &indexes,
+                                    uint32_t dict_count,
+                                    std::vector<std::vector<uint32_t>> &streams) {
+    uint32_t ref = UINT32_MAX;
+    for (uint32_t i = 0; i < streams.size(); ++i) {
+        if (streams[i] == indexes) {
+            ref = i;
+            break;
+        }
+    }
+    if (ref != UINT32_MAX) {
+        write_uv(out, dict_count);
+        write_uv(out, ref);
+    } else {
+        for (uint32_t idx : indexes) write_uv(out, idx);
+    }
+    streams.push_back(indexes);
+}
+
+inline bool read_dict_index_stream(const uint8_t *&p, const uint8_t *end, size_t count,
+                                   uint32_t dict_count,
+                                   std::vector<std::vector<uint32_t>> &streams,
+                                   std::vector<uint32_t> &out) {
+    out.clear();
+    out.reserve(count);
+    if (!count) {
+        streams.push_back(out);
+        return true;
+    }
+    uint64_t first = 0;
+    if (!read_uv(p, end, first)) return false;
+    if (first == dict_count) {
+        uint64_t ref = 0;
+        if (!read_uv(p, end, ref) || ref >= streams.size() || streams[(size_t)ref].size() != count) return false;
+        out = streams[(size_t)ref];
+    } else {
+        if (first >= dict_count) return false;
+        out.push_back((uint32_t)first);
+        for (size_t k = 1; k < count; ++k) {
+            uint64_t idx = 0;
+            if (!read_uv(p, end, idx) || idx >= dict_count) return false;
+            out.push_back((uint32_t)idx);
+        }
+    }
+    streams.push_back(out);
+    return true;
+}
+
 inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
                             std::vector<uint8_t> &xfm) {
     if (!in || !validate_detected(det)) return false;
@@ -1510,6 +1565,7 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
             if (parses[rowid].raw_mode[oi]) xfm[bitpos + k / 8] |= (uint8_t)(1u << (k & 7));
         }
     }
+    std::vector<std::vector<uint32_t>> dict_index_streams;
     for (size_t oi : lenops) {
         SchemaOp &op = det.ops[oi];
         if (op.content_mode == PLANE_DICT) {
@@ -1522,20 +1578,19 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
             }
             std::vector<std::string> uniq(ids.size());
             for (const auto &kv : ids) uniq[kv.second] = kv.first;
-            std::sort(uniq.begin(), uniq.end());
             op.dict_count = (uint32_t)uniq.size();
-            std::unordered_map<std::string, uint32_t> sorted_id;
-            sorted_id.reserve(uniq.size() * 2);
-            for (uint32_t z = 0; z < uniq.size(); ++z) sorted_id[uniq[z]] = z;
             for (const std::string &x : uniq) {
                 write_uv(xfm, x.size());
                 xfm.insert(xfm.end(), x.begin(), x.end());
             }
+            std::vector<uint32_t> indexes;
+            indexes.reserve(valid_ids.size());
             for (uint32_t rowid : valid_ids) {
                 const uint8_t *base = rows[rowid].ptr + parses[rowid].content_off[oi];
                 std::string key((const char *)base, parses[rowid].content_len[oi]);
-                write_uv(xfm, sorted_id[key]);
+                indexes.push_back(ids[key]);
             }
+            write_dict_index_stream(xfm, indexes, op.dict_count, dict_index_streams);
         } else {
             for (uint32_t rowid : valid_ids) {
                 if (!parses[rowid].raw_mode[oi]) {
@@ -1559,18 +1614,17 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
                     }
                     std::vector<std::string> uniq(ids.size());
                     for (const auto &kv : ids) uniq[kv.second] = kv.first;
-                    std::sort(uniq.begin(), uniq.end());
                     if (uniq.empty() || uniq.size() > UINT32_MAX) return false;
                     piece.dict_count = (uint32_t)uniq.size();
-                    std::unordered_map<std::string, uint32_t> sorted_id;
-                    sorted_id.reserve(uniq.size() * 2);
-                    for (uint32_t z = 0; z < uniq.size(); ++z) sorted_id[uniq[z]] = z;
                     for (const std::string &x : uniq) xfm.insert(xfm.end(), x.begin(), x.end());
+                    std::vector<uint32_t> indexes;
+                    indexes.reserve(valid_ids.size());
                     for (uint32_t rowid : valid_ids) {
                         const uint8_t *base = rows[rowid].ptr + parses[rowid].fixed_off[oi] + piece.col;
                         std::string key((const char *)base, piece.width);
-                        write_uv(xfm, sorted_id[key]);
+                        indexes.push_back(ids[key]);
                     }
+                    write_dict_index_stream(xfm, indexes, piece.dict_count, dict_index_streams);
                 } else if (piece.type == PIECE_RAW) {
                     if (piece.plane_mode == PLANE_ROWMAJOR) {
                         for (uint32_t rowid : valid_ids) {
@@ -1592,9 +1646,17 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
                         vals.push_back(load_uint(base, piece.width, piece.be));
                     }
                     if (piece.type == PIECE_DICT) {
-                        std::vector<uint64_t> uniq = vals;
-                        std::sort(uniq.begin(), uniq.end());
-                        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+                        std::vector<uint64_t> uniq;
+                        std::unordered_map<uint64_t, uint32_t> index;
+                        uniq.reserve(vals.size());
+                        index.reserve(vals.size() * 2);
+                        std::vector<uint32_t> indexes;
+                        indexes.reserve(vals.size());
+                        for (uint64_t v : vals) {
+                            auto r = index.try_emplace(v, (uint32_t)uniq.size());
+                            if (r.second) uniq.push_back(v);
+                            indexes.push_back(r.first->second);
+                        }
                         if (uniq.empty() || uniq.size() > UINT32_MAX) return false;
                         piece.dict_count = (uint32_t)uniq.size();
                         for (uint64_t v : uniq) {
@@ -1602,10 +1664,7 @@ inline bool build_transform(const uint8_t *in, size_t len, Detected &det,
                             store_uint(tmp, v, piece.width, piece.be);
                             xfm.insert(xfm.end(), tmp, tmp + piece.width);
                         }
-                        std::unordered_map<uint64_t, uint32_t> index;
-                        index.reserve(uniq.size() * 2);
-                        for (uint32_t z = 0; z < uniq.size(); ++z) index[uniq[z]] = z;
-                        for (uint64_t v : vals) write_uv(xfm, index[v]);
+                        write_dict_index_stream(xfm, indexes, piece.dict_count, dict_index_streams);
                     } else {
                         emit_uint_values(xfm, vals, piece.width, piece.coding);
                     }
@@ -1716,6 +1775,7 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
         }
         p += nb;
     }
+    std::vector<std::vector<uint32_t>> dict_index_streams;
     std::vector<std::vector<uint32_t>> content_len(info.ops.size());
     std::vector<std::vector<std::vector<uint8_t>>> len_dicts(info.ops.size());
     std::vector<std::vector<uint32_t>> len_dict_index(info.ops.size());
@@ -1732,10 +1792,8 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
                 dict.emplace_back(p, p + n);
                 p += n;
             }
-            for (size_t k = 0; k < valid_count; ++k) {
-                uint64_t idx = 0;
-                if (!read_uv(p, end, idx) || idx >= dict.size()) return false;
-                indexes.push_back((uint32_t)idx);
+            if (!read_dict_index_stream(p, end, valid_count, (uint32_t)dict.size(), dict_index_streams, indexes)) return false;
+            for (uint32_t idx : indexes) {
                 content_len[oi].push_back((uint32_t)dict[(size_t)idx].size());
             }
         } else {
@@ -1801,12 +1859,13 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
                         dict[z].assign(p, p + piece.width);
                         p += piece.width;
                     }
+                    std::vector<uint32_t> indexes;
+                    if (!read_dict_index_stream(p, end, valid_ids.size(), (uint32_t)dict.size(),
+                                                dict_index_streams, indexes)) return false;
                     for (size_t vi = 0; vi < valid_ids.size(); ++vi) {
-                        uint64_t idx = 0;
-                        if (!read_uv(p, end, idx) || idx >= dict.size()) return false;
                         const uint32_t rowid = valid_ids[vi];
                         uint8_t *dst = rows[rowid].data() + positions[rowid][oi] + piece.col;
-                        std::memcpy(dst, dict[(size_t)idx].data(), piece.width);
+                        std::memcpy(dst, dict[(size_t)indexes[vi]].data(), piece.width);
                     }
                 } else if (piece.type == PIECE_RAW) {
                     if (piece.plane_mode == PLANE_ROWMAJOR) {
@@ -1836,12 +1895,11 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
                             dict[z] = load_uint(p, piece.width, piece.be);
                             p += piece.width;
                         }
+                        std::vector<uint32_t> indexes;
+                        if (!read_dict_index_stream(p, end, valid_ids.size(), (uint32_t)dict.size(),
+                                                    dict_index_streams, indexes)) return false;
                         vals.reserve(valid_ids.size());
-                        for (size_t vi = 0; vi < valid_ids.size(); ++vi) {
-                            uint64_t idx = 0;
-                            if (!read_uv(p, end, idx) || idx >= dict.size()) return false;
-                            vals.push_back(dict[(size_t)idx]);
-                        }
+                        for (uint32_t idx : indexes) vals.push_back(dict[(size_t)idx]);
                     } else {
                         if (!read_uint_values(p, end, valid_ids.size(), piece.width, piece.coding, vals)) return false;
                     }

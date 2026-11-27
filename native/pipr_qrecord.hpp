@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 namespace pipr_fusion::qrecord {
@@ -25,7 +26,8 @@ static constexpr size_t MIN_ROWS = 192;
 static constexpr size_t SAMPLE_ROWS = 8192;
 static constexpr uint8_t PAYLOAD_TAG0 = 'Q';
 static constexpr uint8_t PAYLOAD_TAG1 = 'R';
-static constexpr uint8_t PAYLOAD_VERSION = 1;
+static constexpr uint8_t PAYLOAD_VERSION_V1 = 1;
+static constexpr uint8_t PAYLOAD_VERSION_V2 = 2;
 
 enum class FieldType : uint8_t {
     F64LE = 0,
@@ -45,6 +47,18 @@ enum class ValueCoding : uint8_t {
     Delta2 = 2,
 };
 
+// Byte serialization of the integer series after cross-column prediction and
+// temporal decorrelation.  The archival representation is self-describing;
+// these modes are statistical container choices rather than semantic schemas.
+enum class SeriesFormat : uint8_t {
+    ZZVar = 0,      // zigzag varints (the original general representation)
+    PlaneRaw = 1,   // biased unsigned values, fixed-width byte planes
+    PlaneZZ = 2,    // zigzag values, biased then fixed-width byte planes
+    XorPlane = 3,   // first value + byte planes of consecutive XORs
+    Dict = 4,       // frequency-ordered dictionary + unsigned varint indexes
+    RLE = 5,        // value/run-length varint pairs over the base series
+};
+
 struct FieldDesc {
     uint32_t col = 0;
     FieldType type = FieldType::U8;
@@ -52,6 +66,12 @@ struct FieldDesc {
     uint8_t pred_mode = 0;
     double unit = 0.0;
     double origin = 0.0;
+    SeriesFormat format = SeriesFormat::ZZVar;
+    uint8_t format_width = 0;
+    uint64_t bias = 0;
+    uint8_t ref_index = UINT8_MAX;
+    double lin_coef = 0.0;
+    double lin_intercept = 0.0;
 };
 
 struct Detected {
@@ -82,6 +102,10 @@ inline unsigned field_width(FieldType t) noexcept {
         case FieldType::U8: return 1;
     }
     return 0;
+}
+
+inline uint64_t width_mask(unsigned width) noexcept {
+    return width >= 8 ? UINT64_MAX : ((1ULL << (width * 8)) - 1);
 }
 
 inline bool is_float_type(FieldType t) noexcept {
@@ -196,6 +220,15 @@ inline bool read_uv(const uint8_t *&p, const uint8_t *end, uint64_t &v) noexcept
     }
 }
 
+inline unsigned uv_size(uint64_t v) noexcept {
+    unsigned n = 1;
+    while (v >= 128) {
+        v >>= 7;
+        ++n;
+    }
+    return n;
+}
+
 inline void write_zz(std::vector<uint8_t> &out, int64_t x) {
     const uint64_t ux = std::bit_cast<uint64_t>(x);
     write_uv(out, (ux << 1) ^ (0ULL - (ux >> 63)));
@@ -300,6 +333,213 @@ inline SeriesChoice choose_series_coding(const std::vector<uint64_t> &v) {
     return c;
 }
 
+
+inline uint64_t zigzag_encode_u(uint64_t ux) noexcept {
+    return (ux << 1) ^ (0ULL - (ux >> 63));
+}
+
+inline uint64_t zigzag_decode_u(uint64_t z) noexcept {
+    return (z >> 1) ^ (0ULL - (z & 1));
+}
+
+inline std::vector<uint64_t> temporal_coded_series(const std::vector<uint64_t> &base,
+                                                   ValueCoding coding) {
+    std::vector<uint64_t> out(base.size());
+    for (size_t i = 0; i < base.size(); ++i) out[i] = coded_series_value(base, i, coding);
+    return out;
+}
+
+inline bool temporal_decode_series(std::vector<uint64_t> &series, ValueCoding coding) noexcept {
+    for (size_t i = 1; i < series.size(); ++i) {
+        if (coding == ValueCoding::Direct) break;
+        if (coding == ValueCoding::Delta || i == 1) series[i] += series[i - 1];
+        else series[i] += 2 * series[i - 1] - series[i - 2];
+    }
+    return true;
+}
+
+inline bool plane_value_in_range(uint64_t v, unsigned width) noexcept {
+    return width >= 8 || v < (1ULL << (width * 8));
+}
+
+inline bool emit_plane_series(std::vector<uint8_t> &out, const std::vector<uint64_t> &coded,
+                              unsigned width, uint64_t bias, bool zigzag) {
+    if (!width || width > 8) return false;
+    std::vector<uint64_t> vals(coded.size());
+    for (size_t i = 0; i < coded.size(); ++i) {
+        const uint64_t z = zigzag ? zigzag_encode_u(coded[i]) : coded[i];
+        const uint64_t v = z - bias;
+        if (!plane_value_in_range(v, width)) return false;
+        vals[i] = v;
+    }
+    for (unsigned j = 0; j < width; ++j) {
+        for (uint64_t v : vals) out.push_back((uint8_t)(v >> (8 * j)));
+    }
+    return true;
+}
+
+inline bool read_plane_series(const uint8_t *&p, const uint8_t *end, size_t count,
+                              unsigned width, uint64_t bias, bool zigzag,
+                              std::vector<uint64_t> &coded) noexcept {
+    if (!width || width > 8) return false;
+    if (count && (uint64_t)(end - p) < (uint64_t)count * width) return false;
+    coded.assign(count, 0);
+    for (unsigned j = 0; j < width; ++j) {
+        const unsigned shift = 8 * j;
+        for (size_t i = 0; i < count; ++i) coded[i] |= (uint64_t)*p++ << shift;
+    }
+    for (uint64_t &v : coded) {
+        v += bias;
+        if (zigzag) v = zigzag_decode_u(v);
+    }
+    return true;
+}
+
+inline bool emit_xor_plane_series(std::vector<uint8_t> &out, const std::vector<uint64_t> &base,
+                                  unsigned width) {
+    if (!width || width > 8 || base.empty()) return false;
+    const uint64_t mask = width_mask(width);
+    for (unsigned j = 0; j < width; ++j) out.push_back((uint8_t)(base[0] >> (8 * j)));
+    if (base.size() == 1) return true;
+    std::vector<uint64_t> x(base.size() - 1);
+    for (size_t i = 1; i < base.size(); ++i) x[i - 1] = (base[i] ^ base[i - 1]) & mask;
+    for (unsigned j = 0; j < width; ++j) {
+        for (uint64_t v : x) out.push_back((uint8_t)(v >> (8 * j)));
+    }
+    return true;
+}
+
+inline bool read_xor_plane_series(const uint8_t *&p, const uint8_t *end, size_t count,
+                                  unsigned width, std::vector<uint64_t> &base) noexcept {
+    if (!width || width > 8 || !count) return false;
+    if ((uint64_t)(end - p) < (uint64_t)width * count) return false;
+    base.assign(count, 0);
+    for (unsigned j = 0; j < width; ++j) base[0] |= (uint64_t)*p++ << (8 * j);
+    if (count == 1) return true;
+    std::vector<uint64_t> x(count - 1, 0);
+    for (unsigned j = 0; j < width; ++j) {
+        const unsigned shift = 8 * j;
+        for (size_t i = 0; i + 1 < count; ++i) x[i] |= (uint64_t)*p++ << shift;
+    }
+    for (size_t i = 1; i < count; ++i) base[i] = base[i - 1] ^ x[i - 1];
+    return true;
+}
+
+inline void emit_dict_series(std::vector<uint8_t> &out, const std::vector<uint64_t> &base,
+                             unsigned width) {
+    const uint64_t mask = width_mask(width);
+    struct Entry {
+        uint64_t value = 0;
+        uint64_t count = 0;
+    };
+    std::unordered_map<uint64_t, size_t> positions;
+    positions.reserve(base.size() * 2 + 1);
+    std::vector<Entry> entries;
+    for (size_t i = 0; i < base.size(); ++i) {
+        const uint64_t v = base[i] & mask;
+        auto [it, inserted] = positions.try_emplace(v, entries.size());
+        if (inserted) entries.push_back({v, 0});
+        ++entries[it->second].count;
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        if (a.count != b.count) return a.count > b.count;
+        return a.value < b.value;
+    });
+    write_uv(out, entries.size());
+    for (const Entry &e : entries) {
+        for (unsigned j = 0; j < width; ++j) out.push_back((uint8_t)(e.value >> (8 * j)));
+    }
+    if (entries.size() == 1) {
+        // Indexes are still emitted.  Keeping the format invariant (count rows
+        // always present) makes corrupted-stream length accounting simple and
+        // the zero indexes compress to a tiny run in the backend.
+    }
+    std::unordered_map<uint64_t, uint32_t> sorted_index;
+    sorted_index.reserve(entries.size() * 2 + 1);
+    for (uint32_t z = 0; z < entries.size(); ++z) sorted_index[entries[z].value] = z;
+    for (size_t i = 0; i < base.size(); ++i) write_uv(out, sorted_index[base[i] & mask]);
+}
+
+inline bool read_dict_series(const uint8_t *&p, const uint8_t *end, size_t count,
+                             unsigned width, std::vector<uint64_t> &base) noexcept {
+    if (!width || width > 8) return false;
+    uint64_t n = 0;
+    if (!read_uv(p, end, n) || !n || n > (1ULL << 24)) return false;
+    if ((uint64_t)(end - p) < n * width) return false;
+    std::vector<uint64_t> dict((size_t)n);
+    for (size_t i = 0; i < (size_t)n; ++i) {
+        uint64_t v = 0;
+        for (unsigned j = 0; j < width; ++j) v |= (uint64_t)*p++ << (8 * j);
+        dict[i] = v;
+    }
+    base.clear();
+    base.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t idx = 0;
+        if (!read_uv(p, end, idx) || idx >= n) return false;
+        base.push_back(dict[(size_t)idx]);
+    }
+    return true;
+}
+
+inline void emit_rle_series(std::vector<uint8_t> &out, const std::vector<uint64_t> &base,
+                            unsigned width) {
+    const uint64_t mask = width_mask(width);
+    size_t i = 0;
+    while (i < base.size()) {
+        const uint64_t v = base[i] & mask;
+        size_t n = 1;
+        while (i + n < base.size() && (base[i + n] & mask) == v) ++n;
+        write_uv(out, v);
+        write_uv(out, n);
+        i += n;
+    }
+}
+
+inline bool read_rle_series(const uint8_t *&p, const uint8_t *end, size_t count,
+                            unsigned width, std::vector<uint64_t> &base) noexcept {
+    const uint64_t mask = width_mask(width);
+    base.clear();
+    base.reserve(count);
+    while (base.size() < count) {
+        uint64_t v = 0, n = 0;
+        if (!read_uv(p, end, v) || v > mask || !read_uv(p, end, n) || !n || n > count - base.size()) return false;
+        base.insert(base.end(), (size_t)n, v);
+    }
+    return true;
+}
+
+// Fast exact order-1 entropy estimate in bytes.  It is used only to rank
+// reversible representations; the compressed-size competition in the engines
+// remains the final correctness/ratio gate.
+inline double estimate_order1_cost_bytes(const std::vector<uint8_t> &v) {
+    if (v.size() < 2) return (double)v.size();
+    uint32_t freq[256] = {};
+    std::vector<uint32_t> pair_counts(256 * 256, 0);
+    for (uint8_t b : v) ++freq[b];
+    for (size_t i = 1; i < v.size(); ++i) ++pair_counts[((unsigned)v[i - 1] << 8) | v[i]];
+    double bits = 0.0;
+    for (unsigned a = 0; a < 256; ++a) {
+        uint32_t total = freq[a];
+        if (v.back() == a) --total;
+        if (!total) continue;
+        for (unsigned b = 0; b < 256; ++b) {
+            const uint32_t c = pair_counts[(a << 8) | b];
+            if (!c) continue;
+            const double pr = (double)c / (double)total;
+            bits -= (double)c * std::log2(pr);
+        }
+    }
+    return bits / 8.0;
+}
+
+inline double estimate_serial_cost(const std::vector<uint8_t> &v) {
+    // Context models pay a small per-byte framing/adaptation cost even when a
+    // plane is perfectly predictable.  The 2% penalty avoids choosing a large
+    // fixed-width plane merely because order-1 entropy ties a compact varint.
+    return estimate_order1_cost_bytes(v) + (double)v.size() * 0.02;
+}
+
 inline size_t skip_limit(unsigned stride, size_t rows) noexcept {
     if (rows <= MIN_ROWS) return 0;
     const size_t header_rows = 512 / stride + 2;
@@ -312,6 +552,55 @@ struct Candidate {
     double benefit = 0.0;
     uint64_t est_cost = 0;
 };
+
+inline uint64_t dict_series_cost(const std::vector<uint64_t> &vals, unsigned width) {
+    if (vals.empty()) return 0;
+    const uint64_t mask = width_mask(width);
+    std::unordered_map<uint64_t, uint64_t> freq;
+    freq.reserve(vals.size() * 2 + 1);
+    for (uint64_t v : vals) ++freq[v & mask];
+    if (freq.empty() || freq.size() > (1u << 24)) return UINT64_MAX / 2;
+    std::vector<std::pair<uint64_t,uint64_t>> ent(freq.begin(), freq.end());
+    std::sort(ent.begin(), ent.end(), [](const auto &a, const auto &b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    std::unordered_map<uint64_t, uint32_t> idx;
+    idx.reserve(ent.size() * 2 + 1);
+    for (uint32_t i = 0; i < ent.size(); ++i) idx[ent[i].first] = i;
+    uint64_t cost = uv_size(ent.size()) + (uint64_t)ent.size() * width;
+    for (uint64_t v : vals) cost += uv_size(idx[v & mask]);
+    return cost;
+}
+
+inline uint64_t rle_series_cost(const std::vector<uint64_t> &vals, unsigned width) {
+    if (vals.empty()) return 0;
+    const uint64_t mask = width_mask(width);
+    uint64_t cost = 0;
+    size_t i = 0;
+    while (i < vals.size()) {
+        const uint64_t v = vals[i] & mask;
+        size_t n = 1;
+        while (i + n < vals.size() && (vals[i + n] & mask) == v) ++n;
+        cost += uv_size(v) + uv_size(n);
+        i += n;
+    }
+    return cost;
+}
+
+inline void choose_dict_or_rle_series(const std::vector<uint64_t> &vals, unsigned width,
+                                      SeriesChoice &sc, FieldDesc &desc) {
+    const uint64_t dcost = dict_series_cost(vals, width);
+    if (dcost < sc.cost) {
+        sc.cost = dcost;
+        desc.format = SeriesFormat::Dict;
+    }
+    const uint64_t rcost = rle_series_cost(vals, width);
+    if (rcost < sc.cost) {
+        sc.cost = rcost;
+        desc.format = SeriesFormat::RLE;
+    }
+}
 
 static bool analyze_quantized_at(const uint8_t *in, size_t len, unsigned stride,
                                  unsigned base, unsigned col, FieldType type,
@@ -448,7 +737,7 @@ static bool analyze_quantized_at(const uint8_t *in, size_t len, unsigned stride,
     }
     if (qvalid * 20 < rows * 19) return false;
 
-    const SeriesChoice sc = choose_series_coding(indexes);
+    SeriesChoice sc = choose_series_coding(indexes);
     uint64_t best_residual_cost = UINT64_MAX;
     uint64_t best_residual_bits = UINT64_MAX;
     uint8_t best_pred = 0;
@@ -528,21 +817,25 @@ static bool analyze_series_at(const uint8_t *in, size_t len, unsigned stride,
         if (ordered_float) vals.push_back(ordered_float_key(b, width));
         else vals.push_back(int_bits_to_u64(b, type));
     }
-    const SeriesChoice sc = choose_series_coding(vals);
+    SeriesChoice sc = choose_series_coding(vals);
     const uint64_t raw_cost = (uint64_t)width * rows;
-    if (sc.cost * 8 >= raw_cost * 7) return false;
-    const double saved_per_row = (double)(raw_cost - sc.cost) / (double)rows;
     const double min_saved = width == 1 ? 0.20 : (width == 2 ? 0.75 : (width == 4 ? 0.90 : 1.25));
-    if (saved_per_row < min_saved) return false;
     out.desc.col = col;
     out.desc.type = type;
     out.desc.coding = sc.coding;
     out.desc.pred_mode = 0;
     out.desc.unit = 0.0;
     out.desc.origin = 0.0;
+    // Conservative aligned detection intentionally keeps the exact V1
+    // zigzag-varint inference path; compact representations are phase-tier only.
+
+    const uint64_t compact_cost = sc.cost;
+    if (compact_cost * 8 >= raw_cost * 7) return false;
+    const double compact_saved = (double)(raw_cost - compact_cost) / (double)rows;
+    if (compact_saved < min_saved) return false;
     out.base = base;
-    out.benefit = (double)(raw_cost - sc.cost) / (double)rows;
-    out.est_cost = sc.cost;
+    out.benefit = compact_saved;
+    out.est_cost = compact_cost;
     return true;
 }
 
@@ -687,6 +980,8 @@ static std::vector<Candidate> analyze_stride(const uint8_t *in, size_t len, unsi
     for (const Candidate &c : series) if (c.base == base) all.push_back(c);
     return all;
 }
+
+static void optimize_detected_layout(const uint8_t *in, size_t len, Detected &det, bool allow_planes);
 
 inline Detected detect(const uint8_t *in, size_t len) {
     Detected result;
@@ -958,7 +1253,7 @@ static bool analyze_quantized_abs(const uint8_t *in, size_t len, unsigned stride
     }
     if (qvalid * 20 < rows * 19) return false;
 
-    const SeriesChoice sc = choose_series_coding(indexes);
+    SeriesChoice sc = choose_series_coding(indexes);
     uint64_t best_residual_cost = UINT64_MAX;
     uint64_t best_residual_bits = UINT64_MAX;
     uint8_t best_pred = 0;
@@ -1019,12 +1314,9 @@ static bool analyze_series_abs(const uint8_t *in, size_t len, unsigned stride,
         if (ordered_float) vals.push_back(ordered_float_key(b, width));
         else vals.push_back(int_bits_to_u64(b, type));
     }
-    const SeriesChoice sc = choose_series_coding(vals);
+    SeriesChoice sc = choose_series_coding(vals);
     const uint64_t raw_cost = (uint64_t)width * rows;
-    if (sc.cost * 8 >= raw_cost * 7) return false;
-    const double saved_per_row = (double)(raw_cost - sc.cost) / (double)rows;
     const double min_saved = width == 1 ? 0.20 : (width == 2 ? 0.75 : (width == 4 ? 0.90 : 1.25));
-    if (saved_per_row < min_saved) return false;
     out.pos = pos;
     out.desc.col = pos;
     out.desc.type = type;
@@ -1032,8 +1324,13 @@ static bool analyze_series_abs(const uint8_t *in, size_t len, unsigned stride,
     out.desc.pred_mode = 0;
     out.desc.unit = 0.0;
     out.desc.origin = 0.0;
-    out.benefit = saved_per_row;
-    out.est_cost = sc.cost;
+    choose_dict_or_rle_series(vals, width, sc, out.desc);
+    const uint64_t compact_cost = sc.cost;
+    if (compact_cost * 8 >= raw_cost * 7) return false;
+    const double compact_saved = (double)(raw_cost - compact_cost) / (double)rows;
+    if (compact_saved < min_saved) return false;
+    out.benefit = compact_saved;
+    out.est_cost = compact_cost;
     return true;
 }
 
@@ -1333,6 +1630,7 @@ inline Detected detect_phase(const uint8_t *in, size_t len) {
             result.fields = std::move(fields);
         }
     }
+    if (result.stride) optimize_detected_layout(in, len, result, true);
     return result;
 }
 
@@ -1389,6 +1687,272 @@ inline bool validate_detected(const Detected &det, size_t len) noexcept {
     return (len - det.base) / det.stride != 0;
 }
 
+inline uint64_t linear_prediction_u64(double coef, double intercept, uint64_t x) noexcept {
+    const double v = coef * (double)x + intercept;
+    if (!std::isfinite(v)) return 0;
+    if (v >= 9.007199254740992e15) return (uint64_t)INT64_MAX;
+    if (v <= -9.007199254740992e15) return (uint64_t)INT64_MIN;
+    return (uint64_t)(int64_t)std::floor(v + 0.5);
+}
+
+inline void extract_field_series(const uint8_t *in, size_t /*len*/, const Detected &det,
+                                 const FieldDesc &f, size_t rows,
+                                 std::vector<uint64_t> &series,
+                                 std::vector<int64_t> *residuals = nullptr) {
+    const unsigned width = field_width(f.type);
+    const bool be = is_be_type(f.type);
+    const bool quant = is_float_type(f.type) && f.unit != 0.0;
+    series.resize(rows);
+    if (quant && residuals) residuals->resize(rows);
+    const uint64_t mask = width_mask(width);
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *p = in + det.base + r * det.stride + f.col;
+        const uint64_t actual = load_uint(p, width, be);
+        if (quant) {
+            const double x = field_to_double(actual, f.type);
+            int64_t idx = 0;
+            if (!quantized_index(x, f.unit, f.origin, idx)) idx = 0;
+            if (residuals) {
+                const double pred = predict_quantized(idx, f.unit, f.origin, f.type, f.pred_mode);
+                const uint64_t pred_bits = double_to_field_bits(pred, f.type);
+                uint64_t diff = (actual - pred_bits) & mask;
+                if (width < 8 && (diff & (1ULL << (width * 8 - 1)))) diff |= ~mask;
+                (*residuals)[r] = std::bit_cast<int64_t>(diff);
+            }
+            series[r] = std::bit_cast<uint64_t>(idx);
+        } else if (is_float_type(f.type)) {
+            series[r] = ordered_float_key(actual, width);
+        } else {
+            series[r] = int_bits_to_u64(actual, f.type);
+        }
+    }
+}
+
+inline bool emit_encoded_series(std::vector<uint8_t> &out, const std::vector<uint64_t> &base,
+                                const FieldDesc &f, unsigned width) {
+    switch (f.format) {
+        case SeriesFormat::ZZVar: {
+            for (size_t r = 0; r < base.size(); ++r) {
+                const uint64_t z = coded_series_value(base, r, f.coding);
+                write_zz(out, std::bit_cast<int64_t>(z));
+            }
+            return true;
+        }
+        case SeriesFormat::PlaneRaw: {
+            std::vector<uint64_t> coded = temporal_coded_series(base, f.coding);
+            return emit_plane_series(out, coded, f.format_width, f.bias, false);
+        }
+        case SeriesFormat::PlaneZZ: {
+            std::vector<uint64_t> coded = temporal_coded_series(base, f.coding);
+            return emit_plane_series(out, coded, f.format_width, f.bias, true);
+        }
+        case SeriesFormat::XorPlane:
+            return emit_xor_plane_series(out, base, width);
+        case SeriesFormat::Dict:
+            emit_dict_series(out, base, width);
+            return true;
+        case SeriesFormat::RLE:
+            emit_rle_series(out, base, width);
+            return true;
+    }
+    return false;
+}
+
+inline bool read_encoded_series(const uint8_t *&p, const uint8_t *end, size_t rows,
+                                const FieldDesc &f, unsigned width,
+                                std::vector<uint64_t> &base) noexcept {
+    base.clear();
+    switch (f.format) {
+        case SeriesFormat::ZZVar: {
+            base.resize(rows);
+            for (size_t r = 0; r < rows; ++r) {
+                int64_t z = 0;
+                if (!read_zz(p, end, z)) return false;
+                base[r] = std::bit_cast<uint64_t>(z);
+            }
+            return temporal_decode_series(base, f.coding);
+        }
+        case SeriesFormat::PlaneRaw:
+            if (!read_plane_series(p, end, rows, f.format_width, f.bias, false, base)) return false;
+            return temporal_decode_series(base, f.coding);
+        case SeriesFormat::PlaneZZ:
+            if (!read_plane_series(p, end, rows, f.format_width, f.bias, true, base)) return false;
+            return temporal_decode_series(base, f.coding);
+        case SeriesFormat::XorPlane:
+            return read_xor_plane_series(p, end, rows, width, base);
+        case SeriesFormat::Dict:
+            return read_dict_series(p, end, rows, width, base);
+        case SeriesFormat::RLE:
+            return read_rle_series(p, end, rows, width, base);
+    }
+    return false;
+}
+
+static void optimize_detected_layout(const uint8_t *in, size_t len, Detected &det, bool allow_planes) {
+    if (!validate_detected(det, len)) return;
+    if (!allow_planes) {
+        det.fields.erase(std::remove_if(det.fields.begin(), det.fields.end(), [](const FieldDesc &f) {
+            return f.format == SeriesFormat::Dict || f.format == SeriesFormat::RLE;
+        }), det.fields.end());
+        if (det.fields.empty()) return;
+    }
+    const size_t rows = (len - det.base) / det.stride;
+    if (!rows) return;
+    std::vector<std::vector<uint64_t>> raw(det.fields.size());
+    for (size_t fi = 0; fi < det.fields.size(); ++fi) {
+        extract_field_series(in, len, det, det.fields[fi], rows, raw[fi], nullptr);
+    }
+
+    // General integer-domain cross-column linear prediction.  The predictor is
+    // deliberately exact-error-correcting: even a weak floating regression is
+    // reversible because the integer residual is archived explicitly.
+    for (size_t fi = 1; fi < det.fields.size(); ++fi) {
+        uint64_t best_cost = UINT64_MAX;
+        SeriesChoice independent = choose_series_coding(raw[fi]);
+        best_cost = independent.cost;
+        double best_a = 0.0, best_b = 0.0;
+        size_t best_ref = SIZE_MAX;
+        ValueCoding best_coding = independent.coding;
+        for (size_t ri = 0; ri < fi; ++ri) {
+            long double mx = 0.0, my = 0.0;
+            for (size_t r = 0; r < rows; ++r) {
+                mx += (double)(int64_t)raw[ri][r];
+                my += (double)(int64_t)raw[fi][r];
+            }
+            mx /= (long double)rows;
+            my /= (long double)rows;
+            long double cov = 0.0, var = 0.0;
+            for (size_t r = 0; r < rows; ++r) {
+                const long double x = (double)(int64_t)raw[ri][r] - mx;
+                const long double y = (double)(int64_t)raw[fi][r] - my;
+                cov += x * y;
+                var += x * x;
+            }
+            if (!(var > 0.0) || !std::isfinite((double)cov) || !std::isfinite((double)var)) continue;
+            const double a = (double)(cov / var);
+            const double b = (double)(my - (cov / var) * mx);
+            if (!std::isfinite(a) || !std::isfinite(b)) continue;
+            std::vector<uint64_t> residual(rows);
+            for (size_t r = 0; r < rows; ++r) {
+                residual[r] = raw[fi][r] - linear_prediction_u64(a, b, raw[ri][r]);
+            }
+            const SeriesChoice rs = choose_series_coding(residual);
+            if ((uint64_t)(rs.cost + 24) < best_cost * 3 / 4) {
+                best_cost = rs.cost;
+                best_a = a;
+                best_b = b;
+                best_ref = ri;
+                best_coding = rs.coding;
+            }
+        }
+        if (best_ref != SIZE_MAX) {
+            det.fields[fi].ref_index = (uint8_t)best_ref;
+            det.fields[fi].lin_coef = best_a;
+            det.fields[fi].lin_intercept = best_b;
+            det.fields[fi].coding = best_coding;
+        }
+    }
+
+    // Choose the actual byte serialization independently for each lane.  The
+    // estimator is exact order-1 entropy plus a small length penalty; ties stay
+    // with the conservative original varint representation.
+    for (size_t fi = 0; fi < det.fields.size(); ++fi) {
+        FieldDesc basef = det.fields[fi];
+        const unsigned width = field_width(basef.type);
+        std::vector<uint64_t> base_series = raw[fi];
+        if (basef.ref_index != UINT8_MAX && basef.ref_index < fi) {
+            for (size_t r = 0; r < rows; ++r) {
+                base_series[r] -= linear_prediction_u64(basef.lin_coef, basef.lin_intercept,
+                                                        raw[basef.ref_index][r]);
+            }
+        }
+        auto eval = [&](FieldDesc f, double &cost, std::vector<uint8_t> *bytes_out = nullptr) {
+            std::vector<uint8_t> bytes;
+            if (!emit_encoded_series(bytes, base_series, f, width)) return false;
+            cost = estimate_serial_cost(bytes);
+            if (bytes_out) *bytes_out = std::move(bytes);
+            return true;
+        };
+        FieldDesc best = basef;
+        best.format = SeriesFormat::ZZVar;
+        best.format_width = 0;
+        best.bias = 0;
+        double best_cost = 0.0;
+        if (!eval(best, best_cost)) continue;
+
+        auto consider = [&](FieldDesc f) {
+            double c = 0.0;
+            if (!eval(f, c)) return;
+            if (c + 2.0 < best_cost * 0.985) {
+                best_cost = c;
+                best = f;
+            }
+        };
+
+        // Fixed-width byte planes over raw or zigzag temporally-coded values.
+        // Wide direct integer/index planes often look merely neutral to a
+        // one-byte-order estimator while being substantially easier for the
+        // actual multi-context backend.  Keep a near-tie plane in that case;
+        // the strict entropy rule still governs every narrow or delta-coded lane.
+        bool have_plane = false;
+        FieldDesc best_plane = basef;
+        double best_plane_cost = 0.0;
+        for (bool zz : {false, true}) {
+            if (!allow_planes) break;
+            std::vector<uint64_t> coded = temporal_coded_series(base_series, basef.coding);
+            if (zz) for (uint64_t &v : coded) v = zigzag_encode_u(v);
+            if (coded.empty()) continue;
+            auto mm = std::minmax_element(coded.begin(), coded.end());
+            const uint64_t lo = *mm.first;
+            const uint64_t span = *mm.second - lo;
+            unsigned need = span ? (64 - (unsigned)std::countl_zero(span) + 7) / 8 : 1;
+            if (need > 8) continue;
+            FieldDesc f = basef;
+            f.format = zz ? SeriesFormat::PlaneZZ : SeriesFormat::PlaneRaw;
+            f.format_width = (uint8_t)need;
+            f.bias = lo;
+            double pc = 0.0;
+            if (eval(f, pc) && (!have_plane || pc < best_plane_cost)) {
+                have_plane = true;
+                best_plane = f;
+                best_plane_cost = pc;
+            }
+            consider(f);
+        }
+        if (have_plane && width == 8 && basef.coding == ValueCoding::Direct &&
+            best_plane.format_width <= 6 && best.format == SeriesFormat::ZZVar &&
+            best_plane_cost <= best_cost * 1.10) {
+            best = best_plane;
+            best_cost = best_plane_cost;
+        }
+
+        if (allow_planes && width > 1) {
+            FieldDesc f = basef;
+            f.format = SeriesFormat::XorPlane;
+            f.format_width = 0;
+            f.bias = 0;
+            consider(f);
+        }
+        {
+            FieldDesc f = basef;
+            f.format = SeriesFormat::Dict;
+            f.format_width = 0;
+            f.bias = 0;
+            consider(f);
+        }
+        {
+            FieldDesc f = basef;
+            f.format = SeriesFormat::RLE;
+            f.format_width = 0;
+            f.bias = 0;
+            consider(f);
+        }
+        det.fields[fi].format = best.format;
+        det.fields[fi].format_width = best.format_width;
+        det.fields[fi].bias = best.bias;
+    }
+}
+
 inline bool build_transform(const uint8_t *in, size_t len, const Detected &det,
                             std::vector<uint8_t> &xfm) {
     if (!validate_detected(det, len)) return false;
@@ -1399,41 +1963,31 @@ inline bool build_transform(const uint8_t *in, size_t len, const Detected &det,
         for (unsigned i = 0; i < width; ++i) consumed[f.col + i] = true;
     }
 
+    std::vector<std::vector<uint64_t>> raw(det.fields.size());
+    std::vector<std::vector<int64_t>> residuals(det.fields.size());
+    for (size_t fi = 0; fi < det.fields.size(); ++fi) {
+        const FieldDesc &f = det.fields[fi];
+        const bool quant = is_float_type(f.type) && f.unit != 0.0;
+        extract_field_series(in, len, det, f, rows, raw[fi], quant ? &residuals[fi] : nullptr);
+    }
+
     xfm.clear();
     xfm.reserve(len);
-    for (const FieldDesc &f : det.fields) {
+    for (size_t fi = 0; fi < det.fields.size(); ++fi) {
+        const FieldDesc &f = det.fields[fi];
         const unsigned width = field_width(f.type);
-        const bool be = is_be_type(f.type);
         const bool quant = is_float_type(f.type) && f.unit != 0.0;
-        std::vector<uint64_t> series(rows);
-        std::vector<int64_t> residuals;
-        if (quant) residuals.resize(rows);
-        for (size_t r = 0; r < rows; ++r) {
-            const uint8_t *p = in + det.base + r * det.stride + f.col;
-            const uint64_t actual = load_uint(p, width, be);
-            if (quant) {
-                const double x = field_to_double(actual, f.type);
-                int64_t idx = 0;
-                if (!quantized_index(x, f.unit, f.origin, idx)) idx = 0;
-                const double pred = predict_quantized(idx, f.unit, f.origin, f.type, f.pred_mode);
-                const uint64_t pred_bits = double_to_field_bits(pred, f.type);
-                const uint64_t mask = width == 8 ? UINT64_MAX : ((1ULL << (width * 8)) - 1);
-                uint64_t diff = (actual - pred_bits) & mask;
-                if (width < 8 && (diff & (1ULL << (width * 8 - 1)))) diff |= ~mask;
-                residuals[r] = std::bit_cast<int64_t>(diff);
-                series[r] = std::bit_cast<uint64_t>(idx);
-            } else if (is_float_type(f.type)) {
-                series[r] = ordered_float_key(actual, width);
-            } else {
-                series[r] = int_bits_to_u64(actual, f.type);
+        std::vector<uint64_t> base_series = raw[fi];
+        if (f.ref_index != UINT8_MAX) {
+            if (f.ref_index >= fi || f.ref_index >= det.fields.size()) return false;
+            for (size_t r = 0; r < rows; ++r) {
+                const uint64_t pred = linear_prediction_u64(f.lin_coef, f.lin_intercept, raw[f.ref_index][r]);
+                base_series[r] -= pred;
             }
         }
-        for (size_t r = 0; r < rows; ++r) {
-            const uint64_t z = coded_series_value(series, r, f.coding);
-            write_zz(xfm, std::bit_cast<int64_t>(z));
-        }
+        if (!emit_encoded_series(xfm, base_series, f, width)) return false;
         if (quant) {
-            for (int64_t residual : residuals) write_zz(xfm, residual);
+            for (int64_t residual : residuals[fi]) write_zz(xfm, residual);
         }
     }
 
@@ -1459,25 +2013,30 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
     for (const FieldDesc &f : fields) {
         const unsigned width = field_width(f.type);
         if (!width || f.col + width > stride) return false;
+        if ((f.format == SeriesFormat::PlaneRaw || f.format == SeriesFormat::PlaneZZ) &&
+            (!f.format_width || f.format_width > 8)) return false;
+        if (f.ref_index != UINT8_MAX && !std::isfinite(f.lin_coef)) return false;
         for (unsigned i = 0; i < width; ++i) {
             if (consumed[f.col + i]) return false;
             consumed[f.col + i] = true;
         }
     }
 
-    for (const FieldDesc &f : fields) {
+    std::vector<std::vector<uint64_t>> actual_series(fields.size());
+    for (size_t fi = 0; fi < fields.size(); ++fi) {
+        const FieldDesc &f = fields[fi];
         const unsigned width = field_width(f.type);
         const bool be = is_be_type(f.type);
         const bool quant = is_float_type(f.type) && f.unit != 0.0;
-        std::vector<uint64_t> series(rows);
-        for (size_t r = 0; r < rows; ++r) {
-            int64_t z = 0;
-            if (!read_zz(p, end, z)) return false;
-            const uint64_t uz = std::bit_cast<uint64_t>(z);
-            if (f.coding == ValueCoding::Direct || r == 0) series[r] = uz;
-            else if (f.coding == ValueCoding::Delta || r == 1) series[r] = series[r - 1] + uz;
-            else series[r] = uz + 2 * series[r - 1] - series[r - 2];
+        std::vector<uint64_t> series;
+        if (!read_encoded_series(p, end, rows, f, width, series)) return false;
+        if (f.ref_index != UINT8_MAX) {
+            if (f.ref_index >= fi || f.ref_index >= fields.size()) return false;
+            for (size_t r = 0; r < rows; ++r) {
+                series[r] += linear_prediction_u64(f.lin_coef, f.lin_intercept, actual_series[f.ref_index][r]);
+            }
         }
+        actual_series[fi] = series;
         std::vector<int64_t> residuals;
         if (quant) {
             residuals.resize(rows);
@@ -1485,7 +2044,7 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
                 if (!read_zz(p, end, residuals[r])) return false;
             }
         }
-        const uint64_t mask = width == 8 ? UINT64_MAX : ((1ULL << (width * 8)) - 1);
+        const uint64_t mask = width_mask(width);
         for (size_t r = 0; r < rows; ++r) {
             uint64_t actual = 0;
             if (quant) {
@@ -1523,9 +2082,16 @@ inline bool inverse_transform(const uint8_t *xfm, size_t xfm_len, size_t raw_len
 }
 
 inline void serialize_header(std::vector<uint8_t> &out, const Detected &det, uint32_t xfm_len) {
+    bool needs_v2 = false;
+    for (const FieldDesc &f : det.fields) {
+        if (f.format != SeriesFormat::ZZVar || f.ref_index != UINT8_MAX) {
+            needs_v2 = true;
+            break;
+        }
+    }
     out.push_back(PAYLOAD_TAG0);
     out.push_back(PAYLOAD_TAG1);
-    out.push_back(PAYLOAD_VERSION);
+    out.push_back(needs_v2 ? PAYLOAD_VERSION_V2 : PAYLOAD_VERSION_V1);
     write_uv(out, det.stride);
     write_uv(out, det.base);
     write_uv(out, (uint64_t)det.fields.size());
@@ -1537,11 +2103,23 @@ inline void serialize_header(std::vector<uint8_t> &out, const Detected &det, uin
         write_uv(out, f.pred_mode);
         append_u64le(out, double_to_bits(f.unit));
         append_u64le(out, double_to_bits(f.origin));
+        if (needs_v2) {
+            write_uv(out, (uint64_t)f.format);
+            write_uv(out, f.format_width);
+            write_uv(out, f.bias);
+            write_uv(out, f.ref_index);
+            if (f.ref_index != UINT8_MAX) {
+                append_u64le(out, double_to_bits(f.lin_coef));
+                append_u64le(out, double_to_bits(f.lin_intercept));
+            }
+        }
     }
 }
 
 inline bool parse_header(const uint8_t *in, size_t in_len, PayloadInfo &info) noexcept {
-    if (!in || in_len < 3 || in[0] != PAYLOAD_TAG0 || in[1] != PAYLOAD_TAG1 || in[2] != PAYLOAD_VERSION) return false;
+    if (!in || in_len < 3 || in[0] != PAYLOAD_TAG0 || in[1] != PAYLOAD_TAG1 ||
+        (in[2] != PAYLOAD_VERSION_V1 && in[2] != PAYLOAD_VERSION_V2)) return false;
+    const bool v2 = in[2] == PAYLOAD_VERSION_V2;
     const uint8_t *p = in + 3;
     const uint8_t *end = in + in_len;
     uint64_t stride = 0, base = 0, nfields = 0, xfm_len = 0;
@@ -1556,11 +2134,21 @@ inline bool parse_header(const uint8_t *in, size_t in_len, PayloadInfo &info) no
     info.fields.reserve((size_t)nfields);
     for (uint64_t i = 0; i < nfields; ++i) {
         uint64_t col = 0, type = 0, coding = 0, pred = 0, unit_bits = 0, origin_bits = 0;
+        uint64_t format = 0, format_width = 0, bias = 0, ref_index = UINT8_MAX, coef_bits = 0, intercept_bits = 0;
         if (!read_uv(p, end, col) || !read_uv(p, end, type) || !read_uv(p, end, coding) ||
-            !read_uv(p, end, pred) || !read_u64le(p, end, unit_bits) || !read_u64le(p, end, origin_bits) ||
-            col > MAX_STRIDE || type > (uint64_t)FieldType::U8 || coding > (uint64_t)ValueCoding::Delta2 || pred > 2) {
+            !read_uv(p, end, pred) || !read_u64le(p, end, unit_bits) || !read_u64le(p, end, origin_bits)) {
             return false;
         }
+        if (v2 && (!read_uv(p, end, format) || !read_uv(p, end, format_width) ||
+                   !read_uv(p, end, bias) || !read_uv(p, end, ref_index))) {
+            return false;
+        }
+        if (col > MAX_STRIDE || type > (uint64_t)FieldType::U8 || coding > (uint64_t)ValueCoding::Delta2 || pred > 2 ||
+            format > (uint64_t)SeriesFormat::RLE || format_width > 8 || ref_index > UINT8_MAX) {
+            return false;
+        }
+        if (v2 && ref_index != UINT8_MAX &&
+            (!read_u64le(p, end, coef_bits) || !read_u64le(p, end, intercept_bits))) return false;
         FieldDesc f;
         f.col = (uint32_t)col;
         f.type = (FieldType)type;
@@ -1568,6 +2156,15 @@ inline bool parse_header(const uint8_t *in, size_t in_len, PayloadInfo &info) no
         f.pred_mode = (uint8_t)pred;
         f.unit = bits_to_double(unit_bits);
         f.origin = bits_to_double(origin_bits);
+        f.format = (SeriesFormat)format;
+        f.format_width = (uint8_t)format_width;
+        f.bias = bias;
+        f.ref_index = (uint8_t)ref_index;
+        f.lin_coef = bits_to_double(coef_bits);
+        f.lin_intercept = bits_to_double(intercept_bits);
+        if ((f.format == SeriesFormat::PlaneRaw || f.format == SeriesFormat::PlaneZZ) && !f.format_width) return false;
+        if (f.ref_index != UINT8_MAX &&
+            (!std::isfinite(f.lin_coef) || !std::isfinite(f.lin_intercept) || f.ref_index >= i)) return false;
         if (is_float_type(f.type) && f.unit != 0.0 &&
             (!(f.unit > 0.0) || !std::isfinite(f.unit) || !std::isfinite(f.origin))) return false;
         info.fields.push_back(f);

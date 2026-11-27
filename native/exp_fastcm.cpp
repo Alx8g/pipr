@@ -3115,18 +3115,31 @@ static ColumnarDetect detect_columnar_records(const uint8_t *in, size_t len) {
     return result;
 }
 
-static std::vector<uint8_t> compress_columnar_block(const uint8_t *in, uint32_t len, const ColumnarDetect &det) {
+static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int level,
+                                           const DynDict *dict, uint16_t cm_bits,
+                                           int lr_shift, int apm_rate);
+static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level,
+                             const DynDict *dict, uint16_t cm_bits,
+                             int lr_shift, int apm_rate);
+
+static std::vector<uint8_t> compress_columnar_block(const uint8_t *in, uint32_t len, const ColumnarDetect &det, int level) {
     if (!det.stride || det.stride > 128 || det.modes.size() != det.stride) return {};
     std::vector<uint8_t> xfm(len);
     columnar_transform(in, len, det.stride, det.base, det.modes, xfm.data());
-    std::vector<uint8_t> lz = compress_lz_block(xfm.data(), len);
-    if (lz.empty()) return {};
+    std::vector<uint8_t> best = compress_lz_block(xfm.data(), len);
+    uint8_t codec = 0;
+    std::vector<uint8_t> cm = compress_block(xfm.data(), len, level, nullptr, 0, 7, 7);
+    if (!cm.empty() && (best.empty() || cm.size() < best.size())) {
+        best = std::move(cm);
+        codec = 1;
+    }
+    if (best.empty()) return {};
     std::vector<uint8_t> out;
     const size_t mode_bytes = (det.stride * 2 + 7) / 8;
-    out.reserve(lz.size() + mode_bytes + 8);
+    out.reserve(best.size() + mode_bytes + 8);
     write_uleb128_u32(out, det.stride);
     write_uleb128_u32(out, det.base);
-    out.push_back(0);
+    out.push_back(codec);
     for (size_t i = 0; i < mode_bytes; ++i) {
         uint8_t v = 0;
         for (unsigned bit = 0; bit < 4; ++bit) {
@@ -3135,18 +3148,18 @@ static std::vector<uint8_t> compress_columnar_block(const uint8_t *in, uint32_t 
         }
         out.push_back(v);
     }
-    out.insert(out.end(), lz.begin(), lz.end());
+    out.insert(out.end(), best.begin(), best.end());
     return out;
 }
 
-static bool decompress_columnar_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+static bool decompress_columnar_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level) {
     const uint8_t *p = in;
     const uint8_t *end = in + in_len;
     uint32_t stride = 0, base = 0;
     if (!read_uleb128_u32(p, end, stride) || !read_uleb128_u32(p, end, base) ||
         stride < 4 || stride > 128 || base >= stride || p >= end) return false;
-    const uint8_t flags = *p++;
-    if (flags != 0) return false;
+    const uint8_t codec = *p++;
+    if (codec > 1) return false;
     const size_t mode_bytes = (stride * 2 + 7) / 8;
     if ((size_t)(end - p) < mode_bytes) return false;
     std::vector<uint8_t> modes(stride);
@@ -3158,7 +3171,10 @@ static bool decompress_columnar_block(const uint8_t *in, size_t in_len, uint8_t 
         }
     }
     std::vector<uint8_t> xfm(raw_len);
-    if (!decompress_lz_block(p, (size_t)(end - p), xfm.data(), raw_len)) return false;
+    bool ok = false;
+    if (codec == 0) ok = decompress_lz_block(p, (size_t)(end - p), xfm.data(), raw_len);
+    else ok = decompress_block(p, (size_t)(end - p), xfm.data(), raw_len, level, nullptr, 0, 7, 7);
+    if (!ok) return false;
     return columnar_inverse(xfm.data(), raw_len, stride, base, modes, out);
 }
 
@@ -3330,10 +3346,9 @@ static bool qrecord_fast_gate(const uint8_t *in, uint32_t len) noexcept {
     return false;
 }
 
-static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len) {
+static std::vector<uint8_t> compress_qrecord_detected(const uint8_t *in, uint32_t len,
+                                                       const pipr_fusion::qrecord::Detected &det) {
     namespace qr = pipr_fusion::qrecord;
-    if (!qrecord_fast_gate(in, len)) return {};
-    const qr::Detected det = qr::detect(in, len);
     if (!det.stride) return {};
     std::vector<uint8_t> xfm;
     xfm.reserve(len);
@@ -3360,6 +3375,25 @@ static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t l
     qr::serialize_header(out, det, (uint32_t)xfm.size());
     out.insert(out.end(), best.begin(), best.end());
     return out;
+}
+
+static std::vector<uint8_t> compress_qrecord_block(const uint8_t *in, uint32_t len) {
+    namespace qr = pipr_fusion::qrecord;
+    if (!qrecord_fast_gate(in, len)) return {};
+    // The phase-general scan discovers the same record lattice through
+    // non-row-aligned prefixes and enables the statistically chosen V2 byte-plane
+    // representations.  The conservative aligned scan is still competed exactly:
+    // detection statistics are only a hypothesis, while the smaller self-describing
+    // payload is the objective general-purpose acceptance criterion.
+    std::vector<uint8_t> best;
+    const qr::Detected phase = qr::detect_phase(in, len);
+    if (phase.stride) best = compress_qrecord_detected(in, len, phase);
+    const qr::Detected aligned = qr::detect(in, len);
+    if (aligned.stride) {
+        std::vector<uint8_t> alt = compress_qrecord_detected(in, len, aligned);
+        if (!alt.empty() && (best.empty() || alt.size() < best.size())) best = std::move(alt);
+    }
+    return best;
 }
 
 static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
@@ -5308,39 +5342,89 @@ static EncodedBlock encode_block_auto(const uint8_t *in, uint32_t len, int level
     for(uint32_t i=1;i<len;++i) if(in[i]!=in[0]) {same=false;break;}
     if(same) return {METHOD_RLE,{in[0]}};
     std::vector<uint8_t> borderline_raster;
+    std::vector<uint8_t> strong_raster;
+    std::vector<uint8_t> u16_raster;
+    std::vector<uint8_t> qr, col, nc, vr;
+    uint8_t structured_method = 0;
+    size_t structured_size = SIZE_MAX;
     if(raw_domain) {
         const pipr_raster2d::Detection rdet = pipr_raster2d::detect_raster(in, len);
         if (rdet.valid) {
             std::vector<uint8_t> rp;
             if (pipr_raster2d::compress_raster(in, len, rdet, rp) && !rp.empty()) {
-                if ((uint64_t)rp.size() * 20u < (uint64_t)len * 13u) return {METHOD_RASTER2D,std::move(rp)};
-                if (rp.size() < len) borderline_raster = std::move(rp);
+                if ((uint64_t)rp.size() * 20u < (uint64_t)len * 13u) strong_raster = std::move(rp);
+                else if (rp.size() < len) borderline_raster = std::move(rp);
             }
         }
         U16DetectResult det=detect_u16_raster(in,len);
         if(det.ok) {
             std::vector<uint8_t> r=compress_u16raster_block(in,len,det);
-            if(!r.empty() && r.size()<len) return {METHOD_U16RASTER,std::move(r)};
+            if(!r.empty() && r.size()<len) u16_raster = std::move(r);
         }
         double h=sample_entropy(in,len);
-        if(h>7.82) return {METHOD_STORE,std::vector<uint8_t>(in,in+len)};
+        if(h>7.82 && strong_raster.empty() && u16_raster.empty()) return {METHOD_STORE,std::vector<uint8_t>(in,in+len)};
         if(len>=8192) {
-            std::vector<uint8_t> qr=compress_qrecord_block(in,len);
+            qr=compress_qrecord_block(in,len);
             const ColumnarDetect coldet=detect_columnar_records(in,len);
-            std::vector<uint8_t> col;
-            if(coldet.stride) col=compress_columnar_block(in,len,coldet);
+            if(coldet.stride) col=compress_columnar_block(in,len,coldet,level);
             const bool qr_ok=!qr.empty() && qr.size()*2<len;
             const bool col_ok=!col.empty() && col.size()*2<len;
-            if(qr_ok && (!col_ok || qr.size()<=col.size())) return {METHOD_QRECORD,std::move(qr)};
-            if(col_ok) return {METHOD_COLUMNAR,std::move(col)};
+            if(qr_ok && (!col_ok || qr.size()<=col.size())) {
+                structured_method = METHOD_QRECORD;
+                structured_size = qr.size();
+            } else if(col_ok) {
+                structured_method = METHOD_COLUMNAR;
+                structured_size = col.size();
+            }
         }
-        std::vector<uint8_t> nc=compress_nctr_block(in,len,level);
-        if(!nc.empty()) return {METHOD_NCTR,std::move(nc)};
-        std::vector<uint8_t> vr=compress_varrec_block(in,len,level);
-        if(!vr.empty() && vr.size()*2<len) return {METHOD_VARREC,std::move(vr)};
+        nc=compress_nctr_block(in,len,level);
+        vr=compress_varrec_block(in,len,level);
     }
-    std::vector<uint8_t> cm=compress_block(in,len,level,dict,cm_bits,lr_shift,apm_rate);
-    if(!borderline_raster.empty() && borderline_raster.size()<cm.size()) return {METHOD_RASTER2D,std::move(borderline_raster)};
+    const bool vr_ok = !vr.empty() && vr.size()*2<len;
+    const bool strong_u16 = !u16_raster.empty() && (uint64_t)u16_raster.size()*20u < (uint64_t)len*13u;
+    const bool has_strong_candidate = !strong_raster.empty() || strong_u16 ||
+                                      structured_method != 0 || !nc.empty() || vr_ok;
+    std::vector<uint8_t> cm;
+    uint8_t best_method = METHOD_CM;
+    size_t best_size = SIZE_MAX;
+    if (!has_strong_candidate) {
+        cm = compress_block(in,len,level,dict,cm_bits,lr_shift,apm_rate);
+        best_size = cm.size();
+    }
+    if(!borderline_raster.empty() && borderline_raster.size()<best_size) {
+        best_method = METHOD_RASTER2D;
+        best_size = borderline_raster.size();
+    }
+    if(!strong_raster.empty() && strong_raster.size()<best_size) {
+        best_method = METHOD_RASTER2D;
+        best_size = strong_raster.size();
+    }
+    if(!u16_raster.empty() && u16_raster.size()<best_size) {
+        best_method = METHOD_U16RASTER;
+        best_size = u16_raster.size();
+    }
+    if(structured_method && structured_size<best_size) {
+        best_method = structured_method;
+        best_size = structured_size;
+    }
+    if(!nc.empty() && nc.size()<best_size) {
+        best_method = METHOD_NCTR;
+        best_size = nc.size();
+    }
+    if(vr_ok && vr.size()<best_size) {
+        best_method = METHOD_VARREC;
+        best_size = vr.size();
+    }
+    if(best_method==METHOD_RASTER2D) {
+        if(!strong_raster.empty() && (borderline_raster.empty() || strong_raster.size()<=borderline_raster.size()))
+            return {METHOD_RASTER2D,std::move(strong_raster)};
+        return {METHOD_RASTER2D,std::move(borderline_raster)};
+    }
+    if(best_method==METHOD_U16RASTER) return {METHOD_U16RASTER,std::move(u16_raster)};
+    if(best_method==METHOD_QRECORD) return {METHOD_QRECORD,std::move(qr)};
+    if(best_method==METHOD_COLUMNAR) return {METHOD_COLUMNAR,std::move(col)};
+    if(best_method==METHOD_NCTR) return {METHOD_NCTR,std::move(nc)};
+    if(best_method==METHOD_VARREC) return {METHOD_VARREC,std::move(vr)};
     return {METHOD_CM,std::move(cm)};
 }
 static bool decode_block_auto(uint8_t method,const uint8_t *in,size_t in_len,uint8_t *out,uint32_t raw_len,
@@ -5349,7 +5433,7 @@ static bool decode_block_auto(uint8_t method,const uint8_t *in,size_t in_len,uin
     if(method==METHOD_RLE) { if(in_len!=1) return false; std::memset(out,in[0],raw_len); return true; }
     if(method==METHOD_U16RASTER) return decompress_u16raster_block(in,in_len,out,raw_len);
     if(method==METHOD_NCTR) return decompress_nctr_block(in,in_len,out,raw_len,level);
-    if(method==METHOD_COLUMNAR) return decompress_columnar_block(in,in_len,out,raw_len);
+    if(method==METHOD_COLUMNAR) return decompress_columnar_block(in,in_len,out,raw_len,level);
     if(method==METHOD_QRECORD) return decompress_qrecord_block(in,in_len,out,raw_len);
     if(method==METHOD_RASTER2D) return pipr_raster2d::decompress_raster(in,in_len,out,raw_len);
     if(method==METHOD_VARREC) return decompress_varrec_block(in,in_len,out,raw_len,level);
@@ -5369,39 +5453,89 @@ static EncodedBlock encode_block_auto_seeded(const uint8_t *seed, uint32_t seed_
     for(uint32_t i=1;i<len;++i) if(in[i]!=in[0]) {same=false;break;}
     if(same) return {METHOD_RLE,{in[0]}};
     std::vector<uint8_t> borderline_raster;
+    std::vector<uint8_t> strong_raster;
+    std::vector<uint8_t> u16_raster;
+    std::vector<uint8_t> qr, col, nc, vr;
+    uint8_t structured_method = 0;
+    size_t structured_size = SIZE_MAX;
     if(raw_domain) {
         const pipr_raster2d::Detection rdet = pipr_raster2d::detect_raster(in, len);
         if (rdet.valid) {
             std::vector<uint8_t> rp;
             if (pipr_raster2d::compress_raster(in, len, rdet, rp) && !rp.empty()) {
-                if ((uint64_t)rp.size() * 20u < (uint64_t)len * 13u) return {METHOD_RASTER2D,std::move(rp)};
-                if (rp.size() < len) borderline_raster = std::move(rp);
+                if ((uint64_t)rp.size() * 20u < (uint64_t)len * 13u) strong_raster = std::move(rp);
+                else if (rp.size() < len) borderline_raster = std::move(rp);
             }
         }
         U16DetectResult det=detect_u16_raster(in,len);
         if(det.ok) {
             std::vector<uint8_t> r=compress_u16raster_block(in,len,det);
-            if(!r.empty() && r.size()<len) return {METHOD_U16RASTER,std::move(r)};
+            if(!r.empty() && r.size()<len) u16_raster = std::move(r);
         }
         double h=sample_entropy(in,len);
-        if(h>7.82) return {METHOD_STORE,std::vector<uint8_t>(in,in+len)};
+        if(h>7.82 && strong_raster.empty() && u16_raster.empty()) return {METHOD_STORE,std::vector<uint8_t>(in,in+len)};
         if(len>=8192) {
-            std::vector<uint8_t> qr=compress_qrecord_block(in,len);
+            qr=compress_qrecord_block(in,len);
             const ColumnarDetect coldet=detect_columnar_records(in,len);
-            std::vector<uint8_t> col;
-            if(coldet.stride) col=compress_columnar_block(in,len,coldet);
+            if(coldet.stride) col=compress_columnar_block(in,len,coldet,level);
             const bool qr_ok=!qr.empty() && qr.size()*2<len;
             const bool col_ok=!col.empty() && col.size()*2<len;
-            if(qr_ok && (!col_ok || qr.size()<=col.size())) return {METHOD_QRECORD,std::move(qr)};
-            if(col_ok) return {METHOD_COLUMNAR,std::move(col)};
+            if(qr_ok && (!col_ok || qr.size()<=col.size())) {
+                structured_method = METHOD_QRECORD;
+                structured_size = qr.size();
+            } else if(col_ok) {
+                structured_method = METHOD_COLUMNAR;
+                structured_size = col.size();
+            }
         }
-        std::vector<uint8_t> nc=compress_nctr_block(in,len,level);
-        if(!nc.empty()) return {METHOD_NCTR,std::move(nc)};
-        std::vector<uint8_t> vr=compress_varrec_block(in,len,level);
-        if(!vr.empty() && vr.size()*2<len) return {METHOD_VARREC,std::move(vr)};
+        nc=compress_nctr_block(in,len,level);
+        vr=compress_varrec_block(in,len,level);
     }
-    std::vector<uint8_t> cm=compress_block_seeded(seed,seed_len,in,len,seed_pred);
-    if(!borderline_raster.empty() && borderline_raster.size()<cm.size()) return {METHOD_RASTER2D,std::move(borderline_raster)};
+    const bool vr_ok = !vr.empty() && vr.size()*2<len;
+    const bool strong_u16 = !u16_raster.empty() && (uint64_t)u16_raster.size()*20u < (uint64_t)len*13u;
+    const bool has_strong_candidate = !strong_raster.empty() || strong_u16 ||
+                                      structured_method != 0 || !nc.empty() || vr_ok;
+    std::vector<uint8_t> cm;
+    uint8_t best_method = METHOD_CM;
+    size_t best_size = SIZE_MAX;
+    if (!has_strong_candidate) {
+        cm = compress_block_seeded(seed,seed_len,in,len,seed_pred);
+        best_size = cm.size();
+    }
+    if(!borderline_raster.empty() && borderline_raster.size()<best_size) {
+        best_method = METHOD_RASTER2D;
+        best_size = borderline_raster.size();
+    }
+    if(!strong_raster.empty() && strong_raster.size()<best_size) {
+        best_method = METHOD_RASTER2D;
+        best_size = strong_raster.size();
+    }
+    if(!u16_raster.empty() && u16_raster.size()<best_size) {
+        best_method = METHOD_U16RASTER;
+        best_size = u16_raster.size();
+    }
+    if(structured_method && structured_size<best_size) {
+        best_method = structured_method;
+        best_size = structured_size;
+    }
+    if(!nc.empty() && nc.size()<best_size) {
+        best_method = METHOD_NCTR;
+        best_size = nc.size();
+    }
+    if(vr_ok && vr.size()<best_size) {
+        best_method = METHOD_VARREC;
+        best_size = vr.size();
+    }
+    if(best_method==METHOD_RASTER2D) {
+        if(!strong_raster.empty() && (borderline_raster.empty() || strong_raster.size()<=borderline_raster.size()))
+            return {METHOD_RASTER2D,std::move(strong_raster)};
+        return {METHOD_RASTER2D,std::move(borderline_raster)};
+    }
+    if(best_method==METHOD_U16RASTER) return {METHOD_U16RASTER,std::move(u16_raster)};
+    if(best_method==METHOD_QRECORD) return {METHOD_QRECORD,std::move(qr)};
+    if(best_method==METHOD_COLUMNAR) return {METHOD_COLUMNAR,std::move(col)};
+    if(best_method==METHOD_NCTR) return {METHOD_NCTR,std::move(nc)};
+    if(best_method==METHOD_VARREC) return {METHOD_VARREC,std::move(vr)};
     return {METHOD_CM,std::move(cm)};
 }
 
