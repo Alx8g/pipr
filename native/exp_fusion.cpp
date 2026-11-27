@@ -492,6 +492,21 @@
 #else
 #define FUS_PPMD_DENSE_GEN 0
 #endif
+// For the production dense configuration (method 0, no prediction exclusion,
+// det_scale=2, det_add=0), per-symbol deterministic scaling is an exact integer
+// scaling of every nonzero count.  Because 2 is a power of two in binary floating
+// point, that scaling can be folded into the level coefficient without any rounding
+// change.  The bit query can therefore read the already-maintained dense count
+// trees directly instead of copying/reweighting/rebuilding three 512-node trees
+// at every byte position.
+#ifndef FUS_PPMD_DENSE_RAW_EXACT
+#if FUS_PPMD_DENSE_GEN && (FUS_PPMD_METHOD_DENSE == 0) && !FUS_PPMD_PRED_EXCL && \
+    (FUS_PPMD_DET_SCALE == 2) && (FUS_PPMD_DET_ADD == 0) && (FUS_PPMD_ESC_DEN == 1)
+#define FUS_PPMD_DENSE_RAW_EXACT 1
+#else
+#define FUS_PPMD_DENSE_RAW_EXACT 0
+#endif
+#endif
 // Domain interaction ablation: once the byte-invariant U16/XRAY domain has
 // latched, 1 makes the PPMD lane sleep (zero input and no update work), while
 // 0 keeps it active as a complementary byte-distribution lane.
@@ -5995,6 +6010,12 @@ public:
         return d;
     }
 
+    inline void prefetch_row(int cx) const noexcept {
+        const uint8_t *w = reinterpret_cast<const uint8_t *>(&weights_[(size_t)cx * NUM_MODELS]);
+        __builtin_prefetch(w, 0, 3);
+        __builtin_prefetch(w + 64, 0, 3);
+    }
+
     inline void zero_input_weights_from(int first) noexcept {
         if (first >= NUM_MODELS) return;
         const int rows = (int)weights_.size() / NUM_MODELS;
@@ -6048,7 +6069,6 @@ public:
             (void)nonzero_mask;
             int16x8_t xv = vld1q_s16(inputs + k * 8);
             int16x8_t dv = vqrdmulhq_s16(xv, verr);
-            if (vmaxvq_u16(vreinterpretq_u16_s16(dv)) == 0) continue;
             int16x8_t wv = vld1q_s16(w + k * 8);
             wv = vqaddq_s16(wv, dv);
             vst1q_s16(w + k * 8, wv);
@@ -6174,7 +6194,6 @@ public:
             for (int j = 0; j < 4; ++j) {
                 if (!live[j]) continue;
                 int16x8_t dv = vqrdmulhq_s16(xv, verr[j]);
-                if (vmaxvq_u16(vreinterpretq_u16_s16(dv)) == 0) continue;
                 int16_t *w = ws[j] + k * 8;
                 vst1q_s16(w, vqaddq_s16(vld1q_s16(w), dv));
             }
@@ -7363,7 +7382,9 @@ private:
 
 class PpmdFastLane {
     using DenseRawCount = uint16_t;
-#if FUS_PPMD_DENSE_GEN
+#if FUS_PPMD_DENSE_RAW_EXACT
+    using DenseQueryCount = uint16_t;
+#elif FUS_PPMD_DENSE_GEN
     using DenseQueryCount = uint32_t;
 #else
     using DenseQueryCount = uint16_t;
@@ -7478,7 +7499,24 @@ public:
         // With prediction exclusion or non-count-proportional PPMD masses,
         // build their generalized per-byte binary weight trees once here; bit
         // queries then remain two aligned child loads per level.
-#if FUS_PPMD_DENSE_GEN
+#if FUS_PPMD_DENSE_RAW_EXACT
+        if (pos >= 2) {
+            const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
+            const uint16_t ridp = d2_index_[ctx];
+            if (ridp != 0) {
+                const uint32_t rid = ridp - 1u;
+                q2_ = d2_ct_.data() + (size_t(rid) << 9);
+                coef2_ = dense_coef_raw(d2_total_[rid], d2_distinct_[rid], mass);
+            }
+        }
+        if (pos >= 1) {
+            const uint32_t c1 = (uint32_t)(ctx8_ & 0xffu);
+            q1_ = ct1_ + (size_t(c1) << 9);
+            coef1_ = dense_coef_raw(total1_[c1], distinct1_[c1], mass);
+        }
+        q0_ = ct0_;
+        coef0_ = dense_coef_raw(total0_, distinct0_, mass);
+#elif FUS_PPMD_DENSE_GEN
         if (pos >= 2) {
             const uint32_t ctx = (uint32_t)(ctx8_ & 0xffffu);
             const uint16_t ridp = d2_index_[ctx];
@@ -7913,6 +7951,14 @@ private:
         return coef;
     }
 
+#if FUS_PPMD_DENSE_RAW_EXACT
+    static inline double dense_coef_raw(uint32_t total, uint32_t distinct, double &mass) noexcept {
+        double coef = dense_coef(total, distinct, mass);
+        if (distinct == 1) coef *= (double)FUS_PPMD_DET_SCALE;
+        return coef;
+    }
+#endif
+
     // Increment one leaf and all ancestors in a 256-leaf binary count tree.
     // Internal node layout is identical to the bit-tree node indexing used by
     // the arithmetic bit queries, making every aligned interval query O(1).
@@ -8001,7 +8047,7 @@ private:
     const DenseQueryCount *q2_ = nullptr;
     const DenseQueryCount *q1_ = nullptr;
     const DenseQueryCount *q0_ = nullptr;
-#if FUS_PPMD_DENSE_GEN
+#if FUS_PPMD_DENSE_GEN && !FUS_PPMD_DENSE_RAW_EXACT
     alignas(64) DenseQueryCount g2buf_[512] = {};
     alignas(64) DenseQueryCount g1buf_[512] = {};
     alignas(64) DenseQueryCount g0buf_[512] = {};
@@ -10946,6 +10992,37 @@ public:
         const int sm_cond = c1_class_;
         int o0_cx = (bits_ & 2) ? ((is_b2_ << 8) | c0_) : c0_;
         int c1_bank = (bits_ & 4) ? ((after_tok2_ << 8) | c1_ctx_) : (int)c1_ctx_;
+
+        // Mixer rows are the largest per-bit random accesses.  Their contexts are
+        // already causal at bit start, while the input experts below take long
+        // enough to hide much of the row latency.  Prefetching is a scheduling-only
+        // change: no probability, update order, or bitstream value depends on it.
+        {
+            const int ml_pf = match_.length();
+            const int mb_pf = dict_
+                ? ((ml_pf == 0) ? 0 : (ml_pf < 4 ? 1 : (ml_pf < 7 ? 2 : (ml_pf < 12 ? 3 : (ml_pf < 20 ? 4 : (ml_pf < 40 ? 5 : (ml_pf < 80 ? 6 : 7)))))))
+                : ((ml_pf == 0) ? 0 : (ml_pf < 6 ? 1 : (ml_pf < 10 ? 2 : (ml_pf < 16 ? 3 : (ml_pf < 32 ? 4 : (ml_pf < 64 ? 5 : (ml_pf < 128 ? 6 : 7)))))));
+            int mix0_bank_pf = c1_bank;
+            int m1_hi_pf = (bits_ & 8) ? ((is_b2_ << 3) | mb_pf) : mb_pf;
+            if (u16_.awake()) {
+                const int role_pf = u16_.role_state();
+                mix0_bank_pf = ((u16_.activity_bin() & 7) << 4) | ((role_pf == 2 ? 1 : 0) << 3) | (c1_ & 7);
+                m1_hi_pf = u16_.activity_bin() & 7;
+            }
+            const int col_b_pf = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
+            const int mreg4_pf = (mstate_ == 0) ? 0 : ((mstate_ == 1 || mstate_ == 2) ? 1 : (mstate_ == 3 ? 2 : 3));
+            const int h4_pf = (mreg4_pf << 3) | (is_b2_ ? 4 : 0) | (after_tok2_ ? 2 : 0) |
+                              ((tok_state_ != 0) ? 1 : 0);
+            const int wbin_pf = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
+                       (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 16 ? 5 :
+                       (wlen_ < 24 ? 6 : 7))))));
+            mix0_.prefetch_row((mix0_bank_pf << 3) | bit_idx);
+            mix1_.prefetch_row((m1_hi_pf << 8) | c0_);
+            mix2_.prefetch_row((col_b_pf << 4) | c1_class_);
+            mix3_.prefetch_row((c1_class_ << 7) | (c2_class_ << 3) | bit_idx);
+            mix4_.prefetch_row((h4_pf << 7) | (c1_class_ << 3) | bit_idx);
+            mix5_.prefetch_row((wbin_pf << 7) | (c1_class_ << 3) | bit_idx);
+        }
 
         in_[0]  = G_TAB.stretch12[o0_.p12(o0_cx)];
         in_[1]  = G_TAB.stretch12[o1_.p12((c1_bank << 8) | c0_)];

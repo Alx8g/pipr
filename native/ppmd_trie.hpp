@@ -209,7 +209,7 @@ public:
     void prepare(uint32_t pos) noexcept {
         (void)pos;
         clear_tree();
-        uint64_t excl[4] = {0, 0, 0, 0};
+        begin_exclusion_epoch();
         uint32_t mass = FP;
         uint32_t high_mass = (HIGH_ENABLED && (PPMD_TRIE_HIGH_MODE == 1 || (max_ctx_ && depth(node(max_ctx_)->suffix_depth) >= (unsigned)PPMD_TRIE_HIGH_MIN_DEPTH))) ? FP : 0u;
         bool high_open = (high_mass != 0);
@@ -220,6 +220,7 @@ public:
         bool first = true;
 
         uint32_t high_mass_start = mass;
+        alignas(16) uint8_t root_visfreq[256] = {};
         while (id != 0 && chain_n_ < chain_.size()) {
             Node *nd = node(id);
             const unsigned cur_depth = depth(nd->suffix_depth);
@@ -263,7 +264,7 @@ public:
 
             if (ent.singleton) {
                 const uint8_t sym = nd->one_sym;
-                bool masked = get_mask(excl, sym);
+                bool masked = get_mask(sym);
                 uint32_t hit = FP / 2;
                 if (USE_BIN) {
                     ent.bin_index = bin_index(*nd, sym);
@@ -281,7 +282,7 @@ public:
                     add_leaf_mass(sym, mass, hit, FP);
                     if (high_open && (PPMD_TRIE_HIGH_MODE == 1 || cur_depth >= (unsigned)PPMD_TRIE_HIGH_MIN_DEPTH)) add_high_leaf_mass(sym, high_mass, hit, FP);
                 }
-                if (PRED_EXCL) set_mask(excl, sym);
+                if (PRED_EXCL) set_mask(sym);
                 mass = mul_ratio(mass, esc, FP);
                 if (high_open) high_mass = mul_ratio(high_mass, esc, FP);
             } else {
@@ -294,17 +295,25 @@ public:
                 if constexpr (LOW_SCAN_CAP != 0) {
                     if (cur_depth < PRED_ADAPT_DEPTH) scan_n = std::min<unsigned>(scan_n, LOW_SCAN_CAP);
                 }
-                for (unsigned i = 0; i < scan_n; ++i) {
-                    const uint8_t fq = compact_one ? nd->one_freq : stats[i].freq;
-                    const uint8_t sy = compact_one ? nd->one_sym : stats[i].sym;
-                    freq_sum += fq;
-                    if (!PRED_EXCL || !get_mask(excl, sy)) {
-                        visible += fq;
-                        scan_syms_[nvisible] = sy;
-                        scan_freqs_[nvisible] = fq;
-                        ++nvisible;
+                const bool root_fast = (id == root_ && !compact_one && scan_n == 256 && !high_open);
+                if (root_fast) {
+                    scan_root_visible(root_visfreq, freq_sum, visible);
+                    if (PRED_EXCL) {
+                        for (unsigned sym = 0; sym < 256; ++sym) set_mask((uint8_t)sym);
                     }
-                    if (PRED_EXCL) set_mask(excl, sy);
+                } else {
+                    for (unsigned i = 0; i < scan_n; ++i) {
+                        const uint8_t fq = compact_one ? nd->one_freq : stats[i].freq;
+                        const uint8_t sy = compact_one ? nd->one_sym : stats[i].sym;
+                        freq_sum += fq;
+                        if (!PRED_EXCL || !get_mask(sy)) {
+                            visible += fq;
+                            scan_syms_[nvisible] = sy;
+                            scan_freqs_[nvisible] = fq;
+                            ++nvisible;
+                        }
+                        if (PRED_EXCL) set_mask(sy);
+                    }
                 }
 
                 uint32_t esc = 0;
@@ -339,13 +348,17 @@ public:
                 ent.total = total;
                 scan_stats_ += scan_n;
                 const uint32_t recip8 = (uint32_t)(((uint64_t)mass << 8) / (uint64_t)total);
-                for (unsigned i = 0; i < nvisible; ++i) {
-                    const uint8_t sym = scan_syms_[i];
-                    const uint8_t fq = scan_freqs_[i];
-                    const uint32_t v = (uint32_t)(((uint64_t)fq * recip8 + 128u) >> 8);
-                    if (v != 0) {
-                        add_leaf_value(sym, v);
-                        if (high_open && cur_depth >= (unsigned)PPMD_TRIE_HIGH_MIN_DEPTH) add_high_leaf_value(sym, v);
+                if (root_fast) {
+                    emit_root_leaves(root_visfreq, recip8);
+                } else {
+                    for (unsigned i = 0; i < nvisible; ++i) {
+                        const uint8_t sym = scan_syms_[i];
+                        const uint8_t fq = scan_freqs_[i];
+                        const uint32_t v = (uint32_t)(((uint64_t)fq * recip8 + 128u) >> 8);
+                        if (v != 0) {
+                            add_leaf_value(sym, v);
+                            if (high_open && cur_depth >= (unsigned)PPMD_TRIE_HIGH_MIN_DEPTH) add_high_leaf_value(sym, v);
+                        }
                     }
                 }
                 mass = mul_ratio(mass, esc, total);
@@ -572,11 +585,17 @@ private:
         return reinterpret_cast<const State *>(arena_ + n.stats_or_succ);
     }
 
-    static inline bool get_mask(const uint64_t excl[4], uint8_t sym) noexcept {
-        return (excl[sym >> 6] >> (sym & 63)) & 1u;
+    inline void begin_exclusion_epoch() noexcept {
+        if (++excl_epoch_ == 0) {
+            std::memset(excl_seen_, 0, sizeof(excl_seen_));
+            excl_epoch_ = 1;
+        }
     }
-    static inline void set_mask(uint64_t excl[4], uint8_t sym) noexcept {
-        excl[sym >> 6] |= uint64_t(1) << (sym & 63);
+    inline bool get_mask(uint8_t sym) const noexcept {
+        return excl_seen_[sym] == excl_epoch_;
+    }
+    inline void set_mask(uint8_t sym) noexcept {
+        excl_seen_[sym] = excl_epoch_;
     }
 
     static inline uint32_t mul_ratio(uint32_t mass, uint32_t num, uint32_t den) noexcept {
@@ -593,11 +612,15 @@ private:
     }
 
     inline void add_leaf_value(uint8_t sym, uint32_t v) noexcept {
-        if ((tree_tag_[sym] & 0x80000000u) == 0) {
-            tree_tag_[sym] |= 0x80000000u;
-            active_[nactive_++] = sym;
+        if constexpr (PPMD_TRIE_FULL_TREE != 0) {
+            tree_[256u + sym] += v;
+        } else {
+            if ((tree_tag_[sym] & 0x80000000u) == 0) {
+                tree_tag_[sym] |= 0x80000000u;
+                active_[nactive_++] = sym;
+            }
+            tree_[256u + sym] += v;
         }
-        tree_[256u + sym] += v;
     }
 
     inline void add_leaf_mass(uint8_t sym, uint32_t mass, uint32_t num, uint32_t den) noexcept {
@@ -619,14 +642,30 @@ private:
     }
 
     inline void clear_tree() noexcept {
-        for (int i = 0; i < nactive_; ++i) {
-            const uint8_t s = active_[i];
-            tree_[256u + s] = 0;
-            tree_tag_[s] = 0;
+        if constexpr (PPMD_TRIE_FULL_TREE != 0) {
+#if PPMD_TRIE_NEON
+            const uint32x4_t z = vdupq_n_u32(0);
+            for (unsigned i = 256; i < 512; i += 16) {
+                vst1q_u32(tree_ + i, z);
+                vst1q_u32(tree_ + i + 4, z);
+                vst1q_u32(tree_ + i + 8, z);
+                vst1q_u32(tree_ + i + 12, z);
+            }
+#else
+            std::memset(tree_ + 256, 0, 256 * sizeof(uint32_t));
+#endif
+            nactive_ = 0;
+            tree_ntouched_ = 0;
+        } else {
+            for (int i = 0; i < nactive_; ++i) {
+                const uint8_t s = active_[i];
+                tree_[256u + s] = 0;
+                tree_tag_[s] = 0;
+            }
+            nactive_ = 0;
+            for (int i = 0; i < tree_ntouched_; ++i) tree_[tree_touched_[i]] = 0;
+            tree_ntouched_ = 0;
         }
-        nactive_ = 0;
-        for (int i = 0; i < tree_ntouched_; ++i) tree_[tree_touched_[i]] = 0;
-        tree_ntouched_ = 0;
         for (int i = 0; i < high_nactive_; ++i) {
             const uint8_t s2 = high_active_[i];
             high_tree_[256u + s2] = 0;
@@ -636,6 +675,72 @@ private:
         high_uniform_mass_ = 0;
         uniform_mass_ = 0;
         high_order_mass_ = 0.0;
+    }
+
+    inline void refresh_root_freq() noexcept {
+        std::memset(root_freq_, 0, 256);
+        const Node *rd = node(root_);
+        if (rd->num_stats == 1) {
+            root_freq_[rd->one_sym] = rd->one_freq;
+            return;
+        }
+        const State *st = states(*rd);
+        for (unsigned i = 0; i < rd->num_stats; ++i) root_freq_[st[i].sym] = st[i].freq;
+    }
+
+    inline void scan_root_visible(uint8_t visfreq[256],
+                                  uint32_t &freq_sum, uint32_t &visible) const noexcept {
+        freq_sum = 0;
+        visible = 0;
+#if PPMD_TRIE_NEON
+        const uint8x16_t epoch = vdupq_n_u8(excl_epoch_);
+        for (unsigned base = 0; base < 256; base += 16) {
+            const uint8x16_t fq = vld1q_u8(root_freq_ + base);
+            const uint8x16_t seen = vceqq_u8(vld1q_u8(excl_seen_ + base), epoch);
+            const uint8x16_t vis = vbicq_u8(fq, seen);
+            vst1q_u8(visfreq + base, vis);
+            freq_sum += vaddlvq_u8(fq);
+            visible += vaddlvq_u8(vis);
+        }
+#else
+        for (unsigned sym = 0; sym < 256; ++sym) {
+            const uint8_t fq = root_freq_[sym];
+            const bool masked = get_mask((uint8_t)sym);
+            freq_sum += fq;
+            visfreq[sym] = masked ? 0 : fq;
+            if (!masked) visible += fq;
+        }
+#endif
+    }
+
+    inline void emit_root_leaves(const uint8_t visfreq[256], uint32_t recip8) noexcept {
+#if PPMD_TRIE_NEON
+        const uint32x4_t rr = vdupq_n_u32(recip8);
+        const uint32x4_t roundv = vdupq_n_u32(128u);
+        for (unsigned base = 0; base < 256; base += 16) {
+            const uint8x16_t fq = vld1q_u8(visfreq + base);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(fq));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(fq));
+            const uint32x4_t f0 = vmovl_u16(vget_low_u16(lo16));
+            const uint32x4_t f1 = vmovl_u16(vget_high_u16(lo16));
+            const uint32x4_t f2 = vmovl_u16(vget_low_u16(hi16));
+            const uint32x4_t f3 = vmovl_u16(vget_high_u16(hi16));
+            const uint32x4_t v0 = vshrq_n_u32(vaddq_u32(vmulq_u32(f0, rr), roundv), 8);
+            const uint32x4_t v1 = vshrq_n_u32(vaddq_u32(vmulq_u32(f1, rr), roundv), 8);
+            const uint32x4_t v2 = vshrq_n_u32(vaddq_u32(vmulq_u32(f2, rr), roundv), 8);
+            const uint32x4_t v3 = vshrq_n_u32(vaddq_u32(vmulq_u32(f3, rr), roundv), 8);
+            uint32_t *dst = tree_ + 256u + base;
+            vst1q_u32(dst, vaddq_u32(vld1q_u32(dst), v0));
+            vst1q_u32(dst + 4, vaddq_u32(vld1q_u32(dst + 4), v1));
+            vst1q_u32(dst + 8, vaddq_u32(vld1q_u32(dst + 8), v2));
+            vst1q_u32(dst + 12, vaddq_u32(vld1q_u32(dst + 12), v3));
+        }
+#else
+        for (unsigned sym = 0; sym < 256; ++sym) {
+            const uint32_t v = (uint32_t)(((uint64_t)visfreq[sym] * recip8 + 128u) >> 8);
+            if (v != 0) add_leaf_value((uint8_t)sym, v);
+        }
+#endif
     }
 
     inline void build_tree() noexcept {
@@ -749,6 +854,7 @@ private:
             st[s].pad = 0;
             st[s].succ = 0;
         }
+        std::memset(root_freq_, 1, 256);
 
         for (int i = 0; i < 25; ++i) {
             const unsigned init = (5u * (unsigned)i + 10u) << (BIN_PERIOD_BITS - 4);
@@ -1000,6 +1106,7 @@ private:
 
         unsigned f = old_freq + 4u;
         st[idx].freq = (uint8_t)std::min(f, MAX_FREQ + 3u);
+        if (id == root_) root_freq_[st[idx].sym] = st[idx].freq;
         nd->summ_freq = (uint16_t)std::min<uint32_t>((uint32_t)nd->summ_freq + 4u, 0xffffu);
         if (idx > 0 && st[idx].freq > st[idx - 1].freq) {
             std::swap(st[idx], st[idx - 1]);
@@ -1083,6 +1190,7 @@ private:
             }
             nd->num_stats = (uint16_t)newn;
         }
+        if (id == root_) refresh_root_freq();
     }
 
     static inline uint8_t inherited_singleton_freq(uint8_t freq, uint16_t summ, uint16_t ns) noexcept {
@@ -1405,6 +1513,7 @@ private:
             const size_t grown = arena_budget_ + (arena_budget_ >> (unsigned)PPMD_TRIE_BUDGET_GROWTH_SHIFT);
             arena_budget_ = std::min(arena_cap_, std::max(grown, arena_budget_ + size_t(4) * 1024u * 1024u));
         }
+        refresh_root_freq();
         return true;
     }
 
@@ -1567,6 +1676,9 @@ private:
         last_max_depth_ = o.last_max_depth_;
         std::memcpy(scan_syms_, o.scan_syms_, sizeof(scan_syms_));
         std::memcpy(scan_freqs_, o.scan_freqs_, sizeof(scan_freqs_));
+        std::memcpy(excl_seen_, o.excl_seen_, sizeof(excl_seen_));
+        excl_epoch_ = o.excl_epoch_;
+        std::memcpy(root_freq_, o.root_freq_, sizeof(root_freq_));
         chain_ = o.chain_;
         chain_n_ = o.chain_n_;
 
@@ -1629,6 +1741,9 @@ private:
     uint32_t last_max_depth_ = 0;
     uint8_t scan_syms_[256] = {};
     uint8_t scan_freqs_[256] = {};
+    alignas(64) uint8_t excl_seen_[256] = {};
+    uint8_t excl_epoch_ = 0;
+    alignas(64) uint8_t root_freq_[256] = {};
     std::array<ChainEnt, (size_t)MAX_ORDER + 2> chain_{};
     unsigned chain_n_ = 0;
 };

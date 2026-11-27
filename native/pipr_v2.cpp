@@ -177,6 +177,12 @@ inline int auto_threads(uint64_t raw_size, bool solid = false, Mode mode = Mode:
     return (int)hw;
 }
 
+inline int auto_decode_threads() noexcept {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    return (int)std::min<unsigned>(8, hw);
+}
+
 inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
                                 pipr_solid::Sha256 *sha, pipr_solid::Crc32 *crc,
                                 std::string &error) {
@@ -1116,7 +1122,7 @@ inline int cmd_decode(int argc, char **argv) {
     const bool output_stdout = output == "-";
     std::vector<uint8_t> archive;
     DecodedArchive dec;
-    int threads = opt.threads ? opt.threads : auto_threads(4ull * 1024 * 1024);
+    int threads = opt.threads ? opt.threads : auto_decode_threads();
     if (!load_and_decode(archive_path, threads, archive, dec)) {
         std::fprintf(stderr, "pipr: decode failed: %s\n", dec.error.c_str());
         return 1;
@@ -1205,7 +1211,7 @@ inline int cmd_test(int argc, char **argv) {
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
-    int threads = opt.threads ? opt.threads : auto_threads(4ull * 1024 * 1024);
+    int threads = opt.threads ? opt.threads : auto_decode_threads();
     if (!load_and_decode(positional[0], threads, archive, dec)) {
         std::fprintf(stderr, "pipr: test failed: %s\n", dec.error.c_str());
         return 1;

@@ -28,6 +28,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_acle.h>
+#include <arm_neon.h>
+#endif
+
 #include "pipr_filters.hpp"
 
 namespace pipr_solid {
@@ -58,9 +63,35 @@ public:
 
     void update(const uint8_t *data, size_t len) noexcept {
         uint32_t c = crc_;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        while (len >= 8) {
+            uint64_t v;
+            std::memcpy(&v, data, sizeof(v));
+            c = __crc32d(c, v);
+            data += 8;
+            len -= 8;
+        }
+        if (len >= 4) {
+            uint32_t v;
+            std::memcpy(&v, data, sizeof(v));
+            c = __crc32w(c, v);
+            data += 4;
+            len -= 4;
+        }
+        if (len >= 2) {
+            uint16_t v;
+            std::memcpy(&v, data, sizeof(v));
+            c = __crc32h(c, v);
+            data += 2;
+            len -= 2;
+        }
+        if (len != 0) c = __crc32b(c, *data);
+#else
         for (size_t i = 0; i < len; ++i) {
             c = kTable[(c ^ data[i]) & 0xffu] ^ (c >> 8);
         }
+#endif
         crc_ = c;
     }
 
@@ -148,6 +179,46 @@ private:
             0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
             0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
         };
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__ARM_FEATURE_SHA2)
+        uint32x4_t s0 = vld1q_u32(h_.data());
+        uint32x4_t s1 = vld1q_u32(h_.data() + 4);
+        const uint32x4_t save0 = s0;
+        const uint32x4_t save1 = s1;
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
+#define PIPR_SHA256_QUAD(msg, a, b, c, round) do { \
+            const uint32x4_t t0 = vaddq_u32(msg, vld1q_u32(k + (round))); \
+            const uint32x4_t t2 = s0; \
+            msg = vsha256su0q_u32(msg, a); \
+            s0 = vsha256hq_u32(s0, s1, t0); \
+            s1 = vsha256h2q_u32(s1, t2, t0); \
+            msg = vsha256su1q_u32(msg, b, c); \
+        } while (0)
+        PIPR_SHA256_QUAD(m0, m1, m2, m3, 0);
+        PIPR_SHA256_QUAD(m1, m2, m3, m0, 4);
+        PIPR_SHA256_QUAD(m2, m3, m0, m1, 8);
+        PIPR_SHA256_QUAD(m3, m0, m1, m2, 12);
+        PIPR_SHA256_QUAD(m0, m1, m2, m3, 16);
+        PIPR_SHA256_QUAD(m1, m2, m3, m0, 20);
+        PIPR_SHA256_QUAD(m2, m3, m0, m1, 24);
+        PIPR_SHA256_QUAD(m3, m0, m1, m2, 28);
+        PIPR_SHA256_QUAD(m0, m1, m2, m3, 32);
+        PIPR_SHA256_QUAD(m1, m2, m3, m0, 36);
+        PIPR_SHA256_QUAD(m2, m3, m0, m1, 40);
+        PIPR_SHA256_QUAD(m3, m0, m1, m2, 44);
+#undef PIPR_SHA256_QUAD
+        for (int round = 48; round < 64; round += 4) {
+            const uint32x4_t msg = (round == 48) ? m0 : (round == 52) ? m1 : (round == 56) ? m2 : m3;
+            const uint32x4_t t0 = vaddq_u32(msg, vld1q_u32(k + round));
+            const uint32x4_t t2 = s0;
+            s0 = vsha256hq_u32(s0, s1, t0);
+            s1 = vsha256h2q_u32(s1, t2, t0);
+        }
+        vst1q_u32(h_.data(), vaddq_u32(s0, save0));
+        vst1q_u32(h_.data() + 4, vaddq_u32(s1, save1));
+#else
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
             w[i] = ((uint32_t)block[i * 4] << 24) |
@@ -175,6 +246,7 @@ private:
         }
         h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
         h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+#endif
     }
 
     std::array<uint32_t, 8> h_ = {

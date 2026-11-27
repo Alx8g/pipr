@@ -3600,7 +3600,7 @@ static inline bool compressed_block_geometry_ok(uint8_t method, uint32_t raw_len
     // Arithmetic-coded data cannot expand without bound: each coded byte carries
     // at most eight bits of information, and even pathological adaptive-model
     // worst cases are orders of magnitude below this deliberately loose gate.
-    return (uint64_t)raw_len <= (uint64_t)comp_len * 4096u + 65536u;
+    return (uint64_t)raw_len <= (uint64_t)comp_len * 65536u + 65536u;
 }
 struct EncodedBlock { uint8_t method; std::vector<uint8_t> payload; };
 
