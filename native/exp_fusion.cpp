@@ -201,6 +201,17 @@
 #ifndef FUS_USE_ADAPTIVE_APM
 #define FUS_USE_ADAPTIVE_APM 1
 #endif
+#ifndef FUS_CONF_MODE
+// PPMD byte-confidence conditioning (bitmask): 1 final-mix rows, 2 mix5 rows,
+// 4 SSE stage-4 key, 8 mix2 rows.
+#define FUS_CONF_MODE 0
+#endif
+#ifndef FUS_CONF_TOP_MIN
+#define FUS_CONF_TOP_MIN 1024
+#endif
+#ifndef FUS_PPSSE_W0
+#define FUS_PPSSE_W0 256
+#endif
 #ifndef FUS_USE_APM3
 #define FUS_USE_APM3 1
 #endif
@@ -8255,6 +8266,8 @@ public:
         return std::clamp(2048 + (int)(((int64_t)(p - 2048) * scale) / 256), 1, 4095);
     }
     inline int bit_p12_high(int bit_idx, int c0) const noexcept { return trie_.bit_p12_high(bit_idx, c0); }
+    inline uint32_t conf_q12() const noexcept { return trie_.max_leaf_q12(); }
+    inline uint32_t conf_packed() const noexcept { return trie_.max_leaf_packed(); }
     inline void reset_transients() noexcept { trie_.reset_transients(); }
 private:
     ppmdtrie::PpmdTrie<> trie_;
@@ -10058,9 +10071,10 @@ private:
 // posterior interpolation used by the first-stage proper composite.
 class FinalMix5 {
 public:
-    static constexpr int NEXP = 5;
+    static constexpr int NEXP = 5 + (((FUS_CONF_MODE & 32) != 0) ? 1 : 0);
     static constexpr int Q15 = 32768;
-    static constexpr int NCXT = 8 * 4 * 5;
+    static constexpr int CONFN = (FUS_CONF_MODE & 1) ? 4 : 1;
+    static constexpr int NCXT = ((FUS_CONF_MODE & 64) ? 256 : 8) * 4 * 5 * CONFN;
 
     struct Row {
 #if FUS_FINALMIX_KIND == 1
@@ -10075,13 +10089,17 @@ public:
         uint8_t pad;
 #endif
     };
-    static_assert(sizeof(Row) == (FUS_FINALMIX_KIND == 1 ? 24 : 12));
+    static_assert(sizeof(Row) == (FUS_FINALMIX_KIND == 1 ? (4 * NEXP + 4) : (2 * NEXP + 2)));
 
     FinalMix5() : rows_(NCXT) {
         // Raw-stream beta is effectively half legacy and half SSE.  The
         // legacy weights (2,3,6,5)/16 therefore become (1,1.5,3,2.5,8)/16;
         // scaled by 256 they sum to 4096.
+#if (FUS_CONF_MODE & 32)
+        constexpr uint16_t init[NEXP] = {256, 384, 768, 640, 2048, FUS_PPSSE_W0};
+#else
         constexpr uint16_t init[NEXP] = {256, 384, 768, 640, 2048};
+#endif
         for (auto &r : rows_) {
             for (int i = 0; i < NEXP; ++i) {
 #if FUS_FINALMIX_KIND == 1
@@ -10117,8 +10135,8 @@ public:
         return v < floor ? floor : v;
     }
 
-    inline uint16_t predict(int bit_idx, int surp_bin, int mstate, const uint16_t *p) noexcept {
-        cx_ = ((bit_idx << 2) | surp_bin) * 5 + mstate;
+    inline uint16_t predict(int bit_idx, int surp_bin, int mstate, int conf, const uint16_t *p) noexcept {
+        cx_ = (((bit_idx << 2) | surp_bin) * 5 + mstate) * CONFN + ((CONFN > 1) ? conf : 0);
         Row &r = rows_[cx_];
 #if FUS_FINALMIX_KIND == 1
         uint32_t asum = 0, gsum = 0;
@@ -10577,15 +10595,16 @@ public:
           w4_(buf),
           mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift, FUS_RMS_MIXER_LR(0), FUS_RMS_MIXER_ENABLED(0)),
           mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift, FUS_RMS_MIXER_LR(1), FUS_RMS_MIXER_ENABLED(1)),
-          mix2_(64 * 16, lr_shift, FUS_RMS_MIXER_LR(2), FUS_RMS_MIXER_ENABLED(2)),
+          mix2_(64 * 16 * ((FUS_CONF_MODE & 8) ? 4 : 1), lr_shift, FUS_RMS_MIXER_LR(2), FUS_RMS_MIXER_ENABLED(2)),
           mix3_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(3), FUS_RMS_MIXER_ENABLED(3)),
           mix4_(32 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(4), FUS_RMS_MIXER_ENABLED(4)),
-          mix5_(8 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(5), FUS_RMS_MIXER_ENABLED(5)),
+          mix5_(8 * 16 * 8 * ((FUS_CONF_MODE & 2) ? 4 : 1), lr_shift, FUS_RMS_MIXER_LR(5), FUS_RMS_MIXER_ENABLED(5)),
           neural_mix_(8 * 8 * 16, lr_shift, 100, false),
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate),
           meta_(8 * 2 * 4 * 8, FUS_USE_EXTRA_MIXERS != 0),
-          apm2_(16 * 16 * 8, apm_rate)
+          apm2_(16 * 16 * 8, apm_rate),
+          apm_pp_(((FUS_CONF_MODE & 32) != 0) ? 65536 : 1, apm_rate)
 #if FUS_USE_SSE_CASCADE
           , sse_(geom.sse_shift)
 #endif
@@ -10842,6 +10861,18 @@ public:
             ppmd_fast_.prepare(pos);
 #endif
         }
+#if FUS_CONF_MODE && FUS_TRIE_ENABLE
+        if (ppmd_skip_) {
+            conf_bin_ = 0;
+            conf_q12_ = 0;
+        } else {
+            const uint32_t pk = ppmd_.conf_packed();
+            const uint32_t cq = pk >> 8;
+            conf_q12_ = (int)std::min<uint32_t>(cq, 4095u);
+            conf_sym_ = (int)(pk & 255u);
+            conf_bin_ = (cq < 2048u) ? 0 : (cq < 3072u ? 1 : (cq < 3686u ? 2 : 3));
+        }
+#endif
 #endif
         wordind_cur_.prepare_context(crown_lex_);
         wordind_prev_.prepare_context(crown_lex_);
@@ -11311,7 +11342,7 @@ public:
         byte_cost_q8_ = 0;
         c0_ = 1;
 #if FUS_USE_SSE_CASCADE
-        sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, 0);
+        sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_, sse_key4_eff(), sse_bankbit_, 0);
 #endif
     }
 
@@ -11550,6 +11581,7 @@ public:
 #if FUS_PPMD_ENABLE
         static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
         const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
+        ppmd_p_cur_ = ppmd_p;
         in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
 #if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
         const int ppmd_f0 = ppmd_skip_ ? 2048 : (FUS_TRIE_FAST_MAIN_HIGH ? ppmd_fast_.bit_p12_hi(bit_idx, c0_) : ppmd_fast_.bit_p12(bit_idx, c0_));
@@ -11621,6 +11653,15 @@ public:
         in_[LANE_WORDIND_BIGRAM] = 0;
         in_[46] = 0;
         in_[47] = 0;
+#if (FUS_CONF_MODE & 16) && FUS_TRIE_ENABLE
+        if (conf_q12_ >= FUS_CONF_TOP_MIN) {
+            const int sh = 7 - bit_idx;
+            if (((conf_sym_ | 0x100) >> (sh + 1)) == c0_) {
+                const int st = G_TAB.stretch12[std::clamp(conf_q12_, 1, 4095)];
+                in_[47] = (int16_t)((((conf_sym_ >> sh) & 1) ? st : -st));
+            }
+        }
+#endif
 #if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_ORIG_FAST
         in_[46] = G_TAB.stretch12[ppmd_p];
 #endif
@@ -11811,7 +11852,7 @@ public:
 
 #if FUS_USE_SSE_CASCADE
         sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_,
-                           sse_key4_, sse_bankbit_, mb);
+                           sse_key4_eff(), sse_bankbit_, mb);
 #endif
         in_nonzero_mask_ = 0xffffffffu;
         int mix0_bank = c1_bank;
@@ -11824,7 +11865,7 @@ public:
         if (u16_.awake()) m1_hi = u16_.activity_bin() & 7;
         int d1 = mix1_.predict<ACTIVE_MODELS>((m1_hi << 8) | c0_, in_);
         int col_b = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
-        int mix2_cx = (col_b << 4) | c1_class_;
+        int mix2_cx = ((((FUS_CONF_MODE & 8) ? conf_bin_ * 64 : 0) + col_b) << 4) | c1_class_;
         int d2 = mix2_.predict<ACTIVE_MODELS>(mix2_cx, in_);
         int d3 = 0, d4 = 0, d5 = 0;
 #if FUS_USE_EXTRA_MIXERS
@@ -11838,7 +11879,7 @@ public:
         int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
                    (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 16 ? 5 :
                    (wlen_ < 24 ? 6 : 7))))));
-        d5 = mix5_.predict<ACTIVE_MODELS>((wbin << 7) | (c1_class_ << 3) | bit_idx, in_);
+        d5 = mix5_.predict<ACTIVE_MODELS>(((((FUS_CONF_MODE & 2) ? conf_bin_ * 8 : 0) + wbin) << 7) | (c1_class_ << 3) | bit_idx, in_);
 #endif
 
 #if FUS_PCMIX
@@ -11887,11 +11928,17 @@ public:
         uint32_t sse_src16 = p_legacy;
 #endif
         int sse_q12 = sse_.predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
-                                   sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
+                                   sse_hash2_, sse_hash3_, sse_key4_eff(), sse_bankbit_, mb);
         uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
 #if FUS_FINALMIX
+#if (FUS_CONF_MODE & 32)
+        const int pp_cx = (((int)c1_ << 8) | c0_) & 0xffff;
+        const uint16_t p_pp = apm_pp_.p(G_TAB.stretch12[ppmd_p_cur_], pp_cx);
+        const uint16_t fp[6] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16, p_pp};
+#else
         const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
-        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, fp);
+#endif
+        p_final = finalmix_.predict(((FUS_CONF_MODE & 64) ? c0_ : bit_idx), surp_bin, mstate_, conf_bin_, fp);
 #else
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
         constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
@@ -11942,7 +11989,7 @@ public:
 #if FUS_USE_SSE_CASCADE && (FUS_SSE_PREFETCH & 2)
         if (bit_idx < 7) {
             sse_.prefetch_rows((c0_ << 1) | bit, sse_prev1_hi_, sse_hash2_, sse_hash3_,
-                               sse_key4_, sse_bankbit_, 0);
+                               sse_key4_eff(), sse_bankbit_, 0);
         }
 #endif
         int nib_ctx;
@@ -12102,6 +12149,7 @@ public:
 #if FUS_PPMD_ENABLE
         static_assert(FUS_PPMD_REPLACE >= 16 && FUS_PPMD_REPLACE < 32);
         const int ppmd_p = ppmd_skip_ ? 2048 : ppmd_.bit_p12(bit_idx, c0_);
+        ppmd_p_cur_ = ppmd_p;
         in_[FUS_PPMD_REPLACE] = G_TAB.stretch12[ppmd_p];
 #if FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT
         const int ppmd_f0 = ppmd_skip_ ? 2048 : (FUS_TRIE_FAST_MAIN_HIGH ? ppmd_fast_.bit_p12_hi(bit_idx, c0_) : ppmd_fast_.bit_p12(bit_idx, c0_));
@@ -12176,6 +12224,15 @@ public:
         in_[LANE_WORDIND_BIGRAM] = 0;
         in_[46] = 0;
         in_[47] = 0;
+#if (FUS_CONF_MODE & 16) && FUS_TRIE_ENABLE
+        if (conf_q12_ >= FUS_CONF_TOP_MIN) {
+            const int sh = 7 - bit_idx;
+            if (((conf_sym_ | 0x100) >> (sh + 1)) == c0_) {
+                const int st = G_TAB.stretch12[std::clamp(conf_q12_, 1, 4095)];
+                in_[47] = (int16_t)((((conf_sym_ >> sh) & 1) ? st : -st));
+            }
+        }
+#endif
 #if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE && FUS_TRIE_COMPLEMENT && FUS_TRIE_ORIG_FAST
         in_[46] = G_TAB.stretch12[ppmd_p];
 #endif
@@ -12378,7 +12435,7 @@ public:
 
 #if FUS_USE_SSE_CASCADE
         sse_.prefetch_rows(c0_, sse_prev1_hi_, sse_hash2_, sse_hash3_,
-                           sse_key4_, sse_bankbit_, mb);
+                           sse_key4_eff(), sse_bankbit_, mb);
 #endif
         int mix0_bank = c1_bank;
         if (u16_.awake()) {
@@ -12390,7 +12447,7 @@ public:
         if (u16_.awake()) m1_hi = u16_.activity_bin() & 7;
         int d1 = mix1_.predict_update<ACTIVE_MODELS>((m1_hi << 8) | c0_, in_, bit);
         int col_b = dict_ ? ((tcol_ < 64) ? tcol_ : 63) : ((col_ < 64) ? col_ : 63);
-        int d2 = mix2_.predict_update<ACTIVE_MODELS>((col_b << 4) | c1_class_, in_, bit);
+        int d2 = mix2_.predict_update<ACTIVE_MODELS>(((((FUS_CONF_MODE & 8) ? conf_bin_ * 64 : 0) + col_b) << 4) | c1_class_, in_, bit);
         int d3 = 0, d4 = 0, d5 = 0;
 #if FUS_USE_EXTRA_MIXERS
         d3 = mix3_.predict_update<ACTIVE_MODELS>((c1_class_ << 7) | (c2_class_ << 3) | bit_idx, in_, bit);
@@ -12403,7 +12460,7 @@ public:
         int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
                    (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 16 ? 5 :
                    (wlen_ < 24 ? 6 : 7))))));
-        d5 = mix5_.predict_update<ACTIVE_MODELS>((wbin << 7) | (c1_class_ << 3) | bit_idx, in_, bit);
+        d5 = mix5_.predict_update<ACTIVE_MODELS>(((((FUS_CONF_MODE & 2) ? conf_bin_ * 8 : 0) + wbin) << 7) | (c1_class_ << 3) | bit_idx, in_, bit);
 #endif
 
 #if FUS_PCMIX
@@ -12453,12 +12510,18 @@ public:
         uint32_t sse_src16 = p_legacy;
 #endif
         int sse_q12 = sse_.predict(sse_pin_from_p16(sse_src16), c0_, sse_prev1_hi_,
-                                   sse_hash2_, sse_hash3_, sse_key4_, sse_bankbit_, mb);
+                                   sse_hash2_, sse_hash3_, sse_key4_eff(), sse_bankbit_, mb);
         uint32_t p_sse16 = sse_q12_to_p16(sse_q12);
         sse_.update(bit);
 #if FUS_FINALMIX
+#if (FUS_CONF_MODE & 32)
+        const int pp_cx = (((int)c1_ << 8) | c0_) & 0xffff;
+        const uint16_t p_pp = apm_pp_.p_update(G_TAB.stretch12[ppmd_p_cur_], pp_cx, bit);
+        const uint16_t fp[6] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16, p_pp};
+#else
         const uint16_t fp[5] = {p_mix, p_a0, p_a1, p_a2, (uint16_t)p_sse16};
-        p_final = finalmix_.predict(bit_idx, surp_bin, mstate_, fp);
+#endif
+        p_final = finalmix_.predict(((FUS_CONF_MODE & 64) ? c0_ : bit_idx), surp_bin, mstate_, conf_bin_, fp);
 #else
 #if FUS_SSE_MODE == 5 || FUS_SSE_MODE == 6
         constexpr uint32_t blend_den = 1u << FUS_SSE_BLEND_SHIFT;
@@ -12565,7 +12628,7 @@ public:
 #if FUS_USE_SSE_CASCADE
         if (bit_idx < 7) {
             sse_.prefetch_rows((c0_ << 1) | bit, sse_prev1_hi_, sse_hash2_, sse_hash3_,
-                               sse_key4_, sse_bankbit_, 0);
+                               sse_key4_eff(), sse_bankbit_, 0);
         }
         sse_.update(bit);
 #endif
@@ -12594,6 +12657,9 @@ public:
         apm1_.update(bit);
 #if FUS_USE_APM3
         apm2_.update(bit);
+#endif
+#if (FUS_CONF_MODE & 32)
+        apm_pp_.update(bit);
 #endif
 
         o0_.update(bit);
@@ -12916,6 +12982,12 @@ private:
 
     uint64_t bh_[12] = {};
     bool ppmd_skip_ = false;
+    int conf_bin_ = 0;
+    int conf_q12_ = 0;
+    int conf_sym_ = 0;
+    inline uint32_t sse_key4_eff() const noexcept {
+        return ((FUS_CONF_MODE & 4) != 0) ? (sse_key4_ ^ ((uint32_t)conf_bin_ << 12)) : sse_key4_;
+    }
     uint64_t th_[16] = {};
     int active_models_ = BASE_MODELS;
     U16ResExperts u16_;
@@ -12983,6 +13055,8 @@ private:
     APM apm0_, apm1_;
     MetaMixer8 meta_;
     APM apm2_;
+    APM apm_pp_;
+    int ppmd_p_cur_ = 2048;
 #if FUS_USE_SSE_CASCADE
     uint32_t sse_prev1_hi_ = 0;
     uint32_t sse_hash2_ = 0;
