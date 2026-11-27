@@ -23,10 +23,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -36,6 +38,15 @@
 
 #ifndef PCM_MIXSETS
 #define PCM_MIXSETS 1280
+#endif
+#ifndef PCM_MIX2
+#define PCM_MIX2 1
+#endif
+#ifndef PCM_APMS
+#define PCM_APMS 1
+#endif
+#ifndef PCM_WIDE
+#define PCM_WIDE 0
 #endif
 #ifndef PCM_LR
 #define PCM_LR 3
@@ -171,99 +182,157 @@ struct Params {
     int mbits = 22;    // log2 match index entries
 };
 
-// 8-wide mixer kernels: x int32 (stretch units), w int32 (1.0 = 65536).
-static inline int dot8(const int *x, const int *w) {
+// Mixer kernels over NI inputs (multiple of 4): x int32 (stretch units),
+// w int32 (1.0 = 65536).
+template <int NI>
+static inline int dotn(const int *x, const int *w) {
 #if defined(__ARM_NEON)
-    int32x4_t x0 = vld1q_s32(x), x1 = vld1q_s32(x + 4);
-    int32x4_t w0 = vld1q_s32(w), w1 = vld1q_s32(w + 4);
-    int64x2_t a = vmull_s32(vget_low_s32(x0), vget_low_s32(w0));
-    a = vmlal_high_s32(a, x0, w0);
-    a = vmlal_s32(a, vget_low_s32(x1), vget_low_s32(w1));
-    a = vmlal_high_s32(a, x1, w1);
+    int64x2_t a = vdupq_n_s64(0);
+    for (int i = 0; i < NI; i += 4) {
+        int32x4_t xv = vld1q_s32(x + i), wv = vld1q_s32(w + i);
+        a = vmlal_s32(a, vget_low_s32(xv), vget_low_s32(wv));
+        a = vmlal_high_s32(a, xv, wv);
+    }
     return (int)(vaddvq_s64(a) >> 16);
 #else
     int64_t s = 0;
-    for (int i = 0; i < 8; ++i) s += (int64_t)x[i] * w[i];
+    for (int i = 0; i < NI; ++i) s += (int64_t)x[i] * w[i];
     return (int)(s >> 16);
 #endif
 }
-static inline void train8(const int *x, int *w, int err) {
+template <int NI>
+static inline void trainn(const int *x, int *w, int err) {
 #if defined(__ARM_NEON)
-    int32x4_t x0 = vld1q_s32(x), x1 = vld1q_s32(x + 4);
-    int32x4_t w0 = vld1q_s32(w), w1 = vld1q_s32(w + 4);
-    w0 = vaddq_s32(w0, vrshrq_n_s32(vmulq_n_s32(x0, err), 14));
-    w1 = vaddq_s32(w1, vrshrq_n_s32(vmulq_n_s32(x1, err), 14));
-    vst1q_s32(w, w0); vst1q_s32(w + 4, w1);
+    for (int i = 0; i < NI; i += 4) {
+        int32x4_t xv = vld1q_s32(x + i), wv = vld1q_s32(w + i);
+        vst1q_s32(w + i, vaddq_s32(wv, vrshrq_n_s32(vmulq_n_s32(xv, err), 14)));
+    }
 #else
-    for (int i = 0; i < 8; ++i) w[i] += (x[i] * err + (1 << 13)) >> 14;
+    for (int i = 0; i < NI; ++i) w[i] += (x[i] * err + (1 << 13)) >> 14;
 #endif
 }
 
+struct ABuf {
+    U8 *p = nullptr;
+    size_t n = 0;
+    explicit ABuf(size_t sz) : p((U8 *)::operator new(sz, std::align_val_t(64))), n(sz) { std::memset(p, 0, sz); }
+    ABuf(const ABuf &o) : p((U8 *)::operator new(o.n, std::align_val_t(64))), n(o.n) { std::memcpy(p, o.p, n); }
+    ABuf &operator=(const ABuf &) = delete;
+    ~ABuf() { ::operator delete(p, std::align_val_t(64)); }
+};
+
 class Model {
 public:
+#if PCM_WIDE
+    enum { ND = 3 };              // direct contexts: o0 o1 o2
+    enum { NH = 7 };              // hashed contexts: o3 o4 o5 o6 o8 word word-bigram
+    enum { NI = 12 };             // NC + match + bias (+pad)
+#else
+    enum { ND = 2 };              // direct contexts: o1 o2
     enum { NH = 4 };              // hashed contexts: o3 o4 o6 word
-    enum { NC = 2 + NH };         // bit-history contexts: o1 o2 + hashed
     enum { NI = 8 };              // NC + match + bias
+#endif
+    static constexpr int NC = (int)ND + (int)NH;  // bit-history contexts
     explicit Model(U8 *buf, const Params &prm)
-        : buf_(buf), hbits_(prm.hbits), mbits_(prm.mbits),
+        : T_(&tabs()), buf_(buf), hbits_(prm.hbits), mbits_(prm.mbits),
           ht_(((size_t)16 << prm.hbits) + 64), t2_((size_t)65536 * 17 * 16 + 64),
-          t1_((size_t)256 * 17 * 16 + 64), mht_((size_t)1 << prm.mbits, 0),
-          w_((size_t)PCM_MIXSETS * NI), a1_(256), a2_(65536) {
-        const Tabs &T = tabs();
-        dt_ = T.dt;
-        htb_ = align64(ht_.data());
-        t2b_ = align64(t2_.data());
-        t1b_ = align64(t1_.data());
-        for (int i = 0; i < NC; ++i) sm_[i].init_states();
-        smm_.init_half();
+          t1_((size_t)256 * 17 * 16 + 64), t0_((size_t)17 * 16), mht_((size_t)1 << prm.mbits, 0),
+          w_((size_t)PCM_MIXSETS * NI), w2_((size_t)64 * NI), a1_(256), a2_(65536) {
+        htb_ = ht_.p;
+        t2b_ = t2_.p;
+        t1b_ = t1_.p;
+        t0b_ = t0_.p;
+        for (int i = 0; i < NC; ++i)
+            for (int s = 0; s < 256; ++s) smt_[i][s] = T_->init[s];
+        for (int i = 0; i < 64; ++i) smm_[i] = 1u << 31;
         for (size_t c = 0; c < (size_t)PCM_MIXSETS; ++c)
-            for (int i = 0; i < NI; ++i) w_[c * NI + i] = i < NI - 1 ? (1 << 16) / 3 : 0;
+            for (int i = 0; i < NI; ++i) w_[c * NI + i] = i <= NC ? (1 << 16) * 2 / (NC + 1) : 0;
+        for (size_t c = 0; c < 64; ++c)
+            for (int i = 0; i < NI; ++i) w2_[c * NI + i] = i <= NC ? (1 << 16) * 2 / (NC + 1) : 0;
         byte_update_contexts();
         set_slots_nibble0();
         predict();
     }
 
+    // Clone at a byte boundary onto a new history buffer (which must already
+    // hold the same first pos_ bytes).
+    Model(const Model &o, U8 *buf) : Model(o) {
+        buf_ = buf;
+        htb_ = ht_.p; t2b_ = t2_.p; t1b_ = t1_.p; t0b_ = t0_.p;
+        auto in = [](const U8 *p, const U8 *b, size_t n) { return (uintptr_t)p >= (uintptr_t)b && (uintptr_t)p < (uintptr_t)b + n; };
+        auto rb = [&](const U8 *p) -> U8 * {
+            if (in(p, o.htb_, o.ht_.n)) return htb_ + (p - o.htb_);
+            if (in(p, o.t2b_, o.t2_.n)) return t2b_ + (p - o.t2b_);
+            if (in(p, o.t1b_, o.t1_.n)) return t1b_ + (p - o.t1b_);
+            return t0b_ + (p - o.t0b_);
+        };
+        b1_ = rb(o.b1_);
+        b2_ = rb(o.b2_);
+        for (int i = 0; i < NC; ++i) { slot_[i] = rb(o.slot_[i]); cp_[i] = rb(o.cp_[i]); }
+    }
+
     inline int p() const { return pr_; }
 
     inline void update(int y) {
-        const Tabs &T = tabs();
+        const Tabs *T = T_;
+        U8 ns[NC];
         for (int i = 0; i < NC; ++i) {
-            *cp_[i] = T.nex[*cp_[i]][y];
-            sm_[i].update(y, 1023, dt_);
+            int s = st_[i];
+            ns[i] = T->nex[s][y];
+            U32 v = smt_[i][s];
+            int n = (int)(v & 1023);
+            int p = (int)(v >> 10);
+            v += (U32)(n < 1023);
+            int64_t d = ((int64_t)((y << 22) - p) >> 3) * T->dt[n];
+            smt_[i][s] = v + ((U32)d & ~1023u);
         }
-        if (mlen_ > 0) smm_.update(y, 1023, dt_);
-        train8(x_, &w_[(size_t)ctx_ * NI], ((y << 12) - pm_) * PCM_LR);
-        a1_.update(y, 7);
-        a2_.update(y, 7);
-
-        c0_ = (c0_ << 1) | (U32)y;
-        ++bitpos_;
         if (mlen_ > 0) {
-            if ((int)((mexp_ >> (8 - bitpos_)) & 1) != y) mlen_ = 0;
+            U32 v = smm_[mcx_];
+            int n = (int)(v & 1023);
+            int p = (int)(v >> 10);
+            v += (U32)(n < 1023);
+            int64_t d = ((int64_t)((y << 22) - p) >> 3) * T->dt[n];
+            smm_[mcx_] = v + ((U32)d & ~1023u);
         }
-        if (bitpos_ == 8) {
-            U8 c = (U8)c0_;
+        trainn<NI>(x_, &w_[(size_t)ctx_ * NI], ((y << 12) - pa_) * PCM_LR);
+#if PCM_MIX2
+        trainn<NI>(x_, &w2_[(size_t)ctx2_ * NI], ((y << 12) - pb_) * PCM_LR);
+#endif
+#if PCM_APMS > 1
+        a1_.update(y, 7);
+#endif
+        a2_.update(y, 7);
+        U8 *lp[NC];
+        for (int i = 0; i < NC; ++i) lp[i] = cp_[i];
+        for (int i = 0; i < NC; ++i) *lp[i] = ns[i];
+
+        U32 c0 = (c0_ << 1) | (U32)y;
+        c0_ = c0;
+        int bp = ++bitpos_;
+        if (mlen_ > 0) {
+            if ((int)((mexp_ >> (8 - bp)) & 1) != y) mlen_ = 0;
+        }
+        if (bp == 8) {
+            U8 c = (U8)c0;
             buf_[pos_++] = c;
             c8_ = (c8_ << 8) | (c4_ >> 24);
             c4_ = (c4_ << 8) | c;
             c0_ = 1; bitpos_ = 0;
             byte_update_contexts();
             set_slots_nibble0();
-        } else if (bitpos_ == 4) {
+        } else if (bp == 4) {
             set_slots_nibble1();
         } else {
-            int k = bitpos_ & 3;
-            U32 node = (bitpos_ < 4) ? c0_ : ((1u << k) | (c0_ & ((1u << k) - 1)));
+            int k = bp & 3;
+            U32 node = (bp < 4) ? c0 : ((1u << k) | (c0 & ((1u << k) - 1)));
             for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + node;
         }
         predict();
     }
 
 private:
-    static U8 *align64(U8 *p) { return (U8 *)(((uintptr_t)p + 63) & ~(uintptr_t)63); }
 
     inline U8 *find(U32 h) {
-        const Tabs &T = tabs();
         U32 idx = h >> (32 - hbits_);
         U8 chk = (U8)(h & 255);
         U8 *b0 = htb_ + (size_t)idx * 16;
@@ -273,8 +342,8 @@ private:
         U8 *b2 = htb_ + (size_t)(idx ^ 2) * 16;
         if (b2[0] == chk) return b2;
         U8 *r = b0;
-        int pr = T.pri[b0[1]];
-        int p1 = T.pri[b1[1]], p2 = T.pri[b2[1]];
+        int pr = T_->pri[b0[1]];
+        int p1 = T_->pri[b1[1]], p2 = T_->pri[b2[1]];
         if (p1 < pr) { r = b1; pr = p1; }
         if (p2 < pr) { r = b2; }
         std::memset(r, 0, 16);
@@ -295,10 +364,20 @@ private:
         } else if (w0_) {
             w1_ = w0_; w0_ = 0;
         }
+#if PCM_WIDE
+        h_[0] = hc(c4_ & 0xffffff, 3);
+        h_[1] = hc(c4_, 4);
+        h_[2] = hc(c4_, (c8_ & 0xff) | 0x500);
+        h_[3] = hc(c4_, (c8_ & 0xffff) | 0x60000);
+        h_[4] = hc(hc(c4_, c8_), 8);
+        h_[5] = hc(w0_, w0_ ? 9 : (0x100 | c));
+        h_[6] = hc(w0_ ^ hc(w1_, 11), w0_ ? 10 : (0x200 | c));
+#else
         h_[0] = hc(c4_ & 0xffffff, 3);
         h_[1] = hc(c4_, 4);
         h_[2] = hc(c4_, (c8_ & 0xffff) | 0x60000);
         h_[3] = hc(w0_, w0_ ? 9 : (0x100 | c));
+#endif
         for (int i = 0; i < NH; ++i) prefetch_h(h_[i]);
         b1_ = t1b_ + (size_t)c * (17 * 16);
         b2_ = t2b_ + (size_t)(c4_ & 0xffff) * (17 * 16);
@@ -322,27 +401,40 @@ private:
     }
 
     void set_slots_nibble0() {
+#if PCM_WIDE
+        slot_[0] = t0b_; slot_[1] = b1_; slot_[2] = b2_;
+#else
         slot_[0] = b1_; slot_[1] = b2_;
-        for (int i = 0; i < NH; ++i) slot_[2 + i] = find(h_[i]);
+#endif
+        for (int i = 0; i < NH; ++i) slot_[ND + i] = find(h_[i]);
         for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + 1;
     }
     void set_slots_nibble1() {
         U32 nib = c0_ & 15;
         U32 hh[NH];
         for (int i = 0; i < NH; ++i) { hh[i] = hc(h_[i], nib + 16); prefetch_h(hh[i]); }
+#if PCM_WIDE
+        slot_[0] = t0b_ + 16 * (1 + nib); slot_[1] = b1_ + 16 * (1 + nib); slot_[2] = b2_ + 16 * (1 + nib);
+#else
         slot_[0] = b1_ + 16 * (1 + nib); slot_[1] = b2_ + 16 * (1 + nib);
-        for (int i = 0; i < NH; ++i) slot_[2 + i] = find(hh[i]);
+#endif
+        for (int i = 0; i < NH; ++i) slot_[ND + i] = find(hh[i]);
         for (int i = 0; i < NC; ++i) cp_[i] = slot_[i] + 1;
     }
 
     inline void predict() {
-        const Tabs &T = tabs();
-        for (int i = 0; i < NC; ++i) x_[i] = T.st[sm_[i].p(*cp_[i])];
+        const Tabs *T = T_;
+        for (int i = 0; i < NC; ++i) {
+            int s = *cp_[i];
+            st_[i] = s;
+            x_[i] = T->st[smt_[i][s] >> 20];
+        }
         int mq = 0;
         if (mlen_ > 0) {
             int eb = (mexp_ >> (7 - bitpos_)) & 1;
             int q = mlen_ < 16 ? (int)mlen_ : 16 + std::min(15, (int)(mlen_ - 16) >> 2);
-            x_[NC] = T.st[smm_.p(q * 2 + eb)];
+            mcx_ = q * 2 + eb;
+            x_[NC] = T->st[smm_[mcx_] >> 20];
             mq = 1 + (mlen_ >= 16) + eb * 2;
         } else {
             x_[NC] = 0;
@@ -354,31 +446,49 @@ private:
         ctx_ = (int)c0_;
         (void)mq;
 #endif
-        int s = dot8(x_, &w_[(size_t)ctx_ * NI]);
-        s = std::max(-2047, std::min(2047, s));
-        pm_ = T.sq[s + 2048];
+        int sa = dotn<NI>(x_, &w_[(size_t)ctx_ * NI]);
+        sa = std::max(-2047, std::min(2047, sa));
+        pa_ = T->sq[sa + 2048];
+#if PCM_MIX2
+        int seen = (st_[ND] != 0) + (st_[ND + 1] != 0) * 2 + (st_[ND + 2] != 0) * 4;
+        ctx2_ = (mlen_ > 0 ? 1 + (mlen_ >= 16) * 2 + ((mexp_ >> (7 - bitpos_)) & 1) : 0) * 8 + seen;
+        int sb = dotn<NI>(x_, &w2_[(size_t)ctx2_ * NI]);
+        sb = std::max(-2047, std::min(2047, sb));
+        pb_ = T->sq[sb + 2048];
+        int s = (sa + sb) >> 1;
+#else
+        int s = sa;
+#endif
+        pm_ = T->sq[s + 2048];
         U32 c1 = c4_ & 255;
-        int p1 = a1_.pp(pm_, (int)c0_, s);
         int p2 = a2_.pp(pm_, (int)((c0_ | (c1 << 8)) & 0xffff), s);
+#if PCM_APMS > 1
+        int p1 = a1_.pp(pm_, (int)c0_, s);
         int pr = (pm_ * 2 + p1 * 3 + p2 * 3 + 4) >> 3;
+#else
+        int pr = (pm_ + p2 * 3 + 2) >> 2;
+#endif
         pr_ = std::max(1, std::min(4095, pr));
     }
 
+    const Tabs *T_;
     U8 *buf_;
     U32 pos_ = 0;
     int hbits_, mbits_;
-    std::vector<U8> ht_, t2_, t1_;
+    ABuf ht_, t2_, t1_, t0_;
     std::vector<U32> mht_;
-    U8 *htb_, *t2b_, *t1b_;
+    U8 *htb_, *t2b_, *t1b_, *t0b_;
     U8 *b1_ = nullptr, *b2_ = nullptr;
     U8 *slot_[NC];
     U8 *cp_[NC];
+    int st_[NC];
     U32 h_[NH];
-    StateMap<256> sm_[NC];
-    StateMap<64> smm_;
-    std::vector<int> w_;
+    U32 smt_[NC][256];
+    U32 smm_[64];
+    int mcx_ = 0;
+    std::vector<int> w_, w2_;
     APM a1_, a2_;
-    const int *dt_;
+    int ctx2_ = 0, pa_ = 2048, pb_ = 2048;
     alignas(16) int x_[NI];
     int ctx_ = 0, pm_ = 2048, pr_ = 2048;
     U32 c0_ = 1, c4_ = 0, c8_ = 0, w0_ = 0, w1_ = 0;
@@ -419,29 +529,23 @@ struct Decoder {
     }
 };
 
-inline void compress_lane(const U8 *in, size_t n, std::vector<U8> &out, const Params &prm) {
-    std::vector<U8> hist(n + 8);
-    auto m = std::make_unique<Model>(hist.data(), prm);
+inline void encode_span(Model &m, const U8 *in, size_t n, std::vector<U8> &out) {
     Encoder enc(out);
     for (size_t i = 0; i < n; ++i) {
         U32 c = in[i];
         for (int j = 7; j >= 0; --j) {
             int y = (c >> j) & 1;
-            enc.code(y, m->p());
-            m->update(y);
+            enc.code(y, m.p());
+            m.update(y);
         }
     }
     enc.flush();
 }
-
-inline void decompress_lane(const U8 *src, size_t slen, U8 *out, size_t n, const Params &prm) {
-    std::vector<U8> hist(n + 8);
-    auto m = std::make_unique<Model>(hist.data(), prm);
+// Decodes n bytes; the model writes them into its own history buffer.
+inline void decode_span(Model &m, const U8 *src, size_t slen, size_t n) {
     Decoder dec(src, src + slen);
-    for (size_t i = 0; i < n; ++i) {
-        for (int j = 0; j < 8; ++j) m->update(dec.code(m->p()));
-        out[i] = hist[i];
-    }
+    for (size_t i = 0; i < n; ++i)
+        for (int j = 0; j < 8; ++j) m.update(dec.code(m.p()));
 }
 
 static inline void put64(std::vector<U8> &o, U64 v) { for (int i = 0; i < 8; ++i) o.push_back((U8)(v >> (8 * i))); }
@@ -449,59 +553,123 @@ static inline U64 get64(const U8 *p) { U64 v = 0; for (int i = 0; i < 8; ++i) v 
 
 inline int auto_hbits(size_t lane_bytes) {
     int b = 18;
-    while (b < 24 && ((size_t)1 << b) < lane_bytes / 2) ++b;
+    while (b < 23 && ((size_t)1 << b) < lane_bytes / 2) ++b;
     return b;
 }
 
-inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, int hbits = 0) {
+#ifndef PCM_HEAD
+#define PCM_HEAD (1u << 20)
+#endif
+
+// Lane layout shared by encoder and decoder.
+struct Layout {
+    int lanes = 0;
+    U64 n = 0, head = 0;
+    U64 lane_begin(int i) const { return head + (n - head) * (U64)i / (U64)lanes; }
+    U64 lane_end(int i) const { return head + (n - head) * (U64)(i + 1) / (U64)lanes; }
+};
+
+// Runs fn(i) for every lane on its own thread, lane 0 on the calling thread.
+template <class F>
+inline void run_lanes(int lanes, F &&fn) {
+    std::vector<std::thread> th;
+    for (int i = 1; i < lanes; ++i) th.emplace_back([&fn, i] { fn(i); });
+    fn(0);
+    for (auto &t : th) t.join();
+}
+
+// threads: number of lanes (one thread each).  head_bytes: serial warm-up span
+// whose trained model seeds every lane.
+inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, int hbits = 0, size_t head_bytes = PCM_HEAD) {
     std::vector<U8> out;
-    out.insert(out.end(), {'P', 'C', 'M', '1', 1});
+    out.insert(out.end(), {'P', 'C', 'M', '1', 2});
     if (lanes < 1) lanes = 1;
     if (lanes > 64) lanes = 64;
     if ((size_t)lanes > n / 65536 + 1) lanes = (int)(n / 65536 + 1);
     if (n == 0) lanes = 0;
+    Layout L;
+    L.lanes = lanes; L.n = n;
+    L.head = lanes > 1 ? std::min<U64>(head_bytes, n / 4) : 0;
     Params prm;
-    if (hbits <= 0) hbits = auto_hbits(lanes ? n / lanes : 0);
+    if (hbits <= 0) hbits = auto_hbits(lanes ? (size_t)(L.head + (n - L.head) / std::max(1, lanes)) : 0);
     prm.hbits = hbits;
     prm.mbits = std::min(22, std::max(16, hbits));
     out.push_back((U8)lanes);
     out.push_back((U8)prm.hbits);
     out.push_back((U8)prm.mbits);
     put64(out, n);
+    put64(out, L.head);
     if (lanes == 0) return out;
+    const size_t H = (size_t)L.head;
+    std::vector<std::vector<U8>> bufs(lanes);
+    for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
+    std::vector<std::unique_ptr<Model>> ms(lanes);
+    ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
+    std::vector<U8> hs;
+    if (H) encode_span(*ms[0], in, H, hs);
     std::vector<std::vector<U8>> parts(lanes);
-    std::vector<std::thread> th;
-    for (int i = 0; i < lanes; ++i) {
-        size_t a = n * i / lanes, b = n * (i + 1) / lanes;
+    std::atomic<int> cloned{0};
+    run_lanes(lanes, [&](int i) {
+        if (i > 0) {
+            std::memcpy(bufs[i].data(), in, H);
+            ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
+            cloned.fetch_add(1);
+        } else {
+            while (cloned.load() < lanes - 1) std::this_thread::yield();
+        }
+        size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
         parts[i].reserve((b - a) / 3 + 64);
-        th.emplace_back([&, i, a, b] { compress_lane(in + a, b - a, parts[i], prm); });
-    }
-    for (auto &t : th) t.join();
+        encode_span(*ms[i], in + a, b - a, parts[i]);
+        ms[i].reset();
+    });
+    put64(out, hs.size());
     for (int i = 0; i < lanes; ++i) put64(out, parts[i].size());
+    out.insert(out.end(), hs.begin(), hs.end());
     for (int i = 0; i < lanes; ++i) out.insert(out.end(), parts[i].begin(), parts[i].end());
     return out;
 }
 
 inline std::vector<U8> decompress(const U8 *src, size_t slen) {
-    if (slen < 16 || std::memcmp(src, "PCM1", 4) != 0 || src[4] != 1) throw std::runtime_error("pcm: bad header");
-    int lanes = src[5];
+    if (slen < 24 || std::memcmp(src, "PCM1", 4) != 0 || src[4] != 2) throw std::runtime_error("pcm: bad header");
+    Layout L;
+    L.lanes = src[5];
     Params prm;
     prm.hbits = src[6];
     prm.mbits = src[7];
-    U64 n = get64(src + 8);
-    std::vector<U8> out(n);
-    if (lanes == 0) return out;
-    if (slen < 16 + 8 * (size_t)lanes) throw std::runtime_error("pcm: truncated");
-    std::vector<U64> len(lanes), off(lanes);
-    U64 o = 16 + 8 * (U64)lanes;
-    for (int i = 0; i < lanes; ++i) { len[i] = get64(src + 16 + 8 * i); off[i] = o; o += len[i]; }
+    if (prm.hbits < 10 || prm.hbits > 28 || prm.mbits < 10 || prm.mbits > 28) throw std::runtime_error("pcm: bad params");
+    L.n = get64(src + 8);
+    L.head = get64(src + 16);
+    std::vector<U8> out((size_t)L.n);
+    if (L.lanes == 0) return out;
+    if (L.head > L.n) throw std::runtime_error("pcm: bad head");
+    const int lanes = L.lanes;
+    size_t hdr = 24 + 8 * (size_t)(lanes + 1);
+    if (slen < hdr) throw std::runtime_error("pcm: truncated");
+    std::vector<U64> len(lanes + 1), off(lanes + 1);
+    U64 o = hdr;
+    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + 24 + 8 * i); off[i] = o; o += len[i]; }
     if (o > slen) throw std::runtime_error("pcm: truncated");
-    std::vector<std::thread> th;
-    for (int i = 0; i < lanes; ++i) {
-        size_t a = n * i / lanes, b = n * (i + 1) / lanes;
-        th.emplace_back([&, i, a, b] { decompress_lane(src + off[i], len[i], out.data() + a, b - a, prm); });
-    }
-    for (auto &t : th) t.join();
+    const size_t H = (size_t)L.head;
+    std::vector<std::vector<U8>> bufs(lanes);
+    for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
+    std::vector<std::unique_ptr<Model>> ms(lanes);
+    ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
+    if (H) decode_span(*ms[0], src + off[0], (size_t)len[0], H);
+    std::memcpy(out.data(), bufs[0].data(), H);
+    std::atomic<int> cloned{0};
+    run_lanes(lanes, [&](int i) {
+        if (i > 0) {
+            std::memcpy(bufs[i].data(), bufs[0].data(), H);
+            ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
+            cloned.fetch_add(1);
+        } else {
+            while (cloned.load() < lanes - 1) std::this_thread::yield();
+        }
+        size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
+        decode_span(*ms[i], src + off[i + 1], (size_t)len[i + 1], b - a);
+        std::memcpy(out.data() + a, bufs[i].data() + H, b - a);
+        ms[i].reset();
+    });
     return out;
 }
 
