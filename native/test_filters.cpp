@@ -1700,6 +1700,25 @@ static void test_pdf_flate_canonical_mode() {
     }
     CHECK(canonical_roundtrips == 18, "all zlib level/memLevel canonical presets roundtrip");
 
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        const uint32_t token_limit = variant == 0 ? 4096u : 32768u;
+        const uint8_t expected_preset = variant == 0 ? 18 : 19;
+        const size_t payload_size = variant == 0 ? 6000 : 40000;
+        const std::vector<uint8_t> randomish = make_pdf_randomish_payload(payload_size);
+        const std::vector<uint8_t> zsplit = make_canonical_pdf_zlib(randomish, 6, 8, token_limit);
+        const std::vector<uint8_t> split_pdf = make_pdf_stream_document(zsplit, false, false, false);
+        pipr_pdf_flate::UnwrapResult xuw = pipr_pdf_flate::unwrap_pdf(split_pdf);
+        PdfuTestLayout split_layout;
+        CHECK(xuw.ok && xuw.stats.metadata_bytes == 2 &&
+              parse_pdfu_one_stream_test(xuw.data, split_layout) &&
+              split_layout.metadata_size == 2 &&
+              xuw.data[split_layout.metadata_pos + 1] == expected_preset,
+              "extended canonical token-split preset recognized");
+        pipr_pdf_flate::RewrapResult xrw = xuw.ok ? pipr_pdf_flate::rewrap_pdf(xuw.data) : pipr_pdf_flate::RewrapResult{};
+        CHECK(xrw.ok && xrw.data == split_pdf,
+              "extended canonical token-split preset bit-exact roundtrip");
+    }
+
     const std::vector<uint8_t> canonical_pdf = make_pdf_stream_document(z9, false, false, false);
     pipr_filters::ApplyResult ar = pipr_filters::apply(canonical_pdf);
     std::vector<uint8_t> out;
