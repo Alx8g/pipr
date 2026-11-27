@@ -1070,6 +1070,20 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 error = wenc.error;
                 return false;
             }
+            // Cheap gate: when the transform removes more than a quarter of the
+            // symbols the input is word-dominated text and the transformed encode
+            // wins (enwik8 -4%, enwik9 63% of symbols); skip the comparison encode
+            // of the raw input instead of compressing large text twice.
+            const bool wrt_clear_win = !have_encoded && wbuf.size() < raw.size() / 4u * 3u;
+            if (wrt_clear_win) {
+                engine_input = std::move(wbuf);
+                engine_data = &engine_input;
+                filter_meta.assign({'W', 'R', 'T', 'F'});
+                encoded = std::move(wenc);
+                use_filters = true;
+                fallback = false;
+                have_encoded = true;
+            } else {
             if (!have_encoded) {
                 encoded = encode_backend(mode, raw, threads);
                 if (!encoded.ok) {
@@ -1086,6 +1100,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 encoded = std::move(wenc);
                 use_filters = true;
                 fallback = false;
+            }
             }
         }
     }
