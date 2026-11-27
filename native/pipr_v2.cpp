@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <thread>
@@ -76,7 +77,7 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #endif
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Swift = 4, Hutter = 5 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6, Cmx = 7, Swift = 8 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6, Cmx = 7, Swift = 8, Auto = 9, Smallest = 10 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -167,6 +168,8 @@ inline const char *mode_name(Mode mode) noexcept {
         case Mode::Hutter: return "hutter";
         case Mode::Cmx: return "cmx";
         case Mode::Swift: return "swift";
+        case Mode::Auto: return "auto";
+        case Mode::Smallest: return "smallest";
     }
     return "unknown";
 }
@@ -227,6 +230,8 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         case Mode::Hutter: return Backend::Hutter;
         case Mode::Cmx: return Backend::Balanced;
         case Mode::Swift: return Backend::Swift;
+        case Mode::Auto: return Backend::Balanced;
+        case Mode::Smallest: return Backend::Balanced;
     }
     return Backend::Balanced;
 }
@@ -715,6 +720,89 @@ inline bool swift_looks_like_text(const std::vector<uint8_t> &in) noexcept {
         if ((c >= 32 && c < 127) || c == '\n' || c == '\r' || c == '\t' || c >= 0x80) ++texty;
     }
     return texty * 100 >= seen * 97;
+}
+
+
+struct InputProfile {
+    bool text = false;
+    bool compressed_container = false;
+    bool tar = false;
+    double entropy = 0.0;
+    double probe_ratio = 1.0;
+};
+
+inline bool has_magic(const std::vector<uint8_t> &v, const std::initializer_list<uint8_t> magic) noexcept {
+    return v.size() >= magic.size() && std::equal(magic.begin(), magic.end(), v.begin());
+}
+
+inline InputProfile profile_input(const std::vector<uint8_t> &raw) {
+    InputProfile p;
+    if (raw.empty()) return p;
+    p.text = pipr_tcm::text_like(raw.data(), raw.size()) || swift_looks_like_text(raw);
+    p.tar = raw.size() > 512 && std::memcmp(raw.data() + 257, "ustar", 5) == 0;
+    p.compressed_container =
+        has_magic(raw, {0x1f, 0x8b}) || has_magic(raw, {'P', 'K', 3, 4}) ||
+        has_magic(raw, {0xfd, '7', 'z', 'X', 'Z', 0}) || has_magic(raw, {0x28, 0xb5, 0x2f, 0xfd}) ||
+        has_magic(raw, {'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}) || has_magic(raw, {0xff, 0xd8, 0xff}) ||
+        has_magic(raw, {0x89, 'P', 'N', 'G'}) || has_magic(raw, {'f', 't', 'y', 'p'}) ||
+        (raw.size() > 12 && std::memcmp(raw.data() + 4, "ftyp", 4) == 0) ||
+        has_magic(raw, {'R', 'I', 'F', 'F'}) || has_magic(raw, {'P', 'P', 'R', '2'});
+
+    constexpr size_t kProbeBytes = 256u * 1024u;
+    constexpr size_t kPieces = 4;
+    const size_t probe_len = std::min(raw.size(), kProbeBytes);
+    std::vector<uint8_t> probe;
+    probe.reserve(probe_len);
+    if (raw.size() <= kProbeBytes) {
+        probe.assign(raw.begin(), raw.end());
+    } else {
+        const size_t piece = probe_len / kPieces;
+        for (size_t i = 0; i < kPieces; ++i) {
+            const size_t pos = raw.size() <= piece ? 0 : ((raw.size() - piece) * i) / (kPieces - 1);
+            probe.insert(probe.end(), raw.begin() + (ptrdiff_t)pos, raw.begin() + (ptrdiff_t)(pos + piece));
+        }
+    }
+    if (!probe.empty()) {
+        std::array<uint64_t, 256> freq{};
+        for (uint8_t c : probe) ++freq[c];
+        for (uint64_t n : freq) {
+            if (!n) continue;
+            const double q = (double)n / (double)probe.size();
+            p.entropy -= q * std::log2(q);
+        }
+        pipr_lzp::CompressResult r = pipr_lzp::compress_buffer(probe.data(), probe.size(), 1, 0);
+        if (r.ok) p.probe_ratio = (double)r.archive.size() / (double)probe.size();
+    }
+    return p;
+}
+
+inline const char *auto_route_debug_name(Mode mode) noexcept { return mode_name(mode); }
+
+inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw) {
+    if (requested != Mode::Auto && requested != Mode::Smallest) return requested;
+    if (raw.empty()) return Mode::Fast;
+    const InputProfile p = profile_input(raw);
+    const bool incompressible = p.probe_ratio > 0.92 || (p.compressed_container && p.probe_ratio > 0.80);
+    const bool compressible = p.probe_ratio < 0.88;
+    constexpr size_t MiB = 1024u * 1024u;
+
+    if (p.text) {
+        if (requested == Mode::Smallest) return raw.size() <= 2u * MiB ? Mode::Max : Mode::Swift;
+        return raw.size() < 128u * 1024u ? Mode::Cmx : Mode::Swift;
+    }
+    if (incompressible) return Mode::Fast;
+
+    if (requested == Mode::Smallest) {
+        if (raw.size() <= 64u * MiB && compressible) return Mode::Balanced;
+        return Mode::Fast;
+    }
+
+    // Automatic is deliberately a time-aware middle policy: use the lean CM
+    // pipeline where its ratio advantage is large, use turbo for moderately
+    // compressible small inputs, and fall back to the fast engine for large or
+    // weakly compressible data.
+    if (compressible && raw.size() <= 8u * MiB) return Mode::Turbo;
+    return Mode::Fast;
 }
 
 inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &input, int threads) {
@@ -1340,7 +1428,7 @@ inline void print_decode_summary(const DecodedArchive &dec, uint64_t archive_siz
 }
 
 struct CliOptions {
-    Mode mode = Mode::Balanced;
+    Mode mode = Mode::Auto;
     int threads = 0;
     bool no_filter = false;
     bool neural = false;
@@ -1363,8 +1451,10 @@ inline void usage(const char *argv0) {
         "  %s t [options] <archive.pipr>\n"
         "\n"
         "Compression modes:\n"
-        "  -1, --mode fast       NCTR-Deflate + U16RASTER + LZP/PPM fast engine\n"
-        "  -2, --mode balanced   NCTR-X + deep context-mixing engine (default)\n"
+        "  -1, --mode fast       fast engine: minimum latency\n"
+        "      --mode auto        automatic expert routing (default)\n"
+        "      --mode smallest    maximum practical compression\n"
+        "  -2, --mode balanced   NCTR-X + deep context-mixing engine\n"
         "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"
         "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
@@ -1402,7 +1492,9 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         }
         return argv[++i];
     };
-    if (a == "-1") opt.mode = Mode::Fast;
+    if (a == "-1" || a == "--fast") opt.mode = Mode::Fast;
+    else if (a == "--auto" || a == "--automatic") opt.mode = Mode::Auto;
+    else if (a == "--smallest" || a == "--small" || a == "--best") opt.mode = Mode::Smallest;
     else if (a == "-2") opt.mode = Mode::Balanced;
     else if (a == "-3" || a == "-7" || a == "-8") opt.mode = Mode::Ultra;
     else if (a == "-9") opt.mode = Mode::Max;
@@ -1414,6 +1506,8 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         if (!v) return false;
         const std::string m = v;
         if (m == "fast") opt.mode = Mode::Fast;
+        else if (m == "auto" || m == "automatic") opt.mode = Mode::Auto;
+        else if (m == "smallest" || m == "small" || m == "best") opt.mode = Mode::Smallest;
         else if (m == "balanced") opt.mode = Mode::Balanced;
         else if (m == "ultra") opt.mode = Mode::Ultra;
         else if (m == "max") opt.mode = Mode::Max;
@@ -1595,10 +1689,14 @@ inline int cmd_compress(int argc, char **argv) {
         file_count = 1;
     }
 
-    int threads = opt.threads ? opt.threads : auto_threads(raw.size(), solid, opt.mode);
+    const Mode requested_mode = opt.mode;
+    const Mode effective_mode = resolve_user_mode(requested_mode, raw);
+    if (!opt.quiet && requested_mode != effective_mode)
+        std::fprintf(stderr, "pipr: %s selected %s backend\n", mode_name(requested_mode), auto_route_debug_name(effective_mode));
+    int threads = opt.threads ? opt.threads : auto_threads(raw.size(), solid, effective_mode);
     std::vector<uint8_t> archive;
     CompressStats st;
-    if (!compress_raw_stream(raw, solid, opt.mode, threads, !opt.no_filter,
+    if (!compress_raw_stream(raw, solid, effective_mode, threads, !opt.no_filter,
                                 solid && !opt.no_filter ? solid_bypass_size : 0, archive, st, error,
                                 have_input_hash ? &input_sha : nullptr,
                                 have_input_hash ? &input_crc : nullptr)) {

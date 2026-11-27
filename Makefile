@@ -50,7 +50,7 @@ NCTR_TEST_DEPS := native/nctr_test.cpp native/nctr_codec.hpp native/nctr_deflate
 TOOL_BINS := $(BUILD_DIR)/pipr $(BUILD_DIR)/exp_lzpfinal $(BUILD_DIR)/exp_fastcm $(BUILD_DIR)/exp_fusion
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
 
-.PHONY: all tools test asan clean
+.PHONY: all tools test asan app dmg clean
 .DELETE_ON_ERROR:
 
 all: pipr
@@ -83,6 +83,16 @@ $(BUILD_DIR)/nctr_test: $(NCTR_TEST_DEPS) | $(BUILD_DIR)
 
 $(BUILD_DIR)/test_pipr_v2: $(TEST_PIPR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/test_pipr_v2.cpp -o $@ $(LDFLAGS)
+
+app: pipr
+	./app/build-app.sh
+
+dmg: app
+	rm -f build/pipr-mvp.dmg
+	rm -rf build/dmgroot
+	mkdir -p build/dmgroot
+	cp -R build/pipr.app build/dmgroot/pipr.app
+	diskutil image create from --format UDZO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
 
 test: pipr $(TEST_BINS)
 	$(BUILD_DIR)/test_filters

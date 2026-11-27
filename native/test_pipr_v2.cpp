@@ -915,6 +915,42 @@ int main(int argc, char **argv) {
         }
     }
 
+    // User-facing automatic routing.  Auto/smallest are promises, not wire
+    // backends: archives remain self-describing and decode without a mode flag.
+    {
+        const fs::path auto_arc = small / "hello.auto.pipr";
+        const fs::path auto_out = small / "hello.auto.out";
+        CmdResult c = run_pipr(pipr, "c --mode auto " + shell_quote(small / "hello.txt") + " " + shell_quote(auto_arc));
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(auto_arc) + " " + shell_quote(auto_out));
+        expect(c.rc == 0 && d.rc == 0 && compare_files(small / "hello.txt", auto_out) &&
+                   contains(c.output, "auto selected"),
+               "auto-roundtrip-text");
+
+        std::vector<uint8_t> rnd(128 * 1024);
+        uint64_t x = 0x9e3779b97f4a7c15ull;
+        for (uint8_t &b : rnd) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            b = (uint8_t)x;
+        }
+        const fs::path rnd_in = small / "random128k.bin";
+        write_bytes(rnd_in, rnd);
+        const fs::path small_arc = small / "random.smallest.pipr";
+        const fs::path small_out = small / "random.smallest.out";
+        CmdResult sc = run_pipr(pipr, "c --mode smallest " + shell_quote(rnd_in) + " " + shell_quote(small_arc));
+        CmdResult sd = run_pipr(pipr, "d -q " + shell_quote(small_arc) + " " + shell_quote(small_out));
+        expect(sc.rc == 0 && sd.rc == 0 && compare_files(rnd_in, small_out) &&
+                   contains(sc.output, "smallest selected fast backend"),
+               "smallest-random-routes-fast");
+
+        const fs::path default_arc = small / "hello.default.pipr";
+        const fs::path default_out = small / "hello.default.out";
+        CmdResult dc = run_pipr(pipr, "c " + shell_quote(small / "hello.txt") + " " + shell_quote(default_arc));
+        CmdResult dd = run_pipr(pipr, "d -q " + shell_quote(default_arc) + " " + shell_quote(default_out));
+        expect(dc.rc == 0 && dd.rc == 0 && compare_files(small / "hello.txt", default_out) &&
+                   contains(dc.output, "auto selected"),
+               "default-mode-is-auto");
+    }
+
     // Neural ultra/max product modes: tiny inputs keep these end-to-end tests
     // fast while still exercising archive self-description, aliases, piping,
     // solid extraction, metadata display, and corruption rejection.

@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 native/exp_fusion
+
+# Local build products
+build/
+/pipr
