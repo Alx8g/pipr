@@ -23,6 +23,7 @@
 #include "nctr_codec.hpp"
 #include "pipr_qrecord.hpp"
 #include "pipr_raster2d.hpp"
+#include "pipr_varrec.hpp"
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -113,21 +114,8 @@ public:
     inline const T *data() const noexcept { return ptr_; }
     inline size_t size() const noexcept { return n_; }
 private:
-    static inline bool nonzero_entry(const T &v) noexcept {
-        const unsigned char *p = reinterpret_cast<const unsigned char *>(&v);
-        size_t i = 0;
-        for (; i + 8 <= sizeof(T); i += 8) {
-            uint64_t w;
-            std::memcpy(&w, p + i, 8);
-            if (w != 0) return true;
-        }
-        for (; i < sizeof(T); ++i) if (p[i] != 0) return true;
-        return false;
-    }
     void sparse_copy_from(const ZeroBuf &o) noexcept {
-        for (size_t i = 0; i < n_; ++i) {
-            if (nonzero_entry(o.ptr_[i])) ptr_[i] = o.ptr_[i];
-        }
+        if (n_) std::memcpy(ptr_, o.ptr_, n_ * sizeof(T));
     }
 
     T *ptr_ = nullptr;
@@ -1144,7 +1132,7 @@ private:
     uint64_t ctx8_ = 0;
 };
 
-static constexpr int NUM_MODELS = 16;
+static constexpr int NUM_MODELS = 13;
 
 class Mixer {
 public:
@@ -1156,15 +1144,14 @@ public:
         const int16_t *w = &weights_[cx * NUM_MODELS];
         int32_t sum = 0;
 #if PIPR_NEON
-        int16x8_t x0 = vld1q_s16(inputs);
-        int16x8_t w0 = vld1q_s16(w);
-        int16x8_t x1 = vld1q_s16(inputs + 8);
-        int16x8_t w1 = vld1q_s16(w + 8);
-        int32x4_t acc = vmull_s16(vget_low_s16(x0), vget_low_s16(w0));
-        acc = vmlal_s16(acc, vget_high_s16(x0), vget_high_s16(w0));
-        acc = vmlal_s16(acc, vget_low_s16(x1), vget_low_s16(w1));
-        acc = vmlal_s16(acc, vget_high_s16(x1), vget_high_s16(w1));
-        sum = vaddvq_s32(acc);
+        const int16x8_t x0 = vld1q_s16(inputs);
+        const int16x8_t w0 = vld1q_s16(w);
+        const int16x4_t x1 = vld1_s16(inputs + 8);
+        const int16x4_t w1 = vld1_s16(w + 8);
+        int32x4_t acc0 = vmull_s16(vget_low_s16(x0), vget_low_s16(w0));
+        int32x4_t acc1 = vmull_s16(vget_high_s16(x0), vget_high_s16(w0));
+        acc0 = vmlal_s16(acc0, x1, w1);
+        sum = vaddvq_s32(vaddq_s32(acc0, acc1)) + (int32_t)inputs[12] * (int32_t)w[12];
 #else
         for (int i = 0; i < NUM_MODELS; ++i) {
             sum += (int32_t)inputs[i] * (int32_t)w[i];
@@ -1182,15 +1169,30 @@ public:
         if (err == 0) return;
         int16_t *w = &weights_[cxt_ * NUM_MODELS];
 #if PIPR_NEON
-        int32x4_t verr = vdupq_n_s32(err);
-        for (int k = 0; k < 2; ++k) {
-            int16x8_t xv = vld1q_s16(inputs + k * 8);
-            int16x8_t wv = vld1q_s16(w + k * 8);
-            int32x4_t lo = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(xv)), verr), 10);
-            int32x4_t hi = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_high_s16(xv)), verr), 10);
-            int16x8_t delta = vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
+        const int32x4_t verr = vdupq_n_s32(err);
+        {
+            const int16x8_t xv = vld1q_s16(inputs);
+            int16x8_t wv = vld1q_s16(w);
+            const int32x4_t lo = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(xv)), verr), 10);
+            const int32x4_t hi = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_high_s16(xv)), verr), 10);
+            const int16x8_t delta = vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
             wv = vqaddq_s16(wv, delta);
-            vst1q_s16(w + k * 8, wv);
+            vst1q_s16(w, wv);
+        }
+        {
+            const int16x4_t xv = vld1_s16(inputs + 8);
+            int16x4_t wv = vld1_s16(w + 8);
+            const int32x4_t d32 = vshrq_n_s32(vmulq_s32(vmovl_s16(xv), verr), 10);
+            const int16x4_t delta = vqmovn_s32(d32);
+            wv = vqadd_s16(wv, delta);
+            vst1_s16(w + 8, wv);
+        }
+        {
+            const int32_t delta = ((int32_t)inputs[12] * err) >> 10;
+            int32_t nw = (int32_t)w[12] + delta;
+            if (nw < -32768) nw = -32768;
+            if (nw > 32767) nw = 32767;
+            w[12] = (int16_t)nw;
         }
 #else
         for (int i = 0; i < NUM_MODELS; ++i) {
@@ -1777,15 +1779,13 @@ public:
         in_[5]  = G_TAB.stretch12[o6_.predict(nib_ctx)];
         in_[6]  = G_TAB.stretch12[o8_.predict(nib_ctx)];
         in_[7]  = G_TAB.stretch12[word0_.predict(nib_ctx)];
-        in_[8]  = 0;
         const bool raw_stream = (dict_ == nullptr);
-        in_[9]  = raw_stream ? G_TAB.stretch12[ibword_.p12(bit_idx, c0_)] : 0;
-        in_[10] = raw_stream ? 0 : G_TAB.stretch12[ibo2_.p12(bit_idx, c0_)];
-        in_[11] = G_TAB.stretch12[match_.predict(bit_idx)];
-        in_[12] = 0;
-        in_[13] = raw_stream ? 0 : G_TAB.stretch12[sp13_.predict(nib_ctx)];
-        in_[14] = G_TAB.stretch12[ppmd_.bit_p12(bit_idx, c0_)];
-        in_[15] = raw_stream ? 0 : G_TAB.stretch12[o12_.predict(nib_ctx)];
+        in_[8]  = raw_stream ? G_TAB.stretch12[ibword_.p12(bit_idx, c0_)]
+                             : G_TAB.stretch12[ibo2_.p12(bit_idx, c0_)];
+        in_[9]  = G_TAB.stretch12[match_.predict(bit_idx)];
+        in_[10] = raw_stream ? 0 : G_TAB.stretch12[sp13_.predict(nib_ctx)];
+        in_[11] = G_TAB.stretch12[ppmd_.bit_p12(bit_idx, c0_)];
+        in_[12] = raw_stream ? 0 : G_TAB.stretch12[o12_.predict(nib_ctx)];
 
         int ml = match_.length();
         int mb = dict_
@@ -3584,12 +3584,12 @@ static bool read_varint(const uint8_t *p, size_t len, size_t &off, uint32_t &out
     return false;
 }
 
-enum : uint8_t { METHOD_CM=0, METHOD_STORE=1, METHOD_RLE=2, METHOD_U16RASTER=3, METHOD_NCTR=4, METHOD_COLUMNAR=5, METHOD_QRECORD=6, METHOD_RASTER2D=8 };
+enum : uint8_t { METHOD_CM=0, METHOD_STORE=1, METHOD_RLE=2, METHOD_U16RASTER=3, METHOD_NCTR=4, METHOD_COLUMNAR=5, METHOD_QRECORD=6, METHOD_RASTER2D=8, METHOD_VARREC=9 };
 
 static inline bool method_known(uint8_t method) noexcept {
     return method == METHOD_CM || method == METHOD_STORE || method == METHOD_RLE ||
            method == METHOD_U16RASTER || method == METHOD_NCTR || method == METHOD_COLUMNAR ||
-           method == METHOD_QRECORD || method == METHOD_RASTER2D;
+           method == METHOD_QRECORD || method == METHOD_RASTER2D || method == METHOD_VARREC;
 }
 
 static inline bool compressed_block_geometry_ok(uint8_t method, uint32_t raw_len, uint32_t comp_len) noexcept {
@@ -5254,6 +5254,32 @@ static bool decompress_nctr_block(const uint8_t *in, size_t in_len, uint8_t *out
 }
 
 
+static std::vector<uint8_t> compress_varrec_block(const uint8_t *in, uint32_t len, int level) {
+    namespace vr = pipr_fusion::varrec;
+    vr::Detected det = vr::detect(in, len);
+    if (det.frames.empty()) return {};
+    std::vector<uint8_t> xfm;
+    if (!vr::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
+    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, nullptr, 0, 7, 7);
+    std::vector<uint8_t> out;
+    out.reserve(cm.size() + 64 + det.ops.size() * 32);
+    vr::serialize_header(out, det, (uint32_t)xfm.size());
+    out.insert(out.end(), cm.begin(), cm.end());
+    return out;
+}
+
+static bool decompress_varrec_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level) {
+    namespace vr = pipr_fusion::varrec;
+    vr::PayloadInfo info;
+    if (!vr::parse_header(in, in_len, info) || info.header_len >= in_len) return false;
+    const uint64_t max_xfm = (uint64_t)raw_len * 8 + 8192;
+    if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
+    std::vector<uint8_t> xfm(info.xfm_len);
+    if (!decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
+                          level, nullptr, 0, 7, 7)) return false;
+    return vr::inverse_transform(xfm.data(), xfm.size(), raw_len, info, out);
+}
+
 // Conservative structured-domain probe used before committing a serial warm
 // seed.  CM seeding helps text-like data, but would needlessly force the seed
 // prefix of U16/NCTR/record data through the slow byte mixer.  Detection
@@ -5310,6 +5336,8 @@ static EncodedBlock encode_block_auto(const uint8_t *in, uint32_t len, int level
         }
         std::vector<uint8_t> nc=compress_nctr_block(in,len,level);
         if(!nc.empty()) return {METHOD_NCTR,std::move(nc)};
+        std::vector<uint8_t> vr=compress_varrec_block(in,len,level);
+        if(!vr.empty() && vr.size()*2<len) return {METHOD_VARREC,std::move(vr)};
     }
     std::vector<uint8_t> cm=compress_block(in,len,level,dict,cm_bits,lr_shift,apm_rate);
     if(!borderline_raster.empty() && borderline_raster.size()<cm.size()) return {METHOD_RASTER2D,std::move(borderline_raster)};
@@ -5324,6 +5352,7 @@ static bool decode_block_auto(uint8_t method,const uint8_t *in,size_t in_len,uin
     if(method==METHOD_COLUMNAR) return decompress_columnar_block(in,in_len,out,raw_len);
     if(method==METHOD_QRECORD) return decompress_qrecord_block(in,in_len,out,raw_len);
     if(method==METHOD_RASTER2D) return pipr_raster2d::decompress_raster(in,in_len,out,raw_len);
+    if(method==METHOD_VARREC) return decompress_varrec_block(in,in_len,out,raw_len,level);
     if(method!=METHOD_CM) return false;
     return decompress_block(in,in_len,out,raw_len,level,dict,cm_bits,lr_shift,apm_rate);
 }
@@ -5368,6 +5397,8 @@ static EncodedBlock encode_block_auto_seeded(const uint8_t *seed, uint32_t seed_
         }
         std::vector<uint8_t> nc=compress_nctr_block(in,len,level);
         if(!nc.empty()) return {METHOD_NCTR,std::move(nc)};
+        std::vector<uint8_t> vr=compress_varrec_block(in,len,level);
+        if(!vr.empty() && vr.size()*2<len) return {METHOD_VARREC,std::move(vr)};
     }
     std::vector<uint8_t> cm=compress_block_seeded(seed,seed_len,in,len,seed_pred);
     if(!borderline_raster.empty() && borderline_raster.size()<cm.size()) return {METHOD_RASTER2D,std::move(borderline_raster)};
@@ -6321,6 +6352,10 @@ static bool compress_memory_impl(const std::vector<uint8_t> &data,
                                  const XfmConfig &cfg, CompressResult &result,
                                  bool verbose) {
     uint64_t fsize = (uint64_t)data.size();
+    if (fsize >= PIPR_FASTCM_MAX_DECODE_BYTES) {
+        std::fprintf(stderr, "input exceeds exp_fastcm decode limit\n");
+        return false;
+    }
 
     auto t0 = std::chrono::steady_clock::now();
 
