@@ -673,7 +673,11 @@ inline void encode_dynamic_header(BitWriter &bw, const DynamicHeader &h,
     dist_table = HuffmanTable(h.dist_lengths, "dynamic distance");
 }
 
+inline bool is_predictive_deflate_parse(const ParseResult &parsed);
+inline std::vector<uint8_t> encode_predictive_deflate(const ParseResult &parsed);
+
 inline std::vector<uint8_t> encode_deflate(const ParseResult &parsed) {
+    if (is_predictive_deflate_parse(parsed)) return encode_predictive_deflate(parsed);
     BitWriter bw;
     for (const Block &block : parsed.blocks) {
         bw.write_bits(block.bfinal, 1);
@@ -739,6 +743,674 @@ inline std::vector<uint8_t> reconstruct_output(const ParseResult &parsed, uint64
 
 
 // ---------------------------------------------------------------------------
+// Deterministic canonical DEFLATE encoder presets (zlib-compatible)
+// ---------------------------------------------------------------------------
+namespace zdeflate {
+
+
+struct ZBitWriter {
+    std::vector<uint8_t> out;
+    uint32_t buf = 0;
+    int valid = 0;
+    void put_byte(uint8_t b) { out.push_back(b); }
+    void put_short(uint16_t w) { put_byte((uint8_t)w); put_byte((uint8_t)(w >> 8)); }
+    void send_bits(uint32_t value, int length) {
+        if (valid > 16 - length) {
+            buf |= value << valid;
+            put_short((uint16_t)buf);
+            buf = (uint16_t)(value >> (16 - valid));
+            valid += length - 16;
+        } else {
+            buf |= value << valid;
+            valid += length;
+        }
+    }
+    void windup() {
+        if (valid > 8) put_short((uint16_t)buf);
+        else if (valid > 0) put_byte((uint8_t)buf);
+        buf = 0; valid = 0;
+    }
+};
+
+struct ZCT {
+    uint16_t freq = 0;
+    uint16_t code = 0;
+    uint16_t dad = 0;
+    uint16_t len = 0;
+};
+
+class ZlibExact {
+public:
+    static constexpr int MIN_MATCH = 3;
+    static constexpr int MAX_MATCH = 258;
+    static constexpr int MIN_LOOKAHEAD = MAX_MATCH + MIN_MATCH + 1;
+    static constexpr int L_CODES = 286;
+    static constexpr int D_CODES = 30;
+    static constexpr int BL_CODES = 19;
+    static constexpr int HEAP_SIZE = 2 * L_CODES + 1;
+    static constexpr int MAX_BITS = 15;
+    static constexpr int MAX_BL_BITS = 7;
+    static constexpr int END_BLOCK = 256;
+    static constexpr int TOO_FAR = 4096;
+
+    static constexpr std::array<int, 29> extra_lbits = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    };
+    static constexpr std::array<int, 30> extra_dbits = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13
+    };
+    static constexpr std::array<int, 19> extra_blbits = {
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,7
+    };
+    static constexpr std::array<int, 19> bl_order = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+
+    explicit ZlibExact(int level = 6, int mem_level = 8, uint32_t token_limit = 0) : token_limit_(token_limit) {
+        static constexpr uint16_t good[10] = {0,4,4,4,4,8,8,8,32,32};
+        static constexpr uint16_t lazy[10] = {0,4,5,6,4,16,16,32,128,258};
+        static constexpr uint16_t nice[10] = {0,8,16,32,16,32,128,128,258,258};
+        static constexpr uint16_t chain[10] = {0,4,8,32,16,32,128,256,1024,4096};
+        good_match_ = good[level];
+        max_lazy_ = lazy[level];
+        nice_match_ = nice[level];
+        max_chain_ = chain[level];
+        w_bits_ = 15;
+        w_size_ = 1u << w_bits_;
+        w_mask_ = w_size_ - 1;
+        max_dist_ = w_size_ - MIN_LOOKAHEAD;
+        hash_bits_ = (unsigned)mem_level + 7;
+        hash_size_ = 1u << hash_bits_;
+        hash_mask_ = hash_size_ - 1;
+        hash_shift_ = (hash_bits_ + MIN_MATCH - 1) / MIN_MATCH;
+        lit_bufsize_ = 1u << (mem_level + 6);
+        sym_end_ = (lit_bufsize_ - 1) * 3;
+        head_.assign(hash_size_, 0);
+        prev_.assign(w_size_, 0);
+        length_code_.fill(0);
+        dist_code_.fill(0);
+        int length = 0;
+        for (int code = 0; code < 28; ++code) {
+            base_length_[code] = length;
+            for (int n = 0; n < (1 << extra_lbits[code]); ++n) length_code_[length++] = (uint8_t)code;
+        }
+        length_code_[255] = 28;
+        base_length_[28] = 258;
+        int dist = 0;
+        for (int code = 0; code < 16; ++code) {
+            base_dist_[code] = dist;
+            for (int n = 0; n < (1 << extra_dbits[code]); ++n) dist_code_[dist++] = (uint8_t)code;
+        }
+        dist >>= 7;
+        for (int code = 16; code < 30; ++code) {
+            base_dist_[code] = dist << 7;
+            for (int n = 0; n < (1 << (extra_dbits[code] - 7)); ++n) dist_code_[256 + dist++] = (uint8_t)code;
+        }
+        static_l_len_.fill(0);
+        for (int i = 0; i <= 143; ++i) static_l_len_[i] = 8;
+        for (int i = 144; i <= 255; ++i) static_l_len_[i] = 9;
+        for (int i = 256; i <= 279; ++i) static_l_len_[i] = 7;
+        for (int i = 280; i <= 287; ++i) static_l_len_[i] = 8;
+        static_l_code_.fill(0);
+        std::array<uint16_t, 16> blcount{};
+        for (int i = 0; i <= 287; ++i) ++blcount[static_l_len_[i]];
+        std::array<uint16_t, 16> next{};
+        uint32_t code = 0;
+        for (int bits = 1; bits <= 15; ++bits) {
+            code = (code + blcount[bits - 1]) << 1;
+            next[bits] = (uint16_t)code;
+        }
+        for (int i = 0; i <= 287; ++i) {
+            int len = static_l_len_[i];
+            static_l_code_[i] = reverse(next[len]++, len);
+        }
+        for (int i = 0; i < 30; ++i) {
+            static_d_len_[i] = 5;
+            static_d_code_[i] = reverse((uint32_t)i, 5);
+        }
+    }
+
+    std::vector<uint8_t> compress(const uint8_t *data, size_t size) {
+        in_ = data;
+        in_size_ = size;
+        bw_.out.clear(); bw_.buf = 0; bw_.valid = 0;
+        std::fill(head_.begin(), head_.end(), 0);
+        strstart_ = 0;
+        block_start_ = 0;
+        match_length_ = prev_length_ = MIN_MATCH - 1;
+        match_start_ = prev_match_ = 0;
+        match_available_ = false;
+        ins_h_ = 0;
+        if (size >= 2) {
+            ins_h_ = in_[0];
+            update_hash(in_[1]);
+        }
+        init_block();
+        slow_finish();
+        return bw_.out;
+    }
+
+private:
+    unsigned good_match_ = 0, max_lazy_ = 0, nice_match_ = 0, max_chain_ = 0;
+    unsigned w_bits_ = 15, w_size_ = 32768, w_mask_ = 32767, max_dist_ = 32506;
+    unsigned hash_bits_ = 15, hash_size_ = 32768, hash_mask_ = 32767, hash_shift_ = 5;
+    unsigned lit_bufsize_ = 16384, sym_end_ = 49149;
+    uint32_t token_limit_ = 0;
+    const uint8_t *in_ = nullptr;
+    size_t in_size_ = 0;
+    uint32_t strstart_ = 0;
+    int64_t block_start_ = 0;
+    uint32_t match_length_ = 2, prev_length_ = 2;
+    uint32_t match_start_ = 0, prev_match_ = 0;
+    bool match_available_ = false;
+    uint32_t ins_h_ = 0;
+    std::vector<uint32_t> head_, prev_;
+    std::array<uint8_t, 256> length_code_{};
+    std::array<uint8_t, 512> dist_code_{};
+    std::array<int, 29> base_length_{};
+    std::array<int, 30> base_dist_{};
+    std::array<uint8_t, 288> static_l_len_{};
+    std::array<uint16_t, 288> static_l_code_{};
+    std::array<uint8_t, 30> static_d_len_{};
+    std::array<uint16_t, 30> static_d_code_{};
+
+    ZBitWriter bw_;
+    std::array<ZCT, HEAP_SIZE> dyn_ltree_{};
+    std::array<ZCT, 2 * D_CODES + 1> dyn_dtree_{};
+    std::array<ZCT, 2 * BL_CODES + 1> bl_tree_{};
+    std::array<uint16_t, MAX_BITS + 1> bl_count_{};
+    std::array<int, HEAP_SIZE> heap_{};
+    int heap_len_ = 0;
+    int heap_max_ = HEAP_SIZE;
+    std::array<uint8_t, HEAP_SIZE> depth_{};
+    int l_max_code_ = 0, d_max_code_ = 0, bl_max_code_ = 0;
+    uint64_t opt_len_ = 0, static_len_ = 0;
+    struct Sym { uint16_t dist; uint8_t lc; };
+    std::vector<Sym> syms_;
+
+    static uint32_t reverse(uint32_t code, int len) {
+        uint32_t res = 0;
+        do {
+            res |= code & 1;
+            code >>= 1;
+            res <<= 1;
+        } while (--len > 0);
+        return res >> 1;
+    }
+    uint32_t lookahead() const { return (uint32_t)((uint64_t)in_size_ - std::min<uint64_t>(strstart_, in_size_)); }
+    void update_hash(uint8_t c) { ins_h_ = ((ins_h_ << hash_shift_) ^ c) & hash_mask_; }
+    uint32_t insert_string(uint32_t str) {
+        update_hash(in_[str + MIN_MATCH - 1]);
+        uint32_t h = head_[ins_h_];
+        prev_[str & w_mask_] = h;
+        head_[ins_h_] = str;
+        return h;
+    }
+    uint8_t d_code(uint32_t dist) const {
+        return dist < 256 ? dist_code_[dist] : dist_code_[256 + (dist >> 7)];
+    }
+    void init_block() {
+        for (int n = 0; n < L_CODES; ++n) dyn_ltree_[n].freq = 0;
+        for (int n = 0; n < D_CODES; ++n) dyn_dtree_[n].freq = 0;
+        for (int n = 0; n < BL_CODES; ++n) bl_tree_[n].freq = 0;
+        dyn_ltree_[END_BLOCK].freq = 1;
+        opt_len_ = static_len_ = 0;
+        syms_.clear();
+    }
+    bool tally(uint32_t dist, uint32_t lc) {
+        syms_.push_back({(uint16_t)dist, (uint8_t)lc});
+        if (dist == 0) {
+            ++dyn_ltree_[lc].freq;
+        } else {
+            --dist;
+            ++dyn_ltree_[length_code_[lc] + 257].freq;
+            ++dyn_dtree_[d_code(dist)].freq;
+        }
+        return syms_.size() == (token_limit_ ? token_limit_ : lit_bufsize_ - 1);
+    }
+
+    void pqdownheap(const ZCT *tree, int k) {
+        int v = heap_[k];
+        int j = k << 1;
+        auto smaller = [&](int n, int m) {
+            return tree[n].freq < tree[m].freq ||
+                   (tree[n].freq == tree[m].freq && depth_[n] <= depth_[m]);
+        };
+        while (j <= heap_len_) {
+            if (j < heap_len_ && smaller(heap_[j + 1], heap_[j])) ++j;
+            if (smaller(v, heap_[j])) break;
+            heap_[k] = heap_[j];
+            k = j;
+            j <<= 1;
+        }
+        heap_[k] = v;
+    }
+
+    template<size_t N>
+    void gen_bitlen(std::array<ZCT, N> &tree, int max_code, const uint8_t *static_lens,
+                    const int *extra, int base, int max_length, int elems) {
+        (void)elems;
+        bl_count_.fill(0);
+        tree[heap_[heap_max_]].len = 0;
+        int overflow = 0;
+        for (int h = heap_max_ + 1; h < HEAP_SIZE; ++h) {
+            int n = heap_[h];
+            int bits = tree[tree[n].dad].len + 1;
+            if (bits > max_length) { bits = max_length; ++overflow; }
+            tree[n].len = (uint16_t)bits;
+            if (n > max_code) continue;
+            ++bl_count_[bits];
+            int xbits = 0;
+            if (n >= base) xbits = extra[n - base];
+            uint32_t f = tree[n].freq;
+            opt_len_ += (uint64_t)f * (uint32_t)(bits + xbits);
+            if (static_lens) static_len_ += (uint64_t)f * (uint32_t)(static_lens[n] + xbits);
+        }
+        if (overflow == 0) return;
+        int bits;
+        do {
+            bits = max_length - 1;
+            while (bl_count_[bits] == 0) --bits;
+            --bl_count_[bits];
+            bl_count_[bits + 1] += 2;
+            --bl_count_[max_length];
+            overflow -= 2;
+        } while (overflow > 0);
+        int h = HEAP_SIZE;
+        for (bits = max_length; bits != 0; --bits) {
+            int n = bl_count_[bits];
+            while (n != 0) {
+                int m = heap_[--h];
+                if (m > max_code) continue;
+                if ((int)tree[m].len != bits) {
+                    opt_len_ += (uint64_t)(bits - (int)tree[m].len) * tree[m].freq;
+                    tree[m].len = (uint16_t)bits;
+                }
+                --n;
+            }
+        }
+    }
+
+    template<size_t N>
+    void gen_codes(std::array<ZCT, N> &tree, int max_code) {
+        std::array<uint16_t, MAX_BITS + 1> next{};
+        uint32_t code = 0;
+        for (int bits = 1; bits <= MAX_BITS; ++bits) {
+            code = (code + bl_count_[bits - 1]) << 1;
+            next[bits] = (uint16_t)code;
+        }
+        for (int n = 0; n <= max_code; ++n) {
+            int len = tree[n].len;
+            if (len == 0) continue;
+            tree[n].code = (uint16_t)reverse(next[len]++, len);
+        }
+    }
+
+    template<size_t N>
+    void build_tree(std::array<ZCT, N> &tree, int elems, int &max_code_out,
+                    const uint8_t *static_lens,
+                    const int *extra, int base, int max_length) {
+        int max_code = -1;
+        heap_len_ = 0;
+        heap_max_ = HEAP_SIZE;
+        for (int n = 0; n < elems; ++n) {
+            if (tree[n].freq != 0) {
+                heap_[++heap_len_] = n;
+                max_code = n;
+                depth_[n] = 0;
+            } else {
+                tree[n].len = 0;
+            }
+        }
+        while (heap_len_ < 2) {
+            int node = (max_code < 2 ? ++max_code : 0);
+            heap_[++heap_len_] = node;
+            tree[node].freq = 1;
+            depth_[node] = 0;
+            --opt_len_;
+            if (static_lens) static_len_ -= static_lens[node];
+        }
+        max_code_out = max_code;
+        for (int n = heap_len_ / 2; n >= 1; --n) pqdownheap(tree.data(), n);
+        int node = elems;
+        do {
+            int n = heap_[1];
+            heap_[1] = heap_[heap_len_--];
+            pqdownheap(tree.data(), 1);
+            int m = heap_[1];
+            heap_[--heap_max_] = n;
+            heap_[--heap_max_] = m;
+            tree[node].freq = (uint16_t)(tree[n].freq + tree[m].freq);
+            depth_[node] = (uint8_t)(std::max(depth_[n], depth_[m]) + 1);
+            tree[n].dad = tree[m].dad = (uint16_t)node;
+            heap_[1] = node++;
+            pqdownheap(tree.data(), 1);
+        } while (heap_len_ >= 2);
+        heap_[--heap_max_] = heap_[1];
+        gen_bitlen(tree, max_code, static_lens, extra, base, max_length, elems);
+        gen_codes(tree, max_code);
+    }
+
+    template<size_t N>
+    void scan_tree(std::array<ZCT, N> &tree, int max_code) {
+        int prevlen = -1;
+        int curlen;
+        int nextlen = tree[0].len;
+        int count = 0;
+        int max_count = 7;
+        int min_count = 4;
+        if (nextlen == 0) { max_count = 138; min_count = 3; }
+        tree[max_code + 1].len = 0xffff;
+        for (int n = 0; n <= max_code; ++n) {
+            curlen = nextlen;
+            nextlen = tree[n + 1].len;
+            ++count;
+            if (count < max_count && curlen == nextlen) continue;
+            if (count < min_count) {
+                bl_tree_[curlen].freq = (uint16_t)(bl_tree_[curlen].freq + count);
+            } else if (curlen != 0) {
+                if (curlen != prevlen) ++bl_tree_[curlen].freq;
+                ++bl_tree_[16].freq;
+            } else if (count <= 10) {
+                ++bl_tree_[17].freq;
+            } else {
+                ++bl_tree_[18].freq;
+            }
+            count = 0;
+            prevlen = curlen;
+            if (nextlen == 0) { max_count = 138; min_count = 3; }
+            else if (curlen == nextlen) { max_count = 6; min_count = 3; }
+            else { max_count = 7; min_count = 4; }
+        }
+    }
+
+    template<size_t N>
+    void send_tree(std::array<ZCT, N> &tree, int max_code) {
+        int prevlen = -1;
+        int curlen;
+        int nextlen = tree[0].len;
+        int count = 0;
+        int max_count = 7;
+        int min_count = 4;
+        if (nextlen == 0) { max_count = 138; min_count = 3; }
+        for (int n = 0; n <= max_code; ++n) {
+            curlen = nextlen;
+            nextlen = tree[n + 1].len;
+            ++count;
+            if (count < max_count && curlen == nextlen) continue;
+            if (count < min_count) {
+                do { send_code(curlen, bl_tree_); } while (--count != 0);
+            } else if (curlen != 0) {
+                if (curlen != prevlen) { send_code(curlen, bl_tree_); --count; }
+                send_code(16, bl_tree_);
+                bw_.send_bits((uint32_t)(count - 3), 2);
+            } else if (count <= 10) {
+                send_code(17, bl_tree_);
+                bw_.send_bits((uint32_t)(count - 3), 3);
+            } else {
+                send_code(18, bl_tree_);
+                bw_.send_bits((uint32_t)(count - 11), 7);
+            }
+            count = 0;
+            prevlen = curlen;
+            if (nextlen == 0) { max_count = 138; min_count = 3; }
+            else if (curlen == nextlen) { max_count = 6; min_count = 3; }
+            else { max_count = 7; min_count = 4; }
+        }
+    }
+
+    template<size_t N>
+    void send_code(int c, const std::array<ZCT, N> &tree) {
+        bw_.send_bits(tree[c].code, tree[c].len);
+    }
+
+    int build_bl_tree() {
+        scan_tree(dyn_ltree_, l_max_code_);
+        scan_tree(dyn_dtree_, d_max_code_);
+        build_tree(bl_tree_, BL_CODES, bl_max_code_, nullptr, extra_blbits.data(), 0, MAX_BL_BITS);
+        int max_blindex;
+        for (max_blindex = BL_CODES - 1; max_blindex >= 3; --max_blindex) {
+            if (bl_tree_[bl_order[max_blindex]].len != 0) break;
+        }
+        opt_len_ += 3ull * (uint64_t)(max_blindex + 1) + 5 + 5 + 4;
+        return max_blindex;
+    }
+
+    void send_all_trees(int lcodes, int dcodes, int blcodes) {
+        bw_.send_bits((uint32_t)(lcodes - 257), 5);
+        bw_.send_bits((uint32_t)(dcodes - 1), 5);
+        bw_.send_bits((uint32_t)(blcodes - 4), 4);
+        for (int rank = 0; rank < blcodes; ++rank) {
+            bw_.send_bits(bl_tree_[bl_order[rank]].len, 3);
+        }
+        send_tree(dyn_ltree_, lcodes - 1);
+        send_tree(dyn_dtree_, dcodes - 1);
+    }
+
+    void compress_block_dynamic() {
+        for (const Sym &s : syms_) {
+            if (s.dist == 0) {
+                bw_.send_bits(dyn_ltree_[s.lc].code, dyn_ltree_[s.lc].len);
+            } else {
+                int lc = s.lc;
+                int code = length_code_[lc];
+                bw_.send_bits(dyn_ltree_[code + 257].code, dyn_ltree_[code + 257].len);
+                int extra = extra_lbits[code];
+                if (extra) bw_.send_bits((uint32_t)(lc - base_length_[code]), extra);
+                uint32_t dist = (uint32_t)s.dist - 1;
+                code = d_code(dist);
+                bw_.send_bits(dyn_dtree_[code].code, dyn_dtree_[code].len);
+                extra = extra_dbits[code];
+                if (extra) bw_.send_bits(dist - (uint32_t)base_dist_[code], extra);
+            }
+        }
+        bw_.send_bits(dyn_ltree_[END_BLOCK].code, dyn_ltree_[END_BLOCK].len);
+    }
+    void compress_block_static() {
+        for (const Sym &s : syms_) {
+            if (s.dist == 0) {
+                bw_.send_bits(static_l_code_[s.lc], static_l_len_[s.lc]);
+            } else {
+                int lc = s.lc;
+                int code = length_code_[lc];
+                bw_.send_bits(static_l_code_[code + 257], static_l_len_[code + 257]);
+                int extra = extra_lbits[code];
+                if (extra) bw_.send_bits((uint32_t)(lc - base_length_[code]), extra);
+                uint32_t dist = (uint32_t)s.dist - 1;
+                code = d_code(dist);
+                bw_.send_bits(static_d_code_[code], static_d_len_[code]);
+                extra = extra_dbits[code];
+                if (extra) bw_.send_bits(dist - (uint32_t)base_dist_[code], extra);
+            }
+        }
+        bw_.send_bits(static_l_code_[END_BLOCK], static_l_len_[END_BLOCK]);
+    }
+
+    void stored_block(const uint8_t *buf, size_t len, bool last) {
+        bw_.send_bits(last ? 1 : 0, 3);
+        bw_.windup();
+        bw_.put_short((uint16_t)len);
+        bw_.put_short((uint16_t)~len);
+        if (len) {
+            bw_.out.insert(bw_.out.end(), buf, buf + len);
+        }
+    }
+
+    void flush_block(bool last) {
+        uint64_t stored_len = (uint64_t)strstart_ - (uint64_t)block_start_;
+        int max_blindex = 0;
+        build_tree(dyn_ltree_, L_CODES, l_max_code_, static_l_len_.data(), extra_lbits.data(), 257, MAX_BITS);
+        build_tree(dyn_dtree_, D_CODES, d_max_code_, static_d_len_.data(), extra_dbits.data(), 0, MAX_BITS);
+        max_blindex = build_bl_tree();
+        uint64_t opt_lenb = (opt_len_ + 3 + 7) >> 3;
+        uint64_t static_lenb = (static_len_ + 3 + 7) >> 3;
+        if (static_lenb <= opt_lenb) opt_lenb = static_lenb;
+        const uint8_t *buf = block_start_ >= 0 && (uint64_t)block_start_ < in_size_ ? in_ + block_start_ : nullptr;
+        if (stored_len + 4 <= opt_lenb && buf != nullptr) {
+            bw_.send_bits(last ? 1 : 0, 3);
+            bw_.windup();
+            bw_.put_short((uint16_t)stored_len);
+            bw_.put_short((uint16_t)~stored_len);
+            if (stored_len) bw_.out.insert(bw_.out.end(), buf, buf + stored_len);
+        } else if (static_lenb == opt_lenb) {
+            bw_.send_bits((1u << 1) + (last ? 1 : 0), 3);
+            compress_block_static();
+        } else {
+            bw_.send_bits((2u << 1) + (last ? 1 : 0), 3);
+            send_all_trees(l_max_code_ + 1, d_max_code_ + 1, max_blindex + 1);
+            compress_block_dynamic();
+        }
+        init_block();
+        block_start_ = strstart_;
+        if (last) bw_.windup();
+    }
+
+    uint32_t longest_match(uint32_t cur_match) {
+        unsigned chain_length = max_chain_;
+        int best_len = (int)prev_length_;
+        int nice = (int)nice_match_;
+        uint32_t limit = strstart_ > max_dist_ ? strstart_ - max_dist_ : 0;
+        if (prev_length_ >= good_match_) chain_length >>= 2;
+        uint32_t look = lookahead();
+        if ((uint32_t)nice > look) nice = (int)look;
+        do {
+            uint32_t scan = strstart_;
+            uint32_t match = cur_match;
+            int len = 0;
+            while (len < MAX_MATCH && scan + len < in_size_ && in_[scan + len] == in_[match + len]) ++len;
+            if ((uint32_t)len > look) len = (int)look;
+            if (len > best_len) {
+                match_start_ = cur_match;
+                best_len = len;
+                if (len >= nice) break;
+            }
+            cur_match = prev_[cur_match & w_mask_];
+        } while (cur_match > limit && --chain_length != 0);
+        return (uint32_t)best_len <= look ? (uint32_t)best_len : look;
+    }
+
+    void slow_finish() {
+        bool bflush = false;
+        for (;;) {
+            if (lookahead() == 0) break;
+            uint32_t hash_head = 0;
+            if (lookahead() >= MIN_MATCH) hash_head = insert_string(strstart_);
+            prev_length_ = match_length_;
+            prev_match_ = match_start_;
+            match_length_ = MIN_MATCH - 1;
+            if (hash_head != 0 && prev_length_ < max_lazy_ && strstart_ - hash_head <= max_dist_) {
+                match_length_ = longest_match(hash_head);
+                if (match_length_ == MIN_MATCH && strstart_ - match_start_ > TOO_FAR) {
+                    match_length_ = MIN_MATCH - 1;
+                }
+            }
+            if (prev_length_ >= MIN_MATCH && match_length_ <= prev_length_) {
+                uint32_t max_insert = strstart_ + lookahead() - MIN_MATCH;
+                bflush = tally(strstart_ - 1 - prev_match_, prev_length_ - MIN_MATCH);
+                lookahead();
+                uint32_t reduce = prev_length_ - 1;
+                // Account for input consumed through just before the end of the previous match.
+                // lookahead is derived, so no explicit mutation is needed here; strstart advances below.
+                prev_length_ -= 2;
+                do {
+                    if (++strstart_ <= max_insert) {
+                        volatile uint32_t dummy = insert_string(strstart_);
+                        (void)dummy;
+                    }
+                } while (--prev_length_ != 0);
+                (void)reduce;
+                match_available_ = false;
+                match_length_ = MIN_MATCH - 1;
+                ++strstart_;
+                if (bflush) flush_block(false);
+            } else if (match_available_) {
+                bflush = tally(0, in_[strstart_ - 1]);
+                ++strstart_;
+                if (bflush) flush_block(false);
+            } else {
+                match_available_ = true;
+                ++strstart_;
+            }
+        }
+        if (match_available_) {
+            bflush = tally(0, in_[strstart_ - 1]);
+            match_available_ = false;
+        }
+        flush_block(true);
+    }
+};
+
+inline std::vector<uint8_t> deflate_exact(const uint8_t *data, size_t size, int level = 6, int mem_level = 8, uint32_t token_limit = 0) {
+    ZlibExact z(level, mem_level, token_limit);
+    return z.compress(data, size);
+}
+
+
+} // namespace zdeflate
+
+inline bool is_predictive_deflate_parse(const ParseResult &parsed) {
+    if (parsed.blocks.empty()) return false;
+    for (const Block &b : parsed.blocks) {
+        if (b.btype != 0 || b.stored_len != b.stored_nlen ||
+            b.stored_data.size() != b.stored_len || b.stored_pad_bits.size() > 7) return false;
+    }
+    return true;
+}
+
+inline std::vector<uint8_t> predictive_output_bytes(const ParseResult &parsed) {
+    std::vector<uint8_t> out;
+    for (const Block &b : parsed.blocks) out.insert(out.end(), b.stored_data.begin(), b.stored_data.end());
+    return out;
+}
+
+inline bool predictive_preset_params(uint8_t preset, int &level, int &mem_level, uint32_t &token_limit) {
+    static constexpr int8_t table[8][2] = {
+        {6,8}, {6,9}, {6,8}, {6,8}, {9,8}, {9,9}, {5,8}, {4,8}
+    };
+    static constexpr uint32_t limits[8] = {
+        0, 0, 4096, 32768, 0, 0, 0, 0
+    };
+    if (preset >= 8) return false;
+    level = table[preset][0];
+    mem_level = table[preset][1];
+    token_limit = limits[preset];
+    return true;
+}
+
+inline std::vector<uint8_t> encode_predictive_deflate(const ParseResult &parsed) {
+    if (!is_predictive_deflate_parse(parsed)) throw Error(ErrorKind::Invalid, "invalid predictive deflate representation");
+    uint8_t preset = (uint8_t)parsed.blocks[0].stored_pad_bits.size();
+    int level = 6, mem_level = 8;
+    uint32_t token_limit = 0;
+    if (!predictive_preset_params(preset, level, mem_level, token_limit)) throw Error(ErrorKind::Invalid, "invalid predictive deflate preset");
+    std::vector<uint8_t> input = predictive_output_bytes(parsed);
+    return zdeflate::deflate_exact(input.data(), input.size(), level, mem_level, token_limit);
+}
+
+inline ParseResult make_predictive_parse(const ParseResult &original, const std::vector<uint8_t> &output, uint8_t preset) {
+    ParseResult p;
+    p.output_size = original.output_size;
+    p.crc32 = original.crc32;
+    p.adler32 = original.adler32;
+    p.compressed_size = original.compressed_size;
+    p.final_end_bit = original.final_end_bit;
+    size_t pos = 0;
+    do {
+        size_t n = std::min<size_t>(65535, output.size() - pos);
+        Block b;
+        b.btype = 0;
+        b.bfinal = pos + n == output.size() ? 1 : 0;
+        b.stored_len = (uint16_t)n;
+        b.stored_nlen = (uint16_t)n;
+        b.stored_pad_bits.assign(pos == 0 ? preset : 0, 0);
+        b.stored_data.assign(output.begin() + (ptrdiff_t)pos, output.begin() + (ptrdiff_t)(pos + n));
+        p.blocks.push_back(std::move(b));
+        pos += n;
+    } while (pos < output.size());
+    return p;
+}
+
+// ---------------------------------------------------------------------------
 // ZIP container validation and parse-preserving logical event serialization
 // ---------------------------------------------------------------------------
 
@@ -798,6 +1470,48 @@ inline bool validate_member_fragments(const ZipMember &m) {
     }
     return total == m.compressed_size;
 }
+
+inline std::vector<uint8_t> member_deflate_bytes(const uint8_t *data, size_t size, const ZipMember &m) {
+    std::vector<uint8_t> out;
+    if (!validate_member_fragments(m)) return out;
+    size_t total = 0;
+    for (const DeflateFragment &f : effective_fragments(m)) {
+        if (f.size > std::numeric_limits<size_t>::max() - total) return {};
+        total += f.size;
+    }
+    out.reserve(total);
+    for (const DeflateFragment &f : effective_fragments(m)) {
+        if (f.outer_offset > size || f.size > size - f.outer_offset) return {};
+        out.insert(out.end(), data + f.outer_offset, data + f.outer_offset + f.size);
+    }
+    return out;
+}
+
+inline bool try_predictive_member(const uint8_t *data, size_t size, ZipMember &m) {
+    if (m.uncompressed_size > 8ull * 1024ull * 1024ull) return false;
+    std::vector<uint8_t> payload = member_deflate_bytes(data, size, m);
+    if (payload.size() != m.compressed_size) return false;
+    std::vector<uint8_t> output;
+    try {
+        output = reconstruct_output(m.parse, 8ull * 1024ull * 1024ull);
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (output.size() != m.uncompressed_size) return false;
+    uint8_t preset_count = output.size() <= 1024ull * 1024ull ? 8 : 1;
+    for (uint8_t preset = 0; preset < preset_count; ++preset) {
+        int level = 6, mem_level = 8;
+        uint32_t token_limit = 0;
+        if (!predictive_preset_params(preset, level, mem_level, token_limit)) continue;
+        std::vector<uint8_t> enc = zdeflate::deflate_exact(output.data(), output.size(), level, mem_level, token_limit);
+        if (enc == payload) {
+            m.parse = make_predictive_parse(m.parse, output, preset);
+            return true;
+        }
+    }
+    return false;
+}
+
 
 struct ZipScanResult {
     std::vector<ZipMember> members;
@@ -1521,7 +2235,10 @@ inline ZipScanResult scan_universal_deflate_members(const uint8_t *data, size_t 
         return a.data_start < b.data_start;
     });
     out.deflate_bytes = 0;
-    for (const ZipMember &m : out.members) out.deflate_bytes += m.compressed_size;
+    for (ZipMember &m : out.members) {
+        (void)try_predictive_member(data, size, m);
+        out.deflate_bytes += m.compressed_size;
+    }
     return out;
 }
 

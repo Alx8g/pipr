@@ -683,6 +683,54 @@ static Counts run_v2_parse_invariants() {
     return c;
 }
 
+
+static Counts run_predictive_deflate_tests() {
+    Counts c;
+    auto expect_true = [&](bool ok, const std::string &name) {
+        if (ok) ++c.pass;
+        else {
+            std::cerr << "FAIL predictive " << name << "\n";
+            ++c.fail;
+        }
+    };
+    std::vector<uint8_t> input;
+    for (int i = 0; i < 900; ++i) {
+        input.insert(input.end(), {'h','e','l','l','o',' ','w','o','r','l','d',' '});
+        input.push_back((uint8_t)(i % 251));
+    }
+    std::vector<uint8_t> ref = nctr::zdeflate::deflate_exact(input.data(), input.size(), 6, 8);
+    bool parsed_ok = false;
+    try {
+        nctr::ParseResult parsed = nctr::parse_deflate(ref);
+        parsed_ok = bytes_equal(nctr::encode_deflate(parsed), ref);
+    } catch (const std::exception &) {
+        parsed_ok = false;
+    }
+    expect_true(parsed_ok, "canonical encoder output parses and reencodes exactly");
+    expect_true(bytes_equal(nctr::zdeflate::deflate_exact(input.data(), input.size(), 6, 8), ref),
+                "canonical encoder is deterministic");
+
+    nctr::ParseResult pseudo = nctr::make_predictive_parse(nctr::parse_deflate(ref), input, 0);
+    expect_true(nctr::is_predictive_deflate_parse(pseudo), "predictive marker is recognized");
+    expect_true(bytes_equal(nctr::encode_deflate(pseudo), ref), "predictive marker reencodes canonical stream");
+    expect_true(bytes_equal(nctr::predictive_output_bytes(pseudo), input), "predictive pseudo blocks expose uncompressed bytes");
+
+    nctr::ParseResult bad = pseudo;
+    bad.blocks[0].stored_pad_bits.assign(8, 0);
+    bool threw = false;
+    try {
+        (void)nctr::encode_deflate(bad);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    expect_true(threw, "invalid predictive preset is rejected");
+
+    nctr::ParseResult collision = pseudo;
+    collision.blocks[0].stored_nlen = (uint16_t)~collision.blocks[0].stored_len;
+    expect_true(!nctr::is_predictive_deflate_parse(collision), "valid stored-block complement is not predictive");
+    return c;
+}
+
 int main(int argc, char **argv) {
     fs::path golden = argc > 1 ? fs::path(argv[1]) : fs::path("/tmp/pipr2/nctr_oracle/cmp_artifacts");
     const bool have_golden = fs::is_directory(golden);
@@ -702,6 +750,7 @@ int main(int argc, char **argv) {
     Counts png_c = run_png_container_tests();
     Counts zipdd_c = run_zip_descriptor_tests();
     Counts v2_c = run_v2_parse_invariants();
+    Counts predictive_c = run_predictive_deflate_tests();
 
     if (have_golden) std::cout << "golden_bitexact: " << golden_c.pass << " pass, " << golden_c.fail << " fail\n";
     else std::cout << "golden_bitexact: skipped (external oracle absent)\n";
@@ -716,8 +765,9 @@ int main(int argc, char **argv) {
     std::cout << "png_containers: " << png_c.pass << " pass, " << png_c.fail << " fail\n";
     std::cout << "zip_descriptors: " << zipdd_c.pass << " pass, " << zipdd_c.fail << " fail\n";
     std::cout << "v2_parse_invariants: " << v2_c.pass << " pass, " << v2_c.fail << " fail\n";
-    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail + v2_c.fail;
-    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass + v2_c.pass;
+    std::cout << "predictive_deflate: " << predictive_c.pass << " pass, " << predictive_c.fail << " fail\n";
+    int total_fail = legacy_fail + gzip_c.fail + zlib_c.fail + png_c.fail + zipdd_c.fail + v2_c.fail + predictive_c.fail;
+    int total_pass = legacy_pass + gzip_c.pass + zlib_c.pass + png_c.pass + zipdd_c.pass + v2_c.pass + predictive_c.pass;
     std::cout << "TOTAL: " << total_pass << " pass, " << total_fail << " fail\n";
     return total_fail ? 1 : 0;
 }
