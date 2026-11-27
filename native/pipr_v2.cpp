@@ -52,6 +52,7 @@
 #include "exp_lzpfinal.cpp"
 #include "exp_fastcm.cpp"
 #include "pipr_pcm.hpp"
+#include "pipr_hutter.hpp"
 
 namespace pipr_product {
 
@@ -63,6 +64,8 @@ static constexpr uint8_t FORMAT_VERSION_LANES = 2;
 static constexpr uint8_t FLAG_SOLID = 1u << 0;
 static constexpr uint8_t FLAG_FILTERS = 1u << 1;
 static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
+// Backend ids 4..7 set this bit (same encoding as the swift branch, which uses 4).
+static constexpr uint8_t FLAG_BACKEND_EXT = 1u << 5;
 static constexpr unsigned BACKEND_SHIFT = 2;
 static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 
@@ -70,8 +73,8 @@ static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
 #define O_NOFOLLOW 0
 #endif
 
-enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3 };
-enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5 };
+enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Hutter = 5 };
+enum class Mode : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Max = 4, Pcm = 5, Hutter = 6 };
 
 struct ArchiveInfo {
     uint8_t container_version = FORMAT_VERSION;
@@ -144,6 +147,7 @@ inline const char *backend_name(Backend b) noexcept {
         case Backend::Balanced: return "balanced";
         case Backend::Ultra: return "ultra";
         case Backend::Turbo: return "turbo";
+        case Backend::Hutter: return "hutter";
     }
     return "unknown";
 }
@@ -156,6 +160,7 @@ inline const char *mode_name(Mode mode) noexcept {
         case Mode::Turbo: return "turbo";
         case Mode::Max: return "max";
         case Mode::Pcm: return "pcm";
+        case Mode::Hutter: return "hutter";
     }
     return "unknown";
 }
@@ -212,6 +217,7 @@ inline Backend backend_for_mode(Mode mode) noexcept {
         case Mode::Max: return Backend::Ultra;
         // PCM payloads carry their own "PCM1" magic; the turbo decoder dispatches on it.
         case Mode::Pcm: return Backend::Turbo;
+        case Mode::Hutter: return Backend::Hutter;
     }
     return Backend::Balanced;
 }
@@ -225,6 +231,11 @@ inline int auto_threads(uint64_t raw_size, bool solid = false, Mode mode = Mode:
         if (raw_size < 2ull * 1024ull * 1024ull) return 1;
         unsigned hwp = std::thread::hardware_concurrency();
         return (int)std::max<unsigned>(1, std::min<unsigned>(8, hwp));
+    }
+    if (mode == Mode::Hutter) {
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 1;
+        return (int)std::min<unsigned>(8, hw);
     }
     if (raw_size < 1536ull * 1024ull) return 1;
     unsigned hw = std::thread::hardware_concurrency();
@@ -620,7 +631,11 @@ inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t>
         out.ok = true;
         return out;
     }
-    if (mode == Mode::Fast) {
+    if (mode == Mode::Hutter) {
+        out.bytes.reserve(input.size() + 16);
+        out.bytes.insert(out.bytes.end(), {'H', '5', '0', 'A', 1, 0, 0, 0});
+        pipr_hutter::put64(out.bytes, input.size());
+    } else if (mode == Mode::Fast) {
         out.bytes.reserve(input.size() + 16);
         out.bytes.insert(out.bytes.end(), {'E', 'Z', 4, 0});
         pipr_solid::append_uvar(out.bytes, input.size());
@@ -665,6 +680,16 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
         } else if (mode == Mode::Pcm) {
             auto t0 = std::chrono::steady_clock::now();
             out.bytes = pipr_pcm::compress(input.data(), input.size(), std::max(1, threads));
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else if (mode == Mode::Hutter) {
+            const auto t0 = std::chrono::steady_clock::now();
+            pipr_hutter::Options hopt;
+            hopt.lanes = 8;  // fixed: the archive does not depend on the thread count
+            hopt.threads = threads;
+            if (!pipr_hutter::compress(input.data(), input.size(), hopt, out.bytes)) {
+                out.error = "hutter backend compression failed";
+                return out;
+            }
             out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else if (mode == Mode::Turbo) {
             pipr_fastcm::CompressResult r;
@@ -712,6 +737,14 @@ inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_
             auto t0 = std::chrono::steady_clock::now();
             out.bytes = pipr_pcm::decompress(data, size);
             out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else if (backend == Backend::Hutter) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string err;
+            if (!pipr_hutter::decompress(data, size, threads, out.bytes, err)) {
+                out.error = err.empty() ? "hutter backend decompression failed" : err;
+                return out;
+            }
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else if (backend == Backend::Turbo) {
             pipr_fastcm::DecompressResult r;
             if (!pipr_fastcm::decompress_memory(data, size, threads, r)) {
@@ -754,12 +787,12 @@ inline bool parse_header(const std::vector<uint8_t> &archive, ArchiveInfo &info,
     }
     info.container_version = h[4];
     const uint8_t flags = h[5];
-    if ((flags & 0xe0u) != 0 || (info.container_version == FORMAT_VERSION && (flags & FLAG_STORE_LANE) != 0)) {
+    if ((flags & 0xc0u) != 0 || (info.container_version == FORMAT_VERSION && (flags & FLAG_STORE_LANE) != 0)) {
         error = "unsupported PPR2 flag bits";
         return false;
     }
-    const unsigned backend_bits = (flags >> BACKEND_SHIFT) & 3u;
-    if (backend_bits > 3) {
+    const unsigned backend_bits = ((flags >> BACKEND_SHIFT) & 3u) | ((flags & FLAG_BACKEND_EXT) ? 4u : 0u);
+    if (backend_bits > 3 && backend_bits != (unsigned)Backend::Hutter) {
         error = "unsupported PPR2 backend id";
         return false;
     }
@@ -836,6 +869,7 @@ inline std::vector<uint8_t> make_header(const ArchiveInfo &info) {
     if (info.filters) flags |= FLAG_FILTERS;
     if (info.store_lane) flags |= FLAG_STORE_LANE;
     flags |= (uint8_t)(((uint8_t)info.backend & 3u) << BACKEND_SHIFT);
+    if ((uint8_t)info.backend & 4u) flags |= FLAG_BACKEND_EXT;
     h.push_back(flags);
     append_u64le(h, info.raw_size);
     h.insert(h.end(), info.raw_sha256.begin(), info.raw_sha256.end());
@@ -1005,7 +1039,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 filtered.stats.csv_rows != 0 || filtered.stats.json_items != 0 ||
                 filtered.stats.embedded_jpeg_items != 0 || size_delta * 100u >= raw.size();
             const bool skip_tiny_large_fast =
-                mode == Mode::Fast && raw.size() >= 4u * 1024u * 1024u &&
+                (mode == Mode::Fast || mode == Mode::Hutter) && raw.size() >= 4u * 1024u * 1024u &&
                 !whole_file_filter && touched_bytes * 100u < raw.size();
             if (skip_tiny_large_fast) {
                 fallback = true;
@@ -1191,6 +1225,7 @@ inline void usage(const char *argv0) {
         "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
         "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
         "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
+        "  -6, --mode hutter     word transform + 8 parallel context-mixing lanes (large text)\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
@@ -1227,6 +1262,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     else if (a == "-9") opt.mode = Mode::Max;
     else if (a == "-4") opt.mode = Mode::Turbo;
     else if (a == "-5") opt.mode = Mode::Pcm;
+    else if (a == "-6") opt.mode = Mode::Hutter;
     else if (a == "--mode") {
         const char *v = need_value("--mode");
         if (!v) return false;
@@ -1237,6 +1273,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         else if (m == "max") opt.mode = Mode::Max;
         else if (m == "turbo") opt.mode = Mode::Turbo;
         else if (m == "pcm") opt.mode = Mode::Pcm;
+        else if (m == "hutter") opt.mode = Mode::Hutter;
         else {
             error = "unknown mode: " + m;
             return false;

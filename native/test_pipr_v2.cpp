@@ -902,7 +902,7 @@ int main(int argc, char **argv) {
     write_bytes(small / "empty.bin", {});
     write_text(small / "one.bin", "A");
     write_text(small / "hello.txt", "hello hello hello hello hello\n");
-    for (const std::string mode : {"fast", "balanced", "ultra", "turbo"}) {
+    for (const std::string mode : {"fast", "balanced", "ultra", "turbo", "hutter"}) {
         for (const std::string name : {"empty.bin", "one.bin", "hello.txt"}) {
             const fs::path in = small / name;
             const fs::path arc = small / (name + "." + mode + ".pipr");
@@ -1378,7 +1378,7 @@ int main(int argc, char **argv) {
     std::vector<StandardRow> rows;
     const fs::path standard_dir = root / "standard";
     fs::create_directories(standard_dir);
-    for (const std::string mode : {"fast", "balanced", "turbo"}) {
+    for (const std::string mode : {"fast", "balanced", "turbo", "hutter"}) {
         for (const std::string &name : standard_names) {
             const fs::path in = inputs / name;
             const fs::path arc = standard_dir / (name + "." + mode + ".pipr");
