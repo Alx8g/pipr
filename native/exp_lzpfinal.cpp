@@ -7982,7 +7982,17 @@ static inline void analyze_block_sample(const uint8_t *in, uint32_t len,
 // engine.  The outer fast archive supplies the exact block length; the inner
 // PBWT payload is additionally magic/version/length/CRC self-describing.
 static constexpr uint64_t FAST_BWT_MIN_INPUT_SIZE = 4ull << 20;
-static constexpr uint64_t FAST_BWT_BLOCK_SIZE = 64ull << 20;
+static inline uint64_t fast_bwt_block_size_cfg() {
+    static const uint64_t v = []() -> uint64_t {
+        const char *e = std::getenv("PIPR_BWT_BLOCK_MB");
+        if (e && *e) return std::clamp<uint64_t>((uint64_t)std::atoll(e) << 20, 1ull << 20, 2000ull << 20);
+        // One BWT block up to 1 GiB (was 64 MiB).  Measured, 8 threads:
+        // enwik9 185,730,506 -> 162,479,312 B (WRT output is one 633 MB block).
+        return 1024ull << 20;
+    }();
+    return v;
+}
+#define FAST_BWT_BLOCK_SIZE (fast_bwt_block_size_cfg())
 
 static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len, int threads) {
     pipr_bwt::Options opt;
