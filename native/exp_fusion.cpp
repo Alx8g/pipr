@@ -13392,60 +13392,24 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
 }
 
 // ---------------------------------------------------------------------------
-// METHOD_RECCM: fixed-length record tables coded by pipr_reccm::RecModel.
-// Payload: 'R' 'C' 1, uleb R, schema flag (+ R pairs of in-record source
-// columns), 2R choice bytes (a 2-bit model candidate per column bit, chosen by
-// the encoder from a full first pass over the block), range-coded bits.
+// METHOD_RECCM: fixed-length record tables coded by pipr_reccm::RecModel in
+// causal mode.  Payload: 'R' 'C' 4, uleb R, range-coded bits.  Source columns,
+// progression fields and the per-(column, bit) model candidate are re-derived
+// from already-coded records at fixed checkpoints by encoder and decoder alike.
 // ---------------------------------------------------------------------------
 static std::vector<uint8_t> compress_reccm_candidate(const uint8_t *in, uint32_t len) {
 #if FUS_RECCM
     if (len < 8192) return {};
     const uint32_t R = pipr_reccm::detect_record_length(in, len);
     if (R < 2 || R > 1024 || len / R < 64) return {};
-    const pipr_reccm::Schema sc = pipr_reccm::infer_schema(in, len, R);
-    constexpr int K = pipr_reccm::RecModel::NCAND;
-    std::vector<uint64_t> cost((size_t)R * 8 * K, 0);
-    {
-        pipr_reccm::RecModel m(sc);
-        for (uint32_t pos = 0; pos < len; ++pos) {
-            m.begin_byte(in, pos);
-            const size_t cb = (size_t)(pos % R) * 8;
-            for (int k = 0; k < 8; ++k) {
-                const int bit = (in[pos] >> (7 - k)) & 1;
-                (void)m.predict();
-                for (int c = 0; c < K; ++c) cost[(cb + (size_t)k) * K + (size_t)c] += bitcost::cost_q8(m.cand(c), bit);
-                m.update(bit);
-            }
-        }
-    }
-    std::vector<uint8_t> choice((size_t)R * 8, 1);
-    for (size_t i = 0; i < choice.size(); ++i) {
-        uint8_t best = 1;
-        for (int c = 0; c < K; ++c)
-            if (cost[i * K + (size_t)c] < cost[i * K + best]) best = (uint8_t)c;
-        choice[i] = best;
-    }
     std::vector<uint8_t> out;
     out.reserve(len / 4 + 64);
     out.push_back('R');
     out.push_back('C');
-    out.push_back(2);
+    out.push_back(4);
     write_uleb128_u32(out, R);
-    const bool has_schema = R <= 64;
-    out.push_back(has_schema ? 1 : 0);
     RangeEncoder enc(out);
-    {
-        pipr_reccm::SideModel side;
-        if (has_schema) {
-            for (uint32_t j = 1; j < R; ++j) {
-                side.put(enc, 0, sc.src1[j] == 0xffff ? 0u : (uint32_t)sc.src1[j] + 1u, 7);
-                side.put(enc, 1, sc.src2[j] == 0xffff ? 0u : (uint32_t)sc.src2[j] + 1u, 7);
-            }
-        }
-        for (size_t i = 0; i < choice.size(); ++i) side.put(enc, 2 + (int)(i % 8), choice[i], 3);
-    }
-    pipr_reccm::RecModel m(sc);
-    m.set_choices(choice.data());
+    pipr_reccm::RecModel m(R);
     for (uint32_t pos = 0; pos < len; ++pos) {
         m.begin_byte(in, pos);
         for (int k = 0; k < 8; ++k) {
@@ -13464,7 +13428,7 @@ static std::vector<uint8_t> compress_reccm_candidate(const uint8_t *in, uint32_t
 
 static bool decompress_reccm_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
     size_t off = 3;
-    if (in_len < 4 || in[0] != 'R' || in[1] != 'C' || in[2] != 2) return false;
+    if (in_len < 4 || in[0] != 'R' || in[1] != 'C' || in[2] != 4) return false;
     uint32_t R = 0;
     for (int sh = 0; sh < 35; sh += 7) {
         if (off >= in_len) return false;
@@ -13473,33 +13437,9 @@ static bool decompress_reccm_block(const uint8_t *in, size_t in_len, uint8_t *ou
         if (!(b & 128)) break;
         if (sh >= 28) return false;
     }
-    if (R < 2 || R > 1024 || off >= in_len) return false;
-    pipr_reccm::Schema sc;
-    sc.R = R;
-    sc.src1.assign(R, 0xffff);
-    sc.src2.assign(R, 0xffff);
-    const uint8_t has_schema = in[off++];
-    if (has_schema > 1 || (has_schema && R > 64)) return false;
-    if (in_len - off < RangeDecoder::MIN_STREAM_BYTES) return false;
+    if (R < 2 || R > 1024 || off > in_len || in_len - off < RangeDecoder::MIN_STREAM_BYTES) return false;
     RangeDecoder dec(in + off, in_len - off);
-    std::vector<uint8_t> choice((size_t)R * 8, 0);
-    {
-        pipr_reccm::SideModel side;
-        if (has_schema) {
-            for (uint32_t j = 1; j < R; ++j) {
-                const uint32_t a = side.get(dec, 0, 7), b = side.get(dec, 1, 7);
-                if (a > j || b > j) return false;
-                sc.src1[j] = a == 0 ? 0xffff : (uint16_t)(a - 1);
-                sc.src2[j] = b == 0 ? 0xffff : (uint16_t)(b - 1);
-            }
-        }
-        for (size_t i = 0; i < choice.size(); ++i) {
-            choice[i] = (uint8_t)side.get(dec, 2 + (int)(i % 8), 3);
-            if (choice[i] >= pipr_reccm::RecModel::NCAND) return false;
-        }
-    }
-    pipr_reccm::RecModel m(sc);
-    m.set_choices(choice.data());
+    pipr_reccm::RecModel m(R);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
         m.begin_byte(out, pos);
         uint32_t v = 0;

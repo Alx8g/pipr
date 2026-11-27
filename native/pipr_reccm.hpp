@@ -41,6 +41,9 @@
 #ifndef PIPR_RCM_WARM
 #define PIPR_RCM_WARM 1
 #endif
+#ifndef PIPR_RCM_EPRIOR
+#define PIPR_RCM_EPRIOR 1
+#endif
 
 namespace pipr_reccm {
 
@@ -86,41 +89,148 @@ inline uint32_t mix32(uint32_t a, uint32_t b) noexcept {
     return h;
 }
 
+// A little-endian integer field that advances by a constant step per record,
+// modulo `mod` (0 = natural 2^(8w) wrap): counters, ids, sequence numbers.
+struct Field {
+    uint16_t off = 0;
+    uint8_t w = 0;       // 2 or 4 bytes
+    uint32_t step = 0;
+    uint32_t mod = 0;
+};
+
 struct Schema {
     uint32_t R = 0;
     std::vector<uint16_t> src1, src2;  // per column: in-record source column (0xffff = none)
+    std::vector<Field> fields;
 };
 
-// Encoder-side inference of the best in-record source columns.
-inline Schema infer_schema(const uint8_t *d, size_t n, uint32_t R) {
+inline uint32_t field_value(const uint8_t *p, uint32_t w) noexcept {
+    uint32_t v = 0;
+    for (uint32_t k = w; k-- > 0;) v = (v << 8) | p[k];
+    return v;
+}
+
+inline uint32_t field_next(const Field &f, uint32_t prev) noexcept {
+    const uint64_t lim = f.mod ? (uint64_t)f.mod : (f.w == 4 ? (1ull << 32) : (1ull << (8 * f.w)));
+    return (uint32_t)(((uint64_t)prev + f.step) % lim);
+}
+
+// Encoder-side search for arithmetic-progression fields (greedy, non-overlapping).
+inline void infer_fields(const uint8_t *d, size_t n, Schema &s) {
+    const uint32_t R = s.R;
+    s.fields.clear();
+    if (R < 2 || R > 64) return;
+    const size_t rows = std::min<size_t>(n / R, 8192);
+    if (rows < 32) return;
+    std::vector<uint8_t> used(R, 0);
+    for (uint32_t w : {4u, 2u}) {
+        for (uint32_t off = 0; off + w <= R; ++off) {
+            bool clash = false;
+            for (uint32_t k = 0; k < w; ++k) clash = clash || used[off + k];
+            if (clash) continue;
+            // most frequent step and largest value
+            std::vector<std::pair<uint32_t, uint32_t>> steps;  // (step, count) small table
+            uint32_t vmax = 0;
+            uint32_t prev = field_value(d + off, w);
+            const uint64_t nat = w == 4 ? (1ull << 32) : (1ull << (8 * w));
+            for (size_t r = 1; r < rows; ++r) {
+                const uint32_t v = field_value(d + r * R + off, w);
+                vmax = std::max(vmax, v);
+                const uint32_t st = (uint32_t)(((uint64_t)v + nat - prev) % nat);
+                bool found = false;
+                for (auto &e : steps) if (e.first == st) { ++e.second; found = true; break; }
+                if (!found && steps.size() < 16) steps.push_back({st, 1});
+                prev = v;
+            }
+            uint32_t best = 0, bc = 0;
+            for (auto &e : steps) if (e.second > bc) { bc = e.second; best = e.first; }
+            // the least significant byte must move: otherwise the field is
+            // misaligned (a constant prefix glued to the real counter)
+            if (best == 0 || (best & 0xffu) == 0 || bc * 10 < (rows - 1) * 9) continue;
+            Field cand;
+            cand.off = (uint16_t)off;
+            cand.w = (uint8_t)w;
+            cand.step = best;
+            uint32_t hits_nat = 0, hits_mod = 0;
+            Field fm = cand;
+            fm.mod = (uint64_t)vmax + 1 < nat ? vmax + 1 : 0;
+            prev = field_value(d + off, w);
+            for (size_t r = 1; r < rows; ++r) {
+                const uint32_t v = field_value(d + r * R + off, w);
+                hits_nat += field_next(cand, prev) == v;
+                hits_mod += field_next(fm, prev) == v;
+                prev = v;
+            }
+            const Field &pick = hits_mod > hits_nat ? fm : cand;
+            if (std::max(hits_mod, hits_nat) * 100 < (rows - 1) * 98) continue;
+            s.fields.push_back(pick);
+            for (uint32_t k = 0; k < w; ++k) used[off + k] = 1;
+            if (s.fields.size() >= 16) return;
+        }
+    }
+}
+
+// Exact integer log2 in Q16 for 1..65536 (no floating point: the decoder
+// re-derives the schema from decoded data, so this must be bit-identical on
+// every platform).
+struct ILog {
+    std::vector<uint32_t> t;
+    ILog() : t(65537, 0) {
+        for (uint32_t v = 1; v <= 65536; ++v) {
+            const uint32_t e = 31u - (uint32_t)__builtin_clz(v);
+            unsigned __int128 x = ((unsigned __int128)v << 32) >> e;  // Q32 in [1, 2)
+            uint32_t frac = 0;
+            for (int i = 0; i < 16; ++i) {
+                x = (x * x) >> 32;
+                frac <<= 1;
+                if (x >= ((unsigned __int128)2 << 32)) { x >>= 1; frac |= 1; }
+            }
+            t[v] = (e << 16) | frac;
+        }
+    }
+};
+inline const ILog &ilog() {
+    static const ILog L;
+    return L;
+}
+
+// Inference of the in-record source columns (minimum conditional entropy) and
+// of progression fields from the first rows of `d`.  Pure integer arithmetic.
+inline Schema infer_schema(const uint8_t *d, size_t n, uint32_t R, size_t min_rows = 64) {
     Schema s;
     s.R = R;
     s.src1.assign(R, 0xffff);
     s.src2.assign(R, 0xffff);
     if (R < 2 || R > 64) return s;
     const size_t rows = std::min<size_t>(n / R, 4096);
-    if (rows < 64) return s;
+    if (rows < min_rows) return s;
+    const std::vector<uint32_t> &L = ilog().t;
     std::vector<uint32_t> cnt(65536, 0);
     std::vector<uint16_t> touched;
     touched.reserve(rows);
     std::array<uint32_t, 256> margin{};
     for (uint32_t j = 1; j < R; ++j) {
-        double best = 1e30, second = 1e30;
+        int64_t best = INT64_MAX, second = INT64_MAX;
         uint16_t b1 = 0xffff, b2 = 0xffff;
         for (uint32_t c = 0; c < j; ++c) {
-            // conditional entropy H(col j | col c) from sparse counts
+            // conditional entropy H(col j | col c) * rows, Q16 bits; ties
+            // (common with few rows, where any all-distinct column "explains"
+            // everything) are broken towards exact copies
             margin.fill(0);
             touched.clear();
+            uint32_t copies = 0;
             for (size_t r = 0; r < rows; ++r) {
                 const uint8_t x = d[r * R + c], y = d[r * R + j];
                 const uint16_t key = (uint16_t)((uint32_t)x << 8 | y);
                 if (cnt[key]++ == 0) touched.push_back(key);
                 ++margin[x];
+                copies += x == y;
             }
-            double h = 0;
+            int64_t h = (int64_t)(rows - copies);
+            for (uint32_t x = 0; x < 256; ++x) if (margin[x]) h += (int64_t)margin[x] * L[margin[x]];
             for (uint16_t key : touched) {
                 const uint32_t k = cnt[key];
-                h -= (double)k * std::log2((double)k / margin[key >> 8]);
+                h -= (int64_t)k * L[k];
                 cnt[key] = 0;
             }
             if (h < best) { second = best; b2 = b1; best = h; b1 = (uint16_t)c; }
@@ -129,13 +239,14 @@ inline Schema infer_schema(const uint8_t *d, size_t n, uint32_t R) {
         s.src1[j] = b1;
         s.src2[j] = b2;
     }
+    infer_fields(d, n, s);
     return s;
 }
 
 class RecModel {
 public:
     static constexpr int NCTX = 11;
-    static constexpr int NEXP = 7;
+    static constexpr int NEXP = 8;
     static constexpr int NIN = NCTX + NEXP + 1;
     static constexpr int TBITS = 22;
     static constexpr int IBITS = 20;
@@ -144,7 +255,15 @@ public:
         for (auto &e : tab_) e = Slot{1u << 31, 0, 0};
         succ_.assign(1u << IBITS, 0);
         evalid_.fill(true);
+        colfield_.assign(s.R, -1);
+        for (size_t f = 0; f < s.fields.size(); ++f)
+            for (uint32_t k = 0; k < s.fields[f].w; ++k)
+                if (s.fields[f].off + k < s.R && colfield_[s.fields[f].off + k] < 0) colfield_[s.fields[f].off + k] = (int)f;
         esm_.assign((size_t)s.R * NEXP * 8 * 2, Slot{1u << 31, 0, 0});
+        if (PIPR_RCM_EPRIOR) {
+            // experts start mildly trusted: as if 3 of 3 earlier predictions held
+            for (size_t i = 0; i < esm_.size(); ++i) esm_[i] = Slot{(i & 1) ? 0xF0000000u : 0x10000000u, 3, 0};
+        }
         o0_.assign((size_t)s.R * 256, O0{});
         for (size_t i = 0; i < w_.size(); ++i) { const size_t k = i % NIN; w_[i] = k == 0 ? 0 : (k > (size_t)NCTX ? (1 << 16) * PIPR_RCM_EXPW / 16 : (1 << 16) / 8); }
         apm2_.assign((size_t)s.R * 8 * 27 * 33, 0);
@@ -155,11 +274,52 @@ public:
             for (int j = 0; j < 33; ++j) apm_[c * 33 + (size_t)j] = (uint32_t)squash16((j - 16) * (LMAX / 16)) << 16;
     }
 
+    // Causal mode: no side information.  The schema (source columns, fields)
+    // is re-inferred from already-coded records at checkpoints, and the
+    // per-(column, bit) candidate is the one with the lowest cost so far.
+    static Schema empty_schema(uint32_t R) {
+        Schema s;
+        s.R = R;
+        s.src1.assign(R, 0xffff);
+        s.src2.assign(R, 0xffff);
+        return s;
+    }
+    explicit RecModel(uint32_t R) : RecModel(empty_schema(R)) {
+        causal_ = true;
+        choice_own_.assign((size_t)R * 8, 1);
+        cost_.assign((size_t)R * 8 * NCAND, 0);
+    }
+
+    inline void refresh_schema(const uint8_t *buf, size_t n) {
+        Schema s = infer_schema(buf, n, sc_.R, 16);
+        sc_.src1 = std::move(s.src1);
+        sc_.src2 = std::move(s.src2);
+        sc_.fields = std::move(s.fields);
+        std::fill(colfield_.begin(), colfield_.end(), -1);
+        for (size_t f = 0; f < sc_.fields.size(); ++f)
+            for (uint32_t k = 0; k < sc_.fields[f].w; ++k)
+                if (sc_.fields[f].off + k < sc_.R && colfield_[sc_.fields[f].off + k] < 0) colfield_[sc_.fields[f].off + k] = (int)f;
+    }
+
+    inline void refresh_choices() noexcept {
+        for (size_t i = 0; i < choice_own_.size(); ++i) {
+            uint8_t best = 0;
+            for (int k = 1; k < NCAND; ++k)
+                if (cost_[i * NCAND + (size_t)k] < cost_[i * NCAND + best]) best = (uint8_t)k;
+            choice_own_[i] = best;
+        }
+    }
+
     // Must be called before each byte with the whole buffer and position.
     inline void begin_byte(const uint8_t *buf, size_t pos) noexcept {
         const uint32_t R = sc_.R;
         const uint32_t col = (uint32_t)(pos % R);
         col_ = col;
+        if (causal_ && col == 0 && pos > 0) {
+            const size_t r = pos / R;
+            if (r == 16 || r == 64 || r == 256 || r == 1024 || r == 4096) refresh_schema(buf, pos);
+            if ((r >= 64 && (r & (r - 1)) == 0) || (r % 4096) == 0) refresh_choices();
+        }
         auto at = [&](size_t back) -> uint32_t { return back <= pos ? buf[pos - back] : 0u; };
         const uint32_t N = at(R), NN = at(2 * R), NL = (col > 0) ? at(R + 1) : 0, NR = (col + 1 < R) ? at(R - 1) : 0;
         const uint32_t c1 = col > 0 ? at(1) : 0, c2 = col > 1 ? at(2) : 0;
@@ -193,6 +353,18 @@ public:
             const uint16_t v = succ_[ik_[e]];
             exp_[5 + e] = v ? (uint32_t)(v - 1) : 0;
             evalid_[5 + e] = v != 0;
+        }
+        // arithmetic-progression field expert (transmitted step/modulus)
+        evalid_[7] = false;
+        exp_[7] = 0;
+        if (colfield_[col] >= 0) {
+            const Field &f = sc_.fields[(size_t)colfield_[col]];
+            const uint32_t kb = col - f.off;
+            if (pos >= (size_t)R + kb) {
+                const uint32_t prev = field_value(buf + (pos - R - kb), f.w);
+                exp_[7] = (field_next(f, prev) >> (8 * kb)) & 0xffu;
+                evalid_[7] = true;
+            }
         }
         c0_ = 1;
         bits_ = 0;
@@ -271,8 +443,10 @@ public:
         cand_[3] = 32768;  // incompressible field bits
         cand_[4] = (uint16_t)pb;
         cand_[5] = (uint16_t)std::min<uint64_t>(65535, std::max<uint64_t>(1, pb32 >> 16));
-        // the encoder chooses one candidate per (column, bit) from a first pass
-        return cand_[choice_ ? choice_[(size_t)col_ * 8 + (size_t)bits_] : 1];
+        const size_t ci = (size_t)col_ * 8 + (size_t)bits_;
+        if (causal_) return cand_[choice_own_[ci]];
+        // explicit mode: the encoder chose one candidate per (column, bit)
+        return cand_[choice_ ? choice_[ci] : 1];
     }
 
     static constexpr int NCAND = 6;
@@ -285,6 +459,14 @@ public:
     inline void update(int bit) noexcept {
         const Tables &T = tables();
         const uint64_t target = bit ? 0xFFFFFFFFull : 0ull;
+        if (causal_) {
+            const std::vector<uint32_t> &LG = ilog().t;
+            const size_t ci = ((size_t)col_ * 8 + (size_t)bits_) * NCAND;
+            for (int k = 0; k < NCAND; ++k) {
+                const uint32_t q = bit ? cand_[(size_t)k] : 65536u - cand_[(size_t)k];
+                cost_[ci + (size_t)k] += (16u << 16) - LG[q];
+            }
+        }
         for (int i = 0; i < NCTX; ++i) {
             Slot &s = tab_[slot_[i]];
             const int64_t diff = (int64_t)target - (int64_t)s.p;
@@ -324,6 +506,9 @@ private:
     struct O0 { uint32_t n0 = 0, n1 = 0; };
     std::vector<O0> o0_ = std::vector<O0>(0);
     const uint8_t *choice_ = nullptr;
+    bool causal_ = false;
+    std::vector<uint8_t> choice_own_;
+    std::vector<uint64_t> cost_;
     std::array<uint16_t, 6> cand_{};
     std::vector<uint32_t> apm2_;
     size_t bidx_ = 0;
@@ -331,6 +516,7 @@ private:
     std::vector<uint16_t> succ_;
     std::array<uint32_t, 2> ik_{};
     std::array<bool, 8> evalid_{};
+    std::vector<int> colfield_;
     Schema sc_;
     std::vector<Slot> tab_;
     std::vector<int32_t> w_;
