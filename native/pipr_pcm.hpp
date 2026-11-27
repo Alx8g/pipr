@@ -696,10 +696,23 @@ inline std::vector<U8> compress_t(const U8 *in, size_t n, int lanes, int hbits, 
     return out;
 }
 
+// If the input is a pipr_wrt stream (mode 1), its code bytes become word-context
+// characters (the mask is stored in the pcm header, so decode does not depend on it).
+inline bool wrt_mask(const U8 *in, size_t n, U8 *mask) {
+    if (n < 22 || std::memcmp(in, "WRT1", 4) != 0 || in[4] != 1) return false;
+    size_t K = in[13], at = 21 + ((in[20] & 2) ? 1 : 0);
+    if (at + K > n) return false;
+    std::memset(mask, 0, 32);
+    for (size_t i = 0; i < K; ++i) mask[in[at + i] >> 3] |= (U8)(1u << (in[at + i] & 7));
+    return true;
+}
+
 // wide: 12-input context set (best bytes); lean: 8 inputs (about 1.4x faster).
 inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, bool wide = PCM_DEFAULT_WIDE, int hbits = 0,
                                 size_t head_bytes = 0, const U8 *wmask = nullptr) {
     if (head_bytes == 0) head_bytes = wide ? PCM_HEAD_WIDE : PCM_HEAD;
+    U8 m[32];
+    if (!wmask && wrt_mask(in, n, m)) wmask = m;
     return wide ? compress_t<true>(in, n, lanes, hbits, head_bytes, wmask)
                 : compress_t<false>(in, n, lanes, hbits, head_bytes, wmask);
 }

@@ -1057,8 +1057,12 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     // only if the backend output is smaller than without it.
     // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
     // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
-    if (!split_store_lane && enable_filters && !solid && !use_filters &&
-        mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) {
+    // pcm: the transform cuts CM work by the symbol count (enwik8 -39%) and bytes
+    // (enwik8 8 lanes wide 20,684,600 -> 20,341,550), so it is kept without a second raw pass.
+    // On 1 MB files at 8 lanes it loses (enwik1m 250,195 -> 255,675), hence the 16 MB floor.
+    const bool wrt_try = (mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) ||
+                         (mode == Mode::Pcm && raw.size() >= 16u * 1024u * 1024u);
+    if (!split_store_lane && enable_filters && !solid && !use_filters && wrt_try) {
         pipr_wrt::Options wopt = pipr_wrt::backend_options(false);
         wopt.threads = std::max(1, threads);
         std::vector<uint8_t> wbuf;
@@ -1070,7 +1074,15 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 error = wenc.error;
                 return false;
             }
-            if (!have_encoded) {
+            if (!have_encoded && mode == Mode::Pcm) {
+                engine_input = std::move(wbuf);
+                engine_data = &engine_input;
+                filter_meta.assign({'W', 'R', 'T', 'F'});
+                encoded = std::move(wenc);
+                use_filters = true;
+                fallback = false;
+                have_encoded = true;
+            } else if (!have_encoded) {
                 encoded = encode_backend(mode, raw, threads);
                 if (!encoded.ok) {
                     error = encoded.error;
@@ -1079,7 +1091,7 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 engine_data = &raw;
                 have_encoded = true;
             }
-            if (wenc.bytes.size() + 4 < encoded.bytes.size()) {
+            if (!(use_filters && mode == Mode::Pcm) && wenc.bytes.size() + 4 < encoded.bytes.size()) {
                 engine_input = std::move(wbuf);
                 engine_data = &engine_input;
                 filter_meta.assign({'W', 'R', 'T', 'F'});
