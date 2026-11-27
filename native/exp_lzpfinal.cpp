@@ -23,6 +23,8 @@
 #include <numeric>
 #include <string_view>
 #include "nctr_deflate.hpp"
+#include "nctr_codec.hpp"
+#include "pipr_bwt.hpp"
 #include "pipr_qrecord.hpp"
 #include "pipr_raster2d.hpp"
 #include "pipr_varrec.hpp"
@@ -2745,6 +2747,7 @@ static constexpr uint8_t METHOD_PPM_WARM = 11;
 static constexpr uint8_t METHOD_QRECORD = 12;
 static constexpr uint8_t METHOD_RASTER2D = 13;
 static constexpr uint8_t METHOD_VARREC = 14;
+static constexpr uint8_t METHOD_BWT = 15;
 
 struct EncodedBlock {
     uint8_t method;
@@ -5870,6 +5873,7 @@ static bool read_uleb128_u32(const uint8_t *&p, const uint8_t *end, uint32_t &v)
 
 
 static std::atomic<int> g_runtime_threads{1};
+static std::atomic<int> g_bwt_threads{1};
 
 // ---------------------------------------------------------------------------
 // Reversible ZIP/deflate recompression lane.  Local-entry headers, central
@@ -6016,6 +6020,88 @@ static inline bool nctr_dist_canonical(uint32_t dist, uint8_t &sym, uint16_t &ex
     return false;
 }
 
+// Predictive canonical-DEFLATE support shared by the ZIP and whole-container
+// NCTR lanes.  When the exact deterministic zlib-equivalent encoder reproduces
+// a member byte-for-byte, the container stores the member's uncompressed bytes
+// plus a small preset id instead of serializing every LZ/Huffman decision.
+static constexpr uint64_t NCTR_PREDICTIVE_MAX_OUTPUT = 8ull * 1024ull * 1024ull;
+
+static bool nctr_reconstruct_output_bytes(const nctrdef::ParsedDeflate &p,
+                                          std::vector<uint8_t> &out,
+                                          uint64_t max_output = NCTR_PREDICTIVE_MAX_OUTPUT) {
+    if (p.uncompressed_size > max_output ||
+        p.uncompressed_size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    out.clear();
+    out.reserve((size_t)p.uncompressed_size);
+    std::array<uint8_t, 32768> window{};
+    uint64_t outpos = 0;
+    auto append = [&](uint8_t b) -> bool {
+        if (outpos >= p.uncompressed_size) return false;
+        window[outpos & 32767u] = b;
+        out.push_back(b);
+        ++outpos;
+        return true;
+    };
+    for (const nctrdef::NctrDeflateBlock &blk : p.blocks) {
+        if (blk.type == 0) {
+            if (blk.stored_payload.size() != blk.stored_len) return false;
+            for (uint8_t b : blk.stored_payload) {
+                if (!append(b)) return false;
+            }
+            continue;
+        }
+        if (blk.type > 2) return false;
+        for (const nctrdef::NctrDeflateToken &t : blk.tokens) {
+            if (t.kind == 0) {
+                if (!append(t.literal)) return false;
+            } else {
+                if (t.kind != 1 || t.length < 3 || t.length > 258 ||
+                    !t.distance || t.distance > 32768 || t.distance > outpos) return false;
+                for (uint32_t i = 0; i < t.length; ++i) {
+                    const uint8_t b = window[(outpos - t.distance) & 32767u];
+                    if (!append(b)) return false;
+                }
+            }
+        }
+    }
+    return outpos == p.uncompressed_size && out.size() == (size_t)p.uncompressed_size;
+}
+
+static bool nctr_predictive_encode_bytes(const uint8_t *data, size_t size, uint8_t preset,
+                                         std::vector<uint8_t> &encoded) {
+    int level = 6, mem_level = 8;
+    uint32_t token_limit = 0;
+    if (!nctr::predictive_preset_params(preset, level, mem_level, token_limit)) return false;
+    try {
+        encoded = nctr::zdeflate::deflate_exact(data, size, level, mem_level, token_limit);
+    } catch (...) {
+        encoded.clear();
+        return false;
+    }
+    return true;
+}
+
+static bool nctr_try_predictive_member(const uint8_t *payload, size_t csize,
+                                       const nctrdef::ParsedDeflate &pd,
+                                       std::vector<uint8_t> &output, uint8_t &preset) {
+    preset = 0;
+    output.clear();
+    if ((!payload && csize) || !csize || pd.uncompressed_size > NCTR_PREDICTIVE_MAX_OUTPUT) return false;
+    if (!nctr_reconstruct_output_bytes(pd, output)) return false;
+    const unsigned preset_count = output.size() <= 1024u * 1024u ? 8u : 1u;
+    std::vector<uint8_t> enc;
+    for (unsigned pi = 0; pi < preset_count; ++pi) {
+        const uint8_t *output_bytes = output.empty() ? nullptr : output.data();
+        if (!nctr_predictive_encode_bytes(output_bytes, output.size(), (uint8_t)pi, enc)) continue;
+        if (enc.size() == csize && std::memcmp(enc.data(), payload, csize) == 0) {
+            preset = (uint8_t)pi;
+            return true;
+        }
+    }
+    output.clear();
+    return false;
+}
+
 // Serialize a central directory without duplicating fields that are already
 // byte-identical in the local headers.  This is a strict validation transform:
 // any mismatch or structural surprise makes the caller retain the original
@@ -6098,6 +6184,7 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
     ctrl.push_back(central_mode ? 1 : 0);
 
     std::vector<uint8_t> trial;
+    std::vector<uint8_t> predictive_output;
     for (size_t ei = 0; ei < entries.size(); ++ei) {
         const ZipLocalEntry &e = entries[ei];
         skel.insert(skel.end(), in + e.pos, in + e.pos + e.hlen);
@@ -6113,13 +6200,22 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
             exact = true;
         }
 
-        ctrl.push_back(exact ? 1 : 0);
+        uint8_t predictive_preset = 0;
+        const bool predictive = exact &&
+            nctr_try_predictive_member(payload, e.csize, p, predictive_output, predictive_preset);
+        ctrl.push_back(!exact ? 0 : (predictive ? 2 : 1));
         if (!exact) {
             skel.insert(skel.end(), payload, payload + e.csize);
             continue;
         }
         ++exact_entries;
         exact_compressed += e.csize;
+
+        if (predictive) {
+            ctrl.push_back(predictive_preset);
+            stored.insert(stored.end(), predictive_output.begin(), predictive_output.end());
+            continue;
+        }
 
         nctr_uvar(ctrl, (uint32_t)p.blocks.size());
         ctrl.push_back(p.trailing_pad_count);
@@ -6886,14 +6982,36 @@ static bool build_universal_nctr_streams(const uint8_t *in, uint32_t len, NctrSt
     std::vector<uint8_t> &skel = ns.s[NCTR_SKELETON];
     std::vector<uint8_t> &ctrl = ns.s[NCTR_CTRL];
     std::vector<uint8_t> &litrun = ns.s[NCTR_LITRUN];
+    std::vector<uint8_t> &stored = ns.s[NCTR_STORED];
     NctrPackBits lenx, clx;
+
+    std::vector<std::vector<uint8_t>> member_payloads(sc.members.size());
+    for (const FastNctrFragment &f : sc.fragments) {
+        if (f.member >= sc.members.size() || f.outer_pos >= len || f.size > len - f.outer_pos) return false;
+        std::vector<uint8_t> &dst = member_payloads[f.member];
+        dst.insert(dst.end(), in + f.outer_pos, in + f.outer_pos + f.size);
+    }
+    for (size_t mi = 0; mi < sc.members.size(); ++mi) {
+        if (member_payloads[mi].size() != sc.members[mi].csize) return false;
+    }
 
     ctrl.push_back((uint8_t)sc.kind);
     write_uleb128_u32(ctrl, (uint32_t)sc.members.size());
     write_uleb128_u32(ctrl, (uint32_t)sc.fragments.size());
-    for (const FastNctrMember &m : sc.members) {
+    std::vector<uint8_t> predictive_output;
+    for (size_t mi = 0; mi < sc.members.size(); ++mi) {
+        const FastNctrMember &m = sc.members[mi];
         write_uleb128_u32(ctrl, m.csize);
         write_uleb128_u32(ctrl, m.usize);
+        uint8_t predictive_preset = 0;
+        const bool predictive = nctr_try_predictive_member(member_payloads[mi].data(), member_payloads[mi].size(),
+                                                         m.pd, predictive_output, predictive_preset);
+        ctrl.push_back(predictive ? 1 : 0);
+        if (predictive) {
+            ctrl.push_back(predictive_preset);
+            stored.insert(stored.end(), predictive_output.begin(), predictive_output.end());
+            continue;
+        }
         if (!fast_append_parsed_member(m.pd, ns, ctrl, litrun, lenx, clx)) return false;
     }
 
@@ -7053,7 +7171,7 @@ static std::vector<uint8_t> compress_ziprecomp_mid(const uint8_t *in, uint32_t l
     if (total > 0xffffffffu) return {};
     std::vector<uint8_t> out;
     out.reserve(total);
-    out.push_back(zip_mode ? 4 : 5); // v4 ZIP streams; v5 universal whole-container streams
+    out.push_back(zip_mode ? 6 : 7); // v6 ZIP streams; v7 universal whole-container streams (predictive-capable)
     write_uleb128_u32(out, mask);
     for (unsigned i = 0; i < NCTR_STREAM_COUNT; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -7103,7 +7221,7 @@ static bool nctr_rebuild_code_lengths(const std::vector<nctrdef::NctrCodeLengthT
 // header model here: all non-DEFLATE bytes live verbatim in the skeleton and
 // only byte-exact fragment placement is modeled.
 static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8_t>, NCTR_STREAM_COUNT> &ss,
-                                              uint8_t *out, uint32_t raw_len) {
+                                              uint8_t *out, uint32_t raw_len, bool predictive_capable) {
     const std::vector<uint8_t> &skel = ss[NCTR_SKELETON];
     const std::vector<uint8_t> &ctrl = ss[NCTR_CTRL];
     const std::vector<uint8_t> &litrun = ss[NCTR_LITRUN];
@@ -7133,6 +7251,8 @@ static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8
     struct UniversalMemberTask {
         uint32_t csize = 0;
         nctrdef::ParsedDeflate pd;
+        bool predictive = false;
+        std::vector<uint8_t> predictive_payload;
     };
     std::vector<UniversalMemberTask> members;
     members.reserve(member_count);
@@ -7141,6 +7261,26 @@ static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8
         uint32_t csize = 0, usize = 0;
         if (!read_uleb128_u32(cp, ce, csize) || !read_uleb128_u32(cp, ce, usize) ||
             csize > raw_len || csize > 0x7fffffffu) return false;
+        if (predictive_capable) {
+            if (cp >= ce) return false;
+            const uint8_t member_mode = *cp++;
+            if (member_mode > 1) return false;
+            if (member_mode == 1) {
+                if (cp >= ce) return false;
+                const uint8_t predictive_preset = *cp++;
+                if (usize > NCTR_PREDICTIVE_MAX_OUTPUT || usize > stored.size() - storedpos) return false;
+                UniversalMemberTask task;
+                task.csize = csize;
+                task.predictive = true;
+                const uint8_t *predictive_bytes = usize ? stored.data() + storedpos : nullptr;
+                if (!nctr_predictive_encode_bytes(predictive_bytes, usize, predictive_preset,
+                                                  task.predictive_payload)) return false;
+                storedpos += usize;
+                if (task.predictive_payload.size() != csize) return false;
+                members.push_back(std::move(task));
+                continue;
+            }
+        }
         uint32_t nblocks = 0;
         if (!read_uleb128_u32(cp, ce, nblocks) || !nblocks || nblocks > 100000) return false;
         if ((size_t)(ce - cp) < 2) return false;
@@ -7259,7 +7399,10 @@ static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8
         }
         if (member_output != usize) return false;
         pd.uncompressed_size = member_output;
-        members.push_back({csize, std::move(pd)});
+        UniversalMemberTask task;
+        task.csize = csize;
+        task.pd = std::move(pd);
+        members.push_back(std::move(task));
     }
 
     if (lp != le || litpos != lits.size() || lensympos != lensym.size() ||
@@ -7268,7 +7411,12 @@ static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8
 
     std::vector<std::vector<uint8_t>> payloads(member_count);
     for (uint32_t i = 0; i < member_count; ++i) {
-        if (!nctrdef::reencode_deflate(members[i].pd, payloads[i]) || payloads[i].size() != members[i].csize) return false;
+        if (members[i].predictive) {
+            if (members[i].predictive_payload.size() != members[i].csize) return false;
+            payloads[i] = std::move(members[i].predictive_payload);
+        } else if (!nctrdef::reencode_deflate(members[i].pd, payloads[i]) || payloads[i].size() != members[i].csize) {
+            return false;
+        }
     }
 
     std::vector<uint64_t> member_used(member_count, 0);
@@ -7301,7 +7449,7 @@ static bool decompress_universal_nctr_streams(const std::array<std::vector<uint8
 }
 
 static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int threads) {
-    if (in_len < 3 || (in[0] != 2 && in[0] != 4 && in[0] != 5)) return false;
+    if (in_len < 3 || (in[0] != 2 && in[0] != 4 && in[0] != 5 && in[0] != 6 && in[0] != 7)) return false;
     const uint8_t nctr_version = in[0];
     const uint8_t *p = in + 1;
     const uint8_t *end = in + in_len;
@@ -7350,7 +7498,8 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
         for (std::thread &th : pool) th.join();
     }
     if (!streams_good.load()) return false;
-    if (nctr_version == 5) return decompress_universal_nctr_streams(ss, out, raw_len);
+    if (nctr_version == 5 || nctr_version == 7)
+        return decompress_universal_nctr_streams(ss, out, raw_len, nctr_version == 7);
 
     const std::vector<uint8_t> &skel = ss[NCTR_SKELETON];
     const std::vector<uint8_t> &ctrl = ss[NCTR_CTRL];
@@ -7388,13 +7537,15 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
         uint32_t outpos = 0;
         uint32_t csize = 0;
         nctrdef::ParsedDeflate pd;
+        bool predictive = false;
+        std::vector<uint8_t> predictive_payload;
     };
     std::vector<NctrReencodeTask> reencode_tasks;
     reencode_tasks.reserve(entry_count);
     for (uint32_t ei = 0; ei < entry_count; ++ei) {
         if (cp >= ce) return false;
         const uint8_t mode = *cp++;
-        if (mode > 1) return false;
+        if (mode > (nctr_version == 6 ? 2 : 1)) return false;
         if (sp + 30 > skel.size() || zip_le32(skel.data() + sp) != 0x04034b50u) return false;
         const uint32_t method = zip_le16(skel.data() + sp + 8);
         const uint32_t csize = zip_le32(skel.data() + sp + 18);
@@ -7422,6 +7573,24 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
             continue;
         }
         if (method != 8 || csize > raw_len - op) return false;
+
+        if (mode == 2) {
+            if (cp >= ce) return false;
+            const uint8_t predictive_preset = *cp++;
+            if (usize > NCTR_PREDICTIVE_MAX_OUTPUT || usize > stored.size() - storedpos) return false;
+            NctrReencodeTask task;
+            task.outpos = (uint32_t)op;
+            task.csize = csize;
+            task.predictive = true;
+            const uint8_t *predictive_bytes = usize ? stored.data() + storedpos : nullptr;
+            if (!nctr_predictive_encode_bytes(predictive_bytes, usize, predictive_preset,
+                                              task.predictive_payload)) return false;
+            storedpos += usize;
+            if (task.predictive_payload.size() != csize) return false;
+            reencode_tasks.push_back(std::move(task));
+            op += csize;
+            continue;
+        }
 
         uint32_t nblocks = 0;
         if (!read_uleb128_u32(cp, ce, nblocks) || !nblocks || nblocks > 100000) return false;
@@ -7558,7 +7727,11 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
         }
         if (member_output != usize) return false;
         pd.uncompressed_size = member_output;
-        reencode_tasks.push_back({(uint32_t)op, csize, std::move(pd)});
+        NctrReencodeTask task;
+        task.outpos = (uint32_t)op;
+        task.csize = csize;
+        task.pd = std::move(pd);
+        reencode_tasks.push_back(std::move(task));
         op += csize;
     }
 
@@ -7581,6 +7754,14 @@ static bool decompress_ziprecomp_mid(const uint8_t *in, size_t in_len, uint8_t *
                 const uint32_t i = next_task.fetch_add(1);
                 if (i >= reencode_tasks.size()) break;
                 const NctrReencodeTask &t = reencode_tasks[i];
+                if (t.predictive) {
+                    if (t.predictive_payload.size() != t.csize) {
+                        good.store(false);
+                        return;
+                    }
+                    std::memcpy(out + t.outpos, t.predictive_payload.data(), t.csize);
+                    continue;
+                }
                 if (!nctrdef::reencode_deflate(t.pd, zout) || zout.size() != t.csize) {
                     good.store(false);
                     return;
@@ -7798,7 +7979,39 @@ static inline void analyze_block_sample(const uint8_t *in, uint32_t len,
     branch_frac = (double)branch / n;
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
+// Large general-purpose streams use the self-contained parallel BWT+QLFC
+// engine.  The outer fast archive supplies the exact block length; the inner
+// PBWT payload is additionally magic/version/length/CRC self-describing.
+static constexpr uint64_t FAST_BWT_MIN_INPUT_SIZE = 4ull << 20;
+static constexpr uint64_t FAST_BWT_BLOCK_SIZE = 64ull << 20;
+
+static std::vector<uint8_t> compress_bwt_block(const uint8_t *in, uint32_t len) {
+    pipr_bwt::Options opt;
+    opt.threads = std::max(1, g_bwt_threads.load());
+    opt.use_lzp = true;
+    opt.lzp_min_len = 64;
+    opt.allow_store_fallback = true;
+    std::vector<uint8_t> out;
+    if (!pipr_bwt::compress(in, len, out, opt)) return {};
+    return out;
+}
+
+static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    if (in_len < pipr_bwt_detail::kFixedHeaderSize + pipr_bwt_detail::kTrailerSize) return false;
+    // Validate the inner self-describing length against the outer block table
+    // before invoking the BWT decoder or allocating its output vector.  This
+    // keeps forged inner lengths subordinate to the archive's expansion caps.
+    if (zip_le32(in) != pipr_bwt_detail::kMagic || in[4] != pipr_bwt_detail::kVersion ||
+        zip_le64(in + 8) != raw_len || raw_len > pipr_bwt::kAbsoluteMaxOutputSize) return false;
+    std::vector<uint8_t> decoded;
+    std::string err;
+    if (!pipr_bwt::decompress(in, in_len, decoded, std::max(1, g_bwt_threads.load()), &err, raw_len)) return false;
+    if (decoded.size() != raw_len) return false;
+    if (raw_len) std::memcpy(out, decoded.data(), raw_len);
+    return true;
+}
+
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
@@ -7821,7 +8034,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
 
     size_t best_size = len;
     uint8_t best_method = METHOD_STORE;
-    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r, columnar, qrecord, raster2d, varrec;
+    std::vector<uint8_t> ppm, rle, lz, hybrid, zrecomp, eppm, elz, u16r, columnar, qrecord, raster2d, varrec, bwt;
 
     const U16DetectResult u16det = detect_u16_raster(in, len);
 
@@ -7885,7 +8098,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
             }
         }
     }
-    const bool need_ppm = !u16det.ok && !fast_container && !random_like && !columnar_lock && !qrecord_lock && !varrec_lock;
+    const bool need_ppm = !large_stream_context && !u16det.ok && !fast_container && !random_like && !columnar_lock && !qrecord_lock && !varrec_lock;
     if (need_ppm) {
         ppm = compress_ppm_block(in, len);
         if (ppm.size() < best_size) {
@@ -7980,6 +8193,18 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
         }
     }
 
+    // BWT is the large-stream general lane.  It is exact-size-competed after
+    // all specialized detectors, but obvious run/store and runaway structured
+    // wins are not made to pay for a predictable extra whole-block transform.
+    const bool specialized_dominant = best_method != METHOD_STORE && best_size * 8 < (size_t)len;
+    if (large_stream_context && !random_like && !specialized_dominant) {
+        bwt = compress_bwt_block(in, len);
+        if (!bwt.empty() && bwt.size() < best_size) {
+            best_size = bwt.size();
+            best_method = METHOD_BWT;
+        }
+    }
+
     if (best_method == METHOD_STORE) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     if (best_method == METHOD_RLE) return EncodedBlock{METHOD_RLE, std::move(rle)};
     if (best_method == METHOD_LZ) return EncodedBlock{METHOD_LZ, std::move(lz)};
@@ -7992,6 +8217,7 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len) {
     if (best_method == METHOD_QRECORD) return EncodedBlock{METHOD_QRECORD, std::move(qrecord)};
     if (best_method == METHOD_RASTER2D) return EncodedBlock{METHOD_RASTER2D, std::move(raster2d)};
     if (best_method == METHOD_VARREC) return EncodedBlock{METHOD_VARREC, std::move(varrec)};
+    if (best_method == METHOD_BWT) return EncodedBlock{METHOD_BWT, std::move(bwt)};
     if (best_method == METHOD_PPM) return EncodedBlock{METHOD_PPM, std::move(ppm)};
     return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
 }
@@ -8100,8 +8326,12 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     uint32_t seed_len = 0;
     uint32_t data_blocks = 0;
     bool seeded_layout = false;
+    bool large_deterministic_layout = false;
     if (fsize > 0 && block_size > 0) {
         nblocks = (uint32_t)((fsize + block_size - 1) / block_size);
+    } else if (fsize >= FAST_BWT_MIN_INPUT_SIZE) {
+        large_deterministic_layout = true;
+        nblocks = fsize <= FAST_BWT_BLOCK_SIZE ? 1u : (uint32_t)((fsize + FAST_BWT_BLOCK_SIZE - 1) / FAST_BWT_BLOCK_SIZE);
     } else if (fsize > 0 && threads > 1) {
         uint64_t max_blk = std::max<uint64_t>(1, fsize / (1024 * 1024));
         data_blocks = (uint32_t)std::min<uint64_t>(threads, max_blk);
@@ -8142,7 +8372,14 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
 
     struct BlockRange { uint64_t off; uint32_t len; };
     std::vector<BlockRange> ranges(nblocks);
-    if (seeded_layout) {
+    if (large_deterministic_layout) {
+        uint64_t pos = 0;
+        for (uint32_t i = 0; i < nblocks; ++i) {
+            const uint64_t len64 = std::min<uint64_t>(FAST_BWT_BLOCK_SIZE, fsize - pos);
+            ranges[i] = {pos, (uint32_t)len64};
+            pos += len64;
+        }
+    } else if (seeded_layout) {
         ranges[0] = {0, seed_len};
         const uint64_t rem = fsize - seed_len;
         for (uint32_t i = 0; i < data_blocks; ++i) {
@@ -8159,7 +8396,8 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     }
 
     std::vector<EncodedBlock> comp_blocks(nblocks);
-    int nworkers = (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    int nworkers = large_deterministic_layout ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
     if (seeded_layout) {
         std::atomic<int> compress_error{0};
         const uint32_t model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(fsize, 0xffffffffULL));
@@ -8209,7 +8447,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE);
             }
         };
         if (nworkers == 1) {
@@ -8368,7 +8606,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
         const uint8_t method = *hp++;
-        if (method > METHOD_VARREC || (method == METHOD_STORE && cl64 != rl64) ||
+        if (method > METHOD_BWT || (method == METHOD_STORE && cl64 != rl64) ||
             (method != METHOD_STORE && method != METHOD_RLE && !entropy_block_geometry_valid((uint32_t)rl64, (uint32_t)cl64)) ||
             rl64 > raw_size - roff) {
             std::fprintf(stderr, "corrupt archive block table\n");
@@ -8404,10 +8642,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         has_dependents[warm_donor[i]] = 1;
     }
 
+    bool has_bwt_block = false;
+    for (const BlockMeta &m : metas) has_bwt_block = has_bwt_block || m.method == METHOD_BWT;
+
     result.data.resize((size_t)raw_size);
     uint8_t *out = result.data.data();
     std::atomic<int> decode_error{0};
-    int nworkers = (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    int nworkers = has_bwt_block ? 1 : (int)std::min<uint32_t>((uint32_t)threads, nblocks);
+    g_bwt_threads.store(std::max(1, threads / std::max(1, nworkers)));
     std::vector<std::unique_ptr<PpmdModelSnapshot>> snapshots(nblocks);
     const uint32_t shared_model_mem = ppmd_memory_for((uint32_t)std::min<uint64_t>(raw_size, 0xffffffffULL));
 
@@ -8474,6 +8716,9 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         } else if (m.method == METHOD_VARREC) {
             ok = decompress_varrec_block(comp + m.comp_off, m.comp_len,
                                          out + m.raw_off, m.raw_len);
+        } else if (m.method == METHOD_BWT) {
+            ok = decompress_bwt_block(comp + m.comp_off, m.comp_len,
+                                      out + m.raw_off, m.raw_len);
         } else if (m.method == METHOD_SUBWORD_PPM) {
             ok = decompress_subword_ppm_block(comp + m.comp_off, m.comp_len,
                                               out + m.raw_off, m.raw_len);

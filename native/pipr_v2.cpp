@@ -751,42 +751,64 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         pipr_filters::Options fopt;
         pipr_filters::ApplyResult filtered = pipr_filters::apply(raw, fopt);
         if (filtered.active()) {
-            const bool confident_jpeg_win = filtered.stats.jpeg_items != 0 &&
-                                            filtered.stats.jpeg_bytes * 2 >= raw.size() &&
-                                            (uint64_t)filtered.data.size() + filtered.metadata.size() + 1024 <
-                                                (uint64_t)raw.size() * 95 / 100;
-            EncodedPayload filtered_encoded = confident_jpeg_win
-                ? encode_store_backend(mode, filtered.data)
-                : encode_backend(mode, filtered.data, threads);
-            if (!filtered_encoded.ok) {
-                error = filtered_encoded.error;
-                return false;
-            }
-            const uint64_t filtered_total = (uint64_t)filtered_encoded.bytes.size() + filtered.metadata.size();
-            if (confident_jpeg_win) {
-                use_filters = true;
-                engine_input = std::move(filtered.data);
-                filter_meta = std::move(filtered.metadata);
-                encoded = std::move(filtered_encoded);
+            const uint64_t touched_bytes =
+                (uint64_t)filtered.stats.base64_encoded_bytes +
+                (uint64_t)filtered.stats.hex_encoded_bytes +
+                (uint64_t)filtered.stats.executable_bytes +
+                (uint64_t)filtered.stats.media_bytes +
+                (uint64_t)filtered.stats.jpeg_bytes +
+                (uint64_t)filtered.stats.embedded_jpeg_bytes +
+                (uint64_t)filtered.stats.raw_image_bytes +
+                (uint64_t)filtered.stats.raw_image2_bytes;
+            const uint64_t size_delta = filtered.data.size() > raw.size()
+                ? (uint64_t)(filtered.data.size() - raw.size())
+                : (uint64_t)(raw.size() - filtered.data.size());
+            const bool whole_file_filter =
+                filtered.stats.csv_rows != 0 || filtered.stats.json_items != 0 ||
+                filtered.stats.embedded_jpeg_items != 0 || size_delta * 100u >= raw.size();
+            const bool skip_tiny_large_fast =
+                mode == Mode::Fast && raw.size() >= 4u * 1024u * 1024u &&
+                !whole_file_filter && touched_bytes * 100u < raw.size();
+            if (skip_tiny_large_fast) {
+                fallback = true;
             } else {
-                EncodedPayload raw_encoded = encode_backend(mode, raw, threads);
-                if (!raw_encoded.ok) {
-                    error = raw_encoded.error;
+                const bool confident_jpeg_win = filtered.stats.jpeg_items != 0 &&
+                                                filtered.stats.jpeg_bytes * 2 >= raw.size() &&
+                                                (uint64_t)filtered.data.size() + filtered.metadata.size() + 1024 <
+                                                    (uint64_t)raw.size() * 95 / 100;
+                EncodedPayload filtered_encoded = confident_jpeg_win
+                    ? encode_store_backend(mode, filtered.data)
+                    : encode_backend(mode, filtered.data, threads);
+                if (!filtered_encoded.ok) {
+                    error = filtered_encoded.error;
                     return false;
                 }
-                const uint64_t raw_total = (uint64_t)raw_encoded.bytes.size();
-                if (filtered_total < raw_total) {
+                const uint64_t filtered_total = (uint64_t)filtered_encoded.bytes.size() + filtered.metadata.size();
+                if (confident_jpeg_win) {
                     use_filters = true;
                     engine_input = std::move(filtered.data);
                     filter_meta = std::move(filtered.metadata);
                     encoded = std::move(filtered_encoded);
                 } else {
-                    fallback = true;
-                    engine_input = raw;
-                    encoded = std::move(raw_encoded);
+                    EncodedPayload raw_encoded = encode_backend(mode, raw, threads);
+                    if (!raw_encoded.ok) {
+                        error = raw_encoded.error;
+                        return false;
+                    }
+                    const uint64_t raw_total = (uint64_t)raw_encoded.bytes.size();
+                    if (filtered_total < raw_total) {
+                        use_filters = true;
+                        engine_input = std::move(filtered.data);
+                        filter_meta = std::move(filtered.metadata);
+                        encoded = std::move(filtered_encoded);
+                    } else {
+                        fallback = true;
+                        engine_input = raw;
+                        encoded = std::move(raw_encoded);
+                    }
                 }
+                have_encoded = true;
             }
-            have_encoded = true;
         }
     }
 
