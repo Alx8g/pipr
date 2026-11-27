@@ -3910,7 +3910,12 @@ static bool nctr_rebuild_split_streams(const NctrLaneSet &lanes, std::vector<nct
             if (ntrailing > 7) return false;
             m.container = extension_kind[(size_t)mi];
             m.png_row_bytes = extension_rows[(size_t)mi];
-            m.fragments = extension_fragments[(size_t)mi];
+            size_t fragment_offset = m.data_start;
+            for (const nctr::DeflateFragment &stored : extension_fragments[(size_t)mi]) {
+                if (stored.outer_offset > std::numeric_limits<size_t>::max() - fragment_offset) return false;
+                fragment_offset += stored.outer_offset;
+                m.fragments.push_back({fragment_offset, stored.size});
+            }
             if (!padbits.read_bit_list((size_t)ntrailing, m.parse.trailing_bits)) return false;
 
             for (uint64_t bi = 0; bi < nblocks; ++bi) {
@@ -5080,7 +5085,9 @@ static std::vector<uint8_t> decompress_nctr_semantic(const uint8_t *payload, siz
 // split-lane representation or ordinary CM.
 static std::vector<uint8_t> compress_nctr_virtual_block(const uint8_t *in, uint32_t len, int level) {
     try {
-        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len);
+        nctr::ParseOptions nctr_opt;
+        nctr_opt.enable_gif_pixel_transform = false;
+        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len, nctr_opt);
         if (scan.members.empty() || scan.deflate_bytes < len / 8) return {};
         std::vector<uint8_t> residual = nctr::excise_deflate_residual(in, len, scan.members);
         std::vector<uint8_t> logical = nctr::serialize_nctr_logical(scan.members);
@@ -5193,7 +5200,9 @@ static bool nctr_decompress_lane(const uint8_t *in, size_t in_len, uint8_t codec
 
 static std::vector<uint8_t> compress_nctr_block(const uint8_t *in, uint32_t len, int level) {
     try {
-        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len);
+        nctr::ParseOptions nctr_opt;
+        nctr_opt.enable_gif_pixel_transform = false;
+        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len, nctr_opt);
         if (scan.members.empty() || scan.deflate_bytes < len/8) return {};
         std::vector<uint8_t> residual = nctr::excise_deflate_residual(in, len, scan.members);
         NctrLaneSet lanes;
@@ -5328,7 +5337,9 @@ static bool structured_block_probe(const uint8_t *in, uint32_t len) {
     if (sample_entropy(in, len) > 7.82) return true;
     if (len >= 8192 && (qrecord_fast_gate(in, len) || detect_columnar_records(in, len).stride)) return true;
     try {
-        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len);
+        nctr::ParseOptions nctr_opt;
+        nctr_opt.enable_gif_pixel_transform = false;
+        nctr::ZipScanResult scan = nctr::scan_universal_deflate_members(in, len, nctr_opt);
         if (!scan.members.empty() && scan.deflate_bytes >= len / 8) return true;
     } catch (...) {}
     return false;

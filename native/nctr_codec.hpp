@@ -332,6 +332,7 @@ struct ParseOptions {
     // RFC-1951's maximum useful expansion is about 1032x; 4096x is a
     // deliberately generous zip-bomb tripwire rather than a format restriction.
     uint64_t max_inflation_ratio = 4096;
+    bool enable_gif_pixel_transform = true;
 };
 
 class Crc32 {
@@ -1348,6 +1349,9 @@ inline std::vector<uint8_t> deflate_exact(const uint8_t *data, size_t size, int 
 
 } // namespace zdeflate
 
+inline bool is_gif_pixel_transform(const uint8_t *data, size_t size);
+inline bool inverse_gif_pixel_transform(const uint8_t *data, size_t size, std::vector<uint8_t> &out);
+
 inline bool is_predictive_deflate_parse(const ParseResult &parsed) {
     if (parsed.blocks.empty()) return false;
     for (const Block &b : parsed.blocks) {
@@ -1384,6 +1388,13 @@ inline std::vector<uint8_t> encode_predictive_deflate(const ParseResult &parsed)
     uint32_t token_limit = 0;
     if (!predictive_preset_params(preset, level, mem_level, token_limit)) throw Error(ErrorKind::Invalid, "invalid predictive deflate preset");
     std::vector<uint8_t> input = predictive_output_bytes(parsed);
+    if (is_gif_pixel_transform(input.data(), input.size())) {
+        std::vector<uint8_t> original;
+        if (!inverse_gif_pixel_transform(input.data(), input.size(), original)) {
+            throw Error(ErrorKind::Invalid, "invalid GIF pixel transform representation");
+        }
+        input = std::move(original);
+    }
     return zdeflate::deflate_exact(input.data(), input.size(), level, mem_level, token_limit);
 }
 
@@ -1447,6 +1458,7 @@ struct ZipMember {
     ContainerKind container = ContainerKind::Zip;
     uint32_t png_row_bytes = 0;
     bool central_backed = false;
+    std::vector<uint8_t> name;
     std::vector<DeflateFragment> fragments;
     ParseResult parse;
 };
@@ -1458,7 +1470,8 @@ inline std::vector<DeflateFragment> effective_fragments(const ZipMember &m) {
 
 inline bool validate_member_fragments(const ZipMember &m) {
     std::vector<DeflateFragment> f = effective_fragments(m);
-    if (f.empty() || f[0].outer_offset != m.data_start) return false;
+    if (f.empty()) return false;
+    if (m.fragments.empty() && f[0].outer_offset != m.data_start) return false;
     size_t total = 0;
     size_t previous_end = 0;
     for (size_t i = 0; i < f.size(); ++i) {
@@ -1817,6 +1830,7 @@ inline ZipScanResult scan_zip_deflate_members(const uint8_t *data, size_t size,
         m.uncompressed_size = usize;
         m.crc32 = expected_crc;
         m.central_backed = central_backed;
+        m.name = r.name;
         m.fragments.push_back({r.data_start, csize});
         try {
             const uint8_t *payload = data + r.data_start;
@@ -2167,6 +2181,704 @@ inline ZipScanResult scan_png_idat(const uint8_t *data, size_t size,
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Conservative single-image GIF LZW analysis and parse-preserving pixel
+// representation.  The transform is accepted only when re-encoding the decoded
+// pixels reproduces the original compressed sub-block bytes exactly; all other
+// GIFs keep the ordinary predictive-DEFLATE byte representation.
+// ---------------------------------------------------------------------------
+
+inline void gif_write_uv(std::vector<uint8_t> &out, uint64_t v) {
+    while (v >= 128) {
+        out.push_back((uint8_t)((v & 0x7f) | 0x80));
+        v >>= 7;
+    }
+    out.push_back((uint8_t)v);
+}
+
+inline bool gif_read_uv(const uint8_t *data, size_t size, size_t &pos, uint64_t &v) noexcept {
+    v = 0;
+    unsigned shift = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        if (pos >= size) return false;
+        uint8_t b = data[pos++];
+        if (shift == 63 && (b & 0x7e)) return false;
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+struct GifSubblockSpan {
+    size_t data_pos = 0;
+    size_t size = 0;
+};
+
+struct GifImageParse {
+    size_t first_length_pos = 0;
+    size_t end_pos = 0;
+    size_t payload_size = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint8_t packed = 0;
+    uint8_t lzw_min_code_size = 0;
+    bool interlace = false;
+    std::vector<uint8_t> compressed;
+    std::vector<GifSubblockSpan> spans;
+};
+
+struct GifFileParse {
+    bool ok = false;
+    std::vector<GifImageParse> images;
+};
+
+inline bool gif_skip_subblocks(const uint8_t *data, size_t size, size_t &pos) {
+    while (true) {
+        if (pos >= size) return false;
+        uint8_t n = data[pos++];
+        if (n == 0) return true;
+        if ((size_t)n > size - pos) return false;
+        pos += n;
+    }
+}
+
+inline GifFileParse parse_gif_file_structure(const uint8_t *data, size_t size) {
+    GifFileParse out;
+    if (size < 13) return out;
+    if (std::memcmp(data, "GIF87a", 6) != 0 && std::memcmp(data, "GIF89a", 6) != 0) return out;
+    size_t pos = 6;
+    uint8_t packed = data[pos + 4];
+    pos += 7;
+    if ((packed & 0x80u) != 0) {
+        size_t n = 3u * (1u << ((packed & 7u) + 1u));
+        if (n > size - pos) return out;
+        pos += n;
+    }
+    bool trailer = false;
+    while (pos < size) {
+        uint8_t introducer = data[pos++];
+        if (introducer == 0x3b) {
+            trailer = true;
+            break;
+        }
+        if (introducer == 0x21) {
+            if (pos >= size) return out;
+            ++pos; // extension label
+            if (!gif_skip_subblocks(data, size, pos)) return out;
+            continue;
+        }
+        if (introducer != 0x2c) return out;
+        if (pos + 9 > size) return out;
+        GifImageParse img;
+        img.width = read_le16(data + pos + 4);
+        img.height = read_le16(data + pos + 6);
+        img.packed = data[pos + 8];
+        img.interlace = (img.packed & 0x40u) != 0;
+        pos += 9;
+        if ((img.packed & 0x80u) != 0) {
+            size_t n = 3u * (1u << ((img.packed & 7u) + 1u));
+            if (n > size - pos) return out;
+            pos += n;
+        }
+        if (pos >= size) return out;
+        img.lzw_min_code_size = data[pos++];
+        img.first_length_pos = pos;
+        while (true) {
+            if (pos >= size) return out;
+            uint8_t n = data[pos++];
+            if (n == 0) break;
+            if ((size_t)n > size - pos) return out;
+            img.spans.push_back({pos, (size_t)n});
+            img.compressed.insert(img.compressed.end(), data + pos, data + pos + n);
+            img.payload_size += n;
+            pos += n;
+        }
+        img.end_pos = pos;
+        out.images.push_back(std::move(img));
+    }
+    out.ok = trailer && !out.images.empty();
+    return out;
+}
+
+class GifBitReader {
+public:
+    GifBitReader(const uint8_t *data, size_t size) : data_(data), bits_(size * 8) {}
+    size_t bitpos() const noexcept { return pos_; }
+    int read(unsigned n) {
+        if (n > 12 || n > bits_ - pos_) return -1;
+        int v = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            v |= (int)((data_[pos_ >> 3] >> (pos_ & 7)) & 1u) << i;
+            ++pos_;
+        }
+        return v;
+    }
+    bool remaining_bits_zero() const {
+        for (size_t i = pos_; i < bits_; ++i) {
+            if ((data_[i >> 3] >> (i & 7)) & 1u) return false;
+        }
+        return true;
+    }
+private:
+    const uint8_t *data_;
+    size_t bits_;
+    size_t pos_ = 0;
+};
+
+class GifBitWriter {
+public:
+    void write(uint32_t v, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) {
+            if ((pos_ & 7u) == 0) out_.push_back(0);
+            if ((v >> i) & 1u) out_.back() |= (uint8_t)(1u << (pos_ & 7u));
+            ++pos_;
+        }
+    }
+    const std::vector<uint8_t> &bytes() const noexcept { return out_; }
+    size_t bitpos() const noexcept { return pos_; }
+private:
+    std::vector<uint8_t> out_;
+    size_t pos_ = 0;
+};
+
+struct GifLzwDecodeResult {
+    bool ok = false;
+    size_t end_bitpos = 0;
+    std::vector<uint8_t> pixels;
+    std::vector<uint64_t> clear_ordinals;
+};
+
+inline GifLzwDecodeResult gif_lzw_decode(const uint8_t *data, size_t size, unsigned min_code_size,
+                                         size_t expected_pixels, size_t max_output = 64ull * 1024ull * 1024ull) {
+    GifLzwDecodeResult result;
+    if (min_code_size < 2 || min_code_size > 8 || expected_pixels > max_output) return result;
+    const uint16_t clear = (uint16_t)(1u << min_code_size);
+    const uint16_t end = (uint16_t)(clear + 1u);
+    std::array<uint16_t, 4096> prefix{};
+    std::array<uint16_t, 4096> length{};
+    std::array<uint8_t, 4096> suffix{};
+    auto reset_tables = [&](uint16_t &next, unsigned &code_size) {
+        for (uint16_t i = 0; i < clear; ++i) {
+            prefix[i] = 0;
+            length[i] = 1;
+            suffix[i] = (uint8_t)i;
+        }
+        next = (uint16_t)(end + 1u);
+        code_size = min_code_size + 1;
+    };
+    uint16_t next = 0;
+    unsigned code_size = 0;
+    reset_tables(next, code_size);
+    GifBitReader reader(data, size);
+    result.pixels.reserve(expected_pixels);
+    bool have_old = false;
+    uint16_t old_code = 0;
+    uint64_t ordinal = 0;
+
+    auto materialize = [&](uint16_t code, std::vector<uint8_t> &out) -> bool {
+        if (code >= next || length[code] == 0 || length[code] > 4096) return false;
+        size_t n = length[code];
+        if (n > max_output - out.size()) return false;
+        size_t base = out.size();
+        out.resize(base + n);
+        uint16_t walk = code;
+        for (size_t steps = 0; steps < 4096 && n != 0; ++steps) {
+            out[base + --n] = suffix[walk];
+            if (n == 0) break;
+            if (walk < clear) return false;
+            walk = prefix[walk];
+        }
+        return n == 0;
+    };
+    auto first_char = [&](uint16_t code, uint8_t &c) -> bool {
+        uint16_t walk = code;
+        for (size_t steps = 0; steps < 4096; ++steps) {
+            if (walk < clear) {
+                c = suffix[walk];
+                return true;
+            }
+            if (walk >= next || walk == prefix[walk]) return false;
+            walk = prefix[walk];
+        }
+        return false;
+    };
+
+    while (true) {
+        int c = reader.read(code_size);
+        if (c < 0) return result;
+        uint16_t code = (uint16_t)c;
+        if (code == clear) {
+            result.clear_ordinals.push_back(ordinal);
+            reset_tables(next, code_size);
+            have_old = false;
+        } else if (code == end) {
+            result.end_bitpos = reader.bitpos();
+            if (!reader.remaining_bits_zero()) return result;
+            break;
+        } else {
+            std::vector<uint8_t> entry;
+            uint8_t first = 0;
+            if (!have_old) {
+                if (code >= clear || !materialize(code, result.pixels)) return result;
+                if (!first_char(code, first)) return result;
+            } else {
+                bool kw = false;
+                if (code < next) {
+                    if (!materialize(code, result.pixels)) return result;
+                } else if (code == next) {
+                    if (!materialize(old_code, result.pixels)) return result;
+                    uint8_t old_first = 0;
+                    if (!first_char(old_code, old_first)) return result;
+                    if (result.pixels.size() >= max_output) return result;
+                    result.pixels.push_back(old_first);
+                    kw = true;
+                } else {
+                    return result;
+                }
+                size_t entry_start = result.pixels.size();
+                (void)entry_start;
+                if (!first_char(code == next && kw ? old_code : code, first)) return result;
+                if (next < 4096) {
+                    prefix[next] = old_code;
+                    suffix[next] = first;
+                    length[next] = (uint16_t)std::min<uint32_t>(4096, (uint32_t)length[old_code] + 1u);
+                    ++next;
+                    if (next == (1u << code_size) && code_size < 12) ++code_size;
+                }
+            }
+            old_code = code;
+            have_old = true;
+        }
+        ++ordinal;
+        if (result.pixels.size() > expected_pixels) return result;
+    }
+    result.ok = result.pixels.size() == expected_pixels;
+    return result;
+}
+
+inline std::vector<uint8_t> gif_interlace_to_raster(const std::vector<uint8_t> &storage,
+                                                    uint16_t width, uint16_t height) {
+    std::vector<uint8_t> out(storage.size());
+    size_t pos = 0;
+    static constexpr unsigned starts[4] = {0, 4, 2, 1};
+    static constexpr unsigned steps[4] = {8, 8, 4, 2};
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (uint32_t y = starts[pass]; y < height; y += steps[pass]) {
+            size_t row = (size_t)y * width;
+            if (pos + width > storage.size() || row + width > out.size()) return {};
+            std::memcpy(out.data() + row, storage.data() + pos, width);
+            pos += width;
+        }
+    }
+    if (pos != storage.size()) return {};
+    return out;
+}
+
+inline std::vector<uint8_t> gif_raster_to_interlace(const uint8_t *raster,
+                                                    uint16_t width, uint16_t height) {
+    size_t total = (size_t)width * height;
+    std::vector<uint8_t> out;
+    out.reserve(total);
+    static constexpr unsigned starts[4] = {0, 4, 2, 1};
+    static constexpr unsigned steps[4] = {8, 8, 4, 2};
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (uint32_t y = starts[pass]; y < height; y += steps[pass]) {
+            size_t row = (size_t)y * width;
+            if (row + width > total) return {};
+            out.insert(out.end(), raster + row, raster + row + width);
+        }
+    }
+    return out;
+}
+
+inline std::vector<uint8_t> gif_lzw_encode_greedy(const uint8_t *pixels, size_t pixel_count,
+                                                  unsigned min_code_size,
+                                                  const std::vector<uint64_t> &forced_clears) {
+    if (min_code_size < 2 || min_code_size > 8 || pixel_count == 0) return {};
+    const uint16_t clear = (uint16_t)(1u << min_code_size);
+    const uint16_t end = (uint16_t)(clear + 1u);
+    GifBitWriter writer;
+    std::unordered_map<uint32_t, uint16_t> table;
+    table.reserve(4096);
+    uint16_t next = 0;
+    unsigned code_size = 0;
+    auto reset_tables = [&]() {
+        table.clear();
+        next = (uint16_t)(end + 1u);
+        code_size = min_code_size + 1;
+    };
+    reset_tables();
+    uint64_t ordinal = 0;
+    size_t force_index = 0;
+    auto write_code = [&](uint16_t code) {
+        writer.write(code, code_size);
+        ++ordinal;
+    };
+    auto write_clear = [&]() {
+        write_code(clear);
+        reset_tables();
+    };
+    write_clear();
+    ordinal = 1; // initial clear occupies ordinal zero; the next emitted code is ordinal one
+    uint16_t prefix_code = pixels[0];
+    for (size_t i = 1; i < pixel_count; ++i) {
+        uint8_t k = pixels[i];
+        uint32_t key = ((uint32_t)prefix_code << 8) | k;
+        auto it = table.find(key);
+        if (it != table.end()) {
+            prefix_code = it->second;
+            continue;
+        }
+        write_code(prefix_code);
+        if (next < 4096) {
+            table[key] = next;
+            ++next;
+            if (next > (1u << code_size) && code_size < 12) ++code_size;
+        }
+        if (force_index < forced_clears.size() && ordinal == forced_clears[force_index]) {
+            ++force_index;
+            write_clear();
+        }
+        prefix_code = k;
+    }
+    write_code(prefix_code);
+    write_code(end);
+    if (force_index != forced_clears.size()) return {};
+    return writer.bytes();
+}
+
+inline void gif_append_le32(std::vector<uint8_t> &out, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (8 * i)));
+}
+
+struct GifTransform {
+    bool ok = false;
+    uint16_t row_stride = 0;
+    std::vector<uint8_t> bytes;
+};
+
+inline GifTransform build_gif_pixel_transform(const uint8_t *data, size_t size) {
+    GifTransform result;
+    GifFileParse parsed = parse_gif_file_structure(data, size);
+    if (!parsed.ok || parsed.images.size() != 1) return result;
+    const GifImageParse &img = parsed.images[0];
+    if (img.width == 0 || img.height == 0 || img.lzw_min_code_size < 2 || img.lzw_min_code_size > 8) return result;
+    size_t pixel_count = (size_t)img.width * img.height;
+    if (pixel_count == 0 || pixel_count > 64ull * 1024ull * 1024ull) return result;
+    GifLzwDecodeResult dec = gif_lzw_decode(img.compressed.data(), img.compressed.size(),
+                                          img.lzw_min_code_size, pixel_count);
+    if (!dec.ok || dec.clear_ordinals.empty() || dec.clear_ordinals[0] != 0) return result;
+    std::vector<uint64_t> forced(dec.clear_ordinals.begin() + 1, dec.clear_ordinals.end());
+    std::vector<uint8_t> core = gif_lzw_encode_greedy(dec.pixels.data(), dec.pixels.size(),
+                                                      img.lzw_min_code_size, forced);
+    if (core.empty() || core.size() > img.compressed.size()) return result;
+    size_t core_bytes = (dec.end_bitpos + 7) / 8;
+    if (core.size() != core_bytes || img.compressed.size() < core.size()) return result;
+    if (!std::equal(core.begin(), core.end(), img.compressed.begin())) return result;
+    size_t trailing_zero = img.compressed.size() - core.size();
+    for (size_t i = core.size(); i < img.compressed.size(); ++i) {
+        if (img.compressed[i] != 0) return result;
+    }
+
+    std::vector<uint8_t> raster;
+    if (img.interlace) {
+        raster = gif_interlace_to_raster(dec.pixels, img.width, img.height);
+    } else {
+        raster = dec.pixels;
+    }
+    if (raster.size() != pixel_count) return result;
+
+    std::vector<uint8_t> skeleton;
+    skeleton.reserve(size - img.payload_size);
+    size_t pos = 0;
+    size_t skeleton_first_length = 0;
+    size_t removed_before_first = 0;
+    for (const GifSubblockSpan &span : img.spans) {
+        if (span.data_pos < pos) return result;
+        skeleton.insert(skeleton.end(), data + pos, data + span.data_pos);
+        pos = span.data_pos + span.size;
+    }
+    for (const GifSubblockSpan &span : img.spans) {
+        if (span.data_pos <= img.first_length_pos) removed_before_first += span.size;
+    }
+    skeleton_first_length = img.first_length_pos - removed_before_first;
+    skeleton.insert(skeleton.end(), data + pos, data + size);
+    if (skeleton.size() != size - img.payload_size) return result;
+
+    static constexpr uint8_t magic[8] = {'N', 'C', 'G', 'I', 'F', '0', '1', 'A'};
+    result.bytes.insert(result.bytes.end(), magic, magic + 8);
+    gif_write_uv(result.bytes, size);
+    gif_append_le32(result.bytes, Crc32::compute(data, size));
+    gif_write_uv(result.bytes, 1); // one image stream
+    gif_write_uv(result.bytes, skeleton.size());
+    gif_write_uv(result.bytes, skeleton_first_length);
+    gif_write_uv(result.bytes, img.width);
+    gif_write_uv(result.bytes, img.height);
+    gif_write_uv(result.bytes, img.lzw_min_code_size);
+    gif_write_uv(result.bytes, img.interlace ? 1 : 0);
+    gif_write_uv(result.bytes, pixel_count);
+    gif_write_uv(result.bytes, trailing_zero);
+    gif_write_uv(result.bytes, forced.size());
+    uint64_t previous_clear = 0;
+    for (uint64_t x : forced) {
+        if (x <= previous_clear) return result;
+        gif_write_uv(result.bytes, x - previous_clear);
+        previous_clear = x;
+    }
+    result.bytes.insert(result.bytes.end(), skeleton.begin(), skeleton.end());
+    result.bytes.insert(result.bytes.end(), raster.begin(), raster.end());
+    result.row_stride = img.width;
+    result.ok = true;
+    return result;
+}
+
+inline bool inverse_gif_pixel_transform(const uint8_t *data, size_t size, std::vector<uint8_t> &out) {
+    static constexpr uint8_t magic[8] = {'N', 'C', 'G', 'I', 'F', '0', '1', 'A'};
+    if (size < 8 || std::memcmp(data, magic, 8) != 0) return false;
+    size_t pos = 8;
+    auto uv = [&]() -> uint64_t {
+        uint64_t v = 0;
+        if (!gif_read_uv(data, size, pos, v)) throw Error(ErrorKind::Invalid, "truncated GIF transform metadata");
+        return v;
+    };
+    uint64_t original_size = uv();
+    if (original_size > 64ull * 1024ull * 1024ull) throw Error(ErrorKind::Resource, "GIF transform output too large");
+    if (pos + 4 > size) throw Error(ErrorKind::Truncated, "truncated GIF transform CRC");
+    uint32_t expected_crc = read_le32(data + pos);
+    pos += 4;
+    uint64_t image_count = uv();
+    uint64_t skeleton_size = uv();
+    uint64_t first_length = uv();
+    uint64_t width = uv();
+    uint64_t height = uv();
+    uint64_t min_code_size = uv();
+    uint64_t flags = uv();
+    uint64_t pixel_count = uv();
+    uint64_t trailing_zero = uv();
+    uint64_t clear_count = uv();
+    if (image_count != 1 || width == 0 || width > 65535 || height == 0 || height > 65535 ||
+        min_code_size < 2 || min_code_size > 8 || (flags & ~1ull) != 0 ||
+        pixel_count != width * height || pixel_count == 0 || pixel_count > 64ull * 1024ull * 1024ull ||
+        clear_count > 4096 || skeleton_size > size) {
+        throw Error(ErrorKind::Invalid, "invalid GIF transform metadata");
+    }
+    std::vector<uint64_t> forced;
+    forced.reserve((size_t)clear_count);
+    uint64_t previous_clear = 0;
+    for (uint64_t i = 0; i < clear_count; ++i) {
+        uint64_t delta = uv();
+        if (delta == 0 || delta > (1ull << 32) || previous_clear + delta <= previous_clear) {
+            throw Error(ErrorKind::Invalid, "invalid GIF clear ordinal delta");
+        }
+        previous_clear += delta;
+        forced.push_back(previous_clear);
+    }
+    if (skeleton_size > size - pos || pixel_count > size - pos - (size_t)skeleton_size) {
+        throw Error(ErrorKind::Truncated, "truncated GIF transform payload");
+    }
+    const uint8_t *skeleton = data + pos;
+    pos += (size_t)skeleton_size;
+    const uint8_t *raster = data + pos;
+    pos += (size_t)pixel_count;
+    if (pos != size) throw Error(ErrorKind::Invalid, "GIF transform has trailing garbage");
+    if (first_length >= skeleton_size) throw Error(ErrorKind::Invalid, "GIF image offset out of range");
+
+    std::vector<uint8_t> storage;
+    if ((flags & 1u) != 0) {
+        storage = gif_raster_to_interlace(raster, (uint16_t)width, (uint16_t)height);
+    } else {
+        storage.assign(raster, raster + (size_t)pixel_count);
+    }
+    if (storage.size() != pixel_count) throw Error(ErrorKind::Invalid, "GIF raster conversion failed");
+    std::vector<uint8_t> core = gif_lzw_encode_greedy(storage.data(), storage.size(),
+                                                      (unsigned)min_code_size, forced);
+    if (core.empty()) throw Error(ErrorKind::Invalid, "GIF LZW re-encode failed");
+    if ((uint64_t)core.size() + trailing_zero < core.size()) throw Error(ErrorKind::Resource, "GIF compressed size overflow");
+    std::vector<uint8_t> payload = core;
+    payload.insert(payload.end(), (size_t)trailing_zero, 0);
+
+    out.clear();
+    out.reserve((size_t)original_size);
+    size_t spos = 0;
+    auto copy_skeleton = [&](size_t end) {
+        if (end < spos || end > skeleton_size) throw Error(ErrorKind::Invalid, "GIF skeleton span out of order");
+        out.insert(out.end(), skeleton + spos, skeleton + end);
+        spos = end;
+    };
+    copy_skeleton((size_t)first_length);
+    size_t payload_pos = 0;
+    bool terminator = false;
+    while (spos < skeleton_size) {
+        uint8_t n = skeleton[spos++];
+        out.push_back(n);
+        if (n == 0) {
+            terminator = true;
+            break;
+        }
+        if ((size_t)n > payload.size() - payload_pos) throw Error(ErrorKind::Invalid, "GIF subblock exceeds re-encoded payload");
+        out.insert(out.end(), payload.begin() + (ptrdiff_t)payload_pos,
+                   payload.begin() + (ptrdiff_t)(payload_pos + n));
+        payload_pos += n;
+    }
+    if (!terminator || payload_pos != payload.size()) throw Error(ErrorKind::Invalid, "GIF payload/subblock size mismatch");
+    copy_skeleton((size_t)skeleton_size);
+    if (out.size() != original_size) throw Error(ErrorKind::Invalid, "GIF inverse output size mismatch");
+    if (Crc32::compute(out.data(), out.size()) != expected_crc) throw Error(ErrorKind::Invalid, "GIF inverse output CRC mismatch");
+    return true;
+}
+
+inline bool is_gif_pixel_transform(const uint8_t *data, size_t size) {
+    static constexpr uint8_t magic[8] = {'N', 'C', 'G', 'I', 'F', '0', '1', 'A'};
+    return size >= 8 && std::memcmp(data, magic, 8) == 0;
+}
+
+inline bool try_gif_pixel_transform_member(ZipMember &m) {
+    if (!is_predictive_deflate_parse(m.parse) || m.png_row_bytes != 0) return false;
+    std::vector<uint8_t> input = predictive_output_bytes(m.parse);
+    if (input.size() < 13) return false;
+    GifTransform xf = build_gif_pixel_transform(input.data(), input.size());
+    if (!xf.ok) return false;
+    std::vector<uint8_t> inverse_check;
+    if (!inverse_gif_pixel_transform(xf.bytes.data(), xf.bytes.size(), inverse_check) || inverse_check != input) return false;
+    uint8_t preset = 0;
+    if (!m.parse.blocks.empty()) preset = (uint8_t)m.parse.blocks[0].stored_pad_bits.size();
+    ParseResult replacement = make_predictive_parse(m.parse, xf.bytes, preset);
+    replacement.output_size = xf.bytes.size();
+    replacement.crc32 = Crc32::compute(xf.bytes.data(), xf.bytes.size());
+    uint32_t a = 1, b = 0;
+    for (uint8_t x : xf.bytes) {
+        a += x;
+        if (a >= 65521u) a -= 65521u;
+        b += a;
+        if (b >= 65521u) b -= 65521u;
+    }
+    replacement.adler32 = (b << 16) | a;
+    m.parse = std::move(replacement);
+    m.uncompressed_size = xf.bytes.size();
+    m.png_row_bytes = xf.row_stride;
+    return true;
+}
+
+inline std::string member_extension_key(const std::vector<uint8_t> &name) {
+    if (name.empty()) return {};
+    size_t slash = std::numeric_limits<size_t>::max();
+    size_t dot = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < name.size(); ++i) {
+        if (name[i] == '/' || name[i] == '\\') slash = i;
+        if (name[i] == '.') dot = i;
+    }
+    size_t base = slash == std::numeric_limits<size_t>::max() ? 0 : slash + 1;
+    if (dot == std::numeric_limits<size_t>::max() || dot < base || dot + 1 >= name.size()) return {};
+    size_t n = std::min<size_t>(32, name.size() - dot - 1);
+    std::string out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = name[dot + 1 + i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + ('a' - 'A'));
+        if (c < 32 || c == 127) return {};
+        out.push_back((char)c);
+    }
+    return out;
+}
+
+inline std::vector<uint8_t> parse_output_sample(const ParseResult &parsed, size_t max_bytes) {
+    std::vector<uint8_t> out;
+    out.reserve(std::min<size_t>(max_bytes, 4096));
+    std::array<uint8_t, 32768> window{};
+    uint64_t outpos = 0;
+    auto append = [&](uint8_t b) {
+        if (out.size() < max_bytes) out.push_back(b);
+        window[outpos & 32767u] = b;
+        ++outpos;
+    };
+    for (const Block &block : parsed.blocks) {
+        if (block.btype == 0) {
+            for (uint8_t b : block.stored_data) append(b);
+        } else {
+            for (const Token &tok : block.tokens) {
+                if (tok.kind == TokenKind::Literal) {
+                    append(tok.literal);
+                } else if (tok.kind == TokenKind::Match) {
+                    if (tok.distance == 0 || tok.distance > outpos) return out;
+                    for (uint32_t i = 0; i < tok.length; ++i) {
+                        uint8_t b = window[(outpos - tok.distance) & 32767u];
+                        append(b);
+                    }
+                }
+                if (outpos >= max_bytes) return out;
+            }
+        }
+        if (outpos >= max_bytes) return out;
+    }
+    return out;
+}
+
+inline bool member_output_looks_binary(const ZipMember &m) {
+    std::vector<uint8_t> sample = parse_output_sample(m.parse, 8192);
+    if (sample.empty()) return false;
+    size_t control = 0;
+    for (uint8_t c : sample) {
+        if (c == 0) return true;
+        if ((c < 32 && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\b') || c == 127) ++control;
+    }
+    return control * 32 > sample.size();
+}
+
+inline void regroup_zip_members_by_type(std::vector<ZipMember> &members) {
+    if (members.size() < 4) return;
+    for (const ZipMember &m : members) {
+        if (m.container != ContainerKind::Zip || m.fragments.empty() || !validate_member_fragments(m)) return;
+    }
+    struct Keyed {
+        size_t index = 0;
+        bool binary = false;
+        std::string extension;
+    };
+    std::vector<Keyed> keys;
+    keys.reserve(members.size());
+    size_t distinct = 0;
+    std::vector<std::pair<bool, std::string>> seen;
+    for (size_t i = 0; i < members.size(); ++i) {
+        Keyed k;
+        k.index = i;
+        k.binary = member_output_looks_binary(members[i]);
+        k.extension = member_extension_key(members[i].name);
+        std::pair<bool, std::string> id{k.binary, k.extension};
+        if (std::find(seen.begin(), seen.end(), id) == seen.end()) {
+            seen.push_back(id);
+            ++distinct;
+        }
+        keys.push_back(std::move(k));
+    }
+    if (distinct < 2) return;
+    std::vector<size_t> order;
+    order.reserve(keys.size());
+    for (const Keyed &k : keys) order.push_back(k.index);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const Keyed &ka = keys[a];
+        const Keyed &kb = keys[b];
+        if (ka.binary != kb.binary) return !ka.binary;
+        if (ka.binary && ka.extension != kb.extension) return ka.extension < kb.extension;
+        return a < b;
+    });
+    bool identity = true;
+    for (size_t i = 0; i < order.size(); ++i) identity = identity && order[i] == i;
+    if (identity) return;
+
+    std::vector<ZipMember> grouped;
+    grouped.reserve(members.size());
+    for (size_t idx : order) grouped.push_back(std::move(members[idx]));
+
+    std::vector<size_t> physical(grouped.size());
+    std::vector<size_t> logical(grouped.size());
+    for (size_t i = 0; i < grouped.size(); ++i) physical[i] = grouped[i].fragments.front().outer_offset;
+    logical.back() = physical.back();
+    for (size_t i = grouped.size() - 1; i-- > 0;) logical[i] = std::min(physical[i], logical[i + 1]);
+    for (size_t i = 0; i < grouped.size(); ++i) grouped[i].data_start = logical[i];
+    members = std::move(grouped);
+}
+
 inline bool member_ranges_overlap(const ZipMember &a, const ZipMember &b) {
     std::vector<DeflateFragment> fa = effective_fragments(a);
     std::vector<DeflateFragment> fb = effective_fragments(b);
@@ -2236,10 +2948,33 @@ inline ZipScanResult scan_universal_deflate_members(const uint8_t *data, size_t 
     });
     out.deflate_bytes = 0;
     for (ZipMember &m : out.members) {
-        (void)try_predictive_member(data, size, m);
+        if (try_predictive_member(data, size, m) && parse_opt.enable_gif_pixel_transform) {
+            (void)try_gif_pixel_transform_member(m);
+        }
         out.deflate_bytes += m.compressed_size;
     }
+    regroup_zip_members_by_type(out.members);
     return out;
+}
+
+inline bool validate_members_disjoint_layout(const std::vector<ZipMember> &members) {
+    struct Span { size_t off = 0; size_t size = 0; };
+    std::vector<Span> spans;
+    for (const ZipMember &m : members) {
+        if (!validate_member_fragments(m)) return false;
+        for (const DeflateFragment &f : effective_fragments(m)) spans.push_back({f.outer_offset, f.size});
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) {
+        if (a.off != b.off) return a.off < b.off;
+        return a.size < b.size;
+    });
+    size_t end = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (i && spans[i].off < end) return false;
+        if (spans[i].off > std::numeric_limits<size_t>::max() - spans[i].size) return false;
+        end = spans[i].off + spans[i].size;
+    }
+    return true;
 }
 
 inline void write_uv(std::vector<uint8_t> &out, uint64_t v) {
@@ -2384,11 +3119,14 @@ inline std::vector<ZipMember> deserialize_nctr_logical(const uint8_t *data, size
     std::vector<ContainerKind> extension_kind((size_t)nmembers, ContainerKind::Zip);
     std::vector<uint32_t> extension_rows((size_t)nmembers, 0);
     std::vector<std::vector<DeflateFragment>> extension_fragments((size_t)nmembers);
+    std::vector<uint8_t> extension_seen((size_t)nmembers, 0);
     uint64_t nextended = uv();
     if (nextended > nmembers) throw Error(ErrorKind::Invalid, "too many NCTR member extensions");
     for (uint64_t ei = 0; ei < nextended; ++ei) {
         uint64_t idx = uv();
         if (idx >= nmembers) throw Error(ErrorKind::Invalid, "NCTR member extension index out of range");
+        if (extension_seen[(size_t)idx]) throw Error(ErrorKind::Invalid, "duplicate NCTR member extension index");
+        extension_seen[(size_t)idx] = 1;
         uint64_t kind = uv();
         if (kind > 3) throw Error(ErrorKind::Invalid, "invalid serialized container kind");
         uint64_t row_bytes = uv();
@@ -2572,23 +3310,34 @@ inline std::vector<ZipMember> deserialize_nctr_logical(const uint8_t *data, size
         if (!validate_member_fragments(m)) throw Error(ErrorKind::Invalid, "invalid final NCTR fragment map");
         m.parse.compressed_size = m.compressed_size;
     }
+    if (!validate_members_disjoint_layout(members)) throw Error(ErrorKind::Invalid, "NCTR member fragments overlap or are invalid");
     return members;
 }
 
 inline std::vector<uint8_t> excise_deflate_residual(const uint8_t *data, size_t size,
                                                     const std::vector<ZipMember> &members) {
+    struct FragmentRef {
+        size_t outer_offset = 0;
+        size_t size = 0;
+    };
+    std::vector<FragmentRef> fragments;
+    for (const ZipMember &m : members) {
+        if (!validate_member_fragments(m)) throw Error(ErrorKind::Invalid, "invalid NCTR member fragment map");
+        for (const DeflateFragment &f : effective_fragments(m)) fragments.push_back({f.outer_offset, f.size});
+    }
+    std::sort(fragments.begin(), fragments.end(), [](const FragmentRef &a, const FragmentRef &b) {
+        if (a.outer_offset != b.outer_offset) return a.outer_offset < b.outer_offset;
+        return a.size < b.size;
+    });
     std::vector<uint8_t> residual;
     residual.reserve(size);
     size_t pos = 0;
-    for (const ZipMember &m : members) {
-        if (!validate_member_fragments(m)) throw Error(ErrorKind::Invalid, "invalid NCTR member fragment map");
-        for (const DeflateFragment &f : effective_fragments(m)) {
-            if (f.outer_offset < pos || f.outer_offset > size || f.size > size - f.outer_offset) {
-                throw Error(ErrorKind::Invalid, "overlapping or out-of-range NCTR fragment span");
-            }
-            residual.insert(residual.end(), data + pos, data + f.outer_offset);
-            pos = f.outer_offset + f.size;
+    for (const FragmentRef &f : fragments) {
+        if (f.outer_offset < pos || f.outer_offset > size || f.size > size - f.outer_offset) {
+            throw Error(ErrorKind::Invalid, "overlapping or out-of-range NCTR fragment span");
         }
+        residual.insert(residual.end(), data + pos, data + f.outer_offset);
+        pos = f.outer_offset + f.size;
     }
     residual.insert(residual.end(), data + pos, data + size);
     return residual;
@@ -2597,6 +3346,35 @@ inline std::vector<uint8_t> excise_deflate_residual(const uint8_t *data, size_t 
 inline std::vector<uint8_t> reconstruct_outer_bytes(const uint8_t *residual, size_t residual_size,
                                                     size_t raw_size,
                                                     const std::vector<ZipMember> &members) {
+    struct Segment {
+        size_t outer_offset = 0;
+        size_t size = 0;
+        size_t member_index = 0;
+        size_t encoded_offset = 0;
+    };
+    std::vector<std::vector<uint8_t>> encoded_members;
+    encoded_members.reserve(members.size());
+    std::vector<Segment> segments;
+    for (size_t mi = 0; mi < members.size(); ++mi) {
+        const ZipMember &m = members[mi];
+        if (!validate_member_fragments(m)) throw Error(ErrorKind::Invalid, "invalid NCTR member fragment map");
+        std::vector<uint8_t> enc = encode_deflate(m.parse);
+        if (enc.size() != m.compressed_size) throw Error(ErrorKind::Invalid, "re-encoded deflate size mismatch");
+        size_t encoded_pos = 0;
+        for (const DeflateFragment &f : effective_fragments(m)) {
+            if (f.size > enc.size() - encoded_pos) throw Error(ErrorKind::Invalid, "NCTR fragment exceeds re-encoded stream");
+            segments.push_back({f.outer_offset, f.size, mi, encoded_pos});
+            encoded_pos += f.size;
+        }
+        if (encoded_pos != enc.size()) throw Error(ErrorKind::Invalid, "NCTR fragment total/re-encoded size mismatch");
+        encoded_members.push_back(std::move(enc));
+    }
+    std::sort(segments.begin(), segments.end(), [](const Segment &a, const Segment &b) {
+        if (a.outer_offset != b.outer_offset) return a.outer_offset < b.outer_offset;
+        if (a.size != b.size) return a.size < b.size;
+        return a.member_index < b.member_index;
+    });
+
     std::vector<uint8_t> out;
     out.reserve(raw_size);
     size_t pos = 0;
@@ -2609,22 +3387,15 @@ inline std::vector<uint8_t> reconstruct_outer_bytes(const uint8_t *residual, siz
         rpos += n;
     };
 
-    for (const ZipMember &m : members) {
-        if (!validate_member_fragments(m)) throw Error(ErrorKind::Invalid, "invalid NCTR member fragment map");
-        std::vector<uint8_t> enc = encode_deflate(m.parse);
-        if (enc.size() != m.compressed_size) throw Error(ErrorKind::Invalid, "re-encoded deflate size mismatch");
-        size_t encoded_pos = 0;
-        for (const DeflateFragment &f : effective_fragments(m)) {
-            if (f.outer_offset < pos || f.outer_offset > raw_size || f.size > raw_size - f.outer_offset) {
-                throw Error(ErrorKind::Invalid, "invalid NCTR fragment span while reconstructing outer bytes");
-            }
-            copy_residual_gap(f.outer_offset);
-            if (f.size > enc.size() - encoded_pos) throw Error(ErrorKind::Invalid, "NCTR fragment exceeds re-encoded stream");
-            out.insert(out.end(), enc.begin() + (ptrdiff_t)encoded_pos, enc.begin() + (ptrdiff_t)(encoded_pos + f.size));
-            encoded_pos += f.size;
-            pos = f.outer_offset + f.size;
+    for (const Segment &s : segments) {
+        if (s.outer_offset < pos || s.outer_offset > raw_size || s.size > raw_size - s.outer_offset) {
+            throw Error(ErrorKind::Invalid, "invalid NCTR fragment span while reconstructing outer bytes");
         }
-        if (encoded_pos != enc.size()) throw Error(ErrorKind::Invalid, "NCTR fragment total/re-encoded size mismatch");
+        copy_residual_gap(s.outer_offset);
+        const std::vector<uint8_t> &enc = encoded_members[s.member_index];
+        out.insert(out.end(), enc.begin() + (ptrdiff_t)s.encoded_offset,
+                   enc.begin() + (ptrdiff_t)(s.encoded_offset + s.size));
+        pos = s.outer_offset + s.size;
     }
     copy_residual_gap(raw_size);
     if (rpos != residual_size) throw Error(ErrorKind::Invalid, "NCTR residual/raw size mismatch");
