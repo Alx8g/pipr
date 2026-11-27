@@ -405,6 +405,208 @@ static std::vector<uint8_t> make_pdf_fixture(const std::vector<uint8_t> &jpeg_a,
     return out;
 }
 
+static void append_pdf_u32be(std::vector<uint8_t> &out, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) out.push_back((uint8_t)(v >> (24 - i * 8)));
+}
+
+static unsigned pdf_zlib_flevel(int level) {
+    if (level <= 1) return 0;
+    if (level <= 5) return 1;
+    if (level == 6) return 2;
+    return 3;
+}
+
+static std::vector<uint8_t> wrap_pdf_zlib(const std::vector<uint8_t> &deflate,
+                                          const std::vector<uint8_t> &payload,
+                                          int level) {
+    std::vector<uint8_t> out;
+    const uint8_t cmf = 0x78;
+    uint8_t flg = (uint8_t)(pdf_zlib_flevel(level) << 6);
+    const unsigned rem = ((unsigned)cmf * 256u + flg) % 31u;
+    if (rem) flg = (uint8_t)(flg + (31u - rem));
+    out.push_back(cmf);
+    out.push_back(flg);
+    out.insert(out.end(), deflate.begin(), deflate.end());
+    append_pdf_u32be(out, nctr::adler32(payload.data(), payload.size()));
+    return out;
+}
+
+static std::vector<uint8_t> make_canonical_pdf_zlib(const std::vector<uint8_t> &payload,
+                                                    int level, int mem_level,
+                                                    uint32_t token_limit = 0) {
+    const std::vector<uint8_t> deflate = nctr::zdeflate::deflate_exact(
+        payload.data(), payload.size(), level, mem_level, token_limit);
+    return wrap_pdf_zlib(deflate, payload, level);
+}
+
+static std::vector<uint8_t> make_fixed_literal_pdf_zlib(const std::vector<uint8_t> &payload) {
+    nctr::BitWriter bw;
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 2);
+    for (uint8_t b : payload) nctr::fixed_litlen_table().encode(bw, b);
+    nctr::fixed_litlen_table().encode(bw, 256);
+    return wrap_pdf_zlib(bw.to_bytes(), payload, 6);
+}
+
+static std::vector<uint8_t> make_stored_pdf_zlib(const std::vector<uint8_t> &payload) {
+    nctr::BitWriter bw;
+    size_t pos = 0;
+    do {
+        const size_t n = std::min<size_t>(65535, payload.size() - pos);
+        const bool last = pos + n == payload.size();
+        bw.write_bits(last ? 1u : 0u, 1);
+        bw.write_bits(0, 2);
+        while (!bw.byte_aligned()) bw.write_bit(0);
+        const uint16_t len = (uint16_t)n;
+        const uint16_t nlen = (uint16_t)~len;
+        const uint8_t header[4] = {(uint8_t)len, (uint8_t)(len >> 8),
+                                   (uint8_t)nlen, (uint8_t)(nlen >> 8)};
+        bw.write_aligned_bytes(header, sizeof(header));
+        if (n) bw.write_aligned_bytes(payload.data() + pos, n);
+        pos += n;
+    } while (pos < payload.size());
+    return wrap_pdf_zlib(bw.to_bytes(), payload, 0);
+}
+
+static std::vector<uint8_t> make_pdf_stream_document(const std::vector<uint8_t> &zlib_stream,
+                                                     bool indirect_length,
+                                                     bool filter_array,
+                                                     bool crlf) {
+    std::vector<uint8_t> pdf;
+    append_pdf_text(pdf, "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    std::vector<size_t> offsets(7, 0);
+    auto add_text_object = [&](int num, const std::string &body) {
+        offsets[(size_t)num] = pdf.size();
+        append_pdf_text(pdf, std::to_string(num) + " 0 obj\n" + body + "\nendobj\n");
+    };
+    add_text_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    add_text_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    add_text_object(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 640 840] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>");
+    add_text_object(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+
+    std::vector<uint8_t> stream_obj;
+    std::string dict = "<< /Length ";
+    dict += indirect_length ? "6 0 R" : std::to_string(zlib_stream.size());
+    dict += filter_array ? " /Filter [/FlateDecode] >>" : " /Filter /FlateDecode >>";
+    append_pdf_text(stream_obj, dict);
+    append_pdf_text(stream_obj, crlf ? "\r\nstream\r\n" : "\nstream\n");
+    stream_obj.insert(stream_obj.end(), zlib_stream.begin(), zlib_stream.end());
+    append_pdf_text(stream_obj, crlf ? "\r\nendstream" : "\nendstream");
+    offsets[5] = pdf.size();
+    append_pdf_text(pdf, "5 0 obj\n");
+    pdf.insert(pdf.end(), stream_obj.begin(), stream_obj.end());
+    append_pdf_text(pdf, "\nendobj\n");
+    int maxobj = 5;
+    if (indirect_length) {
+        maxobj = 6;
+        add_text_object(6, std::to_string(zlib_stream.size()));
+    }
+
+    const size_t xref = pdf.size();
+    append_pdf_text(pdf, "xref\n0 " + std::to_string(maxobj + 1) + "\n0000000000 65535 f \n");
+    char line[64];
+    for (int i = 1; i <= maxobj; ++i) {
+        std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[(size_t)i]);
+        append_pdf_text(pdf, line);
+    }
+    append_pdf_text(pdf, "trailer\n<< /Size " + std::to_string(maxobj + 1) +
+                    " /Root 1 0 R >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n");
+    return pdf;
+}
+
+static std::vector<uint8_t> make_pdf_flate_payload(size_t lines) {
+    static const char *words[] = {
+        "compression", "archival", "exact", "reconstruction", "vector",
+        "text", "table", "stream", "deflate", "zlib", "canonical", "deterministic"
+    };
+    std::string s = "q 1 w 0.12 0.18 0.30 RG 42 42 556 756 re S Q\n";
+    for (size_t i = 0; i < lines; ++i) {
+        s += "0.94 g 48 " + std::to_string(760 - (i % 34) * 20) + " 544 16 re f 0 g\n";
+        s += "BT /F1 9 Tf 54 " + std::to_string(764 - (i % 34) * 20) + " Td (row " + std::to_string(i) + " ";
+        for (size_t j = 0; j < 7; ++j) {
+            s += words[(i + j) % (sizeof(words) / sizeof(words[0]))];
+            s.push_back(' ');
+        }
+        s += "measured-value " + std::to_string((i * 173) % 10000) + ") Tj ET\n";
+        s += "0.65 w 48 " + std::to_string(749 - (i % 34) * 20) + " m 592 " +
+             std::to_string(749 - (i % 34) * 20) + " l S\n";
+    }
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+static std::vector<uint8_t> make_pdf_randomish_payload(size_t n) {
+    std::vector<uint8_t> out;
+    out.reserve(n);
+    uint32_t x = 0x9e3779b9u;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        out.push_back((uint8_t)(x >> 24));
+    }
+    return out;
+}
+
+static bool read_pdfu_test_uvar(const std::vector<uint8_t> &data, size_t &pos, uint64_t &v) {
+    v = 0;
+    unsigned shift = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        if (pos >= data.size()) return false;
+        const uint8_t b = data[pos++];
+        if (i == 9 && b > 1) return false;
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+struct PdfuTestLayout {
+    uint64_t original_size = 0;
+    uint64_t skeleton_size = 0;
+    uint64_t payload_size = 0;
+    uint64_t metadata_size = 0;
+    size_t crc_pos = 0;
+    size_t cmf_pos = 0;
+    size_t flg_pos = 0;
+    size_t metadata_size_pos = 0;
+    size_t metadata_pos = 0;
+    size_t skeleton_pos = 0;
+    size_t payload_pos = 0;
+};
+
+static bool parse_pdfu_one_stream_test(const std::vector<uint8_t> &pdfu, PdfuTestLayout &layout) {
+    if (pdfu.size() < 8 || std::memcmp(pdfu.data(), "PDFU", 4) != 0) return false;
+    size_t pos = 8;
+    uint64_t stream_count = 0;
+    uint64_t original_offset = 0, compressed_size = 0, uncompressed_size = 0;
+    if (!read_pdfu_test_uvar(pdfu, pos, layout.original_size) ||
+        !read_pdfu_test_uvar(pdfu, pos, stream_count) || stream_count != 1 ||
+        !read_pdfu_test_uvar(pdfu, pos, layout.skeleton_size) ||
+        !read_pdfu_test_uvar(pdfu, pos, layout.payload_size) ||
+        !read_pdfu_test_uvar(pdfu, pos, original_offset) ||
+        !read_pdfu_test_uvar(pdfu, pos, compressed_size) ||
+        !read_pdfu_test_uvar(pdfu, pos, uncompressed_size) ||
+        pos + 6 > pdfu.size()) {
+        return false;
+    }
+    layout.crc_pos = pos;
+    pos += 4;
+    layout.cmf_pos = pos++;
+    layout.flg_pos = pos++;
+    layout.metadata_size_pos = pos;
+    if (!read_pdfu_test_uvar(pdfu, pos, layout.metadata_size) ||
+        layout.metadata_size > pdfu.size() - pos) {
+        return false;
+    }
+    layout.metadata_pos = pos;
+    pos += (size_t)layout.metadata_size;
+    if (layout.skeleton_size > pdfu.size() - pos) return false;
+    layout.skeleton_pos = pos;
+    pos += (size_t)layout.skeleton_size;
+    if (layout.payload_size != pdfu.size() - pos) return false;
+    layout.payload_pos = pos;
+    return true;
+}
+
 static void tar_put_octal(std::vector<uint8_t> &h, size_t pos, size_t width, uint64_t value) {
     std::string digits;
     do {
@@ -1476,6 +1678,209 @@ static void test_bmp_tiff_raw2_filter() {
     CHECK(!ok, "raw2 impossible geometry/allocation bomb rejected");
 }
 
+static void test_pdf_flate_canonical_mode() {
+    const std::vector<uint8_t> payload = make_pdf_flate_payload(140);
+    const std::vector<uint8_t> z9 = make_canonical_pdf_zlib(payload, 9, 8);
+    CHECK(z9.size() > 2 && ((z9[2] >> 1) & 3) == 2,
+          "canonical PDF fixture uses dynamic Huffman");
+
+    unsigned canonical_roundtrips = 0;
+    for (int level = 1; level <= 9; ++level) {
+        for (int mem_level = 8; mem_level <= 9; ++mem_level) {
+            const std::vector<uint8_t> z = make_canonical_pdf_zlib(payload, level, mem_level);
+            const std::vector<uint8_t> pdf = make_pdf_stream_document(z, false, false, false);
+            pipr_pdf_flate::UnwrapResult uw = pipr_pdf_flate::unwrap_pdf(pdf);
+            CHECK(uw.ok, "canonical preset PDF unwraps");
+            if (!uw.ok) continue;
+            CHECK(uw.stats.metadata_bytes == 2, "canonical preset metadata is two bytes");
+            pipr_pdf_flate::RewrapResult rw = pipr_pdf_flate::rewrap_pdf(uw.data);
+            CHECK(rw.ok && rw.data == pdf, "canonical preset PDF bit-exact roundtrip");
+            if (uw.stats.metadata_bytes == 2 && rw.ok && rw.data == pdf) ++canonical_roundtrips;
+        }
+    }
+    CHECK(canonical_roundtrips == 18, "all zlib level/memLevel canonical presets roundtrip");
+
+    const std::vector<uint8_t> canonical_pdf = make_pdf_stream_document(z9, false, false, false);
+    pipr_filters::ApplyResult ar = pipr_filters::apply(canonical_pdf);
+    std::vector<uint8_t> out;
+    CHECK(ar.active() && ar.data.size() >= 4 && std::memcmp(ar.data.data(), "PDFU", 4) == 0,
+          "OP_EMBED_FLATE activates on canonical PDF");
+    CHECK(pipr_filters::invert(ar.data, ar.metadata, out) && out == canonical_pdf,
+          "OP_EMBED_FLATE canonical PDF bit-exact inversion");
+
+    const std::vector<uint8_t> z_indirect = make_canonical_pdf_zlib(make_pdf_flate_payload(72), 6, 9);
+    const std::vector<uint8_t> indirect_pdf = make_pdf_stream_document(z_indirect, true, true, true);
+    pipr_pdf_flate::UnwrapResult iuw = pipr_pdf_flate::unwrap_pdf(indirect_pdf);
+    CHECK(iuw.ok && iuw.stats.metadata_bytes == 2,
+          "indirect length/filter-array/CRLF canonical PDF unwraps compactly");
+    pipr_pdf_flate::RewrapResult irw = iuw.ok ? pipr_pdf_flate::rewrap_pdf(iuw.data) : pipr_pdf_flate::RewrapResult{};
+    CHECK(irw.ok && irw.data == indirect_pdf,
+          "indirect length/filter-array/CRLF canonical PDF roundtrip");
+    pipr_filters::ApplyResult iar = pipr_filters::apply(indirect_pdf);
+    CHECK(iar.active() && pipr_filters::invert(iar.data, iar.metadata, out) && out == indirect_pdf,
+          "OP_EMBED_FLATE indirect/array/CRLF bit-exact inversion");
+
+    const std::vector<uint8_t> empty_z = make_canonical_pdf_zlib({}, 6, 8);
+    const std::vector<uint8_t> empty_pdf = make_pdf_stream_document(empty_z, false, false, false);
+    pipr_pdf_flate::UnwrapResult euw = pipr_pdf_flate::unwrap_pdf(empty_pdf);
+    CHECK(euw.ok && euw.stats.metadata_bytes == 2,
+          "empty canonical zlib stream uses preset metadata");
+    pipr_pdf_flate::RewrapResult erw = euw.ok ? pipr_pdf_flate::rewrap_pdf(euw.data) : pipr_pdf_flate::RewrapResult{};
+    CHECK(erw.ok && erw.data == empty_pdf,
+          "empty canonical zlib stream bit-exact roundtrip");
+
+    std::vector<uint8_t> small_window_z = make_canonical_pdf_zlib(make_pdf_flate_payload(1), 9, 8);
+    small_window_z[0] = 0x18;
+    uint8_t small_window_flg = (uint8_t)(small_window_z[1] & 0xc0u);
+    const unsigned small_window_rem = ((unsigned)small_window_z[0] * 256u + small_window_flg) % 31u;
+    if (small_window_rem) small_window_flg = (uint8_t)(small_window_flg + (31u - small_window_rem));
+    small_window_z[1] = small_window_flg;
+    const std::vector<uint8_t> small_window_pdf = make_pdf_stream_document(small_window_z, false, false, false);
+    pipr_pdf_flate::UnwrapResult wuw = pipr_pdf_flate::unwrap_pdf(small_window_pdf);
+    CHECK(wuw.ok && wuw.stats.metadata_bytes > 2,
+          "small-window zlib CMF does not claim canonical 32KiB preset");
+    pipr_pdf_flate::RewrapResult wrw = wuw.ok ? pipr_pdf_flate::rewrap_pdf(wuw.data) : pipr_pdf_flate::RewrapResult{};
+    CHECK(wrw.ok && wrw.data == small_window_pdf,
+          "small-window zlib stream bit-exact fallback roundtrip");
+
+    const std::vector<uint8_t> fallback_payload = make_pdf_flate_payload(48);
+    const std::vector<uint8_t> fixed_z = make_fixed_literal_pdf_zlib(fallback_payload);
+    const std::vector<uint8_t> fixed_pdf = make_pdf_stream_document(fixed_z, false, false, false);
+    pipr_pdf_flate::UnwrapResult fuw = pipr_pdf_flate::unwrap_pdf(fixed_pdf);
+    CHECK(fuw.ok && fuw.stats.metadata_bytes > 2,
+          "non-canonical fixed-Huffman stream falls back to exact metadata");
+    pipr_pdf_flate::RewrapResult frw = fuw.ok ? pipr_pdf_flate::rewrap_pdf(fuw.data) : pipr_pdf_flate::RewrapResult{};
+    CHECK(frw.ok && frw.data == fixed_pdf,
+          "non-canonical fixed-Huffman stream bit-exact roundtrip");
+    PdfuTestLayout fixed_layout;
+    CHECK(fuw.ok && parse_pdfu_one_stream_test(fuw.data, fixed_layout) &&
+          fixed_layout.metadata_size > 2 && fixed_layout.metadata_pos < fuw.data.size() &&
+          fuw.data[fixed_layout.metadata_pos] != 0,
+          "fixed-Huffman fallback uses legacy exact-token metadata");
+
+    const std::vector<uint8_t> stored_z = make_stored_pdf_zlib(fallback_payload);
+    const std::vector<uint8_t> stored_pdf = make_pdf_stream_document(stored_z, false, false, false);
+    pipr_pdf_flate::UnwrapResult suw = pipr_pdf_flate::unwrap_pdf(stored_pdf);
+    CHECK(suw.ok && suw.stats.metadata_bytes > 2,
+          "stored level-zero-style stream falls back to exact metadata");
+    pipr_pdf_flate::RewrapResult srw = suw.ok ? pipr_pdf_flate::rewrap_pdf(suw.data) : pipr_pdf_flate::RewrapResult{};
+    CHECK(srw.ok && srw.data == stored_pdf,
+          "stored level-zero-style stream bit-exact roundtrip");
+
+    pipr_pdf_flate::UnwrapResult cuw = pipr_pdf_flate::unwrap_pdf(canonical_pdf);
+    PdfuTestLayout layout;
+    CHECK(cuw.ok && parse_pdfu_one_stream_test(cuw.data, layout) && layout.metadata_size == 2,
+          "canonical PDFU layout exposes two-byte preset metadata");
+    if (cuw.ok && layout.metadata_size == 2) {
+        pipr_pdf_flate::RewrapResult pristine = pipr_pdf_flate::rewrap_pdf(cuw.data);
+        CHECK(pristine.ok && pristine.data == canonical_pdf,
+              "uncorrupted canonical PDFU accepted");
+        for (unsigned kind = 0; kind < 11; ++kind) {
+            std::vector<uint8_t> bad = cuw.data;
+            if (kind == 0) {
+                bad[4] ^= 1;
+            } else if (kind == 1) {
+                bad[layout.metadata_pos + 1] = 0xff;
+            } else if (kind == 2) {
+                bad[layout.crc_pos] ^= 1;
+            } else if (kind == 3) {
+                bad[layout.payload_pos] ^= 1;
+            } else if (kind == 4) {
+                bad[layout.cmf_pos] ^= 1;
+            } else if (kind == 5) {
+                bad[layout.flg_pos] ^= 1;
+            } else if (kind == 6) {
+                bad[layout.metadata_size_pos] = 3;
+            } else if (kind == 7) {
+                bad.pop_back();
+            } else if (kind == 8) {
+                bad.push_back(0);
+            } else if (kind == 9) {
+                bad[layout.metadata_pos] = 1;
+            } else {
+                bad[layout.metadata_pos + 1] = 10;
+            }
+            pipr_pdf_flate::RewrapResult br = pipr_pdf_flate::rewrap_pdf(bad);
+            CHECK(!br.ok, "corrupted canonical PDFU rejected");
+        }
+
+        pipr_pdf_flate::Options small_canonical;
+        small_canonical.max_canonical_payload_size = 16;
+        pipr_pdf_flate::UnwrapResult limited = pipr_pdf_flate::unwrap_pdf(canonical_pdf, small_canonical);
+        CHECK(limited.ok && limited.stats.metadata_bytes > 2,
+              "canonical payload bound falls back to exact metadata on unwrap");
+        pipr_pdf_flate::RewrapResult limited_rw = limited.ok ? pipr_pdf_flate::rewrap_pdf(limited.data, small_canonical) : pipr_pdf_flate::RewrapResult{};
+        CHECK(limited_rw.ok && limited_rw.data == canonical_pdf,
+              "canonical payload bound exact fallback roundtrip");
+        CHECK(!pipr_pdf_flate::rewrap_pdf(cuw.data, small_canonical).ok,
+              "canonical payload bound enforced on hostile rewrap");
+    }
+
+    if (fuw.ok && parse_pdfu_one_stream_test(fuw.data, fixed_layout)) {
+        std::vector<uint8_t> bad = fuw.data;
+        bad[fixed_layout.metadata_pos] = 0;
+        CHECK(!pipr_pdf_flate::rewrap_pdf(bad).ok,
+              "corrupted exact-token PDFU block count rejected");
+        bad = fuw.data;
+        bad[fixed_layout.crc_pos] ^= 1;
+        CHECK(!pipr_pdf_flate::rewrap_pdf(bad).ok,
+              "corrupted exact-token PDFU compressed CRC rejected");
+    }
+}
+
+static void test_pdf_flate_canonical_fuzz() {
+    const std::vector<uint8_t> payload = make_pdf_flate_payload(28);
+    const std::vector<uint8_t> z = make_canonical_pdf_zlib(payload, 9, 8);
+    const std::vector<uint8_t> pdf = make_pdf_stream_document(z, false, false, false);
+    pipr_pdf_flate::UnwrapResult seed = pipr_pdf_flate::unwrap_pdf(pdf);
+    CHECK(seed.ok && seed.stats.metadata_bytes == 2, "canonical hostile-fuzz seed");
+    if (!seed.ok) return;
+
+    Rng rng(0xcafe13d2);
+    unsigned accepted_unwrap = 0;
+    unsigned accepted_rewrap = 0;
+    constexpr unsigned iterations = 5200;
+    for (unsigned t = 0; t < iterations; ++t) {
+        const bool pdf_side = (t & 1u) == 0;
+        std::vector<uint8_t> x = pdf_side ? pdf : seed.data;
+        const unsigned kind = (unsigned)rng.below(5);
+        if (kind == 0 && !x.empty()) {
+            x.resize(rng.below(x.size() + 1));
+        } else if (kind == 1 && !x.empty()) {
+            const unsigned mutations = 1 + (unsigned)rng.below(4);
+            for (unsigned k = 0; k < mutations && !x.empty(); ++k) {
+                x[rng.below(x.size())] ^= (uint8_t)(1u << (rng.next() & 7u));
+            }
+        } else if (kind == 2) {
+            const size_t pos = rng.below(x.size() + 1);
+            const unsigned count = 1 + (unsigned)rng.below(17);
+            for (unsigned k = 0; k < count; ++k) {
+                x.insert(x.begin() + (ptrdiff_t)pos, (uint8_t)rng.next());
+            }
+        } else if (kind == 3 && !x.empty()) {
+            const size_t pos = rng.below(x.size());
+            const size_t count = std::min<size_t>(8, x.size() - pos);
+            for (size_t k = 0; k < count; ++k) x[pos + k] = (uint8_t)rng.next();
+        } else if (!x.empty()) {
+            x[rng.below(x.size())] = 0xff;
+        }
+
+        if (pdf_side) {
+            pipr_pdf_flate::UnwrapResult u = pipr_pdf_flate::unwrap_pdf(x);
+            if (u.ok) {
+                ++accepted_unwrap;
+                pipr_pdf_flate::RewrapResult r = pipr_pdf_flate::rewrap_pdf(u.data);
+                CHECK(r.ok && r.data == x, "hostile mutated accepted PDF roundtrips bit-exactly");
+            }
+        } else {
+            pipr_pdf_flate::RewrapResult r = pipr_pdf_flate::rewrap_pdf(x);
+            if (r.ok) ++accepted_rewrap;
+        }
+    }
+    std::printf("pdf canonical hostile fuzz: iterations=%u accepted_unwrap=%u accepted_rewrap=%u\n",
+                iterations, accepted_unwrap, accepted_rewrap);
+}
+
 static void test_pdf_flate_hardening() {
     const std::vector<uint8_t> jpeg = make_jpeg();
     std::vector<uint8_t> pdf = make_pdf_fixture(jpeg, jpeg);
@@ -1677,6 +2082,8 @@ int main() {
     test_audio_v3_filter();
     test_hex_filter();
     test_bmp_tiff_raw2_filter();
+    test_pdf_flate_canonical_mode();
+    test_pdf_flate_canonical_fuzz();
     test_pdf_flate_hardening();
     test_raw_image_filter();
     test_embedded_jpeg_filter();

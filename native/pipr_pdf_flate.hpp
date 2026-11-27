@@ -34,6 +34,7 @@ struct Options {
     uint64_t max_tokens_per_stream = 2ull * 1024ull * 1024ull;
     uint64_t max_blocks_per_stream = 65536;
     uint64_t max_metadata_size = 64ull * 1024ull * 1024ull;
+    uint64_t max_canonical_payload_size = 8ull * 1024ull * 1024ull;
 };
 
 struct Stats {
@@ -503,6 +504,115 @@ inline bool canonical_distance_fields(uint16_t distance, uint8_t &sym, uint16_t 
     return false;
 }
 
+struct CanonicalPresetParams {
+    int level = 6;
+    int mem_level = 8;
+    uint32_t token_limit = 0;
+};
+
+inline bool canonical_preset_params(uint8_t preset, CanonicalPresetParams &params) noexcept {
+    if (preset < 18) {
+        params.level = (int)(preset / 2u) + 1;
+        params.mem_level = 8 + (int)(preset & 1u);
+        params.token_limit = 0;
+        return true;
+    }
+    if (preset == 18 || preset == 19) {
+        params.level = 6;
+        params.mem_level = 8;
+        params.token_limit = preset == 18 ? 4096u : 32768u;
+        return true;
+    }
+    return false;
+}
+
+inline uint8_t canonical_preset_id(int level, int mem_level, uint32_t token_limit) noexcept {
+    if (token_limit == 0 && level >= 1 && level <= 9 && (mem_level == 8 || mem_level == 9)) {
+        return (uint8_t)((level - 1) * 2 + (mem_level - 8));
+    }
+    if (level == 6 && mem_level == 8 && token_limit == 4096u) return 18;
+    if (level == 6 && mem_level == 8 && token_limit == 32768u) return 19;
+    return 0xff;
+}
+
+inline bool canonical_level_matches_flevel(int level, unsigned flevel) noexcept {
+    if (level <= 1) return flevel == 0;
+    if (level <= 5) return flevel == 1;
+    if (level == 6) return flevel == 2;
+    return flevel == 3;
+}
+
+inline void append_canonical_candidate(std::vector<uint8_t> &candidates,
+                                       int level, int mem_level, uint32_t token_limit,
+                                       unsigned flevel) {
+    if (!canonical_level_matches_flevel(level, flevel)) return;
+    const uint8_t id = canonical_preset_id(level, mem_level, token_limit);
+    if (id == 0xff) return;
+    if (std::find(candidates.begin(), candidates.end(), id) == candidates.end()) {
+        candidates.push_back(id);
+    }
+}
+
+inline std::vector<uint8_t> canonical_candidate_presets(uint8_t cmf, uint8_t flg) {
+    std::vector<uint8_t> candidates;
+    if (cmf != 0x78) return candidates;
+    const unsigned flevel = (unsigned)(flg >> 6);
+    auto add_level = [&](int level) {
+        append_canonical_candidate(candidates, level, 8, 0, flevel);
+        append_canonical_candidate(candidates, level, 9, 0, flevel);
+    };
+    if (flevel == 3) {
+        add_level(9);
+        add_level(8);
+        add_level(7);
+    } else if (flevel == 2) {
+        add_level(6);
+        append_canonical_candidate(candidates, 6, 8, 4096u, flevel);
+        append_canonical_candidate(candidates, 6, 8, 32768u, flevel);
+    } else if (flevel == 1) {
+        add_level(5);
+        add_level(4);
+        add_level(3);
+        add_level(2);
+    } else {
+        add_level(1);
+    }
+    return candidates;
+}
+
+inline bool serialize_canonical_deflate_metadata(const uint8_t *deflate_data,
+                                                 size_t deflate_size,
+                                                 const std::vector<uint8_t> &uncompressed,
+                                                 uint8_t cmf, uint8_t flg,
+                                                 std::vector<uint8_t> &out,
+                                                 const Options &options) {
+    out.clear();
+    if (!deflate_data || deflate_size == 0 ||
+        (uint64_t)uncompressed.size() > std::min(options.max_payload_size,
+                                                 options.max_canonical_payload_size)) {
+        return false;
+    }
+    const std::vector<uint8_t> candidates = canonical_candidate_presets(cmf, flg);
+    for (uint8_t preset : candidates) {
+        CanonicalPresetParams params;
+        if (!canonical_preset_params(preset, params)) continue;
+        const std::vector<uint8_t> encoded = nctr::zdeflate::deflate_exact(
+            uncompressed.data(), uncompressed.size(), params.level, params.mem_level,
+            params.token_limit);
+        if (encoded.size() == deflate_size &&
+            (deflate_size == 0 || std::memcmp(encoded.data(), deflate_data, deflate_size) == 0)) {
+            out.push_back(0);
+            out.push_back(preset);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool metadata_is_canonical_preset(const std::vector<uint8_t> &metadata) noexcept {
+    return metadata.size() == 2 && metadata[0] == 0;
+}
+
 inline bool serialize_deflate_metadata(const nctr::ParseResult &parsed,
                                        std::vector<uint8_t> &out,
                                        const Options &options) {
@@ -914,16 +1024,44 @@ inline bool rebuild_zlib_stream(const std::vector<uint8_t> &metadata,
         return false;
     }
     nctr::ParseResult parsed;
-    if (!deserialize_deflate_metadata(metadata, payload, parsed, options, error)) return false;
     std::vector<uint8_t> deflate;
-    try {
-        deflate = nctr::encode_deflate(parsed);
-    } catch (const nctr::Error &) {
-        error = "cannot re-encode exact DEFLATE metadata";
-        return false;
-    } catch (const std::exception &) {
-        error = "DEFLATE re-encode resource failure";
-        return false;
+    uint32_t payload_adler32 = 0;
+    if (metadata_is_canonical_preset(metadata)) {
+        CanonicalPresetParams params;
+        if (!canonical_preset_params(metadata[1], params)) {
+            error = "invalid canonical DEFLATE preset metadata";
+            return false;
+        }
+        if (cmf != 0x78 || !canonical_level_matches_flevel(params.level, (unsigned)(flg >> 6))) {
+            error = "canonical DEFLATE preset inconsistent with zlib header";
+            return false;
+        }
+        if ((uint64_t)payload.size() > std::min(options.max_payload_size,
+                                                options.max_canonical_payload_size)) {
+            error = "canonical DEFLATE payload exceeds configured bound";
+            return false;
+        }
+        try {
+            deflate = nctr::zdeflate::deflate_exact(payload.data(), payload.size(),
+                                                    params.level, params.mem_level,
+                                                    params.token_limit);
+            payload_adler32 = nctr::adler32(payload.data(), payload.size());
+        } catch (const std::exception &) {
+            error = "canonical DEFLATE re-encode resource failure";
+            return false;
+        }
+    } else {
+        if (!deserialize_deflate_metadata(metadata, payload, parsed, options, error)) return false;
+        try {
+            deflate = nctr::encode_deflate(parsed);
+            payload_adler32 = parsed.adler32;
+        } catch (const nctr::Error &) {
+            error = "cannot re-encode exact DEFLATE metadata";
+            return false;
+        } catch (const std::exception &) {
+            error = "DEFLATE re-encode resource failure";
+            return false;
+        }
     }
     if ((uint64_t)deflate.size() + 6u != expected_zlib_size) {
         error = "re-encoded DEFLATE size mismatch";
@@ -934,7 +1072,7 @@ inline bool rebuild_zlib_stream(const std::vector<uint8_t> &metadata,
     zlib_out.push_back(cmf);
     zlib_out.push_back(flg);
     zlib_out.insert(zlib_out.end(), deflate.begin(), deflate.end());
-    append_u32be(zlib_out, parsed.adler32);
+    append_u32be(zlib_out, payload_adler32);
     if (nctr::Crc32::compute(zlib_out.data(), zlib_out.size()) != expected_zlib_crc32) {
         error = "re-encoded zlib stream CRC mismatch";
         return false;
@@ -1046,7 +1184,12 @@ inline UnwrapResult unwrap_pdf(const uint8_t *data, size_t size,
                 continue;
             }
             std::vector<uint8_t> metadata;
-            if (!detail::serialize_deflate_metadata(parsed, metadata, options)) {
+            if (!detail::serialize_canonical_deflate_metadata(data + candidate.data_start + 2,
+                                                              deflate_size, uncompressed,
+                                                              data[candidate.data_start],
+                                                              data[candidate.data_start + 1],
+                                                              metadata, options) &&
+                !detail::serialize_deflate_metadata(parsed, metadata, options)) {
                 ++result.stats.rejected_candidates;
                 continue;
             }
