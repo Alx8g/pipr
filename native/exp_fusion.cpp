@@ -746,6 +746,32 @@
 #define FUS_DMC_RESET_FULL 1
 #endif
 
+// Multi-candidate exact-match evidence.  The primary MatchModel otherwise
+// collapses all hash-chain candidates to one continuation byte; these switches
+// keep the strongest distinct alternate continuation alive and make the bit
+// correctness state depend on whether that alternate agrees with the primary.
+#ifndef FUS_MMC_ENABLE
+#define FUS_MMC_ENABLE 1
+#endif
+#ifndef FUS_MMC_PRIOR
+#define FUS_MMC_PRIOR 0
+#endif
+#ifndef FUS_MBSUB_ENABLE
+#define FUS_MBSUB_ENABLE 1
+#endif
+#ifndef FUS_MBALT_ENABLE
+#define FUS_MBALT_ENABLE 1
+#endif
+#ifndef FUS_MBLEX_ENABLE
+#define FUS_MBLEX_ENABLE 1
+#endif
+#ifndef FUS_MBEDIT_ENABLE
+#define FUS_MBEDIT_ENABLE 1
+#endif
+#ifndef FUS_MBTOK_ENABLE
+#define FUS_MBTOK_ENABLE 1
+#endif
+
 // Number of first-stage mixers that see the eight experimental lanes.  The
 // remaining mixers keep the proven 32-lane geometry, reducing weight-row cache
 // pressure while preserving orthogonal context views of the new evidence.
@@ -785,14 +811,14 @@
 
 // Adaptive subword-transform gate as an exact rational shrinkage test on
 // xfm bytes plus half the serialized dictionary (the pre-existing dictionary
-// cost estimate).  The canonical 7/4 gate keeps strongly compressible token
-// streams such as code/math text, while rejecting weak wiki/XML shrinkage
-// where tokenization perturbs the structural byte lanes.
+// cost estimate).  The relaxed 3/5 shrinkage threshold keeps strongly
+// compressible token streams such as code/math text, while rejecting weak
+// wiki/XML shrinkage where tokenization perturbs the structural byte lanes.
 #ifndef FUS_XFM_GATE_NUM
-#define FUS_XFM_GATE_NUM 7
+#define FUS_XFM_GATE_NUM 5
 #endif
 #ifndef FUS_XFM_GATE_DEN
-#define FUS_XFM_GATE_DEN 4
+#define FUS_XFM_GATE_DEN 3
 #endif
 
 // Adaptive first-stage mixer LR schedule, in CMTurbo's Q15/vqrdmulh units.
@@ -825,6 +851,15 @@
 #endif
 #ifndef FUS_META_MAX
 #define FUS_META_MAX 4000
+#endif
+
+// Deterministic two-wave cascade split.  Wave A is the checkpoint-training
+// prefix; wave B clones the continuously caught-up predictor at that boundary.
+#ifndef FUS_CASCADE_WAVE_A_NUM
+#define FUS_CASCADE_WAVE_A_NUM 3
+#endif
+#ifndef FUS_CASCADE_WAVE_A_DEN
+#define FUS_CASCADE_WAVE_A_DEN 5
 #endif
 
 // Geometry policy used by the opt-in neural max tier.  It remains fully
@@ -2116,17 +2151,18 @@ private:
 class MatchModel {
 public:
     MatchModel(const uint8_t *buf, uint32_t log2_ht8 = 21, uint32_t log2_ht4 = 19,
-               bool allow_len3 = false, bool enhanced_2way = false)
+               bool allow_len3 = false, bool enhanced_2way = false, bool mmc_active = true)
         : buf_(buf),
           mask8_((1u << log2_ht8) - 1u),
           mask4_((1u << log2_ht4) - 1u),
           mask3_((1u << 18) - 1u),
           allow_len3_(allow_len3),
           enhanced_2way_(enhanced_2way),
+          mmc_active_(mmc_active),
           ht8_(1u << log2_ht8),
           ht4_(1u << log2_ht4),
           ht3_(allow_len3 ? (1u << 18) : 1u),
-          sm_(64 * 2 * 8 * 8, 256) {}
+          sm_((FUS_MMC_ENABLE != 0) ? (64 * 8 * 2 * 8 * 4) : (64 * 2 * 8 * 8), 256) {}
 
     inline void prefetch_pos(uint32_t pos) const noexcept {
         if (pos < 8) return;
@@ -2144,6 +2180,7 @@ public:
           mask8_(o.mask8_), mask4_(o.mask4_), mask3_(o.mask3_),
           allow_len3_(o.allow_len3_),
           enhanced_2way_(o.enhanced_2way_),
+          mmc_active_(o.mmc_active_),
           sm_(o.sm_),
           match_pos_(o.match_pos_),
           match_len_(o.match_len_),
@@ -2151,6 +2188,9 @@ public:
           expected_byte_(o.expected_byte_),
           active_in_byte_(o.active_in_byte_),
           used_sm_(o.used_sm_),
+          alt_pos_(o.alt_pos_),
+          alt_len_(o.alt_len_),
+          alt_byte_(o.alt_byte_),
           clone_index_(o.clone_index_) {
         if (o.clone_index_) {
             ht8_ = o.ht8_;
@@ -2166,6 +2206,9 @@ public:
             expected_byte_ = 0;
             active_in_byte_ = false;
             used_sm_ = false;
+            alt_pos_ = 0;
+            alt_len_ = 0;
+            alt_byte_ = 0;
         }
     }
 
@@ -2175,6 +2218,8 @@ public:
         if (pos < 8) {
             match_len_ = 0;
             active_in_byte_ = false;
+            alt_len_ = 0;
+            alt_byte_ = 0;
             return;
         }
         uint64_t w8;
@@ -2196,10 +2241,23 @@ public:
                 match_len_ = 0;
             }
         }
+        if constexpr ((FUS_MMC_ENABLE) != 0) {
+            if (mmc_active_ && alt_len_ > 0) {
+                if (buf_[alt_pos_] == buf_[pos - 1]) {
+                    ++alt_pos_;
+                    if (alt_len_ < 4096) ++alt_len_;
+                } else {
+                    alt_len_ = 0;
+                }
+            }
+        }
 
         if (!continuing && match_len_ == 0) {
             int best_len = 0;
             uint32_t best_pos = 0;
+            uint32_t cand_pos[12] = {};
+            int cand_len[12] = {};
+            int cand_n = 0;
 
             auto try_pos = [&](uint32_t cand, int min_len) {
                 if (cand < 8 || cand >= pos) return;
@@ -2236,6 +2294,13 @@ public:
                        buf_[cand - 1 - len] == buf_[pos - 1 - len]) {
                     ++len;
                 }
+                if constexpr ((FUS_MMC_ENABLE) != 0) {
+                    if (mmc_active_ && cand_n < 12) {
+                        cand_pos[cand_n] = cand;
+                        cand_len[cand_n] = len;
+                        ++cand_n;
+                    }
+                }
                 if (len > best_len) { best_len = len; best_pos = cand; }
             };
 
@@ -2259,6 +2324,30 @@ public:
             match_len_ = best_len;
             match_pos_ = best_pos;
             match_dist_ = (best_len > 0) ? (int)pos - (int)best_pos : 0;
+            if constexpr ((FUS_MMC_ENABLE) != 0) {
+                if (mmc_active_ && best_len > 0) {
+                    const bool keep_old_alt = (alt_len_ > 0 && alt_pos_ != best_pos &&
+                                               buf_[alt_pos_] != buf_[best_pos]);
+                    if (!keep_old_alt) {
+                        int alt_best_len = 0;
+                        uint32_t alt_best_pos = 0;
+                        for (int i = 0; i < cand_n; ++i) {
+                            const uint32_t cand = cand_pos[i];
+                            const int len = cand_len[i];
+                            if (cand == best_pos || len < 3 || len < alt_best_len) continue;
+                            if (buf_[cand] == buf_[best_pos]) continue;
+                            alt_best_len = len;
+                            alt_best_pos = cand;
+                        }
+                        if (alt_best_len > 0) {
+                            alt_pos_ = alt_best_pos;
+                            alt_len_ = alt_best_len;
+                        } else if (alt_pos_ == best_pos) {
+                            alt_len_ = 0;
+                        }
+                    }
+                }
+            }
         }
 
         insert_pos(ht8_, h8, pos);
@@ -2267,14 +2356,38 @@ public:
 
         expected_byte_ = (match_len_ > 0) ? buf_[match_pos_] : 0;
         active_in_byte_ = (match_len_ > 0);
+        if constexpr ((FUS_MMC_ENABLE) != 0) {
+            if (!mmc_active_) alt_len_ = 0;
+            if (alt_len_ > 0 && alt_pos_ == match_pos_) alt_len_ = 0;
+            alt_byte_ = (alt_len_ > 0) ? buf_[alt_pos_] : 0;
+        }
     }
 
-    inline int sm_context(int exp_bit, int bit_idx, int len_bin) const noexcept {
+    inline int sm_context(int exp_bit, int bit_idx, int len_bin, int alt_class) const noexcept {
         const int db = distance_bin(match_dist_);
-        return ((db * 64 + len_bin) * 2 + exp_bit) * 8 + bit_idx;
+        const int base = ((db * 64 + len_bin) * 2 + exp_bit) * 8 + bit_idx;
+        if constexpr ((FUS_MMC_ENABLE) != 0) return base * 4 + alt_class;
+        else return base;
     }
 
-    inline int predict(int bit_idx) noexcept {
+    static inline bool byte_prefix_matches(uint8_t byte, int c0, int bit_idx) noexcept {
+        if (bit_idx == 0) return true;
+        const int shift = 8 - bit_idx;
+        const uint32_t partial = (uint32_t)(c0 - (1 << bit_idx));
+        return ((uint32_t)byte >> shift) == partial;
+    }
+
+    inline int alternate_class(int exp_bit, int bit_idx, int c0) const noexcept {
+        if constexpr ((FUS_MMC_ENABLE) == 0) return 0;
+        if (!mmc_active_ || alt_len_ <= 0 || alt_byte_ == expected_byte_) return 0;
+        if (!byte_prefix_matches(alt_byte_, c0, bit_idx)) return 0;
+        const int alt_bit = (alt_byte_ >> (7 - bit_idx)) & 1;
+        if (alt_bit == exp_bit) return 1;
+        const bool strong = (alt_len_ >= 8) || (alt_len_ * 2 >= match_len_);
+        return strong ? 3 : 2;
+    }
+
+    inline int predict(int bit_idx, int c0) noexcept {
         if (!active_in_byte_ || match_len_ == 0) {
             used_sm_ = false;
             return 2048;
@@ -2282,8 +2395,14 @@ public:
         used_sm_ = true;
         int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
         int len_bin = (match_len_ < 63) ? match_len_ : 63;
-        int sm_p = sm_.p(sm_context(exp_bit, bit_idx, len_bin));
+        const int alt_class = alternate_class(exp_bit, bit_idx, c0);
+        int sm_p = sm_.p(sm_context(exp_bit, bit_idx, len_bin, alt_class));
         int eff_len = enhanced_2way_ ? (match_len_ * 2) : match_len_;
+        if constexpr ((FUS_MMC_ENABLE) != 0 && (FUS_MMC_PRIOR) != 0) {
+            if (alt_class == 1) eff_len += std::min(alt_len_, 16) / 2;
+            else if (alt_class == 2) eff_len = std::max(1, std::min(eff_len, alt_len_ + 2));
+            else if (alt_class == 3) eff_len = std::max(1, std::min(eff_len, alt_len_ / 2 + 1));
+        }
         int conf_p = exp_bit ? (4095 - (1024 / (eff_len + 2)))
                              : (1 + (1024 / (eff_len + 2)));
         return (sm_p * 3 + conf_p) >> 2;
@@ -2303,7 +2422,7 @@ public:
     // Exact encoder-side fusion of predict() and update().  The weighted
     // probability is formed from the pre-update StateMap value; deactivation
     // after a mismatch is the same independent state transition as update().
-    inline int predict_update(int bit, int bit_idx) noexcept {
+    inline int predict_update(int bit, int bit_idx, int c0) noexcept {
         if (!active_in_byte_ || match_len_ == 0) {
             used_sm_ = false;
             return 2048;
@@ -2311,8 +2430,14 @@ public:
         used_sm_ = true;
         int exp_bit = (expected_byte_ >> (7 - bit_idx)) & 1;
         int len_bin = (match_len_ < 63) ? match_len_ : 63;
-        int sm_p = sm_.p_update(sm_context(exp_bit, bit_idx, len_bin), bit);
+        const int alt_class = alternate_class(exp_bit, bit_idx, c0);
+        int sm_p = sm_.p_update(sm_context(exp_bit, bit_idx, len_bin, alt_class), bit);
         int eff_len = enhanced_2way_ ? (match_len_ * 2) : match_len_;
+        if constexpr ((FUS_MMC_ENABLE) != 0 && (FUS_MMC_PRIOR) != 0) {
+            if (alt_class == 1) eff_len += std::min(alt_len_, 16) / 2;
+            else if (alt_class == 2) eff_len = std::max(1, std::min(eff_len, alt_len_ + 2));
+            else if (alt_class == 3) eff_len = std::max(1, std::min(eff_len, alt_len_ / 2 + 1));
+        }
         int conf_p = exp_bit ? (4095 - (1024 / (eff_len + 2)))
                              : (1 + (1024 / (eff_len + 2)));
         if (bit != exp_bit) {
@@ -2323,6 +2448,11 @@ public:
     }
 
     inline int length() const noexcept { return active_in_byte_ ? match_len_ : 0; }
+    inline uint8_t expected_byte() const noexcept { return active_in_byte_ ? expected_byte_ : 0; }
+    inline uint32_t match_position() const noexcept { return active_in_byte_ ? match_pos_ : 0; }
+    inline int match_distance() const noexcept { return active_in_byte_ ? match_dist_ : 0; }
+    inline uint8_t alt_byte() const noexcept { return (FUS_MMC_ENABLE != 0 && mmc_active_ && alt_len_ > 0) ? alt_byte_ : 0; }
+    inline int alt_length() const noexcept { return (FUS_MMC_ENABLE != 0 && mmc_active_) ? alt_len_ : 0; }
 
     inline void prefetch_index_for_pos_w8(uint32_t pos, uint64_t w8) const noexcept {
         if (pos < 8) return;
@@ -2357,6 +2487,9 @@ public:
         expected_byte_ = 0;
         active_in_byte_ = false;
         used_sm_ = false;
+        alt_pos_ = 0;
+        alt_len_ = 0;
+        alt_byte_ = 0;
     }
 
 private:
@@ -2379,6 +2512,7 @@ private:
     uint32_t mask8_, mask4_, mask3_;
     bool allow_len3_;
     bool enhanced_2way_;
+    bool mmc_active_ = true;
     ZeroBuf<QuadPos> ht8_;
     ZeroBuf<QuadPos> ht4_;
     ZeroBuf<QuadPos> ht3_;
@@ -2389,6 +2523,9 @@ private:
     uint8_t expected_byte_ = 0;
     bool active_in_byte_ = false;
     bool used_sm_ = false;
+    uint32_t alt_pos_ = 0;
+    int alt_len_ = 0;
+    uint8_t alt_byte_ = 0;
     bool clone_index_ = true;
 };
 
@@ -5947,10 +6084,16 @@ static constexpr int LANE_WORDIND_PREV = 44;
 static constexpr int LANE_WORDIND_BIGRAM = 45;
 
 static constexpr int BASE_MODELS = 40;
-// Crown2 occupies 40..47, Wave-4 indirect evidence occupies 48..55,
-// U16/XRAY occupies 56..63, ZIP structural evidence occupies 64..71,
-// and the domain plugins occupy 72..95.
-static constexpr int CROWN_DOMAIN_END = 48;
+// Crown2 occupies 40..47.  Lanes 48..55 are causal match-break evidence;
+// Wave-4 indirect evidence occupies 56..63, U16/XRAY occupies 64..71,
+// ZIP structural evidence occupies 72..79, domain plugins occupy 80..103,
+// and neural evidence occupies 104..119.
+static constexpr int LANE_MB_SUB = 48;
+static constexpr int LANE_MB_ALT = 49;
+static constexpr int LANE_MB_LEX = 50;
+static constexpr int LANE_MB_ED0 = 51;
+static constexpr int LANE_MB_TOK = 55;
+static constexpr int CROWN_DOMAIN_END = 56;
 static constexpr int W4_END = CROWN_DOMAIN_END + 8;
 static constexpr int U16_DOMAIN_BASE = W4_END;
 static constexpr int U16_DOMAIN_END = U16_DOMAIN_BASE + 8;
@@ -8760,9 +8903,9 @@ private:
 // already prepared state, and update_byte() runs after encoder/decoder have both
 // revealed the same byte.
 
-static constexpr int DOM_NUMCOL_BASE = 72;
-static constexpr int DOM_FIXEDREC_BASE = 80;
-static constexpr int DOM_OSDB_BASE = 88;
+static constexpr int DOM_NUMCOL_BASE = ZIP_DOMAIN_END;
+static constexpr int DOM_FIXEDREC_BASE = ZIP_DOMAIN_END + 8;
+static constexpr int DOM_OSDB_BASE = ZIP_DOMAIN_END + 16;
 
 static inline uint8_t dom_bit_of(uint8_t byte, int bitpos) noexcept {
     return (uint8_t)((byte >> (7 - bitpos)) & 1u);
@@ -10223,6 +10366,133 @@ private:
 };
 #endif
 
+// Four causal fixed-shift continuations around the current exact-match
+// reference.  The hypotheses are deliberately separate mixer lanes: the mixer
+// can decide when an insertion/deletion shift is useful, while per-bit prefix
+// elimination removes candidates already contradicted by the current byte.
+// A small causal preference state remembers which shift (if any) exactly
+// produced the previous byte, giving the model a cheap edit-alignment memory
+// without any postmortem-only evidence.
+class EditDeltaExperts {
+public:
+    explicit EditDeltaExperts(const uint8_t *buf)
+        : buf_(buf), sm_(4 * 2 * 8 * 8 * 8 * 5, 384) {}
+
+    inline void rebind(const uint8_t *buf) noexcept {
+        buf_ = buf;
+        reset();
+    }
+
+    inline void reset() noexcept {
+        ref_pos_ = 0;
+        ref_len_ = 0;
+        age_ = 0;
+        pref_cat_ = 0;
+        valid_ = false;
+        cand_.fill(0);
+        cand_valid_.fill(false);
+        live_.fill(false);
+    }
+
+    inline void prepare(uint32_t pos, int match_len, uint32_t match_pos) noexcept {
+        if (match_len > 0) {
+            ref_pos_ = match_pos;
+            ref_len_ = match_len;
+            age_ = 0;
+            valid_ = true;
+        } else if (valid_ && age_ < 8) {
+            ++ref_pos_;
+            ++age_;
+        } else {
+            valid_ = false;
+        }
+        if (!valid_ || ref_pos_ >= pos) {
+            valid_ = false;
+            live_.fill(false);
+            return;
+        }
+        static constexpr int shifts[4] = {-2, -1, 1, 2};
+        for (int i = 0; i < 4; ++i) {
+            const int64_t cp = (int64_t)ref_pos_ + shifts[i];
+            cand_valid_[i] = (cp >= 0 && cp < (int64_t)pos);
+            cand_[i] = cand_valid_[i] ? buf_[cp] : 0;
+        }
+    }
+
+    inline bool valid() const noexcept { return valid_; }
+    inline uint8_t ref_byte() const noexcept { return valid_ ? buf_[ref_pos_] : 0; }
+    inline int length() const noexcept { return valid_ ? ref_len_ : 0; }
+    inline int age() const noexcept { return valid_ ? age_ : 8; }
+
+    static inline bool prefix_matches(uint8_t byte, int c0, int bit_idx) noexcept {
+        if (bit_idx == 0) return true;
+        const int shift = 8 - bit_idx;
+        const uint32_t partial = (uint32_t)(c0 - (1 << bit_idx));
+        return ((uint32_t)byte >> shift) == partial;
+    }
+
+    inline void fill(int bit_idx, int c0, uint16_t out_q12[4]) noexcept {
+        const int lbin = len_bin();
+        const int abin = age_ > 7 ? 7 : age_;
+        for (int i = 0; i < 4; ++i) {
+            out_q12[i] = 2048;
+            live_[i] = false;
+            if (!valid_ || !cand_valid_[i] || !prefix_matches(cand_[i], c0, bit_idx)) continue;
+            const int cb = (cand_[i] >> (7 - bit_idx)) & 1;
+            const int cx = ((((i * 2 + cb) * 8 + bit_idx) * 8 + lbin) * 8 + abin) * 5 + pref_cat_;
+            ctx_[i] = cx;
+            const int sq = sm_.p(cx);
+            int eff_len = std::max(1, ref_len_ - age_);
+            if (pref_cat_ == i + 1) eff_len *= 2;
+            else if (pref_cat_ != 0) eff_len = std::max(1, eff_len / 2);
+            const int conf = cb ? (4095 - (768 / (eff_len + 2)))
+                                : (1 + (768 / (eff_len + 2)));
+            const bool broken_prefix = !prefix_matches(buf_[ref_pos_], c0, bit_idx);
+            const bool emit = (age_ > 0) || broken_prefix;
+            out_q12[i] = emit ? (uint16_t)((sq * 3 + conf) >> 2) : (uint16_t)2048;
+            live_[i] = true;
+        }
+    }
+
+    inline void update(int bit) noexcept {
+        for (int i = 0; i < 4; ++i) {
+            if (!live_[i]) continue;
+            (void)sm_.p(ctx_[i]);
+            sm_.update(bit);
+        }
+    }
+
+    inline void finish_byte(uint8_t actual) noexcept {
+        pref_cat_ = 0;
+        if (!valid_) return;
+        for (int i = 0; i < 4; ++i) {
+            if (cand_[i] == actual) {
+                pref_cat_ = i + 1;
+                return;
+            }
+        }
+    }
+
+private:
+    inline int len_bin() const noexcept {
+        const int ml = ref_len_;
+        return (ml < 4) ? 0 : (ml < 6 ? 1 : (ml < 8 ? 2 : (ml < 12 ? 3 :
+               (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7))))));
+    }
+
+    const uint8_t *buf_;
+    StateMap sm_;
+    uint32_t ref_pos_ = 0;
+    int ref_len_ = 0;
+    int age_ = 0;
+    int pref_cat_ = 0;
+    bool valid_ = false;
+    std::array<uint8_t, 4> cand_{};
+    std::array<bool, 4> cand_valid_{};
+    std::array<bool, 4> live_{};
+    std::array<int, 4> ctx_{};
+};
+
 // ---------------------------------------------------------------------------
 // Complete Byte-Level Context-Mixing Predictor (with bitmaskable CM-aware features)
 // cm_bits:
@@ -10283,6 +10553,10 @@ public:
           sp13_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
           sp24_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
           rec0_(level < 0 ? 12 : (15 + level + geom.nib_shift), 350, 1),
+          mbsub_(level < 0 ? 12 : (17 + level + geom.nib_shift), 512, 0),
+          mbalt_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 0),
+          mblex_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 0),
+          mbtok_(level < 0 ? 12 : (16 + level + geom.nib_shift), 512, 0),
           synskel_(level < 0 ? 12 : (14 + level), 1023, 1),
           synskel2_(level < 0 ? 12 : (14 + level), 1023, 1),
           balance_(level < 0 ? 12 : (14 + level), 1023, 1),
@@ -10294,11 +10568,12 @@ public:
           ppmd_(geom.ppmd_shift),
 #endif
 #endif
-          match_(buf, level < 0 ? 13 : (20 + level + geom.match_shift), level < 0 ? 12 : (18 + level + geom.match_shift), (bits_ & 1) != 0, (bits_ & 128) != 0),
+          match_(buf, level < 0 ? 13 : (20 + level + geom.match_shift), level < 0 ? 12 : (18 + level + geom.match_shift), (bits_ & 1) != 0, (bits_ & 128) != 0, dict_ != nullptr),
 #if FUS_USE_SPARSE_MATCH
           sparse_(buf),
 #endif
           icm_(level < 0 ? 14 : 19),
+          editd_(buf),
           w4_(buf),
           mix0_(((bits_ & 4) ? 512 : 256) * 8, lr_shift, FUS_RMS_MIXER_LR(0), FUS_RMS_MIXER_ENABLED(0)),
           mix1_(((bits_ & 8) ? 16 : 8) * 256, lr_shift, FUS_RMS_MIXER_LR(1), FUS_RMS_MIXER_ENABLED(1)),
@@ -10360,6 +10635,13 @@ public:
         mix5_.zero_input_weights_from(32);
         for (Mixer *m : {&mix0_, &mix1_, &mix2_, &mix3_, &mix4_, &mix5_}) {
             for (int lane = LANE_DBLIND_A; lane <= LANE_WORDIND_BIGRAM; ++lane) {
+                m->set_initial_input_weight(lane, FUS_CROWN_LANE_INIT);
+            }
+            m->set_initial_input_weight(LANE_MB_SUB, FUS_CROWN_LANE_INIT);
+            m->set_initial_input_weight(LANE_MB_ALT, FUS_CROWN_LANE_INIT);
+            m->set_initial_input_weight(LANE_MB_LEX, FUS_CROWN_LANE_INIT);
+            m->set_initial_input_weight(LANE_MB_TOK, FUS_CROWN_LANE_INIT);
+            for (int lane = LANE_MB_ED0; lane < LANE_MB_ED0 + 4; ++lane) {
                 m->set_initial_input_weight(lane, FUS_CROWN_LANE_INIT);
             }
             for (int lane = CROWN_DOMAIN_END; lane < W4_END; ++lane) {
@@ -10437,6 +10719,7 @@ public:
         match_.rebind_buf(buf);
         w4_.rebind_buf(buf);
         w4_.reset_transient();
+        editd_.rebind(buf);
         o2_.reset_transient();
         o3_.reset_transient();
         o4_.reset_transient();
@@ -10449,6 +10732,10 @@ public:
         sp13_.reset_transient();
         sp24_.reset_transient();
         rec0_.reset_transient();
+        mbsub_.reset_transient();
+        mbalt_.reset_transient();
+        mblex_.reset_transient();
+        mbtok_.reset_transient();
         synskel_.reset_transient();
         synskel2_.reset_transient();
         balance_.reset_transient();
@@ -10570,6 +10857,63 @@ public:
         if (!dict_) {
             if (pos >= 1) feed_orig_byte(c1_);
             match_.on_byte(pos);
+            editd_.prepare(pos, match_.length(), match_.match_position());
+
+            {
+                const int ml0 = match_.length();
+                const int ml = (ml0 > 0) ? ml0 : editd_.length();
+                mbsub_act_ = false;
+                mbalt_act_ = false;
+                mblex_act_ = false;
+                mbtok_act_ = false;
+                mbsub_key_ = 0;
+                mbalt_key_ = 0;
+                mblex_key_ = 0;
+                mbtok_key_ = 0;
+                if (ml > 0) {
+                    const int lbin = (ml < 4) ? 0 : (ml < 6 ? 1 : (ml < 8 ? 2 : (ml < 12 ? 3 :
+                                     (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7))))));
+                    const int wbin = (wlen_ == 0) ? 0 : (wlen_ < 3 ? 1 : (wlen_ < 5 ? 2 :
+                                     (wlen_ < 8 ? 3 : (wlen_ < 12 ? 4 : (wlen_ < 24 ? 5 : 6)))));
+                    const uint8_t eb = editd_.ref_byte();
+                    const uint32_t sepclass = byte_class(sep_);
+                    // The coarse lane learns reusable substitution/editing
+                    // regularities (expected byte x length x local character
+                    // classes x position-in-word).  The lexical lane below keeps
+                    // the much sparser word-identity view; mixing them lets the
+                    // cascade choose the generalizable granularity causally.
+                    mbsub_key_ = hash64(((uint64_t)eb << 8) ^ ((uint64_t)lbin << 16) ^
+                                        ((uint64_t)wbin << 20) ^ ((uint64_t)c1_class_ << 24) ^
+                                        ((uint64_t)c2_class_ << 28) ^ ((uint64_t)sepclass << 32) ^
+                                        ((uint64_t)sep_ << 40) ^ 0x6d6273756221ULL);
+                    mbsub_act_ = (FUS_MBSUB_ENABLE != 0);
+                    const uint64_t lex = (w1_ * 0x9e3779b97f4a7c15ULL) ^ (w0_ * 0xbf58476d1ce4e5b9ULL) ^
+                                         ((uint64_t)sep_ << 56);
+                    mblex_key_ = hash64(lex ^ ((uint64_t)eb << 8) ^ ((uint64_t)lbin << 16) ^
+                                        ((uint64_t)wbin << 20) ^ 0x6d626c657821ULL);
+                    mblex_act_ = (FUS_MBSUB_ENABLE != 0 && FUS_MBLEX_ENABLE != 0);
+                    const int l1bin = (l1_ == 0) ? 0 : (l1_ < 3 ? 1 : (l1_ < 5 ? 2 :
+                                      (l1_ < 8 ? 3 : (l1_ < 16 ? 4 : 5))));
+                    mbtok_key_ = hash64(((uint64_t)t1_ * 0x9e3779b97f4a7c15ULL) ^
+                                        ((uint64_t)t2_ << 21) ^ ((uint64_t)eb << 8) ^
+                                        ((uint64_t)lbin << 16) ^ ((uint64_t)(tok_state_ & 7) << 20) ^
+                                        ((uint64_t)is_b2_ << 23) ^ ((uint64_t)after_tok2_ << 24) ^
+                                        ((uint64_t)r1_ << 25) ^ ((uint64_t)l1bin << 29) ^
+                                        0x6d62746f6b21ULL);
+                    mbtok_act_ = (FUS_MBSUB_ENABLE != 0 && FUS_MBTOK_ENABLE != 0);
+                    const int al = (ml0 > 0) ? match_.alt_length() : 0;
+                    const uint8_t ab = (ml0 > 0) ? match_.alt_byte() : 0;
+                    if (ml0 > 0 && al > 0 && ab != eb) {
+                        const int rel = (al >= ml) ? 3 : (al * 2 >= ml ? 2 : (al * 4 >= ml ? 1 : 0));
+                        const int abin = (al < 4) ? 0 : (al < 8 ? 1 : (al < 16 ? 2 : 3));
+                        mbalt_key_ = hash64(((uint64_t)eb << 8) ^ ((uint64_t)ab << 16) ^
+                                            ((uint64_t)lbin << 24) ^ ((uint64_t)rel << 28) ^
+                                            ((uint64_t)abin << 30) ^ ((uint64_t)wbin << 34) ^
+                                            ((uint64_t)c1_class_ << 40) ^ 0x6d62616c7421ULL);
+                        mbalt_act_ = (FUS_MBALT_ENABLE != 0);
+                    }
+                }
+            }
 
             uint64_t h2 = (uint64_t)c1_ | ((uint64_t)c2_ << 8);
             uint64_t h3 = h2 | ((uint64_t)c3_ << 16);
@@ -10896,6 +11240,10 @@ public:
         sp13_.prefetch(bh_[9]);
         sp24_.prefetch(bh_[10]);
         rec0_.prefetch(bh_[11]);
+        if (mbsub_act_) mbsub_.prefetch(mbsub_key_);
+        if (mbalt_act_) mbalt_.prefetch(mbalt_key_);
+        if (mblex_act_) mblex_.prefetch(mblex_key_);
+        if (mbtok_act_) mbtok_.prefetch(mbtok_key_);
 
 #if FUS_USE_SSE_CASCADE
         uint8_t sse_b1 = c1_;
@@ -11035,6 +11383,10 @@ public:
             sp13_.set_nibble_context(bh_[9]);
             sp24_.set_nibble_context(bh_[10]);
             rec0_.set_nibble_context(bh_[11]);
+            if (mbsub_act_) mbsub_.set_nibble_context(mbsub_key_);
+            if (mbalt_act_) mbalt_.set_nibble_context(mbalt_key_);
+            if (mblex_act_) mblex_.set_nibble_context(mblex_key_);
+            if (mbtok_act_) mbtok_.set_nibble_context(mbtok_key_);
             if (syn_act_) synskel_.set_nibble_context(xk_syn_);
             if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_);
             if (balance_act_) balance_.set_nibble_context(xk_balance_);
@@ -11067,6 +11419,10 @@ public:
             sp13_.set_nibble_context(bh_[9] ^ hn);
             sp24_.set_nibble_context(bh_[10] ^ hn);
             rec0_.set_nibble_context(bh_[11] ^ hn);
+            if (mbsub_act_) mbsub_.set_nibble_context(mbsub_key_ ^ hn);
+            if (mbalt_act_) mbalt_.set_nibble_context(mbalt_key_ ^ hn);
+            if (mblex_act_) mblex_.set_nibble_context(mblex_key_ ^ hn);
+            if (mbtok_act_) mbtok_.set_nibble_context(mbtok_key_ ^ hn);
             if (syn_act_) synskel_.set_nibble_context(xk_syn_ ^ hn);
             if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_ ^ hn);
             if (balance_act_) balance_.set_nibble_context(xk_balance_ ^ hn);
@@ -11147,7 +11503,7 @@ public:
         in_[12] = G_TAB.stretch12[sp24_.predict(nib_ctx, sm_cond)];
         in_[13] = G_TAB.stretch12[rec0_.predict(nib_ctx, sm_cond)];
         {
-            const int exact_q = match_.predict(bit_idx);
+            const int exact_q = match_.predict(bit_idx, c0_);
             int sparse_q = 2048;
 #if FUS_USE_SPARSE_MATCH
             sparse_q = sparse_.predict(bit_idx, c0_);
@@ -11294,6 +11650,43 @@ public:
         }
         if (uint16_t q = wordind_bigram_.input(crown_bitctx8)) {
             if (crown_evidence_active()) in_[LANE_WORDIND_BIGRAM] = G_TAB.stretch12[q];
+        }
+
+        in_[LANE_MB_SUB] = 0;
+        in_[LANE_MB_ALT] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mbsub_act_) {
+                const int q = mbsub_.predict(nib_ctx, sm_cond);
+                in_[LANE_MB_SUB] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        if constexpr ((FUS_MBALT_ENABLE) != 0) {
+            if (mbalt_act_) {
+                const int q = mbalt_.predict(nib_ctx, sm_cond);
+                in_[LANE_MB_ALT] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        in_[LANE_MB_LEX] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mblex_act_) {
+                const int q = mblex_.predict(nib_ctx, sm_cond);
+                in_[LANE_MB_LEX] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        in_[LANE_MB_TOK] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mbtok_act_) {
+                const int q = mbtok_.predict(nib_ctx, sm_cond);
+                in_[LANE_MB_TOK] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        for (int i = 0; i < 4; ++i) in_[LANE_MB_ED0 + i] = 0;
+        if constexpr ((FUS_MBEDIT_ENABLE) != 0) {
+            uint16_t edq[4];
+            editd_.fill(bit_idx, c0_, edq);
+            for (int i = 0; i < 4; ++i) {
+                in_[LANE_MB_ED0 + i] = (edq[i] == 2048) ? 0 : G_TAB.stretch12[edq[i]];
+            }
         }
 
         // Text-structure lanes are valuable on plaintext but are pure noise once
@@ -11566,6 +11959,10 @@ public:
             sp13_.set_nibble_context(bh_[9]);
             sp24_.set_nibble_context(bh_[10]);
             rec0_.set_nibble_context(bh_[11]);
+            if (mbsub_act_) mbsub_.set_nibble_context(mbsub_key_);
+            if (mbalt_act_) mbalt_.set_nibble_context(mbalt_key_);
+            if (mblex_act_) mblex_.set_nibble_context(mblex_key_);
+            if (mbtok_act_) mbtok_.set_nibble_context(mbtok_key_);
             if (syn_act_) synskel_.set_nibble_context(xk_syn_);
             if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_);
             if (balance_act_) balance_.set_nibble_context(xk_balance_);
@@ -11598,6 +11995,10 @@ public:
             sp13_.set_nibble_context(bh_[9] ^ hn);
             sp24_.set_nibble_context(bh_[10] ^ hn);
             rec0_.set_nibble_context(bh_[11] ^ hn);
+            if (mbsub_act_) mbsub_.set_nibble_context(mbsub_key_ ^ hn);
+            if (mbalt_act_) mbalt_.set_nibble_context(mbalt_key_ ^ hn);
+            if (mblex_act_) mblex_.set_nibble_context(mblex_key_ ^ hn);
+            if (mbtok_act_) mbtok_.set_nibble_context(mbtok_key_ ^ hn);
             if (syn_act_) synskel_.set_nibble_context(xk_syn_ ^ hn);
             if (syn2_act_) synskel2_.set_nibble_context(xk_syn2_ ^ hn);
             if (balance_act_) balance_.set_nibble_context(xk_balance_ ^ hn);
@@ -11648,7 +12049,7 @@ public:
         in_[13] = G_TAB.stretch12[rec0_.predict_update(nib_ctx, bit, sm_cond)];
         int ml_pre = match_.length();
         {
-            const int exact_q = match_.predict_update(bit, bit_idx);
+            const int exact_q = match_.predict_update(bit, bit_idx, c0_);
             int sparse_q = 2048;
 #if FUS_USE_SPARSE_MATCH
             sparse_q = sparse_.predict_update(bit_idx, c0_, bit);
@@ -11812,6 +12213,44 @@ public:
             wordind_cur_.update_bit(bit);
             wordind_prev_.update_bit(bit);
             wordind_bigram_.update_bit(bit);
+        }
+
+        in_[LANE_MB_SUB] = 0;
+        in_[LANE_MB_ALT] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mbsub_act_) {
+                const int q = mbsub_.predict_update(nib_ctx, bit, sm_cond);
+                in_[LANE_MB_SUB] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        if constexpr ((FUS_MBALT_ENABLE) != 0) {
+            if (mbalt_act_) {
+                const int q = mbalt_.predict_update(nib_ctx, bit, sm_cond);
+                in_[LANE_MB_ALT] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        in_[LANE_MB_LEX] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mblex_act_) {
+                const int q = mblex_.predict_update(nib_ctx, bit, sm_cond);
+                in_[LANE_MB_LEX] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        in_[LANE_MB_TOK] = 0;
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mbtok_act_) {
+                const int q = mbtok_.predict_update(nib_ctx, bit, sm_cond);
+                in_[LANE_MB_TOK] = (q == 2048) ? 0 : G_TAB.stretch12[q];
+            }
+        }
+        for (int i = 0; i < 4; ++i) in_[LANE_MB_ED0 + i] = 0;
+        if constexpr ((FUS_MBEDIT_ENABLE) != 0) {
+            uint16_t edq[4];
+            editd_.fill(bit_idx, c0_, edq);
+            for (int i = 0; i < 4; ++i) {
+                in_[LANE_MB_ED0 + i] = (edq[i] == 2048) ? 0 : G_TAB.stretch12[edq[i]];
+            }
+            editd_.update(bit);
         }
 
         // Text-structure lanes are valuable on plaintext but are pure noise once
@@ -12223,6 +12662,17 @@ public:
             wordind_prev_.update_bit(bit);
             wordind_bigram_.update_bit(bit);
         }
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mbsub_act_) mbsub_.update(bit);
+        }
+        if constexpr ((FUS_MBALT_ENABLE) != 0) {
+            if (mbalt_act_) mbalt_.update(bit);
+        }
+        if constexpr ((FUS_MBSUB_ENABLE) != 0) {
+            if (mblex_act_) mblex_.update(bit);
+            if (mbtok_act_) mbtok_.update(bit);
+        }
+        if constexpr ((FUS_MBEDIT_ENABLE) != 0) editd_.update(bit);
         w4_.update_bit(bit);
         domain_.update_bit(bit);
 #if FUS_PCMIX
@@ -12263,6 +12713,7 @@ public:
     }
 
     inline void finish_byte(uint8_t b) noexcept {
+        editd_.finish_byte(b);
         w4_.finish_byte(pos_, b);
         match_broke_prev_byte_ = match_broke_this_byte_;
         constexpr int ema_div = 1 << FUS_SURP_EMA_SHIFT;
@@ -12492,6 +12943,9 @@ private:
     NibbleHashModel o2_, o3_, o4_, o6_, o8_, o12_;
     NibbleHashModel word0_, word1_, word2_;
     NibbleHashModel sp13_, sp24_, rec0_;
+    NibbleHashModel mbsub_, mbalt_, mblex_, mbtok_;
+    uint64_t mbsub_key_ = 0, mbalt_key_ = 0, mblex_key_ = 0, mbtok_key_ = 0;
+    bool mbsub_act_ = false, mbalt_act_ = false, mblex_act_ = false, mbtok_act_ = false;
     NibbleHashModel synskel_, synskel2_, balance_, balance2_;
 #if FUS_PPMD_ENABLE
 #if FUS_TRIE_ENABLE
@@ -12516,6 +12970,7 @@ private:
     SparseMatchModel sparse_;
 #endif
     IndirectModel icm_;
+    EditDeltaExperts editd_;
     W4Model w4_;
     Mixer mix0_, mix1_, mix2_, mix3_, mix4_, mix5_;
     Mixer neural_mix_;
@@ -12822,6 +13277,46 @@ static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
     if (pred.active_models() == ZIP_DOMAIN_END) return decode_byte_bits<ZIP_DOMAIN_END>(pred, dec);
     if (pred.active_models() == DYNAMIC_DOMAIN_END) return decode_byte_bits<DYNAMIC_DOMAIN_END>(pred, dec);
     return decode_byte_bits<NEURAL_DOMAIN_END>(pred, dec);
+}
+
+// Plaintext statistical catch-up used at the deterministic cascade-wave
+// boundary.  This deliberately performs the same predict/update sequence in
+// encoder and decoder without touching a range coder: the bytes are already
+// known in both places after wave A, and only the causal predictor state is
+// needed by wave-B clones.
+template <int ACTIVE_MODELS>
+static inline void train_known_byte_bits(Predictor &pred, uint8_t b) {
+    for (int bit_idx = 0; bit_idx < 8; ++bit_idx) {
+        const int bit = (b >> (7 - bit_idx)) & 1;
+        (void)pred.predict_bit_impl<ACTIVE_MODELS>(bit_idx);
+        pred.update_bit_impl<ACTIVE_MODELS>(bit, bit_idx);
+    }
+}
+
+static inline void train_known_byte_dispatch(Predictor &pred, uint8_t b) {
+    if (pred.active_models() == CROWN_DOMAIN_END) {
+        train_known_byte_bits<CROWN_DOMAIN_END>(pred, b);
+    } else if (pred.active_models() == W4_END) {
+        train_known_byte_bits<W4_END>(pred, b);
+    } else if (pred.active_models() == U16_DOMAIN_END) {
+        train_known_byte_bits<U16_DOMAIN_END>(pred, b);
+    } else if (pred.active_models() == ZIP_DOMAIN_END) {
+        train_known_byte_bits<ZIP_DOMAIN_END>(pred, b);
+    } else if (pred.active_models() == DYNAMIC_DOMAIN_END) {
+        train_known_byte_bits<DYNAMIC_DOMAIN_END>(pred, b);
+    } else {
+        train_known_byte_bits<NEURAL_DOMAIN_END>(pred, b);
+    }
+}
+
+static inline void train_known_bytes(Predictor &pred, const uint8_t *stream,
+                                     uint32_t begin, uint32_t end) {
+    for (uint32_t pos = begin; pos < end; ++pos) {
+        pred.start_byte(pos);
+        const uint8_t b = stream[pos];
+        train_known_byte_dispatch(pred, b);
+        pred.finish_byte(b);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14300,14 +14795,14 @@ struct XfmConfig {
     CodeOrder order2 = CodeOrder::ClassAlpha;
     int max_mods = 5;        // bare, ' ', Cap, ' '+Cap, '_'
     int mod_disable = 0;     // bitmask of adaptive modifiers forbidden for this input
-    int max_p2 = 3;          // up to 3 prefix blocks; larger caps are not profitable at MiB scale
+    int max_p2 = 4;          // up to 4 prefix blocks; larger caps are not profitable at MiB scale
     int max_n2 = 1024;
     int min_freq1 = 6;
     int min_freq2 = 6;
     int min_save_2b = 12;
     int cost1_mult = 0;      // 0 = existing size-adaptive default
     int cost1_bias = -1;     // -1 = existing size-adaptive default
-    int cost2_mult = 0;      // 0 = size-adaptive (3 small, 4 for large/saturated inputs)
+    int cost2_mult = 0;      // 0 = adaptive default (2)
     int reclaim_mode = 2;    // exact 2-pass zero-escape residual byte reclamation
     int esc_reclaim = 0;     // optionally turn a proven-unused escape marker into one more 1-byte code
     int reclaim_max = 0;     // mode-1 residual frequency cap; 0 = legacy n/20000
@@ -14361,21 +14856,16 @@ static void tokenize_subword(const uint8_t *data, size_t n, int fold_mods, bool 
             continue;
         }
 
-        // 2. Spaces: space run >= 2, or single leading space attached to next token
+        // 2. Spaces: space run >= 2; single spaces remain independent separator bytes
         if (c == ' ') {
             if (i + 1 < n && data[i + 1] == ' ') {
                 while (i < n && data[i] == ' ' && (i - start) < 32) ++i;
                 out.push_back({(uint32_t)start, (uint16_t)(i - start)});
                 continue;
             }
-            if (i + 1 < n && data[i + 1] != '\n' && data[i + 1] != '\r') {
-                ++i;
-                c = data[i];
-            } else {
-                ++i;
-                out.push_back({(uint32_t)start, 1});
-                continue;
-            }
+            ++i;
+            out.push_back({(uint32_t)start, 1});
+            continue;
         }
 
         // 3. Multi-byte UTF-8 sequence
@@ -15036,7 +15526,9 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
         // then attach only the strongest trailing-punctuation idioms.  The two
         // shapes have very different frequency scales, so independent frequency
         // gates avoid punctuation crowding out morphological atoms.
-        int first_quota = (cfg.phrase_max1 > 0) ? cfg.phrase_max1 : std::max(1, cfg.phrase_max / 2);
+        int eff_phrase_max = cfg.phrase_max;
+        if (cfg.phrase_max == 8 && n >= (2u << 20) && n < (8u << 20)) eff_phrase_max = 12;
+        int first_quota = (cfg.phrase_max1 > 0) ? cfg.phrase_max1 : std::max(1, eff_phrase_max / 2);
         merge_phrase_spans(data, spans, 1, cfg.phrase_min, first_quota,
                            cfg.phrase_len, cfg.phrase_score, 1);
         // Large inputs saturate the 2-byte stem dictionary.  There the broad
@@ -15047,7 +15539,9 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
                                cfg.phrase_len, cfg.phrase_score, 2);
         }
     } else {
-        merge_phrase_spans(data, spans, cfg.phrase_mode, cfg.phrase_min, cfg.phrase_max,
+        int eff_phrase_max = cfg.phrase_max;
+        if (cfg.phrase_max == 8 && n >= (2u << 20) && n < (8u << 20)) eff_phrase_max = 12;
+        merge_phrase_spans(data, spans, cfg.phrase_mode, cfg.phrase_min, eff_phrase_max,
                            cfg.phrase_len, cfg.phrase_score, cfg.phrase_shape);
     }
 
@@ -15279,7 +15773,7 @@ static bool build_and_encode_subword(const uint8_t *data, size_t n, const XfmCon
             }
             bool is_u = ((uint8_t)kv.first[0] >= 128);
             bool must_u = (cfg.reclaim_mode == 2 && is_u && uses >= 2);
-            int eff_cost2_mult = cfg.cost2_mult > 0 ? cfg.cost2_mult : (n >= (2u << 20) ? 4 : 3);
+            int eff_cost2_mult = cfg.cost2_mult > 0 ? cfg.cost2_mult : 2;
             int64_t sc = gross - ((int64_t)eff_cost2_mult * len + cfg.min_save_2b);
             if (must_u || ((int64_t)uses >= cfg.min_freq2 && sc > 0)) {
                 c2.push_back({kv.first, uses, sc, must_u});
@@ -15654,7 +16148,13 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         bool ok = build_and_encode_subword(input_data, fsize, eff_cfg, dict, xfm_data);
         if (ok && !xfm_data.empty()) {
             dict_raw = serialize_dict(dict);
-            if ((__uint128_t)(xfm_data.size() + dict_raw.size() / 2) * FUS_XFM_GATE_NUM <= (__uint128_t)fsize * FUS_XFM_GATE_DEN) {
+            uint64_t gate_num = FUS_XFM_GATE_NUM;
+            uint64_t gate_den = FUS_XFM_GATE_DEN;
+            if (fsize >= 8ULL * 1024 * 1024) {
+                gate_num = 8;
+                gate_den = 7;
+            }
+            if ((__uint128_t)(xfm_data.size() + dict_raw.size() / 2) * gate_num <= (__uint128_t)fsize * gate_den) {
                 dict_comp = compress_block(dict_raw.data(), (uint32_t)dict_raw.size(), -1, nullptr, 0, 7, 7);
                 use_xfm = true;
             } else {
@@ -15799,7 +16299,9 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     const bool cascade_archive = scale_models && seed_len > 0 &&
         stream_size >= 4ULL * 1024 * 1024 && ranges.size() > 2;
     if (cascade_archive) {
-        const uint64_t warm_target = (uint64_t)FUS_CASCADE_WARM_KB * 1024ULL;
+        uint64_t warm_kb = FUS_CASCADE_WARM_KB;
+        if (stream_size >= 12ULL * 1024 * 1024 && warm_kb < 2048ULL) warm_kb = 2048ULL;
+        const uint64_t warm_target = warm_kb * 1024ULL;
         uint64_t warm_end = (uint64_t)seed_len + warm_target;
         if (use_xfm) warm_end = align_to_token_boundary(stream_ptr, stream_size, warm_end, dict);
         if (warm_end > (uint64_t)seed_len + 65536ULL &&
@@ -15848,35 +16350,63 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         }
 
         const uint32_t parallel_count = (nblocks > first_parallel) ? (nblocks - first_parallel) : 0;
-        const uint32_t wave_a_count = (parallel_count > 1) ? std::max<uint32_t>(1, parallel_count / 2) : parallel_count;
+        const uint32_t wave_a_count = (parallel_count > 1)
+            ? std::max<uint32_t>(1, (uint32_t)(((uint64_t)parallel_count * FUS_CASCADE_WAVE_A_NUM) / FUS_CASCADE_WAVE_A_DEN))
+            : parallel_count;
         const uint32_t wave_b_begin = first_parallel + wave_a_count;
         const uint32_t wave_scan_end = (cascade_archive && wave_b_begin < nblocks)
             ? (uint32_t)ranges[wave_b_begin].off : warm_end;
 
-        std::atomic<uint32_t> next_blk{first_parallel};
-        int nworkers = (int)std::min<uint32_t>(threads, parallel_count);
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    uint32_t bi = next_blk.fetch_add(1);
-                    if (bi >= nblocks) break;
-                    if (cascade_archive) {
-                        const uint32_t scan_end = (bi >= wave_b_begin) ? wave_scan_end : warm_end;
-                        comp_blocks[bi] = compress_block_seeded_global_auto(
-                            stream_ptr, (uint32_t)ranges[bi].off, ranges[bi].len,
-                            warm_end, scan_end, *parallel_pred, seed_mode, ncfg);
-                    } else {
-                        comp_blocks[bi] = compress_block_seeded_auto(
-                            stream_ptr, seed_len,
-                            stream_ptr + ranges[bi].off, ranges[bi].len,
-                            *seed_pred, seed_mode, ncfg);
+        auto compress_parallel_range = [&](uint32_t lo, uint32_t hi, const Predictor *waveb_pred) {
+            if (lo >= hi) return;
+            std::atomic<uint32_t> next_blk{lo};
+            const int nworkers = (int)std::min<uint32_t>(threads, hi - lo);
+            std::vector<std::thread> workers;
+            workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= hi) break;
+                        if (cascade_archive) {
+                            const bool wave_b = (bi >= wave_b_begin);
+                            const uint32_t scan_end = wave_b ? wave_scan_end : warm_end;
+                            const bool refreshed = wave_b && waveb_pred != nullptr;
+                            const uint32_t scan_begin = refreshed ? scan_end : warm_end;
+                            const Predictor &base_pred = refreshed ? *waveb_pred : *parallel_pred;
+                            comp_blocks[bi] = compress_block_seeded_global_auto(
+                                stream_ptr, (uint32_t)ranges[bi].off, ranges[bi].len,
+                                scan_begin, scan_end, base_pred, seed_mode, ncfg);
+                        } else {
+                            comp_blocks[bi] = compress_block_seeded_auto(
+                                stream_ptr, seed_len,
+                                stream_ptr + ranges[bi].off, ranges[bi].len,
+                                *seed_pred, seed_mode, ncfg);
+                        }
                     }
+                });
+            }
+            for (auto &th : workers) th.join();
+        };
+
+        if (cascade_archive) {
+            compress_parallel_range(first_parallel, std::min(wave_b_begin, nblocks), nullptr);
+            if (wave_b_begin < nblocks) {
+                std::unique_ptr<Predictor> wavea_pred = std::make_unique<Predictor>(*parallel_pred);
+                train_known_bytes(*wavea_pred, stream_ptr, warm_end, wave_scan_end);
+                uint32_t trained_end = wave_scan_end;
+                for (uint32_t bi = wave_b_begin; bi < nblocks; ++bi) {
+                    comp_blocks[bi] = compress_block_seeded_global_auto(
+                        stream_ptr, (uint32_t)ranges[bi].off, ranges[bi].len,
+                        trained_end, trained_end, *wavea_pred, seed_mode, ncfg);
+                    train_known_bytes(*wavea_pred, stream_ptr, trained_end,
+                                      trained_end + ranges[bi].len);
+                    trained_end += ranges[bi].len;
                 }
-            });
+            }
+        } else {
+            compress_parallel_range(first_parallel, nblocks, nullptr);
         }
-        for (auto &th : workers) th.join();
     } else {
         std::atomic<uint32_t> next_blk{0};
         int nworkers = (int)std::min<uint32_t>(threads, nblocks);
@@ -16254,11 +16784,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         }
 
         const uint32_t parallel_count = (nblocks > first_parallel) ? (nblocks - first_parallel) : 0;
-        const uint32_t wave_a_count = (parallel_count > 1) ? std::max<uint32_t>(1, parallel_count / 2) : parallel_count;
+        const uint32_t wave_a_count = (parallel_count > 1)
+            ? std::max<uint32_t>(1, (uint32_t)(((uint64_t)parallel_count * FUS_CASCADE_WAVE_A_NUM) / FUS_CASCADE_WAVE_A_DEN))
+            : parallel_count;
         const uint32_t wave_b_begin = first_parallel + wave_a_count;
         const uint32_t wave_scan_end = (cascade_archive && wave_b_begin < nblocks)
             ? (uint32_t)metas[wave_b_begin].raw_off : warm_end;
 
+        std::unique_ptr<Predictor> wavea_pred;
         auto decode_one = [&](uint32_t bi) {
             const auto &m = metas[bi];
             if (m.method == METHOD_STORE) {
@@ -16292,10 +16825,14 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                     blocks_ok = false;
                 }
             } else if (cascade_archive) {
-                const uint32_t scan_end = (bi >= wave_b_begin) ? wave_scan_end : warm_end;
+                const bool wave_b = (bi >= wave_b_begin);
+                const uint32_t scan_end = wave_b ? (uint32_t)m.raw_off : warm_end;
+                const bool refreshed = wave_b && wavea_pred != nullptr;
+                const uint32_t scan_begin = refreshed ? scan_end : warm_end;
+                const Predictor &base_pred = refreshed ? *wavea_pred : *parallel_pred;
                 if (!decompress_block_seeded_global(comp + m.comp_off, m.comp_len,
                                                     stream_out.data(), (uint32_t)m.raw_off, m.raw_len,
-                                                    warm_end, scan_end, *parallel_pred, seed_mode)) {
+                                                    scan_begin, scan_end, base_pred, seed_mode)) {
                     blocks_ok = false;
                 }
             } else {
@@ -16328,7 +16865,18 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
 
         if (cascade_archive) {
             decode_range(first_parallel, std::min(wave_b_begin, nblocks));
-            if (wave_b_begin < nblocks) decode_range(wave_b_begin, nblocks);
+            if (wave_b_begin < nblocks && blocks_ok.load()) {
+                wavea_pred = std::make_unique<Predictor>(*parallel_pred);
+                train_known_bytes(*wavea_pred, stream_out.data(), warm_end, wave_scan_end);
+                uint32_t trained_end = wave_scan_end;
+                for (uint32_t bi = wave_b_begin; bi < nblocks && blocks_ok.load(); ++bi) {
+                    decode_one(bi);
+                    if (!blocks_ok.load()) break;
+                    train_known_bytes(*wavea_pred, stream_out.data(), trained_end,
+                                      trained_end + metas[bi].raw_len);
+                    trained_end += metas[bi].raw_len;
+                }
+            }
         } else {
             decode_range(first_parallel, nblocks);
         }
