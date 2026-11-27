@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "pipr_jpeg.hpp"
+#include "pipr_pdf_flate.hpp"
 
 namespace pipr_filters {
 
@@ -89,6 +90,7 @@ static constexpr uint64_t OP_EMBED_JPEG = 11;
 static constexpr uint64_t OP_AUDIO_V3 = 12;
 static constexpr uint64_t OP_HEX = 13;
 static constexpr uint64_t OP_RAW_IMAGE2 = 14;
+static constexpr uint64_t OP_EMBED_FLATE = 15;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -5632,6 +5634,11 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
             std::vector<uint8_t> expanded;
             if (!expand_embedded_jpeg_inverse(cur, op.payload, op.len, expanded)) return false;
             cur.swap(expanded);
+        } else if (op.type == OP_EMBED_FLATE) {
+            if (op.len != 0) return false;
+            pipr_pdf_flate::RewrapResult rw = pipr_pdf_flate::rewrap_pdf(cur);
+            if (!rw.ok) return false;
+            cur.swap(rw.data);
         } else if (op.type == OP_RAW_IMAGE) {
             uint64_t count;
             if (!get_uvar(q, qe, count) || !count || count > 16) return false;
@@ -5716,6 +5723,16 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
             std::vector<ContainerByteRange> regions;
             skip_generic_jpeg_container = validated_embed_container(result.data.data(), result.data.size(),
                                                                     container_kind, regions);
+        }
+    }
+
+    if (ops.empty() && options.enable_media && result.data.size() >= 64 &&
+        result.data[0] == '%' && result.data[1] == 'P' && result.data[2] == 'D' &&
+        result.data[3] == 'F' && result.data[4] == '-') {
+        pipr_pdf_flate::UnwrapResult uw = pipr_pdf_flate::unwrap_pdf(result.data);
+        if (uw.ok && uw.stats.stream_count > 0) {
+            result.data.swap(uw.data);
+            ops.push_back({OP_EMBED_FLATE, {}});
         }
     }
 

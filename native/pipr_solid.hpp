@@ -20,6 +20,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -274,6 +275,10 @@ inline std::string sha256_hex(const std::array<uint8_t, 32> &digest) {
 // ---------------------------------------------------------------------------
 enum class EntryType : uint8_t { File = 1, Directory = 2 };
 
+// v2 entry-type flag: this file entry carries no payload bytes and instead
+// refers to an earlier non-dedup file entry with byte-identical contents.
+static constexpr uint8_t ENTRY_FLAG_DEDUP = 0x04u;
+
 struct Entry {
     EntryType type = EntryType::File;
     std::string path;
@@ -286,6 +291,9 @@ struct Entry {
     uint64_t stored_size = 0; // bytes in the solid stream (size when unfiltered)
     uint8_t lane = 0;         // 0 compressible lane, 1 store/bypass lane
     std::vector<uint8_t> filter_meta;
+    bool dedup = false;       // v2 only: payload is exactly dup_of's payload
+    uint64_t dup_of = 0;      // manifest index of canonical non-dedup file
+    std::array<uint8_t, 32> dedup_sha256{}; // original bytes' SHA-256
 };
 
 struct Manifest {
@@ -295,6 +303,7 @@ struct Manifest {
     size_t directory_count = 0;
     uint8_t version = 1;
     size_t filtered_files = 0;
+    size_t dedup_files = 0;
     uint64_t compressible_size = 0;
     uint64_t bypass_size = 0;
 };
@@ -435,6 +444,36 @@ inline bool validate_relative_path(const std::string &path, std::string &error) 
     return true;
 }
 
+inline bool validate_dedup_reference(const std::vector<Entry> &entries, uint64_t entry_index,
+                                     const Entry &e, std::string &error) {
+    if (!e.dedup) {
+        error = "internal non-dedup validation request";
+        return false;
+    }
+    if (e.type != EntryType::File) {
+        error = "dedup flag on non-file entry: " + e.path;
+        return false;
+    }
+    if (e.size < 64) {
+        error = "dedup entry below 64-byte minimum: " + e.path;
+        return false;
+    }
+    if (e.dup_of >= entry_index || e.dup_of >= entries.size()) {
+        error = "dedup reference is not a prior manifest entry: " + e.path;
+        return false;
+    }
+    const Entry &target = entries[(size_t)e.dup_of];
+    if (target.type != EntryType::File || target.dedup) {
+        error = "dedup reference target is not a canonical file: " + e.path;
+        return false;
+    }
+    if (target.size != e.size || target.crc32 != e.crc32) {
+        error = "dedup reference size/CRC mismatch: " + e.path;
+        return false;
+    }
+    return true;
+}
+
 inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
     const uint8_t version = m.version == 2 ? 2 : 1;
     out.insert(out.end(), {'P', 'S', 'L', 'D'});
@@ -444,9 +483,19 @@ inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
     out.push_back(0); // reserved
     append_uvar(out, m.entries.size());
     append_uvar(out, m.data_size);
-    for (const Entry &e : m.entries) {
+    for (size_t entry_index = 0; entry_index < m.entries.size(); ++entry_index) {
+        const Entry &e = m.entries[entry_index];
         if (e.path.empty() || e.path.size() > 4096) return false;
         uint8_t type_byte = (uint8_t)e.type;
+        if (e.dedup) {
+            std::string dedup_error;
+            if (version != 2 || e.type != EntryType::File || e.lane != 0 ||
+                !e.filter_meta.empty() || e.stored_size != 0 ||
+                !validate_dedup_reference(m.entries, entry_index, e, dedup_error)) {
+                return false;
+            }
+            type_byte |= ENTRY_FLAG_DEDUP;
+        }
         if (version == 2 && e.type == EntryType::File) {
             if (!e.filter_meta.empty()) type_byte |= 0x40u;
             if (e.lane == 1) type_byte |= 0x80u;
@@ -460,6 +509,10 @@ inline bool serialize_manifest(const Manifest &m, std::vector<uint8_t> &out) {
         append_uvar(out, e.size);
         append_u32(out, e.crc32);
         out.insert(out.end(), e.path.begin(), e.path.end());
+        if (e.dedup) {
+            append_uvar(out, e.dup_of);
+            out.insert(out.end(), e.dedup_sha256.begin(), e.dedup_sha256.end());
+        }
         if (version == 2 && e.type == EntryType::File && !e.filter_meta.empty()) {
             const uint64_t stored = e.stored_size ? e.stored_size : e.size;
             if (stored > (uint64_t)INT64_MAX || e.size > (uint64_t)INT64_MAX) return false;
@@ -511,19 +564,27 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
             return r;
         }
         const uint8_t type_byte = *p++;
-        const uint8_t base_type = type_byte & 0x3fu;
+        const uint8_t base_type = type_byte & 0x03u;
+        const uint8_t entry_flags = type_byte & 0x3cu;
+        const bool has_dedup = (entry_flags & ENTRY_FLAG_DEDUP) != 0;
         const bool has_filter = (type_byte & 0x40u) != 0;
         const uint8_t lane = (type_byte & 0x80u) ? 1 : 0;
-        if (base_type != (uint8_t)EntryType::File && base_type != (uint8_t)EntryType::Directory) {
+        if ((entry_flags & (uint8_t)~ENTRY_FLAG_DEDUP) != 0 ||
+            (base_type != (uint8_t)EntryType::File && base_type != (uint8_t)EntryType::Directory)) {
             r.error = "invalid solid entry type";
             return r;
         }
-        if (version == 1 && (type_byte & 0xc0u) != 0) {
+        if (version == 1 && (type_byte & 0xfcu) != 0) {
             r.error = "unsupported v1 solid entry flags";
+            return r;
+        }
+        if (has_dedup && (base_type != (uint8_t)EntryType::File || version != 2)) {
+            r.error = "dedup flag outside a v2 file entry";
             return r;
         }
         Entry e;
         e.type = (EntryType)base_type;
+        e.dedup = has_dedup;
         uint64_t path_len = 0, mode = 0, sec_zig = 0, nsec = 0, esize = 0;
         if (!read_uvar(p, end, path_len) || path_len == 0 || path_len > 4096 ||
             !read_uvar(p, end, mode) || mode > 0777 ||
@@ -564,7 +625,27 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
                 r.error = "invalid solid file lane";
                 return r;
             }
-            if (has_filter) {
+            if (e.dedup) {
+                if (has_filter || lane != 0) {
+                    r.error = "dedup entry carries payload lane/filter metadata";
+                    return r;
+                }
+                uint64_t dup_of = 0;
+                if (!read_uvar(p, end, dup_of) || (size_t)(end - p) < 32) {
+                    r.error = "corrupt dedup reference";
+                    return r;
+                }
+                e.dup_of = dup_of;
+                std::copy(p, p + 32, e.dedup_sha256.begin());
+                p += 32;
+                e.stored_size = 0;
+                std::string dedup_error;
+                if (!validate_dedup_reference(r.manifest.entries, i, e, dedup_error)) {
+                    r.error = dedup_error;
+                    return r;
+                }
+                ++r.manifest.dedup_files;
+            } else if (has_filter) {
                 if (version != 2) {
                     r.error = "filter metadata in v1 solid archive";
                     return r;
@@ -654,6 +735,23 @@ inline timespec stat_mtime(const struct stat &st) noexcept { return st.st_mtim; 
 struct ScanEntry {
     Entry meta;
     fs::path absolute;
+};
+
+struct DedupKey {
+    uint64_t size = 0;
+    std::array<uint8_t, 32> digest{};
+
+    bool operator==(const DedupKey &other) const noexcept {
+        return size == other.size && digest == other.digest;
+    }
+};
+
+struct DedupKeyHash {
+    size_t operator()(const DedupKey &key) const noexcept {
+        size_t h = (size_t)key.size * 0x9e3779b97f4a7c15ull;
+        for (uint8_t b : key.digest) h = h * 1315423911u + b;
+        return h;
+    }
 };
 
 inline bool stat_path(const fs::path &path, struct stat &st, std::string &error) {
@@ -928,7 +1026,10 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     bool need_v2 = false;
     size_t filtered_count = 0;
     uint64_t total_stored = 0;
-    for (detail::ScanEntry &se : files) {
+    size_t dedup_count = 0;
+    std::unordered_map<detail::DedupKey, std::vector<size_t>, detail::DedupKeyHash> dedup_candidates;
+    for (size_t file_index = 0; file_index < files.size(); ++file_index) {
+        detail::ScanEntry &se = files[file_index];
         std::ifstream in(se.absolute, std::ios::binary);
         if (!in) {
             result.error = "cannot open input file " + se.absolute.string();
@@ -937,6 +1038,8 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
         std::vector<uint8_t> original;
         original.reserve((size_t)se.meta.size);
         Crc32 crc;
+        const bool hash_eligible = se.meta.size >= 64;
+        Sha256 sha;
         std::array<char, 1024 * 1024> buf{};
         uint64_t read_total = 0;
         while (in) {
@@ -944,6 +1047,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
             const std::streamsize got = in.gcount();
             if (got <= 0) break;
             crc.update((const uint8_t *)buf.data(), (size_t)got);
+            if (hash_eligible) sha.update((const uint8_t *)buf.data(), (size_t)got);
             const uint8_t *bytes = (const uint8_t *)buf.data();
             original.insert(original.end(), bytes, bytes + got);
             read_total += (uint64_t)got;
@@ -960,6 +1064,60 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
         se.meta.stored_size = se.meta.size;
         se.meta.lane = 0;
         se.meta.filter_meta.clear();
+        se.meta.dedup = false;
+        se.meta.dup_of = 0;
+        se.meta.dedup_sha256.fill(0);
+
+        detail::DedupKey dedup_key;
+        bool have_dedup_key = false;
+        if (hash_eligible) {
+            dedup_key.size = se.meta.size;
+            dedup_key.digest = sha.final();
+            have_dedup_key = true;
+            const auto it = dedup_candidates.find(dedup_key);
+            if (it != dedup_candidates.end()) {
+                for (size_t canonical_file_index : it->second) {
+                    const detail::ScanEntry &canonical = files[canonical_file_index];
+                    if (canonical.meta.dedup || canonical.meta.size != se.meta.size ||
+                        canonical.meta.crc32 != se.meta.crc32) {
+                        continue;
+                    }
+                    const std::vector<uint8_t> &canonical_lane = canonical.meta.lane ? lane1 : lane0;
+                    if (canonical.meta.data_offset > canonical_lane.size() ||
+                        canonical.meta.stored_size > canonical_lane.size() - canonical.meta.data_offset) {
+                        continue;
+                    }
+                    const uint8_t *stored_begin = canonical_lane.data() + (size_t)canonical.meta.data_offset;
+                    bool exact_match = false;
+                    if (canonical.meta.filter_meta.empty()) {
+                        exact_match = canonical.meta.stored_size == original.size() &&
+                                      std::equal(stored_begin, stored_begin + (size_t)canonical.meta.stored_size,
+                                                 original.begin());
+                    } else {
+                        std::vector<uint8_t> canonical_original;
+                        if (pipr_filters::invert(stored_begin, (size_t)canonical.meta.stored_size,
+                                                 canonical.meta.filter_meta.data(),
+                                                 canonical.meta.filter_meta.size(),
+                                                 canonical_original) &&
+                            canonical_original.size() == original.size()) {
+                            exact_match = std::equal(canonical_original.begin(), canonical_original.end(),
+                                                     original.begin());
+                        }
+                    }
+                    if (exact_match) {
+                        se.meta.dedup = true;
+                        se.meta.dup_of = (uint64_t)dirs.size() + canonical_file_index;
+                        se.meta.dedup_sha256 = dedup_key.digest;
+                        se.meta.stored_size = 0;
+                        se.meta.data_offset = lane0.size();
+                        need_v2 = true;
+                        ++dedup_count;
+                        break;
+                    }
+                }
+            }
+        }
+        if (se.meta.dedup) continue;
 
         std::vector<uint8_t> stored = std::move(original);
         const bool jpeg_magic = stored.size() >= 4 && stored[0] == 0xff && stored[1] == 0xd8 && stored[2] == 0xff;
@@ -994,6 +1152,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
             return result;
         }
         total_stored += se.meta.stored_size;
+        if (have_dedup_key) dedup_candidates[dedup_key].push_back(file_index);
     }
 
     // Lane-1 offsets are relative to the start of the bypass lane in the
@@ -1007,6 +1166,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     result.manifest.directory_count = dirs.size();
     result.manifest.version = need_v2 ? 2 : 1;
     result.manifest.filtered_files = filtered_count;
+    result.manifest.dedup_files = dedup_count;
     result.manifest.compressible_size = lane0.size();
     result.manifest.bypass_size = lane1.size();
     result.manifest.entries.reserve(dirs.size() + files.size());
@@ -1028,9 +1188,29 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
 
 // Reconstruct one file's original bytes.  v1 archives store bytes directly;
 // v2 archives may store a compact reversible per-file filter record instead.
+// Dedup entries recursively reference their canonical non-dedup file entry and
+// authenticate the reconstructed bytes against the manifest's SHA-256.
 inline bool decode_entry_bytes(const uint8_t *stream, size_t size, const ParseResult &parsed,
                                const Entry &e, std::vector<uint8_t> &out, std::string &error) {
     (void)size;
+    if (e.dedup) {
+        if (e.dup_of >= parsed.manifest.entries.size()) {
+            error = "dedup reference outside manifest: " + e.path;
+            return false;
+        }
+        const Entry &canonical = parsed.manifest.entries[(size_t)e.dup_of];
+        if (canonical.type != EntryType::File || canonical.dedup ||
+            canonical.size != e.size || canonical.crc32 != e.crc32) {
+            error = "invalid dedup canonical target: " + e.path;
+            return false;
+        }
+        if (!decode_entry_bytes(stream, size, parsed, canonical, out, error)) return false;
+        if (Sha256::compute(out.data(), out.size()) != e.dedup_sha256) {
+            error = "dedup SHA-256 mismatch for " + e.path;
+            return false;
+        }
+        return true;
+    }
     if (e.data_offset > parsed.manifest.data_size ||
         e.stored_size > parsed.manifest.data_size - e.data_offset) {
         error = "file data extent outside solid payload: " + e.path;
@@ -1053,10 +1233,33 @@ inline bool decode_entry_bytes(const uint8_t *stream, size_t size, const ParseRe
 }
 
 // Verify every file CRC in the manifest before extraction writes any bytes.
+// Canonical files are decoded once; parse-time ordering then lets each dedup
+// entry authenticate directly against the canonical file's SHA-256 without
+// repeatedly materializing the same bytes for large duplicate fan-out.
 inline bool verify_file_crcs(const uint8_t *stream, size_t size, const ParseResult &parsed,
                              std::string &error) {
-    for (const Entry &e : parsed.manifest.entries) {
+    const size_t count = parsed.manifest.entries.size();
+    std::vector<std::array<uint8_t, 32>> canonical_sha256(count);
+    std::vector<uint8_t> canonical_hashed(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const Entry &e = parsed.manifest.entries[i];
         if (e.type != EntryType::File) continue;
+        if (e.dedup) {
+            std::string dedup_error;
+            if (!validate_dedup_reference(parsed.manifest.entries, i, e, dedup_error)) {
+                error = dedup_error;
+                return false;
+            }
+            if (e.dup_of >= count || !canonical_hashed[(size_t)e.dup_of]) {
+                error = "dedup canonical file was not verified: " + e.path;
+                return false;
+            }
+            if (canonical_sha256[(size_t)e.dup_of] != e.dedup_sha256) {
+                error = "dedup SHA-256 mismatch for " + e.path;
+                return false;
+            }
+            continue;
+        }
         std::vector<uint8_t> original;
         if (!decode_entry_bytes(stream, size, parsed, e, original, error)) return false;
         const uint32_t crc = Crc32::compute(original.data(), original.size());
@@ -1064,6 +1267,8 @@ inline bool verify_file_crcs(const uint8_t *stream, size_t size, const ParseResu
             error = "CRC-32 mismatch for " + e.path;
             return false;
         }
+        canonical_sha256[i] = Sha256::compute(original.data(), original.size());
+        canonical_hashed[i] = 1;
     }
     return true;
 }
