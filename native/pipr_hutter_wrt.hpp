@@ -174,7 +174,7 @@ inline void count_chunk(const uint8_t *in, size_t i, size_t e, StrTab &cnt) {
 }
 
 inline bool build(const uint8_t *in, size_t n, Dict &d, BuildStats *bs = nullptr, size_t sample_cap = (size_t)256 << 20,
-                  int threads = 1, int spmode = 1, int tier_order = 0) {
+                  int threads = 1, int spmode = 1, int tier_order = 0, int tier_a = -1, int tier_b = -1, int tier_c = -1) {
     threads = std::max(1, std::min(threads, 16));
     uint64_t hist[256] = {0};
     {
@@ -193,8 +193,24 @@ inline bool build(const uint8_t *in, size_t n, Dict &d, BuildStats *bs = nullptr
     }
     // sample: up to sample_cap bytes in 64 evenly spaced chunks
     std::vector<std::pair<size_t, size_t>> chunks;
-    if (n <= sample_cap) chunks.push_back({0, n});
-    else {
+    if (n <= sample_cap) {
+        // Even a full-input sample is split into word-boundary-aligned pieces so
+        // counting uses all worker threads.  Aligning to a non-letter boundary
+        // makes the counts exactly the same as one serial scan (up to the same
+        // word-length cap behaviour at MAXW).
+        size_t pieces = std::min<size_t>(64, std::max<size_t>(1, (size_t)threads * 4));
+        pieces = std::min(pieces, std::max<size_t>(1, n / ((size_t)256 << 10)));
+        size_t begin = 0;
+        for (size_t k = 0; k < pieces; ++k) {
+            size_t end = (k + 1 == pieces) ? n : n * (k + 1) / pieces;
+            if (end < n) {
+                while (end < n && is_al(in[end])) ++end;
+            }
+            if (end > begin) chunks.push_back({begin, end});
+            begin = end;
+        }
+        if (begin < n) chunks.push_back({begin, n});
+    } else {
         const size_t nc = 64, cl = sample_cap / nc;
         for (size_t k = 0; k < nc; ++k) {
             size_t s = (n - cl) / (nc - 1) * k;
@@ -227,15 +243,19 @@ inline bool build(const uint8_t *in, size_t n, Dict &d, BuildStats *bs = nullptr
     for (int i = 0; i < 256; ++i) order[i] = i;
     std::stable_sort(order, order + 256, [&](int a, int b) { return hist[a] < hist[b]; });
     int K = 0;
-    const uint64_t thr = std::max<uint64_t>(1, n >> 16);
-    while (K < 124 && hist[order[K + 4]] <= thr) ++K;
-    K = std::max(K, 16);
+    // A large code alphabet is consistently worthwhile on large text: even
+    // though low-frequency literal bytes must be escaped, the extra short
+    // word codes save more than their expansion cost.  The global payback
+    // test below still decides whether the transform is used at all.
+    K = 124;
     uint64_t escapes = 0;
     for (int i = 0; i < K + 4; ++i) escapes += hist[order[i]];
     d.K = K;
-    d.A = K / 2;
-    d.B = (K * 3) / 8;
-    d.C = K - d.A - d.B;
+    if (tier_a >= 0 && tier_b >= 0 && tier_c >= 0 && tier_a + tier_b + tier_c == K) {
+        d.A = tier_a; d.B = tier_b; d.C = tier_c;
+    } else {
+        d.A = K / 2; d.B = (K * 3) / 8; d.C = K - d.A - d.B;
+    }
     d.E = (uint8_t)order[0];
     d.CF = (uint8_t)order[1];
     d.UF = (uint8_t)order[2];
