@@ -14155,10 +14155,12 @@ public:
     // byte-context stream, so pos_ does not advance).
     inline void transfer_plane(const uint8_t *pix, uint32_t w, uint32_t h, const uint8_t *pal, uint32_t pal_n) {
         if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
-        pix_->begin_image(w, h, pal, pal_n);
+        pipr_idximg::PaletteOrder ord;
+        ord.build(pal, pal_n);
+        pix_->begin_image(w, h, ord.n ? ord.pal : nullptr, ord.n);
         const size_t n = (size_t)w * h;
         for (size_t i = 0; i < n; ++i) {
-            const uint8_t v = pix[i];
+            const uint8_t v = ord.rank[pix[i]];
             for (int b = 7; b >= 0; --b) {
                 const int bit = (v >> b) & 1;
                 enc_.encode(bit, pix_->predict());
@@ -14300,7 +14302,9 @@ public:
 
     inline void transfer_plane(uint8_t *out, uint32_t w, uint32_t h, const uint8_t *pal, uint32_t pal_n) {
         if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
-        pix_->begin_image(w, h, pal, pal_n);
+        pipr_idximg::PaletteOrder ord;
+        ord.build(pal, pal_n);
+        pix_->begin_image(w, h, ord.n ? ord.pal : nullptr, ord.n);
         const size_t n = (size_t)w * h;
         for (size_t i = 0; i < n; ++i) {
             uint32_t v = 0;
@@ -14309,7 +14313,7 @@ public:
                 pix_->update(bit);
                 v = (v << 1) | (uint32_t)bit;
             }
-            out[i] = (uint8_t)v;
+            out[i] = ord.back[v];
         }
     }
 

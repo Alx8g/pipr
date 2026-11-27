@@ -8,6 +8,7 @@
 // by a final mixer and refined by two APM stages.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -94,6 +95,32 @@ private:
     std::vector<uint16_t> t_;
     size_t idx_ = 0;
     int w_ = 0;
+};
+
+// Re-indexing of a colour table by luminance (stable): similar colours get
+// numerically close indices, so the bitwise binarisation of the index shares
+// high bits between them.  A bijection on 0..255 derived from the table only,
+// so the decoder rebuilds it from the same skeleton bytes.
+struct PaletteOrder {
+    uint8_t rank[256];
+    uint8_t back[256];
+    uint8_t pal[768];
+    uint32_t n = 0;
+    void build(const uint8_t *p, uint32_t pn) noexcept {
+        std::array<std::pair<uint32_t, uint32_t>, 256> key{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint32_t l = (p && i < pn) ? (77u * p[3 * i] + 150u * p[3 * i + 1] + 29u * p[3 * i + 2]) : (1u << 20) + i;
+            key[i] = {l, i};
+        }
+        std::stable_sort(key.begin(), key.end());
+        for (uint32_t r = 0; r < 256; ++r) {
+            rank[key[r].second] = (uint8_t)r;
+            back[r] = (uint8_t)key[r].second;
+        }
+        n = p ? 256u : 0u;
+        for (uint32_t r = 0; r < 256; ++r)
+            for (int c = 0; c < 3; ++c) pal[3 * r + (uint32_t)c] = (p && back[r] < pn) ? p[3 * back[r] + (uint32_t)c] : 0;
+    }
 };
 
 class PixelModel {
