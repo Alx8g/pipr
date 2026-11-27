@@ -45,6 +45,14 @@ int main(int argc, char **argv) {
         else if (a == "-T") o.threads = std::atoi(nx());
         else if (a == "-s") o.sample_bytes = size_t(std::atoi(nx())) << 20;
         else if (a == "-c") o.chunk_bytes = size_t(std::atoi(nx())) << 20;
+        else if (a == "-e") o.esc_weight = std::atof(nx());
+        else if (a == "-w") o.dict_weight = std::atof(nx());
+        else if (a == "-K") o.kinds = uint32_t(std::strtoul(nx(), nullptr, 0));
+        else if (a == "-nc") o.case_xform = false;
+        else if (a == "-sj") o.space_join = true;
+        else if (a == "-tr") o.transpose = true;
+        else if (a == "-o") o.order = std::atoi(nx());
+        else if (a == "-og") o.order_groups = std::atoi(nx());
         else files.push_back(argv[i]);
     }
     std::vector<uint8_t> in, out, back;
@@ -76,10 +84,10 @@ int main(int argc, char **argv) {
         double t2 = now();
         ok = ok && back == in;
         bad += !ok;
-        std::printf("%s\t%zu\t%zu\t%.2f%%\tdict=%u\tK=%u/%u/%u/%u\tbypass=%d\tfwd=%.1fMB/s\tinv=%.1fMB/s\t%s\n", fn,
+        std::printf("%s\t%zu\t%zu\t%.2f%%\tdict=%u\tK=%u/%u/%u/%u\tbypass=%d\tfwd=%.1fMB/s\tinv=%.1fMB/s\t%s\tsample=%.3f plan=%.3f enc=%.3f\n", fn,
                     in.size(), out.size(), 100.0 * out.size() / std::max<size_t>(1, in.size()), st.dict, st.K, st.n1,
                     st.n2, st.n3, int(st.bypass), in.size() / (t1 - t0) / 1e6, in.size() / (t2 - t1) / 1e6,
-                    ok ? "PASS" : "FAIL");
+                    ok ? "PASS" : "FAIL", st.t_sample, st.t_plan, st.t_encode);
         std::fflush(stdout);
     }
     return bad ? 1 : 0;

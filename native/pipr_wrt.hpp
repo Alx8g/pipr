@@ -19,9 +19,12 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,13 +39,21 @@ struct Options {
     int threads = 1;
     int force_k = 0;                  // 0 = auto code alphabet size
     double bypass_ratio = 0.97;       // keep only if out <= ratio * in
-    bool space_join = false;          // reserved for experiments
+    bool space_join = false;          // implied space before word codes (measured: hurts BWT)
+    bool transpose = false;           // 2-byte code layout variant
+    bool case_xform = true;           // CAP / ALLCAPS flags
+    double esc_weight = 1.0;          // weight of escape cost when picking code bytes
+    double dict_weight = 1.0;         // weight of dictionary storage cost
+    int order = 0;                    // 0 frequency, 1 alphabetical, 2 suffix within code groups
+    int order_groups = 6;             // which code-length groups get re-ordered (bit0 1-byte...)
+    uint32_t kinds = 0x1e;            // bit k: token kind k may enter dictionary (1 word 2 digits 3 entity 4 punct)
 };
 
 struct Stats {
     bool bypass = true;
     uint32_t dict = 0, K = 0, n1 = 0, n2 = 0, n3 = 0;
     size_t dict_bytes = 0, out_size = 0;
+    double t_sample = 0, t_plan = 0, t_encode = 0;
 };
 
 namespace detail {
@@ -73,6 +84,9 @@ inline bool is_entity_char(uint8_t b) {
     return k == K_LOWER || k == K_UPPER || k == K_DIGIT || b == '#';
 }
 
+inline double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 inline uint64_t hstep(uint64_t h, uint8_t b) { return (h ^ b) * 0x100000001b3ULL; }
 inline uint64_t hinit() { return 0xcbf29ce484222325ULL; }
 inline uint64_t hfin(uint64_t h) {
@@ -136,6 +150,11 @@ struct Entry { uint64_t h; uint32_t off; uint8_t len; uint8_t clen; uint8_t code
 
 struct Coder {
     uint8_t K = 0, n1 = 0, n2 = 0, n3 = 0, ESC = 0, CAP = 0, UPP = 0, SPC = 0;
+    bool case_xform = true;
+    uint32_t kinds = 0x1e;    // encoder only: token kinds that may be in the dictionary
+    bool space_join = false;
+    bool transpose = false;   // 2-byte codes: rank varies the lead byte fastest
+    uint8_t NOSP = 0;
     uint8_t codes[256];
     uint8_t type[256];   // 0 literal 1 ESC 2 CAP 3 UPP 4 c1 5 c2 6 c3 7 SPC(unused)
     uint8_t idx[256];
@@ -151,6 +170,7 @@ struct Coder {
         std::memset(reserved, 0, sizeof reserved);
         reserved[ESC] = reserved[CAP] = reserved[UPP] = true;
         type[ESC] = 1; type[CAP] = 2; type[UPP] = 3;
+        if (space_join) { reserved[NOSP] = true; type[NOSP] = 7; }
         for (int i = 0; i < K; ++i) {
             uint8_t b = codes[i];
             reserved[b] = true;
@@ -162,7 +182,10 @@ struct Coder {
         if (r < n1) { en.clen = 1; en.code[0] = codes[r]; return; }
         r -= n1;
         if (r < uint32_t(n2) * K) {
-            en.clen = 2; en.code[0] = codes[n1 + r / K]; en.code[1] = codes[r % K]; return;
+            en.clen = 2;
+            if (transpose) { en.code[0] = codes[n1 + r % n2]; en.code[1] = codes[r / n2]; }
+            else { en.code[0] = codes[n1 + r / K]; en.code[1] = codes[r % K]; }
+            return;
         }
         r -= uint32_t(n2) * K;
         en.clen = 3;
@@ -210,46 +233,96 @@ inline uint8_t *emit_code(uint8_t *o, const Entry &en) {
     return o + en.clen;
 }
 
+// Token hash, 8 bytes at a time. orm = 0x2020..20 lowercases a letter-only token;
+// dst (if given, needs 8 bytes slack) receives the (lowercased) token bytes.
+// Only the encoder and the counting pass hash, so the value need not be portable.
+inline uint64_t hash_tok(const uint8_t *p, size_t L, const uint8_t *e, uint64_t orm, uint8_t *dst) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL * (L + 1);
+    size_t i = 0;
+    for (; i + 8 <= L; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        v |= orm;
+        if (dst) std::memcpy(dst + i, &v, 8);
+        h = (h ^ v) * 0xff51afd7ed558ccdULL;
+        h ^= h >> 32;
+    }
+    size_t r = L - i;
+    if (r) {
+        uint64_t v = 0;
+        if (p + i + 8 <= e) std::memcpy(&v, p + i, 8);
+        else std::memcpy(&v, p + i, r);
+        uint8_t tmp[8];
+        std::memcpy(tmp, &v, 8);
+        for (size_t j = r; j < 8; ++j) tmp[j] = 0;
+        std::memcpy(&v, tmp, 8);
+        if (orm) {
+            for (size_t j = 0; j < r; ++j) tmp[j] |= 0x20;
+            std::memcpy(&v, tmp, 8);
+        }
+        if (dst) std::memcpy(dst + i, &v, 8);
+        h = (h ^ v) * 0xff51afd7ed558ccdULL;
+        h ^= h >> 32;
+    }
+    return hfin(h);
+}
+
+inline size_t letter_run(const uint8_t *p, const uint8_t *e) {
+    const uint8_t *q = p + 1;
+    while (q < e && is_letter(*q)) ++q;
+    return size_t(q - p);
+}
+
 // Encode one chunk; out must hold 2*n + 8 bytes.
 inline size_t encode_chunk(const uint8_t *in, size_t n, uint8_t *out, const Coder &C) {
     const uint8_t *p = in, *e = in + n;
     uint8_t *o = out;
-    uint8_t buf[MAXTOK + 8];
+    alignas(8) uint8_t buf[MAXTOK + 16];
+    const uint64_t LOW = 0x2020202020202020ULL;
+    const bool other_kinds = (C.kinds & 0x1c) != 0;
     while (p < e) {
         uint8_t b = *p;
         uint8_t k = kTab.c[b];
-        if (k == K_SPACE || k == K_NL) { *o++ = b; ++p; continue; }
-        Tok t = scan(p, e);
-        if (t.kind == 1) {
-            size_t L = t.len;
+        bool sp = false;
+        if (k >= K_DIGIT) {  // digit, space, LF, '&'
+            if (k == K_SPACE && C.space_join && p + 1 < e && is_letter(p[1])) { sp = true; ++p; b = *p; k = kTab.c[b]; }
+            else if (k != K_DIGIT && k != K_AMP) { *o++ = b; ++p; continue; }
+            else if (!other_kinds) { *o++ = b; ++p; continue; }
+        } else if (k == K_OTHER && !other_kinds) {
+            if (C.reserved[b]) *o++ = C.ESC;
+            *o++ = b; ++p;
+            continue;
+        }
+        if (k == K_LOWER || k == K_UPPER) {
+            size_t L = letter_run(p, e);
             if (L <= MAXTOK) {
-                uint64_t h = hinit();
                 size_t up = 0;
-                for (size_t i = 0; i < L; ++i) {
-                    uint8_t c = p[i];
-                    up += kTab.c[c] == K_UPPER;
-                    c |= 0x20;
-                    buf[i] = c;
-                    h = hstep(h, c);
-                }
-                int pat = up == 0 ? 0 : (up == 1 && kTab.c[p[0]] == K_UPPER) ? 1 : (up == L && L >= 2) ? 2 : -1;
+                for (size_t i = 0; i < L; ++i) up += !(p[i] & 0x20);
+                int pat = up == 0 ? 0 : (up == 1 && !(p[0] & 0x20)) ? 1 : (up == L && L >= 2) ? 2 : -1;
+                if (pat > 0 && !C.case_xform) pat = -1;
                 if (pat >= 0) {
+                    int r = -1;
+                    if (L >= 2) r = C.lookup(hash_tok(p, L, e, LOW, buf), buf, L);
+                    else buf[0] = uint8_t(p[0] | 0x20);
+                    if (C.space_join) {
+                        if (r >= 0) { if (!sp) *o++ = C.NOSP; }
+                        else if (sp) *o++ = ' ';
+                    }
                     if (pat == 1) *o++ = C.CAP;
                     else if (pat == 2) *o++ = C.UPP;
-                    int r = L >= 2 ? C.lookup(hfin(h), buf, L) : -1;
                     if (r >= 0) o = emit_code(o, C.ents[r]);
                     else { std::memcpy(o, buf, L); o += L; }
                     p += L;
                     continue;
                 }
             }
+            if (sp) *o++ = ' ';
             std::memcpy(o, p, L); o += L; p += L;  // mixed case or long: raw letters
             continue;
         }
-        if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK) {
-            uint64_t h = hinit();
-            for (size_t i = 0; i < t.len; ++i) h = hstep(h, p[i]);
-            int r = C.lookup(hfin(h), p, t.len);
+        Tok t = scan(p, e);
+        if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK && ((C.kinds >> t.kind) & 1)) {
+            int r = C.lookup(hash_tok(p, t.len, e, 0, nullptr), p, t.len);
             if (r >= 0) { o = emit_code(o, C.ents[r]); p += t.len; continue; }
         }
         o = emit_lit(o, C, p, t.len);
@@ -263,6 +336,7 @@ inline bool decode_chunk(const uint8_t *in, size_t n, uint8_t *out, size_t out_n
     const uint8_t *p = in, *e = in + n;
     uint8_t *o = out, *oe = out + out_n;
     int flag = 0;          // 1 CAP pending, 2 UPPER pending
+    bool nosp = false;     // space_join: next word code has no implied space
     size_t upl = 0;        // literal letters consumed in UPPER mode
     const uint32_t K = C.K;
     while (p < e) {
@@ -286,13 +360,15 @@ inline bool decode_chunk(const uint8_t *in, size_t n, uint8_t *out, size_t out_n
         }
         if (t == 2) { flag = 1; continue; }
         if (t == 3) { flag = 2; upl = 0; continue; }
+        if (t == 7) { nosp = true; flag = 0; continue; }
         uint32_t r;
         if (t == 4) r = C.idx[b];
         else if (t == 5) {
             if (p >= e) return false;
             uint8_t c1 = *p++;
             if (C.type[c1] < 4) return false;
-            r = C.n1 + (uint32_t(C.idx[b]) - C.n1) * K + C.idx[c1];
+            r = C.transpose ? C.n1 + uint32_t(C.idx[c1]) * C.n2 + (uint32_t(C.idx[b]) - C.n1)
+                            : C.n1 + (uint32_t(C.idx[b]) - C.n1) * K + C.idx[c1];
         } else {
             if (p + 1 >= e) return false;
             uint8_t c1 = *p++, c2 = *p++;
@@ -301,9 +377,14 @@ inline bool decode_chunk(const uint8_t *in, size_t n, uint8_t *out, size_t out_n
         }
         if (r >= C.ents.size()) return false;
         const Entry &en = C.ents[r];
+        if (flag == 2 && upl > 0) flag = 0;
+        if (C.space_join) {
+            const uint8_t f0 = uint8_t(C.blob[en.off]);
+            if (f0 >= 'a' && f0 <= 'z' && !nosp) { if (o >= oe) return false; *o++ = ' '; }
+            nosp = false;
+        }
         if (size_t(oe - o) < en.len) return false;
         std::memcpy(o, C.blob.data() + en.off, en.len);
-        if (flag == 2 && upl > 0) flag = 0;
         if (flag == 1) o[0] = (o[0] >= 'a' && o[0] <= 'z') ? uint8_t(o[0] ^ 0x20) : o[0];
         else if (flag == 2) for (size_t i = 0; i < en.len; ++i) if (o[i] >= 'a' && o[i] <= 'z') o[i] ^= 0x20;
         flag = 0;
@@ -339,6 +420,7 @@ inline void store_raw(const uint8_t *in, size_t n, std::vector<uint8_t> &out) {
 inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, const Options &opt = {}, Stats *st = nullptr) {
     using namespace detail;
     Stats S;
+    const double t_start = now_s();
     if (n < 4096) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
 
     // ---- sampling pass: byte histogram + token counts
@@ -353,44 +435,51 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     size_t sampled = 0;
     for (auto &bk : blocks) sampled += bk.second;
     uint64_t hist[256] = {0};
-    const size_t TS = size_t(1) << 21;
-    std::vector<CountSlot> tab(TS);
-    std::memset(tab.data(), 0, TS * sizeof(CountSlot));
+    size_t TS = size_t(1) << 16;
+    while (TS < (size_t(1) << 20) && TS < sampled / 8) TS <<= 1;
+    struct TabFree { void operator()(CountSlot *q) const { std::free(q); } };
+    std::unique_ptr<CountSlot, TabFree> tabp(static_cast<CountSlot *>(std::calloc(TS, sizeof(CountSlot))));
+    if (!tabp) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
+    CountSlot *tab = tabp.get();
     size_t used = 0;
     const size_t usedmax = TS * 7 / 10;
+    const bool other_kinds = (opt.kinds & 0x1c) != 0;
+    const uint64_t LOW = 0x2020202020202020ULL;
+    auto count = [&](uint64_t h, const uint8_t *p, size_t len, uint8_t kind) {
+        size_t s = size_t(h) & (TS - 1);
+        while (tab[s].cnt && tab[s].h != h) s = (s + 1) & (TS - 1);
+        if (tab[s].cnt) { ++tab[s].cnt; return; }
+        if (used >= usedmax) return;
+        size_t pos = size_t(p - in);
+        tab[s].h = h; tab[s].cnt = 1; tab[s].pos_lo = uint32_t(pos);
+        tab[s].pos_hi = uint16_t(uint64_t(pos) >> 32);
+        tab[s].len = uint8_t(len); tab[s].kind = kind; ++used;
+    };
     for (auto &bk : blocks) {
         const uint8_t *p = in + bk.first, *e = p + bk.second;
         for (const uint8_t *q = p; q < e; ++q) ++hist[*q];
         while (p < e) {
             uint8_t k = kTab.c[*p];
-            if (k == K_SPACE || k == K_NL) { ++p; continue; }
-            Tok t = scan(p, e);
-            if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK) {
-                uint64_t h = hinit();
-                bool ok = true;
-                if (t.kind == 1) {
-                    if (case_pattern(p, t.len) < 0) ok = false;
-                    else for (size_t i = 0; i < t.len; ++i) h = hstep(h, uint8_t(p[i] | 0x20));
-                } else {
-                    for (size_t i = 0; i < t.len; ++i) h = hstep(h, p[i]);
+            if (k == K_LOWER || k == K_UPPER) {
+                size_t L = letter_run(p, e);
+                if (L >= 2 && L <= MAXTOK) {
+                    size_t up = 0;
+                    for (size_t i = 0; i < L; ++i) up += !(p[i] & 0x20);
+                    int cp = up == 0 ? 0 : (up == 1 && !(p[0] & 0x20)) ? 1 : (up == L) ? 2 : -1;
+                    if (cp == 0 || (cp > 0 && opt.case_xform)) count(hash_tok(p, L, e, LOW, nullptr), p, L, 1);
                 }
-                if (ok) {
-                    h = hfin(h);
-                    size_t s = size_t(h) & (TS - 1);
-                    while (tab[s].cnt && tab[s].h != h) s = (s + 1) & (TS - 1);
-                    if (tab[s].cnt) ++tab[s].cnt;
-                    else if (used < usedmax) {
-                        size_t pos = size_t(p - in);
-                        tab[s].h = h; tab[s].cnt = 1; tab[s].pos_lo = uint32_t(pos);
-                        tab[s].pos_hi = uint16_t(uint64_t(pos) >> 32);
-                        tab[s].len = uint8_t(t.len); tab[s].kind = t.kind; ++used;
-                    }
-                }
+                p += L;
+                continue;
             }
+            if (!other_kinds || k == K_SPACE || k == K_NL) { ++p; continue; }
+            Tok t = scan(p, e);
+            if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK && ((opt.kinds >> t.kind) & 1))
+                count(hash_tok(p, t.len, e, 0, nullptr), p, t.len, t.kind);
             p += t.len;
         }
     }
 
+    S.t_sample = now_s() - t_start;
     // ---- candidate selection
     std::vector<Cand> cands;
     {
@@ -411,7 +500,7 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
             cands.push_back({cs.h, cs.cnt, cs.len, std::move(s)});
         }
     }
-    tab.clear(); tab.shrink_to_fit();
+    tabp.reset();
 
     // ---- reserved byte candidates: everything but letters, digits, space, LF, '&'
     std::vector<int> rb;
@@ -431,18 +520,19 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
         size_t D = cs.size();
         std::vector<double> G1(D + 1, 0), G2(D + 1, 0), G3(D + 1, 0);
         for (size_t i = 0; i < D; ++i) {
-            double c = cs[i].cnt, L = cs[i].len, dc = (L + 1) * scale;
+            double c = cs[i].cnt, L = cs[i].len, dc = (L + 1) * scale * opt.dict_weight;
             G1[i + 1] = G1[i] + std::max(0.0, c * (L - 1) - dc);
             G2[i + 1] = G2[i] + std::max(0.0, c * (L - 2) - dc);
             G3[i + 1] = G3[i] + std::max(0.0, c * (L - 3) - dc);
         }
         double best = -1e300; int bK = 0, bn1 = 0, bn2 = 0, bn3 = 0;
-        int maxK = int(rb.size()) - 3;
+        int maxK = int(rb.size()) - (opt.space_join ? 4 : 3);
         if (maxK > 250) maxK = 250;
         double esc = 0;
-        for (int i = 0; i < 3 && i < int(rb.size()); ++i) esc += double(hist[rb[i]]);
+        const int base = opt.space_join ? 4 : 3;
+        for (int i = 0; i < base && i < int(rb.size()); ++i) esc += double(hist[rb[i]]) * opt.esc_weight;
         for (int K = 1; K <= maxK; ++K) {
-            esc += double(hist[rb[K + 2]]);
+            esc += double(hist[rb[K + base - 1]]) * opt.esc_weight;
             if (opt.force_k && K != opt.force_k) continue;
             for (int n3 = 0; n3 <= std::min(K, 8); ++n3)
                 for (int n2 = 0; n2 + n3 <= K; ++n2) {
@@ -457,7 +547,10 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
         if (bK == 0) return false;
         C.K = uint8_t(bK); C.n1 = uint8_t(bn1); C.n2 = uint8_t(bn2); C.n3 = uint8_t(bn3);
         C.ESC = uint8_t(rb[0]); C.CAP = uint8_t(rb[1]); C.UPP = uint8_t(rb[2]);
-        for (int i = 0; i < bK; ++i) C.codes[i] = uint8_t(rb[3 + i]);
+        C.space_join = opt.space_join;
+        C.transpose = opt.transpose;
+        if (opt.space_join) C.NOSP = uint8_t(rb[3]);
+        for (int i = 0; i < bK; ++i) C.codes[i] = uint8_t(rb[(opt.space_join ? 4 : 3) + i]);
         C.build_types();
         // drop entries that contain reserved bytes, exceed capacity or do not pay
         std::vector<Cand> keep;
@@ -468,8 +561,8 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
             for (char ch : x.s) if (C.reserved[uint8_t(ch)]) { bad = true; break; }
             if (bad) continue;
             size_t r = keep.size();
-            int clen = r < bn1 ? 1 : (r < size_t(bn1) + size_t(bn2) * bK ? 2 : 3);
-            if (double(x.cnt) * (double(x.len) - clen) <= (x.len + 1) * scale) continue;
+            int clen = r < size_t(bn1) ? 1 : (r < size_t(bn1) + size_t(bn2) * bK ? 2 : 3);
+            if (double(x.cnt) * (double(x.len) - clen) <= (x.len + 1) * scale * opt.dict_weight) continue;
             keep.push_back(x);
         }
         (void)final_pass;
@@ -479,7 +572,20 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     bool ok = true;
     for (int it = 0; it < 3 && ok; ++it) ok = plan(cands, it == 2);
     if (!ok || cands.empty()) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
-    // final code assignment in count order (plan sorted and filtered already)
+    // final code assignment in count order (plan sorted and filtered already);
+    // optionally re-order inside each code-length group (1: alphabetical, 2: by suffix)
+    if (opt.order) {
+        size_t g1 = std::min<size_t>(cands.size(), C.n1);
+        size_t g2 = std::min<size_t>(cands.size(), g1 + size_t(C.n2) * C.K);
+        if (opt.order == 2) for (auto &x : cands) std::reverse(x.s.begin(), x.s.end());
+        auto srt = [&](size_t a, size_t b) {
+            std::sort(cands.begin() + a, cands.begin() + b, [](const Cand &x, const Cand &y) { return x.s < y.s; });
+        };
+        if (opt.order_groups & 1) srt(0, g1);
+        if (opt.order_groups & 2) srt(g1, g2);
+        if (opt.order_groups & 4) srt(g2, cands.size());
+        if (opt.order == 2) for (auto &x : cands) std::reverse(x.s.begin(), x.s.end());
+    }
     C.ents.resize(cands.size());
     for (size_t i = 0; i < cands.size(); ++i) {
         Entry &en = C.ents[i];
@@ -488,22 +594,29 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
         C.assign_code(en, uint32_t(i));
     }
     C.build_table();
+    C.case_xform = opt.case_xform;
+    C.kinds = opt.kinds;
 
     // ---- encode chunks
     size_t CH = opt.chunk_bytes;
     size_t nch = (n + CH - 1) / CH;
-    std::vector<std::vector<uint8_t>> enc(nch);
+    std::vector<std::unique_ptr<uint8_t[]>> enc(nch);
     std::vector<size_t> esz(nch);
+    S.t_plan = now_s() - t_start - S.t_sample;
     parallel_for(nch, opt.threads, [&](size_t i) {
         size_t off = i * CH, len = std::min(CH, n - off);
-        enc[i].resize(2 * len + 8);
-        esz[i] = encode_chunk(in + off, len, enc[i].data(), C);
+        enc[i].reset(new uint8_t[2 * len + 16]);
+        esz[i] = encode_chunk(in + off, len, enc[i].get(), C);
     });
+    S.t_encode = now_s() - t_start - S.t_sample - S.t_plan;
 
     out.clear();
     out.insert(out.end(), {'W', 'R', 'T', '1', 1});
     put64(out, n);
-    out.insert(out.end(), {C.K, C.n1, C.n2, C.n3, C.ESC, C.CAP, C.UPP, 0});
+    C.case_xform = opt.case_xform;
+    out.insert(out.end(), {C.K, C.n1, C.n2, C.n3, C.ESC, C.CAP, C.UPP,
+                           uint8_t((opt.case_xform ? 1 : 0) | (C.space_join ? 2 : 0) | (C.transpose ? 4 : 0))});
+    if (C.space_join) out.push_back(C.NOSP);
     out.insert(out.end(), C.codes, C.codes + C.K);
     put32(out, uint32_t(C.ents.size()));
     put32(out, uint32_t(CH));
@@ -521,7 +634,7 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
         store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return;
     }
     out.reserve(total);
-    for (size_t i = 0; i < nch; ++i) out.insert(out.end(), enc[i].begin(), enc[i].begin() + esz[i]);
+    for (size_t i = 0; i < nch; ++i) out.insert(out.end(), enc[i].get(), enc[i].get() + esz[i]);
     S.bypass = false; S.dict = uint32_t(C.ents.size()); S.K = C.K; S.n1 = C.n1; S.n2 = C.n2; S.n3 = C.n3;
     S.out_size = out.size();
     if (st) *st = S;
@@ -529,6 +642,19 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
 
 inline void forward(const std::vector<uint8_t> &in, std::vector<uint8_t> &out, const Options &opt = {}, Stats *st = nullptr) {
     forward(in.data(), in.size(), out, opt, st);
+}
+
+// Settings tuned against the pipr backends on enwik8 (bsc -b100e2 and pipr fast):
+// letter words only, code alphabet chosen by estimated byte gain, codes of the
+// 2- and 3-byte groups ordered by word suffix.
+inline Options backend_options(bool cm_backend) {
+    Options o;
+    o.kinds = 0x2;
+    o.esc_weight = 1.0;
+    o.order = 2;
+    o.order_groups = 6;
+    (void)cm_backend;
+    return o;
 }
 
 // True if buf looks like a WRT stream.
@@ -550,7 +676,11 @@ inline bool inverse(const uint8_t *in, size_t n, std::vector<uint8_t> &out, int 
     if (e - p < 8) return false;
     Coder C;
     C.K = p[0]; C.n1 = p[1]; C.n2 = p[2]; C.n3 = p[3]; C.ESC = p[4]; C.CAP = p[5]; C.UPP = p[6];
+    const uint8_t hflags = p[7];
     p += 8;
+    if (hflags & ~7u) return false;
+    C.transpose = (hflags & 4) != 0;
+    if (hflags & 2) { if (p >= e) return false; C.space_join = true; C.NOSP = *p++; }
     if (C.K == 0 || int(C.n1) + C.n2 + C.n3 != C.K || size_t(e - p) < C.K + 12u) return false;
     std::memcpy(C.codes, p, C.K); p += C.K;
     {
@@ -558,6 +688,7 @@ inline bool inverse(const uint8_t *in, size_t n, std::vector<uint8_t> &out, int 
         seen[C.ESC] = true;
         if (seen[C.CAP]) return false; seen[C.CAP] = true;
         if (seen[C.UPP]) return false; seen[C.UPP] = true;
+        if (C.space_join) { if (seen[C.NOSP]) return false; seen[C.NOSP] = true; }
         for (int i = 0; i < C.K; ++i) { if (seen[C.codes[i]]) return false; seen[C.codes[i]] = true; }
     }
     C.build_types();

@@ -44,6 +44,7 @@
 #include <unistd.h>
 
 #include "pipr_filters.hpp"
+#include "pipr_wrt.hpp"
 #include "pipr_solid.hpp"
 
 #define PIPR_EMBEDDED_LIB 1
@@ -844,7 +845,12 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
     }
 
     std::vector<uint8_t> raw;
-    if (out.info.filters) {
+    if (out.info.filters && out.info.filter_meta_size == 4 && std::memcmp(meta, "WRTF", 4) == 0) {
+        if (!pipr_wrt::inverse(decoded.bytes, raw, std::max(1, threads))) {
+            out.error = "WRT text transform inversion failed";
+            return out;
+        }
+    } else if (out.info.filters) {
         if (!pipr_filters::invert(decoded.bytes.data(), decoded.bytes.size(), meta,
                                   (size_t)out.info.filter_meta_size, raw)) {
             out.error = "reversible filter inversion failed";
@@ -1012,6 +1018,44 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                     }
                 }
                 have_encoded = true;
+            }
+        }
+    }
+
+    // Learned-dictionary text transform (pipr_wrt.hpp) in front of the fast
+    // backend. It bypasses itself on non-text; when it does transform, it is kept
+    // only if the backend output is smaller than without it.
+    // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
+    // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
+    if (!split_store_lane && enable_filters && !solid && !use_filters &&
+        mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) {
+        pipr_wrt::Options wopt = pipr_wrt::backend_options(false);
+        wopt.threads = std::max(1, threads);
+        std::vector<uint8_t> wbuf;
+        pipr_wrt::Stats wst;
+        pipr_wrt::forward(raw, wbuf, wopt, &wst);
+        if (!wst.bypass) {
+            EncodedPayload wenc = encode_backend(mode, wbuf, threads);
+            if (!wenc.ok) {
+                error = wenc.error;
+                return false;
+            }
+            if (!have_encoded) {
+                encoded = encode_backend(mode, raw, threads);
+                if (!encoded.ok) {
+                    error = encoded.error;
+                    return false;
+                }
+                engine_data = &raw;
+                have_encoded = true;
+            }
+            if (wenc.bytes.size() + 4 < encoded.bytes.size()) {
+                engine_input = std::move(wbuf);
+                engine_data = &engine_input;
+                filter_meta.assign({'W', 'R', 'T', 'F'});
+                encoded = std::move(wenc);
+                use_filters = true;
+                fallback = false;
             }
         }
     }
