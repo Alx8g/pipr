@@ -44,9 +44,10 @@ struct Options {
     bool case_xform = true;           // CAP / ALLCAPS flags
     double esc_weight = 1.0;          // weight of escape cost when picking code bytes
     double dict_weight = 1.0;         // weight of dictionary storage cost
-    int order = 0;                    // 0 frequency, 1 alphabetical, 2 suffix within code groups
+    int order = 2;                    // 0 frequency, 1 alphabetical, 2 suffix within code groups
     int order_groups = 6;             // which code-length groups get re-ordered (bit0 1-byte...)
-    uint32_t kinds = 0x1e;            // bit k: token kind k may enter dictionary (1 word 2 digits 3 entity 4 punct)
+    int max_n1 = 255;                 // cap on 1-byte codes (0 = every word code is 2+ bytes)
+    uint32_t kinds = 0x2;             // bit k: token kind k may enter dictionary (1 word 2 digits 3 entity 4 punct)
 };
 
 struct Stats {
@@ -273,14 +274,19 @@ inline size_t letter_run(const uint8_t *p, const uint8_t *e) {
     return size_t(q - p);
 }
 
-// Encode one chunk; out must hold 2*n + 8 bytes.
-inline size_t encode_chunk(const uint8_t *in, size_t n, uint8_t *out, const Coder &C) {
+// Encode one chunk into out[0..cap). Returns SIZE_MAX if it would not fit
+// (the caller then stores the input). cap must be >= 128.
+inline size_t encode_chunk(const uint8_t *in, size_t n, uint8_t *out, size_t cap, const Coder &C) {
     const uint8_t *p = in, *e = in + n;
     uint8_t *o = out;
+    uint8_t *const olim = out + cap - (2 * MAXTOK + 16);
     alignas(8) uint8_t buf[MAXTOK + 16];
     const uint64_t LOW = 0x2020202020202020ULL;
     const bool other_kinds = (C.kinds & 0x1c) != 0;
     while (p < e) {
+        // Each step writes at most 2*MAXTOK+16 bytes except long raw runs, which are
+        // checked where they are written. Near the end, insist the rest fits at 3x.
+        if (o > olim && size_t(out + cap - o) < 3 * size_t(e - p) + 16) return SIZE_MAX;
         uint8_t b = *p;
         uint8_t k = kTab.c[b];
         bool sp = false;
@@ -316,6 +322,7 @@ inline size_t encode_chunk(const uint8_t *in, size_t n, uint8_t *out, const Code
                     continue;
                 }
             }
+            if (size_t(out + cap - o) < L + 2) return SIZE_MAX;
             if (sp) *o++ = ' ';
             std::memcpy(o, p, L); o += L; p += L;  // mixed case or long: raw letters
             continue;
@@ -325,6 +332,7 @@ inline size_t encode_chunk(const uint8_t *in, size_t n, uint8_t *out, const Code
             int r = C.lookup(hash_tok(p, t.len, e, 0, nullptr), p, t.len);
             if (r >= 0) { o = emit_code(o, C.ents[r]); p += t.len; continue; }
         }
+        if (size_t(out + cap - o) < 2 * t.len + 2) return SIZE_MAX;
         o = emit_lit(o, C, p, t.len);
         p += t.len;
     }
@@ -537,6 +545,7 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
             for (int n3 = 0; n3 <= std::min(K, 8); ++n3)
                 for (int n2 = 0; n2 + n3 <= K; ++n2) {
                     int n1 = K - n2 - n3;
+                    if (n1 > opt.max_n1) continue;
                     size_t a = std::min<size_t>(D, n1);
                     size_t b = std::min<size_t>(D, a + size_t(n2) * K);
                     size_t c = std::min<size_t>(D, b + size_t(n3) * K * K);
@@ -605,8 +614,9 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     S.t_plan = now_s() - t_start - S.t_sample;
     parallel_for(nch, opt.threads, [&](size_t i) {
         size_t off = i * CH, len = std::min(CH, n - off);
-        enc[i].reset(new uint8_t[2 * len + 16]);
-        esz[i] = encode_chunk(in + off, len, enc[i].get(), C);
+        size_t cap = len + len / 4 + 4096;
+        enc[i].reset(new uint8_t[cap]);
+        esz[i] = encode_chunk(in + off, len, enc[i].get(), cap, C);
     });
     S.t_encode = now_s() - t_start - S.t_sample - S.t_plan;
 
@@ -629,7 +639,9 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     }
     S.dict_bytes = out.size() - dstart;
     size_t total = out.size();
-    for (size_t i = 0; i < nch; ++i) total += esz[i];
+    bool overflow = false;
+    for (size_t i = 0; i < nch; ++i) { if (esz[i] == SIZE_MAX) overflow = true; else total += esz[i]; }
+    if (overflow) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
     if (double(total) > opt.bypass_ratio * double(n)) {
         store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return;
     }

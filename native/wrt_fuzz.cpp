@@ -39,7 +39,12 @@ int main(int argc, char **argv) {
                 else if (r < 85) in.push_back(uint8_t(0x80 + rng() % 128));
             }
         } else if (kind == 3) {
-            in.assign(n, uint8_t(rng()));
+            if (rng() % 2) in.assign(n, uint8_t(rng()));
+            else {
+                const char *pats[] = {"Ab", "A", "ab ", "Ab Ab ", "=", "aaaa", "QQ"};
+                const char *pt = pats[rng() % 7];
+                while (in.size() < n) in.insert(in.end(), pt, pt + std::strlen(pt));
+            }
         } else {
             if (texts.empty()) { it--; continue; }
             const auto &t = texts[rng() % texts.size()];

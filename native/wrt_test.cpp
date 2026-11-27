@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
         else if (a == "-nc") o.case_xform = false;
         else if (a == "-sj") o.space_join = true;
         else if (a == "-tr") o.transpose = true;
+        else if (a == "-n1") o.max_n1 = std::atoi(nx());
         else if (a == "-o") o.order = std::atoi(nx());
         else if (a == "-og") o.order_groups = std::atoi(nx());
         else files.push_back(argv[i]);
