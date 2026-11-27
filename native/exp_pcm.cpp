@@ -62,7 +62,15 @@ int main(int argc, char **argv) {
             src = &x;
         }
         double tw = now();
-        auto c = pipr_pcm::compress(src->data(), src->size(), lanes, wide, hb);
+        // WRT code bytes join the pcm word context (mask stored in the pcm header).
+        uint8_t mask[32] = {0};
+        const uint8_t *mp = nullptr;
+        if (wrt && x.size() > 21 && x[4] == 1 && std::getenv("PCM_NOMASK") == nullptr) {
+            size_t K = x[13], at = 21 + ((x[20] & 2) ? 1 : 0);
+            for (size_t i = 0; i < K && at + i < x.size(); ++i) mask[x[at + i] >> 3] |= (uint8_t)(1u << (x[at + i] & 7));
+            mp = mask;
+        }
+        auto c = pipr_pcm::compress(src->data(), src->size(), lanes, wide, hb, 0, mp);
         double t1 = now(), c1 = cpu();
         auto d = pipr_pcm::decompress(c.data(), c.size());
         double td = now();
