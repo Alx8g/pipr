@@ -21,6 +21,8 @@ struct ImageInfo {
     uint32_t w = 0, h = 0;
     bool interlace = false;
     size_t pix_off = 0;  // offset into the pixel plane vector
+    size_t pal_off = 0;  // colour table offset in the skeleton (pal_n == 0: none)
+    uint32_t pal_n = 0;
 };
 
 struct Split {
@@ -255,6 +257,8 @@ struct WalkImage {
     uint16_t clear_at;
     uint8_t block;
     uint8_t extra_pad;
+    size_t pal_off;   // colour table used by this image (0 = none)
+    uint32_t pal_n;
 };
 
 inline bool walk(const uint8_t *d, size_t n, bool raw, std::vector<WalkImage> &ims, size_t &trailer_end) {
@@ -281,8 +285,13 @@ inline bool walk(const uint8_t *d, size_t n, bool raw, std::vector<WalkImage> &i
             uint8_t ipk = d[p + 9];
             im.interlace = (ipk & 0x40) != 0;
             p += 10;
-            if (ipk & 0x80) p += 3u * (1u << ((ipk & 7) + 1));
-            if (p >= n) return false;
+            if (pk & 0x80) { im.pal_off = 13; im.pal_n = 1u << ((pk & 7) + 1); }
+            if (ipk & 0x80) {
+                im.pal_off = p;
+                im.pal_n = 1u << ((ipk & 7) + 1);
+                p += 3u * im.pal_n;
+            }
+            if (p >= n || im.pal_off + 3 * (size_t)im.pal_n > n) return false;
             im.mcs = d[p++];
             im.data_begin = p;
             if (raw) {
@@ -317,6 +326,7 @@ inline bool walk(const uint8_t *d, size_t n, bool raw, std::vector<WalkImage> &i
 }
 
 inline bool rebuild(const uint8_t *skel, size_t sn, const uint8_t *pix, size_t pn, std::vector<uint8_t> &out);
+inline bool skeleton_images(const uint8_t *skel, size_t sn, std::vector<ImageInfo> &out);
 
 // GIF -> Split.  Accepts only when rebuild(split) == input byte-for-byte.
 inline bool split(const uint8_t *d, size_t n, Split &s) {
@@ -379,6 +389,10 @@ inline bool split(const uint8_t *d, size_t n, Split &s) {
     std::vector<uint8_t> check;
     if (!rebuild(s.skeleton.data(), s.skeleton.size(), s.pixels.data(), s.pixels.size(), check)) return false;
     if (check.size() != n || std::memcmp(check.data(), d, n) != 0) return false;
+    // image geometry and colour tables exactly as the decoder will see them
+    std::vector<ImageInfo> from_skel;
+    if (!skeleton_images(s.skeleton.data(), s.skeleton.size(), from_skel) || from_skel.size() != s.images.size()) return false;
+    s.images = std::move(from_skel);
     return true;
 }
 
@@ -395,6 +409,7 @@ inline bool skeleton_images(const uint8_t *skel, size_t sn, std::vector<ImageInf
         if (im.mcs < 1 || im.mcs > 8) return false;
         ImageInfo info;
         info.w = im.w; info.h = im.h; info.interlace = im.interlace; info.pix_off = (size_t)(total - np);
+        info.pal_off = im.pal_off; info.pal_n = im.pal_n;
         out.push_back(info);
     }
     return true;

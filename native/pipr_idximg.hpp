@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -23,6 +24,9 @@
 #endif
 #ifndef PIPR_IDX_FAST
 #define PIPR_IDX_FAST 3
+#endif
+#ifndef PIPR_IDX_LUMA
+#define PIPR_IDX_LUMA 1
 #endif
 
 namespace pipr_idximg {
@@ -94,9 +98,9 @@ private:
 
 class PixelModel {
 public:
-    static constexpr int NCTX = 16;
+    static constexpr int NCTX = 16 + 2 * PIPR_IDX_LUMA;
     static constexpr int NMM = 2;                 // match models
-    static constexpr int NIN = 2 * NCTX + 2 * NMM + 2;
+    static constexpr int NIN = 2 * NCTX + 2 * NMM + 2 + PIPR_IDX_LUMA;
     static constexpr int TBITS = 22;
     static constexpr int MBITS = 20;
     static constexpr uint32_t LIMIT = PIPR_IDX_LIMIT;
@@ -117,7 +121,21 @@ public:
         hist_.reserve(1 << 20);
     }
 
-    void begin_image(uint32_t w, uint32_t h) {
+    // pal: optional RGB colour table (pal_n entries) used for luminance contexts.
+    void begin_image(uint32_t w, uint32_t h, const uint8_t *pal = nullptr, uint32_t pal_n = 0) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            if (pal && i < pal_n) lum_[i] = (uint8_t)((77u * pal[3 * i] + 150u * pal[3 * i + 1] + 29u * pal[3 * i + 2]) >> 8);
+            else lum_[i] = pal ? 0 : (uint8_t)i;
+        }
+        const uint32_t ncand = pal ? std::min<uint32_t>(pal_n, 256) : 256;
+        for (uint32_t v = 0; v < 256; ++v) {
+            uint32_t best = 0, bd = 1u << 30;
+            for (uint32_t i = 0; i < ncand; ++i) {
+                const uint32_t dd = (uint32_t)std::abs((int)lum_[i] - (int)v);
+                if (dd < bd) { bd = dd; best = i; }
+            }
+            near_[v] = (uint8_t)best;
+        }
         w_img_ = w;
         h_img_ = h;
         base_ = hist_.size();
@@ -168,6 +186,14 @@ public:
             hint = b ? runconf_ : -runconf_;
         }
         in_[k++] = hint;
+        if (PIPR_IDX_LUMA) {
+            int lh = 0;
+            if ((lpred_ >> (8 - bits_)) == (c0_ & ((1u << bits_) - 1u))) {
+                const int b = (int)((lpred_ >> (7 - bits_)) & 1u);
+                lh = b ? 600 : -600;
+            }
+            in_[k++] = lh;
+        }
         for (int i = 0; i < NIN; ++i) {
             a1 += (int64_t)in_[i] * ws1_[i];
             a2 += (int64_t)in_[i] * ws2_[i];
@@ -283,6 +309,18 @@ private:
         hb_[13] = H(NE, NEE, N);
         hb_[14] = H(W, N, NE, NN) ^ hmix(WW, NW * 31 + NNE);
         hb_[15] = H(edge, (uint32_t)(w_img_ & 0xff), (uint32_t)(x_ & 0xff), (uint32_t)(x_ >> 8));
+        if (PIPR_IDX_LUMA) {
+            // colour-table aware contexts: quantised luminance neighbourhood and
+            // the palette entry nearest to a median-edge luminance prediction
+            const int lw = lum_[W], ln = lum_[N], lnw = lum_[NW], lne = lum_[NE];
+            int pr;
+            if (lnw >= std::max(lw, ln)) pr = std::min(lw, ln);
+            else if (lnw <= std::min(lw, ln)) pr = std::max(lw, ln);
+            else pr = lw + ln - lnw;
+            lpred_ = near_[(size_t)std::min(255, std::max(0, pr))];
+            hb_[16] = H((uint32_t)lw >> 3, (uint32_t)ln >> 3, (uint32_t)lnw >> 3, (uint32_t)lne >> 3);
+            hb_[17] = H(lpred_, W, (uint32_t)(ln >> 4));
+        }
         eqcls_ = (W == N ? 1u : 0u) | (N == NE ? 2u : 0u) | (W == NW ? 4u : 0u);
         apmctx_ = hmix(W, N | (NE << 8));
         if (W == NW && y_ > 0) { runp_ = N; runconf_ = (N == NE) ? 1400 : 700; }
@@ -329,6 +367,9 @@ private:
     uint32_t W_ = 0;
     uint32_t apmctx_ = 0;
     uint32_t runp_ = 0;
+    uint32_t lpred_ = 0;
+    std::array<uint8_t, 256> lum_{};
+    std::array<uint8_t, 256> near_{};
     int runconf_ = 0;
     int d1_ = 0, d2_ = 0, p1_ = 2048, p2_ = 2048, pmix_ = 2048;
 };

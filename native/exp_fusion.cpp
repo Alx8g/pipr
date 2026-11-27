@@ -28,6 +28,7 @@
 #include "pipr_gif.hpp"
 #include "pipr_idximg.hpp"
 #include "pipr_zipfix.hpp"
+#include "pipr_reccm.hpp"
 
 #ifndef FUS_TRIE_ENABLE
 #define FUS_TRIE_ENABLE 1
@@ -873,6 +874,9 @@
 
 #include "pipr_neural.hpp"
 
+#ifndef FUS_RECCM
+#define FUS_RECCM 1
+#endif
 namespace pipr_fusion {
 #ifdef PIPR_COST_DUMP
 inline double g_cost_acc = 0.0;
@@ -13021,6 +13025,7 @@ static constexpr uint8_t METHOD_RLE = 2;
 static constexpr uint8_t METHOD_QRECORD = 3;
 static constexpr uint8_t METHOD_VARREC = 4;
 static constexpr uint8_t METHOD_RASTER2D = 5;
+static constexpr uint8_t METHOD_RECCM = 6;
 
 struct CompressedBlock {
     uint8_t method = METHOD_CM;
@@ -13386,6 +13391,128 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// METHOD_RECCM: fixed-length record tables coded by pipr_reccm::RecModel.
+// Payload: 'R' 'C' 1, uleb R, schema flag (+ R pairs of in-record source
+// columns), 2R choice bytes (a 2-bit model candidate per column bit, chosen by
+// the encoder from a full first pass over the block), range-coded bits.
+// ---------------------------------------------------------------------------
+static std::vector<uint8_t> compress_reccm_candidate(const uint8_t *in, uint32_t len) {
+#if FUS_RECCM
+    if (len < 8192) return {};
+    const uint32_t R = pipr_reccm::detect_record_length(in, len);
+    if (R < 2 || R > 1024 || len / R < 64) return {};
+    const pipr_reccm::Schema sc = pipr_reccm::infer_schema(in, len, R);
+    constexpr int K = pipr_reccm::RecModel::NCAND;
+    std::vector<uint64_t> cost((size_t)R * 8 * K, 0);
+    {
+        pipr_reccm::RecModel m(sc);
+        for (uint32_t pos = 0; pos < len; ++pos) {
+            m.begin_byte(in, pos);
+            const size_t cb = (size_t)(pos % R) * 8;
+            for (int k = 0; k < 8; ++k) {
+                const int bit = (in[pos] >> (7 - k)) & 1;
+                (void)m.predict();
+                for (int c = 0; c < K; ++c) cost[(cb + (size_t)k) * K + (size_t)c] += bitcost::cost_q8(m.cand(c), bit);
+                m.update(bit);
+            }
+        }
+    }
+    std::vector<uint8_t> choice((size_t)R * 8, 1);
+    for (size_t i = 0; i < choice.size(); ++i) {
+        uint8_t best = 1;
+        for (int c = 0; c < K; ++c)
+            if (cost[i * K + (size_t)c] < cost[i * K + best]) best = (uint8_t)c;
+        choice[i] = best;
+    }
+    std::vector<uint8_t> out;
+    out.reserve(len / 4 + 64);
+    out.push_back('R');
+    out.push_back('C');
+    out.push_back(2);
+    write_uleb128_u32(out, R);
+    const bool has_schema = R <= 64;
+    out.push_back(has_schema ? 1 : 0);
+    RangeEncoder enc(out);
+    {
+        pipr_reccm::SideModel side;
+        if (has_schema) {
+            for (uint32_t j = 1; j < R; ++j) {
+                side.put(enc, 0, sc.src1[j] == 0xffff ? 0u : (uint32_t)sc.src1[j] + 1u, 7);
+                side.put(enc, 1, sc.src2[j] == 0xffff ? 0u : (uint32_t)sc.src2[j] + 1u, 7);
+            }
+        }
+        for (size_t i = 0; i < choice.size(); ++i) side.put(enc, 2 + (int)(i % 8), choice[i], 3);
+    }
+    pipr_reccm::RecModel m(sc);
+    m.set_choices(choice.data());
+    for (uint32_t pos = 0; pos < len; ++pos) {
+        m.begin_byte(in, pos);
+        for (int k = 0; k < 8; ++k) {
+            const int bit = (in[pos] >> (7 - k)) & 1;
+            enc.encode(bit, m.predict());
+            m.update(bit);
+        }
+    }
+    enc.finish();
+    return out;
+#else
+    (void)in; (void)len;
+    return {};
+#endif
+}
+
+static bool decompress_reccm_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len) {
+    size_t off = 3;
+    if (in_len < 4 || in[0] != 'R' || in[1] != 'C' || in[2] != 2) return false;
+    uint32_t R = 0;
+    for (int sh = 0; sh < 35; sh += 7) {
+        if (off >= in_len) return false;
+        const uint8_t b = in[off++];
+        R |= (uint32_t)(b & 127) << sh;
+        if (!(b & 128)) break;
+        if (sh >= 28) return false;
+    }
+    if (R < 2 || R > 1024 || off >= in_len) return false;
+    pipr_reccm::Schema sc;
+    sc.R = R;
+    sc.src1.assign(R, 0xffff);
+    sc.src2.assign(R, 0xffff);
+    const uint8_t has_schema = in[off++];
+    if (has_schema > 1 || (has_schema && R > 64)) return false;
+    if (in_len - off < RangeDecoder::MIN_STREAM_BYTES) return false;
+    RangeDecoder dec(in + off, in_len - off);
+    std::vector<uint8_t> choice((size_t)R * 8, 0);
+    {
+        pipr_reccm::SideModel side;
+        if (has_schema) {
+            for (uint32_t j = 1; j < R; ++j) {
+                const uint32_t a = side.get(dec, 0, 7), b = side.get(dec, 1, 7);
+                if (a > j || b > j) return false;
+                sc.src1[j] = a == 0 ? 0xffff : (uint16_t)(a - 1);
+                sc.src2[j] = b == 0 ? 0xffff : (uint16_t)(b - 1);
+            }
+        }
+        for (size_t i = 0; i < choice.size(); ++i) {
+            choice[i] = (uint8_t)side.get(dec, 2 + (int)(i % 8), 3);
+            if (choice[i] >= pipr_reccm::RecModel::NCAND) return false;
+        }
+    }
+    pipr_reccm::RecModel m(sc);
+    m.set_choices(choice.data());
+    for (uint32_t pos = 0; pos < raw_len; ++pos) {
+        m.begin_byte(out, pos);
+        uint32_t v = 0;
+        for (int k = 0; k < 8; ++k) {
+            const int bit = dec.decode(m.predict());
+            m.update(bit);
+            v = (v << 1) | (uint32_t)bit;
+        }
+        out[pos] = (uint8_t)v;
+    }
+    return true;
+}
+
 static std::vector<uint8_t> compress_varrec_candidate(const uint8_t *in, uint32_t len, int level,
                                                       const DynDict *dict, uint16_t cm_bits,
                                                       int lr_shift, int apm_rate,
@@ -13472,6 +13599,14 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         best_size = vr.size();
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
+    }
+    if (!dict) {
+        std::vector<uint8_t> rc = compress_reccm_candidate(in, len);
+        if (!rc.empty() && rc.size() < best_size) {
+            best_size = rc.size();
+            best_method = METHOD_RECCM;
+            best_payload = std::move(rc);
+        }
     }
     if (raster_ready && raster_payload.size() < best_size) {
         best_size = raster_payload.size();
@@ -13637,6 +13772,14 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
     }
+    {
+        std::vector<uint8_t> rc = compress_reccm_candidate(blk, blk_len);
+        if (!rc.empty() && rc.size() < best_size) {
+            best_size = rc.size();
+            best_method = METHOD_RECCM;
+            best_payload = std::move(rc);
+        }
+    }
     if (raster_ready && raster_payload.size() < best_size) {
         best_size = raster_payload.size();
         best_method = METHOD_RASTER2D;
@@ -13739,6 +13882,14 @@ static CompressedBlock compress_block_seeded_global_auto(const uint8_t *stream,
         best_size = vr.size();
         best_method = METHOD_VARREC;
         best_payload = std::move(vr);
+    }
+    {
+        std::vector<uint8_t> rc = compress_reccm_candidate(blk, blk_len);
+        if (!rc.empty() && rc.size() < best_size) {
+            best_size = rc.size();
+            best_method = METHOD_RECCM;
+            best_payload = std::move(rc);
+        }
     }
     if (raster_ready && raster_payload.size() < best_size) {
         best_size = raster_payload.size();
@@ -14062,9 +14213,9 @@ public:
 
     // Palette-index raster coded by the dedicated 2D model (not part of the
     // byte-context stream, so pos_ does not advance).
-    inline void transfer_plane(const uint8_t *pix, uint32_t w, uint32_t h) {
+    inline void transfer_plane(const uint8_t *pix, uint32_t w, uint32_t h, const uint8_t *pal, uint32_t pal_n) {
         if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
-        pix_->begin_image(w, h);
+        pix_->begin_image(w, h, pal, pal_n);
         const size_t n = (size_t)w * h;
         for (size_t i = 0; i < n; ++i) {
             const uint8_t v = pix[i];
@@ -14207,9 +14358,9 @@ public:
         return v;
     }
 
-    inline void transfer_plane(uint8_t *out, uint32_t w, uint32_t h) {
+    inline void transfer_plane(uint8_t *out, uint32_t w, uint32_t h, const uint8_t *pal, uint32_t pal_n) {
         if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
-        pix_->begin_image(w, h);
+        pix_->begin_image(w, h, pal, pal_n);
         const size_t n = (size_t)w * h;
         for (size_t i = 0; i < n; ++i) {
             uint32_t v = 0;
@@ -14439,7 +14590,9 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
                 io.begin_member(0, gs.skeleton.size());
                 for (uint8_t x : gs.skeleton) nctr_emit_byte(io, x, NctrByteClass::StoredOutput);
                 io.end_member();
-                for (const pipr_gif::ImageInfo &im : gs.images) io.transfer_plane(gs.pixels.data() + im.pix_off, im.w, im.h);
+                for (const pipr_gif::ImageInfo &im : gs.images)
+                    io.transfer_plane(gs.pixels.data() + im.pix_off, im.w, im.h,
+                                      im.pal_n ? gs.skeleton.data() + im.pal_off : nullptr, im.pal_n);
             } else {
                 nctr_emit_uv(io, output.size(), NctrByteClass::Metadata);
                 io.begin_member(m.png_row_bytes, output.size());
@@ -14592,7 +14745,8 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
                 size_t npix = 0;
                 for (const pipr_gif::ImageInfo &im : ims) npix += (size_t)im.w * im.h;
                 std::vector<uint8_t> pix(npix);
-                for (const pipr_gif::ImageInfo &im : ims) io.transfer_plane(pix.data() + im.pix_off, im.w, im.h);
+                for (const pipr_gif::ImageInfo &im : ims)
+                    io.transfer_plane(pix.data() + im.pix_off, im.w, im.h, im.pal_n ? skel.data() + im.pal_off : nullptr, im.pal_n);
                 if (!pipr_gif::rebuild(skel.data(), skel.size(), pix.data(), pix.size(), output)) {
                     throw nctr::Error(nctr::ErrorKind::Invalid, "GIF rebuild failed");
                 }
@@ -14796,7 +14950,7 @@ static std::vector<pipr_zipfix::Member> nctr_zipfix_members(const std::vector<nc
     for (const nctr::ZipMember &m : members) {
         if (m.container != nctr::ContainerKind::Zip) continue;
         pipr_zipfix::Member z;
-        z.data_start = m.data_start;
+        z.data_start = nctr::effective_fragments(m).front().outer_offset;
         z.csize = m.compressed_size;
         z.usize = m.uncompressed_size;
         z.crc = m.parse.crc32;
@@ -14877,7 +15031,9 @@ static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &r
             nctr_emit_uv(io, g.off - prev_end, NctrByteClass::Metadata);
             nctr_emit_uv(io, g.split.skeleton.size(), NctrByteClass::Metadata);
             for (uint8_t x : g.split.skeleton) nctr_emit_byte(io, x, NctrByteClass::Residual);
-            for (const pipr_gif::ImageInfo &im : g.split.images) io.transfer_plane(g.split.pixels.data() + im.pix_off, im.w, im.h);
+            for (const pipr_gif::ImageInfo &im : g.split.images)
+                io.transfer_plane(g.split.pixels.data() + im.pix_off, im.w, im.h,
+                                  im.pal_n ? g.split.skeleton.data() + im.pal_off : nullptr, im.pal_n);
             prev_end = g.off + g.len;
         }
     }
@@ -14922,7 +15078,8 @@ static std::vector<uint8_t> decompress_nctr_semantic(const uint8_t *payload, siz
             size_t npix = 0;
             for (const pipr_gif::ImageInfo &im : ims) npix += (size_t)im.w * im.h;
             std::vector<uint8_t> pix(npix), gif;
-            for (const pipr_gif::ImageInfo &im : ims) io.transfer_plane(pix.data() + im.pix_off, im.w, im.h);
+            for (const pipr_gif::ImageInfo &im : ims)
+                io.transfer_plane(pix.data() + im.pix_off, im.w, im.h, im.pal_n ? skel.data() + im.pal_off : nullptr, im.pal_n);
             if (!pipr_gif::rebuild(skel.data(), skel.size(), pix.data(), pix.size(), gif)) throw nctr::Error(nctr::ErrorKind::Invalid, "GIF rebuild failed");
             if (gif.size() > raw_size) throw nctr::Error(nctr::ErrorKind::Invalid, "GIF exceeds archive size");
             full.insert(full.end(), gif.begin(), gif.end());
@@ -16379,7 +16536,9 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     std::vector<uint8_t> nctr_stream;
     if (fsize >= 7) {
         try {
-            nctr_scan = nctr::scan_universal_deflate_members(input_data, input_size);
+            nctr::ParseOptions scan_opt;
+            scan_opt.enable_gif_pixel_transform = false;  // the semantic coder's GIF lane is stronger
+            nctr_scan = nctr::scan_universal_deflate_members(input_data, input_size, scan_opt);
             bool gif_lane = false;
             if (nctr_scan.members.empty() && nctr_mode != 1 && fsize <= 64ull * 1024 * 1024) {
                 size_t gif_bytes = 0;
@@ -16972,7 +17131,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         uint32_t rl = read_u32(comp + off + i * ent_size);
         uint32_t cl = read_u32(comp + off + i * ent_size + 4);
         uint8_t method = (ver == 4) ? METHOD_CM : comp[off + i * ent_size + 8];
-        if (method > METHOD_RASTER2D) {
+        if (method > METHOD_RECCM) {
             std::fprintf(stderr, "corrupt archive block method\n");
             return result;
         }
@@ -17090,6 +17249,11 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                                                       stream_out.data() + m.raw_off, m.raw_len)) {
                     blocks_ok = false;
                 }
+            } else if (m.method == METHOD_RECCM) {
+                if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
+                                            stream_out.data() + m.raw_off, m.raw_len)) {
+                    blocks_ok = false;
+                }
             } else if (cascade_archive) {
                 const bool wave_b = (bi >= wave_b_begin);
                 const uint32_t scan_end = wave_b ? (uint32_t)m.raw_off : warm_end;
@@ -17184,6 +17348,12 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                                                      stream_out.data() + m.raw_off, m.raw_len,
                                                      level, use_xfm ? &dict : nullptr,
                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_RECCM) {
+                        if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
+                                                    stream_out.data() + m.raw_off, m.raw_len)) {
                             blocks_ok = false;
                             break;
                         }
