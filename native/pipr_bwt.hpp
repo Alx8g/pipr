@@ -1942,7 +1942,10 @@ constexpr uint32_t kMaxAuxIndexes = 256;
 inline uint32_t aux_rate_for(size_t n) noexcept {
     uint64_t r = 65536;
     while (r < (uint64_t)n && ((uint64_t)n - 1) / r + 1 > 64) r <<= 1;
-    if (r >= (uint64_t)n) r = (uint64_t)n;  // a single index; libsais accepts r == n
+    // A single index for short blocks.  libsais requires a power-of-two rate,
+    // so use the smallest power of two >= n (r == n was rejected for every
+    // length that is not itself a power of two).
+    if (r >= (uint64_t)n) { r = 1; while (r < (uint64_t)n) r <<= 1; }
     return (uint32_t)r;
 }
 
