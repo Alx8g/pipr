@@ -19,6 +19,13 @@ int main(int argc, char **argv) {
     const std::string mode = argv[1];
     std::vector<uint8_t> in = read_file(argv[2]);
     pipr_tcm::Params prm;
+    if (const char *e = std::getenv("TCM_MAX"); e && std::atoi(e) != 0) {
+        int layers = 2, hidden = 128, horizon = 64;
+        if (const char *v = std::getenv("TCM_LL")) layers = std::atoi(v);
+        if (const char *v = std::getenv("TCM_LH")) hidden = std::atoi(v);
+        if (const char *v = std::getenv("TCM_LT")) horizon = std::atoi(v);
+        prm = pipr_tcm::max_profile(in.size(), layers, hidden, horizon);
+    }
     if (const char *e = std::getenv("TCM_LR1")) prm.lr1 = std::atoi(e);
     if (const char *e = std::getenv("TCM_HB")) std::sscanf(e, "%d,%d,%d", &prm.cm_log2, &prm.cmw_log2, &prm.cmx_log2);
     if (const char *e = std::getenv("TCM_LR2")) prm.lr2 = std::atoi(e);
@@ -36,6 +43,7 @@ int main(int argc, char **argv) {
     if (const char *e = std::getenv("TCM_ND")) prm.nlms_d = std::atoi(e);
     if (const char *e = std::getenv("TCM_SSEF")) prm.sse_fast = std::atoi(e);
     if (const char *e = std::getenv("TCM_CALP")) prm.cal_prior = (uint32_t)std::atoi(e);
+    if (const char *e = std::getenv("TCM_SPARSE")) std::sscanf(e, "%d,%d,%f", &prm.sparse_obits, &prm.sparse_wbits, &prm.sparse_lr);
     if (const char *e = std::getenv("TCM_M3")) {
         std::sscanf(e, "%d,%d,%d,%d,%d,%d", &prm.m3_lr1hi, &prm.m3_lr1lo, &prm.m3_lr2hi, &prm.m3_lr2lo, &prm.m3_lr3hi, &prm.m3_lr3lo);
     }

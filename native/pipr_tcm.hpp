@@ -12,11 +12,32 @@
 #include <type_traits>
 #include <vector>
 
+#ifndef PPMD_TRIE_INITIAL_BUDGET_MB
+#define PPMD_TRIE_INITIAL_BUDGET_MB 256
+#endif
+#ifndef PPMD_TRIE_ENABLE_HIGH
+#define PPMD_TRIE_ENABLE_HIGH 0
+#endif
+#include "ppmd_trie.hpp"
+
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define TCM_NEON 1
 #else
 #define TCM_NEON 0
+#endif
+
+#ifndef PIPR_USE_ACCELERATE
+#define PIPR_USE_ACCELERATE 0
+#endif
+#ifndef TCM_FAST_MATH
+#define TCM_FAST_MATH 0
+#endif
+#if PIPR_USE_ACCELERATE && defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#define TCM_ACCELERATE 1
+#else
+#define TCM_ACCELERATE 0
 #endif
 
 namespace pipr_tcm {
@@ -783,7 +804,7 @@ public:
         rows_ = tot;
         w1_.assign(rows_ * np_, 0);
         for (size_t r = 0; r < rows_; ++r)
-            for (int i = 0; i < n_; ++i) w1_[r * np_ + i] = 65536 / 8 / 4;
+            for (int i = 0; i < n_; ++i) w1_[r * np_ + i] = 256;
         w2_.assign(rows_ * n2p_, 0);
         for (size_t r = 0; r < rows_; ++r)
             for (int i = 0; i < S_; ++i) w2_[r * n2p_ + i] = 65536 / S_;
@@ -947,7 +968,11 @@ public:
     static constexpr int INPUTS = 3;
     void init(const uint8_t *buf, int log2_tab) {
         buf_ = buf;
-        tab_.assign((size_t)1 << log2_tab, 0);
+        const size_t n = (size_t)1 << log2_tab;
+        tab5_.assign(n, 0);
+        tab7_.assign(n, 0);
+        tab9_.assign(n, 0);
+        tab12_.assign(n, 0);
         mask_ = ((uint32_t)1 << log2_tab) - 1;
         sm_.init(64 * 2 * 4, 1023, false);
         len_ = 0;
@@ -964,22 +989,24 @@ public:
                 len_ = 0;
             }
         }
-        if (pos >= MINLEN) {
-            uint64_t h = 0;
-            for (int i = 1; i <= MINLEN; ++i) h = h * 0x100000001B3ULL + buf_[pos - i] + 1;
-            const uint32_t hi = (uint32_t)(hmix(h) >> 32) & mask_;
+        if (pos >= 12) {
+            uint32_t h5 = hash_end(pos, 5), h7 = hash_end(pos, 7);
+            uint32_t h9 = hash_end(pos, 9), h12 = hash_end(pos, 12);
             if (len_ == 0) {
-                const uint32_t cand = tab_[hi];
-                if (cand > 0 && cand < pos) {
-                    uint32_t l = 0;
-                    while (l < 400 && l < cand && buf_[cand - 1 - l] == buf_[pos - 1 - l]) ++l;
-                    if (l >= MINLEN) {
-                        len_ = l;
-                        ptr_ = cand;
-                    }
+                uint32_t bestl = 0, bestcand = 0;
+                bestl = try_cand(tab12_[h12], pos, bestl, bestcand);
+                bestl = try_cand(tab9_[h9], pos, bestl, bestcand);
+                bestl = try_cand(tab7_[h7], pos, bestl, bestcand);
+                bestl = try_cand(tab5_[h5], pos, bestl, bestcand);
+                if (bestl >= MINLEN) {
+                    len_ = bestl;
+                    ptr_ = bestcand;
                 }
             }
-            tab_[hi] = pos;
+            tab5_[h5] = pos;
+            tab7_[h7] = pos;
+            tab9_[h9] = pos;
+            tab12_[h12] = pos;
         }
         miss_ = false;
     }
@@ -1028,15 +1055,151 @@ public:
     uint32_t length() const { return len_; }
 
 private:
-    static constexpr int MINLEN = 7;
+    static constexpr int MINLEN = 5;
     const uint8_t *buf_ = nullptr;
-    std::vector<uint32_t> tab_;
+    std::vector<uint32_t> tab5_, tab7_, tab9_, tab12_;
     uint32_t mask_ = 0;
     StateMap sm_;
     uint32_t len_ = 0, ptr_ = 0;
     bool miss_ = false;
     int ebit_ = 0;
     int smi_ = -1;
+
+    inline uint32_t hash_end(uint32_t pos, int n) const {
+        uint64_t h = 0;
+        for (int i = 1; i <= n; ++i) h = h * 0x100000001B3ULL + buf_[pos - i] + 1;
+        return (uint32_t)(hmix(h) >> 32) & mask_;
+    }
+    inline uint32_t try_cand(uint32_t cand, uint32_t pos, uint32_t bestl, uint32_t &bestcand) const {
+        if (cand == 0 || cand >= pos) return bestl;
+        uint32_t l = 0;
+        while (l < 400 && l < cand && buf_[cand - 1 - l] == buf_[pos - 1 - l]) ++l;
+        if (l > bestl) {
+            bestcand = cand;
+            return l;
+        }
+        return bestl;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Online sparse associative byte memory.  A small set of hashed causal suffix,
+// word, structural and match contexts each owns a direct 256-way logit row.
+// The rows are summed into one byte distribution at the byte boundary, then
+// trained once the target byte is known.  No pretrained or lexical state exists.
+// ---------------------------------------------------------------------------
+class SparseByteExpert {
+public:
+    static constexpr int INPUTS = 4;
+    static constexpr int FEATURES = 16;
+
+    void init(int obits, int wbits, float lr) {
+        lr_ = lr;
+        const int om = 1 << obits;
+        const int wm = 1 << wbits;
+        rows_ = {256, 65536, om, om, om, om, om, om, om, wm, wm, wm, wm, wm, wm, wm};
+        tabs_.resize(rows_.size());
+        for (size_t i = 0; i < rows_.size(); ++i) tabs_[i].assign((size_t)rows_[i] * 256, 0.0f);
+        bias_.assign(256, 0.0f);
+        rowp_.fill(nullptr);
+        rowtab_.fill(0);
+        ids_.fill(0);
+        probs_.assign(256, 1.0f / 256.0f);
+        tree_.assign(512, 0.0f);
+        build_tree();
+    }
+    inline void prepare(const uint32_t *ids, int n) {
+        na_ = std::min<int>(n, FEATURES);
+        float z[256];
+        for (int i = 0; i < 256; ++i) z[i] = bias_[i];
+        for (int f = 0; f < na_; ++f) {
+            ids_[f] = ids[f] % (uint32_t)rows_[f];
+            rowtab_[f] = f;
+            float *r = tabs_[f].data() + (size_t)ids_[f] * 256;
+            rowp_[f] = r;
+#if TCM_NEON
+            int j = 0;
+            for (; j + 16 <= 256; j += 16) {
+                vst1q_f32(z + j, vaddq_f32(vld1q_f32(z + j), vld1q_f32(r + j)));
+                vst1q_f32(z + j + 4, vaddq_f32(vld1q_f32(z + j + 4), vld1q_f32(r + j + 4)));
+                vst1q_f32(z + j + 8, vaddq_f32(vld1q_f32(z + j + 8), vld1q_f32(r + j + 8)));
+                vst1q_f32(z + j + 12, vaddq_f32(vld1q_f32(z + j + 12), vld1q_f32(r + j + 12)));
+            }
+#else
+            for (int j = 0; j < 256; ++j) z[j] += r[j];
+#endif
+        }
+        float mx = z[0];
+        for (int i = 1; i < 256; ++i) mx = std::max(mx, z[i]);
+        float sum = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            probs_[i] = std::exp(z[i] - mx);
+            sum += probs_[i];
+        }
+        const float inv = 1.0f / std::max(sum, 1e-30f);
+        best_ = 0;
+        float bp = -1.0f;
+        for (int i = 0; i < 256; ++i) {
+            probs_[i] *= inv;
+            if (probs_[i] > bp) {
+                bp = probs_[i];
+                best_ = i;
+            }
+        }
+        build_tree();
+    }
+    inline int p12(int c0) const {
+        const float tot = tree_[c0];
+        const float one = tree_[c0 * 2 + 1];
+        const float p = tot > 1e-30f ? one / tot : 0.5f;
+        const int v = (int)(p * 4096.0f + 0.5f);
+        return std::clamp(v, 1, 4095);
+    }
+    inline uint32_t max_leaf_q12() const {
+        return (uint32_t)std::clamp((int)(probs_[best_] * 4096.0f + 0.5f), 1, 4096);
+    }
+    inline void update(int target) {
+        if (na_ <= 0) return;
+        float err[256];
+        for (int i = 0; i < 256; ++i) err[i] = probs_[i];
+        err[target] -= 1.0f;
+        const float rb = lr_;
+        const float rf = lr_ / std::sqrt((float)na_);
+#if TCM_NEON
+        for (int j = 0; j < 256; j += 4) {
+            const float32x4_t e = vld1q_f32(err + j);
+            vst1q_f32(bias_.data() + j, vmlsq_n_f32(vld1q_f32(bias_.data() + j), e, rb));
+        }
+#else
+        for (int j = 0; j < 256; ++j) bias_[j] -= rb * err[j];
+#endif
+        for (int f = 0; f < na_; ++f) {
+            float *r = rowp_[f];
+#if TCM_NEON
+            for (int j = 0; j < 256; j += 4) {
+                const float32x4_t e = vld1q_f32(err + j);
+                vst1q_f32(r + j, vmlsq_n_f32(vld1q_f32(r + j), e, rf));
+            }
+#else
+            for (int j = 0; j < 256; ++j) r[j] -= rf * err[j];
+#endif
+        }
+    }
+
+private:
+    inline void build_tree() {
+        for (int i = 0; i < 256; ++i) tree_[256 + i] = probs_[i];
+        for (int n = 255; n >= 1; --n) tree_[n] = tree_[2 * n] + tree_[2 * n + 1];
+    }
+    std::vector<int> rows_;
+    std::vector<std::vector<float>> tabs_;
+    std::vector<float> bias_, probs_, tree_;
+    std::array<float *, FEATURES> rowp_{};
+    std::array<int, FEATURES> rowtab_{};
+    std::array<uint32_t, FEATURES> ids_{};
+    int na_ = 0;
+    int best_ = 0;
+    float lr_ = 0.12f;
 };
 
 // ---------------------------------------------------------------------------
@@ -1096,6 +1259,255 @@ static inline void axpyf(float *y, float a, const float *x, int n) {
 #endif
 }
 static inline float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+static inline void gemm_outer_acc(float *G, const float *A, const float *B,
+                                  int inputs, int outputs, int K, int lda, int ldb, bool reverse_time);
+
+static inline void matvec_rows(float *y, const float *W, const float *x, int rows, int cols) {
+#if TCM_ACCELERATE
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, rows, cols, 1.0f, W, cols, x, 1, 0.0f, y, 1);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#else
+    for (int r = 0; r < rows; ++r) y[r] = dotf(W + (size_t)r * cols, x, cols);
+#endif
+}
+static inline void matvec_trans_acc(float *y, const float *W, const float *x, int rows, int cols, int lda, bool accum) {
+#if TCM_ACCELERATE
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    cblas_sgemv(CblasRowMajor, CblasTrans, rows, cols, 1.0f, W, lda, x, 1, accum ? 1.0f : 0.0f, y, 1);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#else
+    if (!accum) std::fill(y, y + cols, 0.0f);
+    for (int r = 0; r < rows; ++r) axpyf(y, x[r], W + (size_t)r * lda, cols);
+#endif
+}
+static inline void gemm_tn_acc(float *G, const float *A, const float *B, int rows, int cols, int K, int lda, int ldb, int ldg) {
+#if TCM_ACCELERATE
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, rows, cols, K, 1.0f, A, lda, B, ldb, 1.0f, G, ldg);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#else
+    (void)ldg;
+    gemm_outer_acc(G, A, B, rows, cols, K, lda, ldb, true);
+#endif
+}
+static inline void gemm_nn(float *C, const float *A, const float *B, int rows, int cols, int K, int lda, int ldb, int ldc) {
+#if TCM_ACCELERATE
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, cols, K, 1.0f, A, lda, B, ldb, 0.0f, C, ldc);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#else
+    for (int t = 0; t < rows; ++t) {
+        float *cr = C + (size_t)t * ldc;
+        for (int j = 0; j < cols; ++j) {
+            float s = 0.0f;
+            for (int k = 0; k < K; ++k) s += A[(size_t)t * lda + k] * B[(size_t)k * ldb + j];
+            cr[j] = s;
+        }
+    }
+#endif
+}
+
+static inline float expf_fast(float x) {
+#if !TCM_FAST_MATH
+    return std::exp(x);
+#endif
+    x = std::clamp(x, -87.0f, 88.0f);
+    const float fx = x * 1.4426950408889634f + 0.5f;
+    const int ni = (int)std::floor(fx);
+    const float nf = (float)ni;
+    float r = x - nf * 0.693359375f;
+    r -= nf * -2.12194440e-4f;
+    float p = 1.9875691500e-4f;
+    p = p * r + 1.3981999507e-3f;
+    p = p * r + 8.3334519073e-3f;
+    p = p * r + 4.1665795894e-2f;
+    p = p * r + 1.6666665459e-1f;
+    p = p * r + 5.0000001201e-1f;
+    p = p * r * r + r + 1.0f;
+    const uint32_t bits = (uint32_t)(ni + 127) << 23;
+    float pw;
+    std::memcpy(&pw, &bits, 4);
+    return p * pw;
+}
+static inline float sigm_fast(float x) { return 1.0f / (1.0f + expf_fast(-x)); }
+static inline float tanh_fast(float x) {
+#if TCM_FAST_MATH
+    const float ax = std::fabs(x);
+    if (ax < 0.625f) {
+        const float x2 = x * x;
+        float p = 0.00359212803657f;
+        p = p * x2 - 0.0088636255296f;
+        p = p * x2 + 0.0218694885362f;
+        p = p * x2 - 0.0539682539683f;
+        p = p * x2 + 0.1333333333333f;
+        p = p * x2 - 0.3333333333333f;
+        return x * (p * x2 + 1.0f);
+    }
+    return 2.0f * sigm_fast(2.0f * x) - 1.0f;
+#else
+    return std::tanh(x);
+#endif
+}
+
+#if TCM_NEON
+static inline float32x4_t expv4(float32x4_t x) {
+    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.0f)), vdupq_n_f32(-87.0f));
+    const float32x4_t fx = vfmaq_f32(vdupq_n_f32(0.5f), x, vdupq_n_f32(1.4426950408889634f));
+    const int32x4_t ni = vcvtmq_s32_f32(fx);
+    const float32x4_t nf = vcvtq_f32_s32(ni);
+    float32x4_t r = vfmsq_f32(x, nf, vdupq_n_f32(0.693359375f));
+    r = vfmsq_f32(r, nf, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vfmaq_f32(vaddq_f32(vdupq_n_f32(1.0f), r), p, vmulq_f32(r, r));
+    const int32x4_t bits = vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(bits));
+}
+static inline float32x4_t sigmoidv4(float32x4_t x) {
+    return vdivq_f32(vdupq_n_f32(1.0f), vaddq_f32(vdupq_n_f32(1.0f), expv4(vnegq_f32(x))));
+}
+static inline float32x4_t tanhv4(float32x4_t x) {
+    const float32x4_t x2 = vmulq_f32(x, x);
+    float32x4_t p = vdupq_n_f32(0.00359212803657f);
+    p = vfmaq_f32(vdupq_n_f32(-0.0088636255296f), p, x2);
+    p = vfmaq_f32(vdupq_n_f32(0.0218694885362f), p, x2);
+    p = vfmaq_f32(vdupq_n_f32(-0.0539682539683f), p, x2);
+    p = vfmaq_f32(vdupq_n_f32(0.1333333333333f), p, x2);
+    p = vfmaq_f32(vdupq_n_f32(-0.3333333333333f), p, x2);
+    const float32x4_t small = vmulq_f32(x, vfmaq_f32(vdupq_n_f32(1.0f), p, x2));
+    const float32x4_t large = vfmsq_f32(vdupq_n_f32(-1.0f), vdupq_n_f32(2.0f), sigmoidv4(vmulq_f32(x, vdupq_n_f32(2.0f))));
+    const uint32x4_t use_small = vcltq_f32(vabsq_f32(x), vdupq_n_f32(0.625f));
+    return vbslq_f32(use_small, small, large);
+}
+static inline void scalev(float *x, float a, int n) {
+    const float32x4_t av = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), av));
+    for (; i < n; ++i) x[i] *= a;
+}
+static inline void affine_actv(float *out, const float *z, const float *gam, const float *bet, int n, bool use_tanh) {
+    int i = 0;
+#if TCM_FAST_MATH
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t q = vfmaq_f32(vld1q_f32(bet + i), vld1q_f32(gam + i), vld1q_f32(z + i));
+        vst1q_f32(out + i, use_tanh ? tanhv4(q) : sigmoidv4(q));
+    }
+#endif
+    for (; i < n; ++i) {
+        const float q = gam[i] * z[i] + bet[i];
+        out[i] = use_tanh ? tanh_fast(q) : sigm_fast(q);
+    }
+}
+#else
+static inline void scalev(float *x, float a, int n) {
+    for (int i = 0; i < n; ++i) x[i] *= a;
+}
+static inline void affine_actv(float *out, const float *z, const float *gam, const float *bet, int n, bool use_tanh) {
+    for (int i = 0; i < n; ++i) {
+        const float q = gam[i] * z[i] + bet[i];
+        out[i] = use_tanh ? tanh_fast(q) : sigm_fast(q);
+    }
+}
+#endif
+
+static inline void gemm_outer_acc(float * __restrict__ G, const float * __restrict__ A, const float * __restrict__ B,
+                                  int inputs, int outputs, int K, int lda, int ldb, bool reverse_time) {
+    if (K <= 0) return;
+#if TCM_NEON
+    int i0 = 0;
+    for (; i0 + 8 <= inputs; i0 += 8) {
+        int o0 = 0;
+        for (; o0 + 4 <= outputs; o0 += 4) {
+            float *g0 = G + (size_t)(i0 + 0) * outputs + o0;
+            float *g1 = G + (size_t)(i0 + 1) * outputs + o0;
+            float *g2 = G + (size_t)(i0 + 2) * outputs + o0;
+            float *g3 = G + (size_t)(i0 + 3) * outputs + o0;
+            float *g4 = G + (size_t)(i0 + 4) * outputs + o0;
+            float *g5 = G + (size_t)(i0 + 5) * outputs + o0;
+            float *g6 = G + (size_t)(i0 + 6) * outputs + o0;
+            float *g7 = G + (size_t)(i0 + 7) * outputs + o0;
+            float32x4_t acc0 = vld1q_f32(g0), acc1 = vld1q_f32(g1);
+            float32x4_t acc2 = vld1q_f32(g2), acc3 = vld1q_f32(g3);
+            float32x4_t acc4 = vld1q_f32(g4), acc5 = vld1q_f32(g5);
+            float32x4_t acc6 = vld1q_f32(g6), acc7 = vld1q_f32(g7);
+            for (int step = 0; step < K; ++step) {
+                const int t = reverse_time ? K - 1 - step : step;
+                const float *av = A + (size_t)t * lda + i0;
+                const float32x4_t bv = vld1q_f32(B + (size_t)t * ldb + o0);
+                acc0 = vfmaq_f32(acc0, bv, vdupq_n_f32(av[0]));
+                acc1 = vfmaq_f32(acc1, bv, vdupq_n_f32(av[1]));
+                acc2 = vfmaq_f32(acc2, bv, vdupq_n_f32(av[2]));
+                acc3 = vfmaq_f32(acc3, bv, vdupq_n_f32(av[3]));
+                acc4 = vfmaq_f32(acc4, bv, vdupq_n_f32(av[4]));
+                acc5 = vfmaq_f32(acc5, bv, vdupq_n_f32(av[5]));
+                acc6 = vfmaq_f32(acc6, bv, vdupq_n_f32(av[6]));
+                acc7 = vfmaq_f32(acc7, bv, vdupq_n_f32(av[7]));
+            }
+            vst1q_f32(g0, acc0); vst1q_f32(g1, acc1);
+            vst1q_f32(g2, acc2); vst1q_f32(g3, acc3);
+            vst1q_f32(g4, acc4); vst1q_f32(g5, acc5);
+            vst1q_f32(g6, acc6); vst1q_f32(g7, acc7);
+        }
+        for (; o0 < outputs; ++o0) {
+            for (int ii = 0; ii < 8; ++ii) {
+                float acc = G[(size_t)(i0 + ii) * outputs + o0];
+                for (int step = 0; step < K; ++step) {
+                    const int t = reverse_time ? K - 1 - step : step;
+                    acc += A[(size_t)t * lda + i0 + ii] * B[(size_t)t * ldb + o0];
+                }
+                G[(size_t)(i0 + ii) * outputs + o0] = acc;
+            }
+        }
+    }
+    for (; i0 < inputs; ++i0) {
+        for (int o = 0; o < outputs; ++o) {
+            float acc = G[(size_t)i0 * outputs + o];
+            for (int step = 0; step < K; ++step) {
+                const int t = reverse_time ? K - 1 - step : step;
+                acc += A[(size_t)t * lda + i0] * B[(size_t)t * ldb + o];
+            }
+            G[(size_t)i0 * outputs + o] = acc;
+        }
+    }
+#else
+    for (int i = 0; i < inputs; ++i) {
+        for (int o = 0; o < outputs; ++o) {
+            float acc = G[(size_t)i * outputs + o];
+            for (int step = 0; step < K; ++step) {
+                const int t = reverse_time ? K - 1 - step : step;
+                acc += A[(size_t)t * lda + i] * B[(size_t)t * ldb + o];
+            }
+            G[(size_t)i * outputs + o] = acc;
+        }
+    }
+#endif
+}
 }  // namespace lstm_detail
 
 class Lstm {
@@ -1391,6 +1803,7 @@ public:
                 cp.a.assign((size_t)T_ * H_, 0.f);
                 cp.rinv.assign(T_, 1.f);
                 cp.dq.assign(H_, 0.f);
+                cp.dqall.assign((size_t)T_ * H_, 0.f);
                 // group learning rates (embeddings, bias, recurrent, gamma, beta)
                 static const float lr_tab[2][3][5] = {
                     {{0.0175f, 0.005f, 0.050f, 0.001f, 0.011f},
@@ -1410,6 +1823,7 @@ public:
             ly.dh_next.assign(H_, 0.f);
             ly.dc_next.assign(H_, 0.f);
             ly.dh_acc.assign(H_, 0.f);
+            ly.wall.assign((size_t)3 * H_ * ly.D, 0.f);
         }
         NO_ = L_ * H_;
         V_.assign((size_t)256 * NO_, 0.f);
@@ -1422,6 +1836,8 @@ public:
         svb_.assign(256, 0.f);
         probs_.assign((size_t)T_ * 256, 1.0f / 256);
         cat_.assign(NO_, 0.f);
+        hcat_.assign((size_t)T_ * NO_, 0.f);
+        dhout_.assign((size_t)T_ * NO_, 0.f);
         sym_.assign(T_ + 1, 0);
         seq_len_ = 4;
         step_target_ = 12;
@@ -1455,13 +1871,13 @@ private:
         std::vector<float> W, E, b, gam, bet;
         std::vector<float> gW, gE, gb, ggam, gbet;
         std::vector<float> vW, vE, vb, vgam, vbet;
-        std::vector<float> n, a, rinv, dq;
+        std::vector<float> n, a, rinv, dq, dqall;
         float lr[5];
     };
     struct Layer {
         int D = 0;
         Comp comp[3];
-        std::vector<float> in, h, c, cprev, tc, hs, dh_next, dc_next, dh_acc;
+        std::vector<float> in, h, c, cprev, tc, hs, dh_next, dc_next, dh_acc, wall;
     };
     static inline float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -1478,48 +1894,76 @@ private:
             for (int k = 0; k < 3; ++k) {
                 Comp &cp = ly.comp[k];
                 float *z = &cp.n[(size_t)t * H_];
-                for (int i = 0; i < H_; ++i)
-                    z[i] = dotf(&cp.W[(size_t)i * ly.D], u, ly.D) + cp.E[(size_t)i * 256 + sym] + cp.b[i];
+                matvec_rows(z, cp.W.data(), u, H_, ly.D);
+                for (int i = 0; i < H_; ++i) {
+                    z[i] += cp.E[(size_t)i * 256 + sym];
+                    z[i] += cp.b[i];
+                }
                 float ss = 0;
                 for (int i = 0; i < H_; ++i) ss += z[i] * z[i];
                 const float r = std::sqrt((float)H_ / (ss + 1e-12f));
                 cp.rinv[t] = r;
                 float *a = &cp.a[(size_t)t * H_];
-                for (int i = 0; i < H_; ++i) {
-                    z[i] *= r;  // store normalised value
-                    const float q = cp.gam[i] * z[i] + cp.bet[i];
-                    a[i] = (k == 1) ? std::tanh(q) : sigm(q);
-                }
+                scalev(z, r, H_);
+                affine_actv(a, z, cp.gam.data(), cp.bet.data(), H_, k == 1);
             }
             const float *f = &ly.comp[0].a[(size_t)t * H_];
             const float *g = &ly.comp[1].a[(size_t)t * H_];
             const float *o = &ly.comp[2].a[(size_t)t * H_];
             float *tc = &ly.tc[(size_t)t * H_];
             float *hs = &ly.hs[(size_t)t * H_];
-            for (int i = 0; i < H_; ++i) {
+            int i = 0;
+#if TCM_NEON && TCM_FAST_MATH
+            for (; i + 4 <= H_; i += 4) {
+                const float32x4_t fv = vld1q_f32(f + i);
+                const float32x4_t gv = vld1q_f32(g + i);
+                const float32x4_t ov = vld1q_f32(o + i);
+                const float32x4_t cv = vld1q_f32(ly.c.data() + i);
+                const float32x4_t cn = vfmaq_f32(vmulq_f32(cv, fv), gv, vsubq_f32(vdupq_n_f32(1.0f), fv));
+                const float32x4_t tv = tanhv4(cn);
+                vst1q_f32(ly.c.data() + i, cn);
+                vst1q_f32(tc + i, tv);
+                const float32x4_t hv = vmulq_f32(ov, tv);
+                vst1q_f32(ly.h.data() + i, hv);
+                vst1q_f32(hs + i, hv);
+            }
+#endif
+            for (; i < H_; ++i) {
                 ly.c[i] = ly.c[i] * f[i] + g[i] * (1.0f - f[i]);
-                tc[i] = std::tanh(ly.c[i]);
+                tc[i] = tanh_fast(ly.c[i]);
                 ly.h[i] = o[i] * tc[i];
                 hs[i] = ly.h[i];
             }
         }
         for (int l = 0; l < L_; ++l) std::memcpy(&cat_[(size_t)l * H_], layer_[l].h.data(), sizeof(float) * H_);
+        std::memcpy(&hcat_[(size_t)t * NO_], cat_.data(), sizeof(float) * NO_);
         float *pr = &probs_[(size_t)t * 256];
         float mx = -1e30f;
+        matvec_rows(pr, V_.data(), cat_.data(), 256, NO_);
         for (int b = 0; b < 256; ++b) {
-            pr[b] = dotf(&V_[(size_t)b * NO_], cat_.data(), NO_) + vb_[b];
+            pr[b] += vb_[b];
             mx = std::max(mx, pr[b]);
         }
         float s = 0;
         int best = 0;
-        for (int b = 0; b < 256; ++b) {
-            pr[b] = std::exp(pr[b] - mx);
-            s += pr[b];
+        int b = 0;
+#if TCM_NEON && TCM_FAST_MATH
+        for (; b + 4 <= 256; b += 4) {
+            const float32x4_t x = vsubq_f32(vld1q_f32(pr + b), vdupq_n_f32(mx));
+            vst1q_f32(pr + b, expv4(x));
         }
+#endif
+        for (; b < 256; ++b) pr[b] = expf_fast(pr[b] - mx);
+        for (b = 0; b < 256; ++b) s += pr[b];
         const float inv = 1.0f / s;
         float bp = -1;
-        for (int b = 0; b < 256; ++b) {
-            pr[b] *= inv;
+        b = 0;
+#if TCM_NEON
+        const float32x4_t invv = vdupq_n_f32(inv);
+        for (; b + 4 <= 256; b += 4) vst1q_f32(pr + b, vmulq_f32(vld1q_f32(pr + b), invv));
+#endif
+        for (; b < 256; ++b) pr[b] *= inv;
+        for (b = 0; b < 256; ++b) {
             if (pr[b] > bp) {
                 bp = pr[b];
                 best = b;
@@ -1539,16 +1983,7 @@ private:
         // output error at step t: p - onehot
         float *err = &probs_[(size_t)t * 256];
         err[target] -= 1.0f;
-        // output-layer gradients for step t (hidden states at step t)
-        {
-            float hv[1024];
-            for (int l = 0; l < L_; ++l) std::memcpy(hv + l * H_, &layer_[l].hs[(size_t)t * H_], sizeof(float) * H_);
-            for (int b = 0; b < 256; ++b) {
-                const float e = err[b];
-                gvb_[b] += e;
-                axpyf(&gV_[(size_t)b * NO_], e, hv, NO_);
-            }
-        }
+        // output error at step t is complete here; its parameter gradients are batched later.
         if (t == seq_len_ - 1) {
             backward();
             optimise();
@@ -1574,8 +2009,15 @@ private:
             std::fill(layer_[l].dh_next.begin(), layer_[l].dh_next.end(), 0.f);
             std::fill(layer_[l].dc_next.begin(), layer_[l].dc_next.end(), 0.f);
         }
-        std::vector<float> dh(H_), dlow(H_);
+        std::vector<float> dh(H_), dlow(H_), dqcat((size_t)3 * H_), din((size_t)2 * H_);
+#if TCM_ACCELERATE
+        gemm_nn(dhout_.data(), probs_.data(), V_.data(), seq_len_, NO_, 256, 256, NO_, NO_);
+#endif
         for (int t = seq_len_ - 1; t >= 0; --t) {
+#if TCM_ACCELERATE
+            for (int l = 0; l < L_; ++l)
+                std::memcpy(layer_[l].dh_acc.data(), &dhout_[(size_t)t * NO_ + (size_t)l * H_], sizeof(float) * H_);
+#else
             const float *err = &probs_[(size_t)t * 256];
             // gradient into concatenated hidden from the output layer
             for (int l = 0; l < L_; ++l) std::fill(layer_[l].dh_acc.begin(), layer_[l].dh_acc.end(), 0.f);
@@ -1585,6 +2027,7 @@ private:
                 const float *vr = &V_[(size_t)b * NO_];
                 for (int l = 0; l < L_; ++l) axpyf(layer_[l].dh_acc.data(), e, vr + l * H_, H_);
             }
+#endif
             std::fill(dlow.begin(), dlow.end(), 0.f);
             for (int l = L_ - 1; l >= 0; --l) {
                 Layer &ly = layer_[l];
@@ -1594,7 +2037,9 @@ private:
                 const float *o = &ly.comp[2].a[(size_t)t * H_];
                 const float *tc = &ly.tc[(size_t)t * H_];
                 const float *cp = &ly.cprev[(size_t)t * H_];
-                float *dqf = ly.comp[0].dq.data(), *dqg = ly.comp[1].dq.data(), *dqo = ly.comp[2].dq.data();
+                float *dqf = &ly.comp[0].dqall[(size_t)t * H_];
+                float *dqg = &ly.comp[1].dqall[(size_t)t * H_];
+                float *dqo = &ly.comp[2].dqall[(size_t)t * H_];
                 for (int i = 0; i < H_; ++i) {
                     const float dc = ly.dc_next[i] + dh[i] * o[i] * (1.0f - tc[i] * tc[i]);
                     const float df = dc * (cp[i] - g[i]);
@@ -1607,11 +2052,10 @@ private:
                 }
                 std::fill(ly.dh_next.begin(), ly.dh_next.end(), 0.f);
                 if (l > 0) std::fill(dlow.begin(), dlow.end(), 0.f);
-                const float *u = &ly.in[(size_t)t * ly.D];
                 const int sym = sym_[t];
                 for (int k = 0; k < 3; ++k) {
                     Comp &cpn = ly.comp[k];
-                    float *dq = cpn.dq.data();
+                    float *dq = &cpn.dqall[(size_t)t * H_];
                     const float *nrm = &cpn.n[(size_t)t * H_];
                     // RMSNorm + affine backward
                     float dot = 0;
@@ -1627,19 +2071,66 @@ private:
                         const float d = dq[i];
                         cpn.gb[i] += d;
                         cpn.gE[(size_t)i * 256 + sym] += d;
+                    }
+#if !TCM_ACCELERATE
+                    for (int i = 0; i < H_; ++i) {
+                        const float d = dq[i];
                         const float *wr = &cpn.W[(size_t)i * ly.D];
-                        axpyf(&cpn.gW[(size_t)i * ly.D], d, u, ly.D);
                         if (t > 0) axpyf(ly.dh_next.data(), d, wr, H_);
                         if (l > 0) axpyf(dlow.data(), d, wr + H_, H_);
                     }
+#endif
                 }
+#if TCM_ACCELERATE
+                for (int k = 0; k < 3; ++k)
+                    std::memcpy(&dqcat[(size_t)k * H_], &ly.comp[k].dqall[(size_t)t * H_], sizeof(float) * H_);
+                matvec_trans_acc(din.data(), ly.wall.data(), dqcat.data(), 3 * H_, ly.D, ly.D, false);
+                if (t > 0) std::memcpy(ly.dh_next.data(), din.data(), sizeof(float) * H_);
+                if (l > 0) std::memcpy(dlow.data(), din.data() + H_, sizeof(float) * H_);
+#endif
+            }
+        }
+        gemm_tn_acc(gV_.data(), probs_.data(), hcat_.data(), 256, NO_, seq_len_, 256, NO_, NO_);
+        for (int t = 0; t < seq_len_; ++t) {
+            const float *err = &probs_[(size_t)t * 256];
+            for (int b = 0; b < 256; ++b) gvb_[b] += err[b];
+        }
+        for (int l = 0; l < L_; ++l) {
+            Layer &ly = layer_[l];
+            for (int k = 0; k < 3; ++k) {
+                Comp &cpn = ly.comp[k];
+                gemm_tn_acc(cpn.gW.data(), cpn.dqall.data(), ly.in.data(), H_, ly.D, seq_len_, H_, ly.D, ly.D);
             }
         }
     }
     static inline void rmsprop(std::vector<float> &w, std::vector<float> &g, std::vector<float> &v, float lr, float beta2) {
         const float eps = 1e-6f;
         const size_t n = w.size();
-        for (size_t i = 0; i < n; ++i) {
+        size_t i = 0;
+#if TCM_NEON
+        const float32x4_t beta = vdupq_n_f32(beta2);
+        const float32x4_t one_minus = vdupq_n_f32(1.0f - beta2);
+        const float32x4_t lrv = vdupq_n_f32(lr);
+        const float32x4_t epsv = vdupq_n_f32(eps);
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (; i + 8 <= n; i += 8) {
+            float32x4_t g0 = vld1q_f32(g.data() + i);
+            float32x4_t g1 = vld1q_f32(g.data() + i + 4);
+            const float32x4_t v0 = vld1q_f32(v.data() + i);
+            const float32x4_t v1 = vld1q_f32(v.data() + i + 4);
+            const float32x4_t vn0 = vfmaq_f32(vmulq_f32(v0, beta), vmulq_f32(g0, g0), one_minus);
+            const float32x4_t vn1 = vfmaq_f32(vmulq_f32(v1, beta), vmulq_f32(g1, g1), one_minus);
+            vst1q_f32(v.data() + i, vn0);
+            vst1q_f32(v.data() + i + 4, vn1);
+            const float32x4_t upd0 = vdivq_f32(vmulq_f32(lrv, g0), vaddq_f32(vsqrtq_f32(vn0), epsv));
+            const float32x4_t upd1 = vdivq_f32(vmulq_f32(lrv, g1), vaddq_f32(vsqrtq_f32(vn1), epsv));
+            vst1q_f32(w.data() + i, vsubq_f32(vld1q_f32(w.data() + i), upd0));
+            vst1q_f32(w.data() + i + 4, vsubq_f32(vld1q_f32(w.data() + i + 4), upd1));
+            vst1q_f32(g.data() + i, zero);
+            vst1q_f32(g.data() + i + 4, zero);
+        }
+#endif
+        for (; i < n; ++i) {
             const float gv = g[i];
             const float vn = v[i] * beta2 + (1.0f - beta2) * gv * gv;
             v[i] = vn;
@@ -1656,15 +2147,18 @@ private:
         }
         float lrs = 1.0f / std::sqrt(cfg_.lr_decay * (float)iters_ + 1.0f);
         lrs = std::max(lrs, cfg_.lr_final) * cfg_.lr_scale;
-        for (int l = 0; l < L_; ++l)
+        for (int l = 0; l < L_; ++l) {
+            Layer &ly = layer_[l];
             for (int k = 0; k < 3; ++k) {
-                Comp &cp = layer_[l].comp[k];
+                Comp &cp = ly.comp[k];
                 rmsprop(cp.E, cp.gE, cp.vE, cp.lr[0] * lrs, beta2);
                 rmsprop(cp.b, cp.gb, cp.vb, cp.lr[1] * lrs, beta2);
                 rmsprop(cp.W, cp.gW, cp.vW, cp.lr[2] * lrs, beta2);
                 rmsprop(cp.gam, cp.ggam, cp.vgam, cp.lr[3] * lrs, beta2);
                 rmsprop(cp.bet, cp.gbet, cp.vbet, cp.lr[4] * lrs, beta2);
+                std::memcpy(&ly.wall[(size_t)k * H_ * ly.D], cp.W.data(), sizeof(float) * cp.W.size());
             }
+        }
         rmsprop(V_, gV_, sV_, 0.018f * lrs, beta2);
         rmsprop(vb_, gvb_, svb_, 0.018f * lrs, beta2);
     }
@@ -1686,13 +2180,109 @@ private:
     int H_ = 0, L_ = 0, T_ = 0, NO_ = 0;
     std::vector<Layer> layer_;
     std::vector<float> V_, vb_, gV_, gvb_, sV_, svb_;
-    std::vector<float> probs_, cat_, tree_;
+    std::vector<float> probs_, cat_, hcat_, dhout_, tree_;
     std::vector<int> sym_;
     const float *cur_ = nullptr;
     int seq_len_ = 4, step_target_ = 12, step_counter_ = 0, spos_ = 0;
     uint64_t iters_ = 1;
     int ebyte_ = 0;
     bool have_pred_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// Dynamic Markov coding bit-graph expert.
+// ---------------------------------------------------------------------------
+struct DmcNode {
+    uint32_t nx0 = 0, nx1 = 0;
+    uint16_t c0 = 0, c1 = 0;
+};
+static_assert(sizeof(DmcNode) == 12);
+
+class DmcModel {
+public:
+    explicit DmcModel(int node_bits = 20) : nodes_((size_t)1 << node_bits) { reset_graph(); }
+    inline void prepare_byte() {
+        if ((extra_ >> 7) > nodes_.size()) reset_graph();
+    }
+    inline int p12() const {
+        const DmcNode &n = nodes_[curr_];
+        if (n.c0 == n.c1) return 2048;
+        const uint32_t n0 = n.c0 + 1u;
+        const uint32_t n1 = n.c1 + 1u;
+        return (int)((n1 << 12) / (n0 + n1));
+    }
+    inline void update_bit(int bit) {
+        const uint32_t curr = curr_;
+        DmcNode &cur = nodes_[curr];
+        const uint32_t old0 = cur.c0, old1 = cur.c1;
+        const uint32_t n = bit ? old1 : old0;
+        cur.c0 = (uint16_t)((((old0 << 6) - old0) >> 6) + ((1 - bit) << 10));
+        cur.c1 = (uint16_t)((((old1 << 6) - old1) >> 6) + ((uint32_t)bit << 10));
+        constexpr uint32_t clone_t0 = 3 * 1024u;
+        constexpr uint32_t clone_t1 = 3 * 1024u;
+        if (n > clone_t0) {
+            const uint32_t next = bit ? cur.nx1 : cur.nx0;
+            const uint32_t target0 = nodes_[next].c0;
+            const uint32_t target1 = nodes_[next].c1;
+            const uint32_t nn = target0 + target1;
+            if (nn > n + clone_t1) {
+                if (top_ < nodes_.size()) {
+                    const uint32_t clone0 = (uint32_t)((uint64_t)target0 * n / nn);
+                    const uint32_t clone1 = (uint32_t)((uint64_t)target1 * n / nn);
+                    nodes_[top_].c0 = (uint16_t)clone0;
+                    nodes_[top_].c1 = (uint16_t)clone1;
+                    nodes_[top_].nx0 = nodes_[next].nx0;
+                    nodes_[top_].nx1 = nodes_[next].nx1;
+                    nodes_[next].c0 = (uint16_t)(target0 - clone0);
+                    nodes_[next].c1 = (uint16_t)(target1 - clone1);
+                    if (bit) cur.nx1 = (uint32_t)top_;
+                    else cur.nx0 = (uint32_t)top_;
+                    ++top_;
+                    if (threshold_ < 8192) {
+                        ++threshold_fine_;
+                        threshold_ = threshold_fine_ >> 11;
+                    }
+                } else {
+                    reset_graph();
+                    update_bit(bit);
+                    return;
+                }
+            }
+        }
+        curr_ = bit ? nodes_[curr].nx1 : nodes_[curr].nx0;
+    }
+
+private:
+    void reset_graph() {
+        constexpr int TREE_NODES = 255;
+        constexpr int INITIAL_TREES = 256;
+        top_ = 0;
+        curr_ = 0;
+        threshold_ = 128;
+        threshold_fine_ = threshold_ << 11;
+        extra_ = 0;
+        for (int tree = 0; tree < INITIAL_TREES; ++tree) {
+            for (int i = 0; i < TREE_NODES; ++i) {
+                const size_t idx = top_;
+                if (i < 127) {
+                    nodes_[idx].nx0 = (uint32_t)(top_ + i + 1);
+                    nodes_[idx].nx1 = (uint32_t)(top_ + i + 2);
+                } else {
+                    const int leaf = i - 127;
+                    const uint32_t linked_root = (uint32_t)(leaf * 2 * TREE_NODES);
+                    nodes_[idx].nx0 = linked_root;
+                    nodes_[idx].nx1 = linked_root + TREE_NODES;
+                }
+                nodes_[idx].c0 = 2048;
+                nodes_[idx].c1 = 2048;
+                ++top_;
+            }
+        }
+    }
+    std::vector<DmcNode> nodes_;
+    size_t top_ = 0;
+    uint32_t curr_ = 0;
+    uint32_t threshold_ = 0, threshold_fine_ = 0, extra_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1714,6 +2304,9 @@ enum : uint32_t {
     F_GROUP = 1u << 12,  // collapsed character-group sequences + chart contexts
     F_WORD2 = 1u << 13,  // token-history, opener, group and paragraph/line contexts
     F_MIXY = 1u << 14,   // further mixer weight-set selectors
+    F_PPM = 1u << 15,    // exact suffix-context PPMd-style byte expert
+    F_SPARSEX = 1u << 16, // sparse associative byte-logit memory expert
+    F_DMC = 1u << 17,     // dynamic Markov bit-graph expert
 };
 
 struct Params {
@@ -1731,6 +2324,8 @@ struct Params {
     int sse_fast = 127;
     uint32_t cal_prior = 1024;
     int m3_lr1hi = 24, m3_lr1lo = 8, m3_lr2hi = 8, m3_lr2lo = 4, m3_lr3hi = 4, m3_lr3lo = 4;
+    int sparse_obits = 13, sparse_wbits = 13;
+    float sparse_lr = 0.12f;
 };
 
 // Unicode-aware word-character test for the byte stream: ASCII alnum, '_' and
@@ -1747,6 +2342,11 @@ static inline bool utf8_lead_is_symbol(int lead, int second) {
     }
     return false;
 }
+
+// Order-12 exact suffix-context PPMd expert used as a mixer lane.  Template
+// arguments are explicit so this model is identical in the standalone tool and
+// in the combined product binary regardless of unrelated fusion defaults.
+using TcmPpmd = ppmdtrie::PpmdTrie<12, size_t(256) * 1024u * 1024u, 1, 0, 1, 1, 1>;
 
 class Predictor {
 public:
@@ -1770,6 +2370,9 @@ public:
         ind2_.assign(65536, 0);
         ind3_.assign(1 << 20, 0);
         windx_.assign(1 << 18, 0);
+        if (f_ & F_PPM) ppmd_.reset(new TcmPpmd(buf));
+        if (f_ & F_SPARSEX) sparsex_.init(prm.sparse_obits, prm.sparse_wbits, prm.sparse_lr);
+        if (f_ & F_DMC) dmc_.reset(new DmcModel());
         if (f_ & F_LSTM) {
             Lstm::Cfg lc;
             lc.layers = prm.lstm_layers;
@@ -1788,7 +2391,9 @@ public:
                 lstm_.init(lc);
             }
         }
-        const int nin = 1 + (norders_ + nW_ + nX_) * ContextMap::INPUTS + 8 + MatchModel::INPUTS + ((f_ & F_LSTM) ? 4 : 0);
+        const int nin = 1 + (norders_ + nW_ + nX_) * ContextMap::INPUTS + 8 + MatchModel::INPUTS +
+                        ((f_ & F_LSTM) ? 4 : 0) + ((f_ & F_PPM) ? 4 : 0) + ((f_ & F_SPARSEX) ? SparseByteExpert::INPUTS : 0) +
+                        ((f_ & F_DMC) ? 1 : 0);
         if (f_ & F_LSTM) {
             lapm1_.init(65536, 255);
             lapm2_.init(4096, 1023);
@@ -1814,7 +2419,7 @@ public:
         nsets_ = (int)sets.size();
         if (f_ & F_MIX3) {
             Mixer3::Cfg mc;
-            mc.npromote = 1 + ((f_ & F_LSTM) ? 1 : 0);
+            mc.npromote = 1 + ((f_ & F_LSTM) ? 1 : 0) + ((f_ & F_PPM) ? 1 : 0) + ((f_ & F_SPARSEX) ? 1 : 0) + ((f_ & F_DMC) ? 1 : 0);
             mc.l3_rows = 32;
             mc.lr1_hi = prm.m3_lr1hi;
             mc.lr1_lo = prm.m3_lr1lo;
@@ -1873,6 +2478,33 @@ public:
         m.add((ps - 2048) >> 2);
         m.add((pf - 2048) >> 2);
         mm_.mix(m, bpos_, c0_);
+        int ppm_st = 0;
+        if (f_ & F_PPM) {
+            const int pp = ppmd_->bit_p12(bpos_, c0_);
+            ppm_st = stretch(pp);
+            const uint32_t conf = ppmd_->max_leaf_q12();
+            const int depth = (int)std::min<uint32_t>(ppmd_->last_max_depth(), 12);
+            const int scaled = (int)(((int64_t)ppm_st * (int)conf) / 2048);
+            m.add(ppm_st);
+            m.add((pp - 2048) >> 2);
+            m.add(std::clamp(scaled, -4095, 4095));
+            m.add((depth - 4) * 256);
+        }
+        int sparse_st = 0;
+        if (f_ & F_SPARSEX) {
+            const int sp = sparsex_.p12(c0_);
+            sparse_st = stretch(sp);
+            const uint32_t conf = sparsex_.max_leaf_q12();
+            const int scaled = (int)(((int64_t)sparse_st * (int)conf) / 2048);
+            m.add(sparse_st);
+            m.add((sp - 2048) >> 2);
+            m.add(std::clamp(scaled, -4095, 4095));
+            m.add((int)conf - 2048);
+        }
+        if (f_ & F_DMC) {
+            const int dp = dmc_->p12();
+            m.add(dp == 2048 ? 0 : stretch(dp));
+        }
         int lstm_st = 0;
         if (f_ & F_LSTM) {
             const int lp = prm_.lstm_ver == 2 ? lstm2_.p12(c0_) : lstm_.p12(c0_);
@@ -1890,6 +2522,8 @@ public:
         if constexpr (std::is_same_v<MX, Mixer3>) {
             m.promote(mm_.lenq() ? (mm_.expected_bit() ? 1 : -1) * std::min(mm_.lenq() * 128, 2047) : 0);
             if (f_ & F_LSTM) m.promote(lstm_st);
+            if (f_ & F_PPM) m.promote(ppm_st);
+            if (f_ & F_SPARSEX) m.promote(sparse_st);
         }
         const int lq = mm_.lenq();
         const int eb = lq ? mm_.expected_bit() : 0;
@@ -2010,6 +2644,7 @@ public:
         }
         o0_.update(y);
         o1_.update(y);
+        if (f_ & F_DMC) dmc_->update_bit(y);
         // misprediction history for SSE
         mm_.update(y);
         const int c0n = (c0_ << 1) | y;
@@ -2043,6 +2678,8 @@ public:
 private:
     inline void end_byte(int c) {
         // byte-level misprediction history (was the byte predicted by the match model?)
+        if (f_ & F_PPM) ppmd_->update(pos_ - 1, (uint8_t)c);
+        if (f_ & F_SPARSEX) sparsex_.update(c);
         c4_ = (c4_ << 8) | (uint32_t)c;
         c8_ = (c8_ << 8) | (uint64_t)c;
         c3_ = c2_;
@@ -2222,6 +2859,43 @@ private:
         wlen_ = 0;
     }
     inline void nest_byte(int c) {
+        // Generic markup state: remember a small stack of tag-name hashes and
+        // the most recent attribute-like key.  It is deliberately syntax-only
+        // and has no fixed tag or vocabulary table.
+        if (in_tag_) {
+            if (tag_reading_) {
+                if (c == '/' && tag_len_ == 0) tag_closing_ = true;
+                else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c >= 128) {
+                    int lc = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+                    tag_token_ = hcomb(tag_token_ + 0x43, (uint64_t)lc);
+                    if (tag_len_ < 63) ++tag_len_;
+                } else tag_reading_ = false;
+            } else {
+                if (c == ' ' || c == '\t' || c == '\n') {
+                    attr_token_ = 0;
+                    attr_len_ = 0;
+                    attr_reading_ = true;
+                } else if (attr_reading_ && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) {
+                    int lc = (c >= 'A' && c <= 'Z') ? c + 32 : c;
+                    attr_token_ = hcomb(attr_token_ + 0x45, (uint64_t)lc);
+                    if (attr_len_ < 31) ++attr_len_;
+                } else if (c == '=' && attr_len_ > 0) {
+                    attr_hash_ = attr_token_;
+                    attr_reading_ = false;
+                } else if (c == '"' || c == 39) attr_reading_ = false;
+                if (c == '/') tag_selfclose_ = true;
+            }
+            if (c == '>') {
+                if (tag_closing_) {
+                    if (tag_depth_ > 0) --tag_depth_;
+                } else if (!tag_selfclose_ && tag_len_ > 0 && tag_depth_ < 31) {
+                    tag_stack_[tag_depth_++] = tag_token_;
+                }
+                cur_tag_ = tag_depth_ > 0 ? tag_stack_[tag_depth_ - 1] : 0;
+                parent_tag_ = tag_depth_ > 1 ? tag_stack_[tag_depth_ - 2] : 0;
+                in_tag_ = false;
+            }
+        }
         int cls = 0;
         switch (c) {
             case '(': cls = 1; break;
@@ -2232,6 +2906,17 @@ private:
         }
         if (c == 0x9F && c2_ == 0xE2) cls = 0;  // handled via UTF-8 below
         if (c == 0xA8 && c2_ == 0x9F && c3_ == 0xE2) cls = 5;  // U+27E8 '⟨'
+        if (c == '<' && !in_tag_) {
+            in_tag_ = true;
+            tag_reading_ = true;
+            tag_closing_ = false;
+            tag_selfclose_ = false;
+            tag_token_ = 0;
+            tag_len_ = 0;
+            attr_token_ = 0;
+            attr_len_ = 0;
+            attr_reading_ = false;
+        }
         if (cls) {
             if (depth_ < 31) {
                 stack_[depth_] = (uint8_t)cls;
@@ -2262,6 +2947,7 @@ private:
     inline void begin_byte() {
         c0_ = 1;
         bpos_ = 0;
+        if (f_ & F_DMC) dmc_->prepare_byte();
         const uint32_t pos = pos_;
         for (int i = 0; i < norders_; ++i) {
             const int k = orders_[i];
@@ -2427,6 +3113,35 @@ private:
             cmX_.set(k++, H(81, eb, c1_, lq));
             cmX_.set(k++, H(82, eb, c4_ & 0xffff));
         }
+        if (f_ & F_SPARSEX) {
+            uint64_t cf = 0;
+            for (int i = 0; i < 6; ++i) {
+                uint32_t b = (uint32_t)((c8_ >> (8 * i)) & 255u);
+                if (b >= 'A' && b <= 'Z') b += 32;
+                cf |= (uint64_t)b << (8 * i);
+            }
+            const uint32_t om = (1u << prm_.sparse_obits) - 1u;
+            const uint32_t wm = (1u << prm_.sparse_wbits) - 1u;
+            uint32_t sid[SparseByteExpert::FEATURES];
+            sid[0] = (uint32_t)c1_;
+            sid[1] = (uint32_t)(c1_ | (c2_ << 8));
+            sid[2] = (uint32_t)hmix((c8_ & 0xffffffu) ^ 0x6a09e667u) & om;
+            sid[3] = (uint32_t)hmix((c8_ & 0xffffffffu) ^ 0xbb67ae85u) & om;
+            sid[4] = (uint32_t)hmix((c8_ & 0xffffffffffULL) ^ 0x3c6ef372u) & om;
+            sid[5] = (uint32_t)hmix((c8_ & 0xffffffffffffULL) ^ 0xa54ff53au) & om;
+            sid[6] = (uint32_t)hmix(c8_ ^ 0x510e527fULL) & om;
+            sid[7] = (uint32_t)hmix((cf & 0xffffffffu) ^ 0x1f83d9abu) & om;
+            sid[8] = (uint32_t)hmix((cf & 0xffffffffffffULL) ^ 0x5be0cd19u) & om;
+            sid[9] = (uint32_t)H(601, w0_, (uint64_t)std::min(wlen_, 15)) & wm;
+            sid[10] = (uint32_t)H(602, w1_, (uint64_t)(w0_ == 0 ? 1 : 0)) & wm;
+            sid[11] = (uint32_t)H(603, w0_, w1_) & wm;
+            sid[12] = (uint32_t)H(604, w0_, w2_) & wm;
+            sid[13] = (uint32_t)H(605, nest_hash_, (uint64_t)depth_, (uint64_t)top_open_cls_, (uint64_t)in_quote_) & wm;
+            sid[14] = (uint32_t)H(606, line_first_word_, (uint64_t)col_bucket(pos - last_nl_), (uint64_t)std::min(indent_, 31), cmask_ & 0x1ff) & wm;
+            sid[15] = (uint32_t)H(607, (uint64_t)(mm_.expected_byte() + 1), (uint64_t)std::min(mm_.lenq(), 15), (uint64_t)c1_) & wm;
+            sparsex_.prepare(sid, SparseByteExpert::FEATURES);
+        }
+        if (f_ & F_PPM) ppmd_->prepare(pos);
         cmN_.begin_byte();
         cmW_.begin_byte();
         if (nX_) cmX_.begin_byte();
@@ -2447,6 +3162,9 @@ private:
     ContextMap cmN_, cmW_, cmX_;
     DualRate o0_, o1_;
     MatchModel mm_;
+    std::unique_ptr<TcmPpmd> ppmd_;
+    std::unique_ptr<DmcModel> dmc_;
+    SparseByteExpert sparsex_;
     Lstm lstm_;
     Lstm2 lstm2_;
     APM2 lapm1_, lapm2_;
@@ -2471,6 +3189,10 @@ private:
     int indent_ = 0, prev_indent_ = 0;
     bool in_indent_ = true;
     int depth_ = 0, top_open_cls_ = 0, in_quote_ = 0;
+    bool in_tag_ = false, tag_reading_ = false, tag_closing_ = false, tag_selfclose_ = false, attr_reading_ = false;
+    int tag_len_ = 0, attr_len_ = 0, tag_depth_ = 0;
+    uint64_t tag_token_ = 0, attr_token_ = 0, attr_hash_ = 0, cur_tag_ = 0, parent_tag_ = 0;
+    uint64_t tag_stack_[31]{};
     uint8_t stack_[32] = {};
     uint32_t stack_pos_[32] = {};
     int miss3_ = 0;
@@ -2591,12 +3313,12 @@ inline bool decompress(const uint8_t *cmp, size_t cn, uint8_t *out, uint32_t n, 
 // Container used by pipr --mode max: "PTCM" | ver | lstm L | lstm H (u16) |
 // lstm T (u16) | raw size (u64) | arithmetic-coded payload.
 // ---------------------------------------------------------------------------
-static constexpr uint8_t CONTAINER_VERSION = 1;
+static constexpr uint8_t CONTAINER_VERSION = 2;
 
 inline Params max_profile(uint64_t raw_size, int lstm_layers, int lstm_hidden, int lstm_horizon) {
     Params p;
     p.feat = F_WORDX | F_IND | F_SPARSE | F_NEST | F_LINE | F_MMX | F_MIXX | F_LSTM | F_MIX3 | F_TEXTX |
-             F_GROUP | F_WORD2 | F_MIXY;
+             F_GROUP | F_WORD2 | F_MIXY | F_PPM;
     int hb = 16;
     while (hb < 22 && ((uint64_t)1 << hb) < raw_size * 4) ++hb;
     p.cm_log2 = hb;
@@ -2651,8 +3373,8 @@ inline bool text_like(const uint8_t *d, size_t n) {
     return bad * 200 <= n && good * 100 >= n * 97;
 }
 
-inline std::vector<uint8_t> container_compress(const uint8_t *in, size_t n, int lstm_layers = 1,
-                                               int lstm_hidden = 96, int lstm_horizon = 40) {
+inline std::vector<uint8_t> container_compress(const uint8_t *in, size_t n, int lstm_layers = 2,
+                                               int lstm_hidden = 160, int lstm_horizon = 64) {
     std::vector<uint8_t> out;
     out.insert(out.end(), {'P', 'T', 'C', 'M', CONTAINER_VERSION, (uint8_t)lstm_layers});
     out.push_back((uint8_t)(lstm_hidden & 255));
