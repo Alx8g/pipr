@@ -412,6 +412,29 @@ public:
         return std::clamp(r, 1, 4095);
     }
 
+    // Probability of the most likely next byte (Q12), from the prepared tree.
+    inline uint32_t max_leaf_q12() const noexcept {
+        const uint64_t total = (uint64_t)tree_[1] + (uint64_t)uniform_mass_ * 256u;
+        if (total == 0) return 16;
+        uint32_t m = 0;
+        for (int i = 256; i < 512; ++i) m = tree_[i] > m ? tree_[i] : m;
+        return (uint32_t)((((uint64_t)m + uniform_mass_) * 4096u) / total);
+    }
+
+    // (Q12 probability << 8) | symbol of the most likely next byte.
+    inline uint32_t max_leaf_packed() const noexcept {
+        const uint64_t total = (uint64_t)tree_[1] + (uint64_t)uniform_mass_ * 256u;
+        if (total == 0) return 16u << 8;
+        uint32_t m = 0;
+        for (int i = 256; i < 512; ++i) m = tree_[i] > m ? tree_[i] : m;
+        int s = 0;
+        if (m != 0) {
+            while (tree_[256 + s] != m) ++s;
+        }
+        const uint32_t q = (uint32_t)((((uint64_t)m + uniform_mass_) * 4096u) / total);
+        return (q << 8) | (uint32_t)s;
+    }
+
     double byte_probability(uint8_t sym) const noexcept {
         const uint64_t explicit_sum = tree_[1];
         const uint64_t total = explicit_sum + (uint64_t)uniform_mass_ * 256u;
