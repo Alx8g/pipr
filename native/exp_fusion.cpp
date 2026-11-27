@@ -25,6 +25,9 @@
 #include <vector>
 
 #include "nctr_codec.hpp"
+#include "pipr_gif.hpp"
+#include "pipr_idximg.hpp"
+#include "pipr_zipfix.hpp"
 
 #ifndef FUS_TRIE_ENABLE
 #define FUS_TRIE_ENABLE 1
@@ -836,6 +839,15 @@
 #include "pipr_neural.hpp"
 
 namespace pipr_fusion {
+#ifdef PIPR_COST_DUMP
+inline double g_cost_acc = 0.0;
+inline FILE *g_cost_fp = nullptr;
+inline void cost_dump_rec(uint32_t pos, uint8_t cls) {
+    if (!g_cost_fp) { const char *e = std::getenv("PIPR_COST_DUMP"); g_cost_fp = std::fopen(e ? e : "/tmp/pipr_cost.bin", "wb"); }
+    float c = (float)g_cost_acc; g_cost_acc = 0.0;
+    std::fwrite(&pos, 4, 1, g_cost_fp); std::fwrite(&cls, 1, 1, g_cost_fp); std::fwrite(&c, 4, 1, g_cost_fp);
+}
+#endif
 
 static constexpr uint32_t MAGIC = 0x52504950u; // "PIPR"
 static constexpr uint8_t FORMAT_VERSION = 8;
@@ -6726,6 +6738,9 @@ public:
     explicit RangeEncoder(std::vector<uint8_t> &out) : out_(out) {}
 
     inline void encode(int bit, uint16_t p16) noexcept {
+#ifdef PIPR_COST_DUMP
+        { double pp = (p16 + 0.5) / 65536.0; g_cost_acc += -std::log2(bit ? pp : 1.0 - pp); }
+#endif
         uint32_t xmid = x1_ + (uint32_t)(((uint64_t)(x2_ - x1_) * p16) >> 16);
         if (bit) {
             x2_ = xmid;
@@ -12841,6 +12856,9 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
         pred.start_byte(pos);
         uint8_t b = in[pos];
         encode_byte_dispatch(pred, enc, b);
+#ifdef PIPR_COST_DUMP
+        cost_dump_rec(pos, 255);
+#endif
         pred.finish_byte(b);
     }
     enc.finish();
@@ -13501,6 +13519,9 @@ public:
         if (use_virtual_ && nctr_uses_virtual_context(cls)) primed = prime_virtual(saved, cls);
         pred_.start_byte((uint32_t)pos_);
         encode_byte_dispatch(pred_, enc_, v);
+#ifdef PIPR_COST_DUMP
+        cost_dump_rec((uint32_t)pos_, (uint8_t)cls);
+#endif
         work_[pos_] = v;
         pred_.finish_byte(v);
         if (primed) std::memcpy(work_ + pos_ - primed, saved.data(), primed);
@@ -13542,6 +13563,25 @@ public:
 
     inline void transfer_bits(uint32_t v, unsigned width) {
         for (unsigned i = 0; i < width; ++i) enc_.encode((int)((v >> i) & 1u), 32768);
+    }
+
+    // Palette-index raster coded by the dedicated 2D model (not part of the
+    // byte-context stream, so pos_ does not advance).
+    inline void transfer_plane(const uint8_t *pix, uint32_t w, uint32_t h) {
+        if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
+        pix_->begin_image(w, h);
+        const size_t n = (size_t)w * h;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t v = pix[i];
+            for (int b = 7; b >= 0; --b) {
+                const int bit = (v >> b) & 1;
+                enc_.encode(bit, pix_->predict());
+                pix_->update(bit);
+            }
+#ifdef PIPR_COST_DUMP
+            cost_dump_rec(0xffffffffu, 10);
+#endif
+        }
     }
 
     void finish() { enc_.finish(); }
@@ -13609,6 +13649,7 @@ private:
     uint8_t current_len_control_ = 255;
     Predictor pred_;
     RangeEncoder enc_;
+    std::unique_ptr<pipr_idximg::PixelModel> pix_;
 };
 
 class NctrDecoderIo {
@@ -13669,6 +13710,21 @@ public:
         uint32_t v = 0;
         for (unsigned i = 0; i < width; ++i) v |= (uint32_t)dec_.decode(32768) << i;
         return v;
+    }
+
+    inline void transfer_plane(uint8_t *out, uint32_t w, uint32_t h) {
+        if (!pix_) pix_ = std::make_unique<pipr_idximg::PixelModel>();
+        pix_->begin_image(w, h);
+        const size_t n = (size_t)w * h;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t v = 0;
+            for (int b = 0; b < 8; ++b) {
+                const int bit = dec_.decode(pix_->predict());
+                pix_->update(bit);
+                v = (v << 1) | (uint32_t)bit;
+            }
+            out[i] = (uint8_t)v;
+        }
     }
 
     size_t pos() const noexcept { return pos_; }
@@ -13735,6 +13791,7 @@ private:
     uint8_t current_len_control_ = 255;
     Predictor pred_;
     RangeDecoder dec_;
+    std::unique_ptr<pipr_idximg::PixelModel> pix_;
 };
 
 static inline void nctr_emit_byte(NctrEncoderIo &io, uint8_t b, NctrByteClass cls) {
@@ -13833,7 +13890,9 @@ static inline void nctr_length_to_symbol(uint16_t length, bool alias284, uint16_
 }
 
 static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr::ZipMember> &members, bool direct_extra_bits) {
-    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '8'};
+    // v9: per-member form (0 parsed tokens, 1 predictive raw, 2 predictive GIF);
+    // predictive members omit the derivable compressed size and block layout.
+    static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '9'};
     for (uint8_t b : magic) nctr_emit_byte(io, b, NctrByteClass::Metadata);
     nctr_emit_uv(io, members.size(), NctrByteClass::Metadata);
     std::vector<size_t> extended_indices;
@@ -13872,6 +13931,29 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
             nctr_emit_uv(io, m.data_start - previous_start, NctrByteClass::Metadata);
         }
         previous_start = m.data_start;
+        if (nctr::is_predictive_deflate_parse(m.parse)) {
+            const uint8_t preset = (uint8_t)m.parse.blocks[0].stored_pad_bits.size();
+            const std::vector<uint8_t> output = nctr::predictive_output_bytes(m.parse);
+            pipr_gif::Split gs;
+            const bool gif = pipr_gif::is_gif(output.data(), output.size()) &&
+                             pipr_gif::split(output.data(), output.size(), gs);
+            nctr_emit_uv(io, gif ? 2 : 1, NctrByteClass::Metadata);
+            nctr_emit_byte(io, preset, NctrByteClass::Metadata);
+            if (gif) {
+                nctr_emit_uv(io, gs.skeleton.size(), NctrByteClass::Metadata);
+                io.begin_member(0, gs.skeleton.size());
+                for (uint8_t x : gs.skeleton) nctr_emit_byte(io, x, NctrByteClass::StoredOutput);
+                io.end_member();
+                for (const pipr_gif::ImageInfo &im : gs.images) io.transfer_plane(gs.pixels.data() + im.pix_off, im.w, im.h);
+            } else {
+                nctr_emit_uv(io, output.size(), NctrByteClass::Metadata);
+                io.begin_member(m.png_row_bytes, output.size());
+                for (uint8_t x : output) nctr_emit_byte(io, x, NctrByteClass::StoredOutput);
+                io.end_member();
+            }
+            continue;
+        }
+        nctr_emit_uv(io, 0, NctrByteClass::Metadata);
         nctr_emit_uv(io, m.compressed_size, NctrByteClass::Metadata);
         nctr_emit_uv(io, m.uncompressed_size, NctrByteClass::Metadata);
         io.begin_member(m.png_row_bytes, m.uncompressed_size);
@@ -13943,13 +14025,17 @@ static void nctr_encode_logical_events(NctrEncoderIo &io, const std::vector<nctr
     for (uint8_t b : stored_pad_writer.to_bytes()) nctr_emit_byte(io, b, NctrByteClass::PackedBits);
 }
 
-static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io, bool direct_extra_bits) {
+static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io, bool direct_extra_bits, bool &v9) {
     static constexpr char magic[8] = {'N', 'C', 'T', 'R', 'X', '0', '0', '8'};
+    v9 = false;
     for (int i = 0; i < 8; ++i) {
-        if (nctr_read_byte(io, NctrByteClass::Metadata) != (uint8_t)magic[i]) {
+        const uint8_t got = nctr_read_byte(io, NctrByteClass::Metadata);
+        if (i == 7 && got == (uint8_t)'9') { v9 = true; continue; }
+        if (got != (uint8_t)magic[i]) {
             throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR logical magic");
         }
     }
+    std::vector<uint8_t> predictive_member;
     uint64_t nmembers = nctr_read_uv(io, NctrByteClass::Metadata);
     if (nmembers > 100000) throw nctr::Error(nctr::ErrorKind::Resource, "too many NCTR members");
     std::vector<nctr::ZipMember> members;
@@ -13991,10 +14077,59 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
         }
         nctr::ZipMember m;
         m.data_start = current_start;
-        m.compressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
-        m.uncompressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
+        const uint64_t form = v9 ? nctr_read_uv(io, NctrByteClass::Metadata) : 0;
+        if (form > 2) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid NCTR member form");
         m.container = extension_kind[(size_t)mi];
         m.png_row_bytes = extension_rows[(size_t)mi];
+        if (form != 0) {
+            const uint8_t preset = nctr_read_byte(io, NctrByteClass::Metadata);
+            if (preset >= 8) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid predictive preset");
+            std::vector<uint8_t> output;
+            if (form == 2) {
+                const uint64_t sl = nctr_read_uv(io, NctrByteClass::Metadata);
+                if (sl > 64ull * 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "GIF skeleton too large");
+                std::vector<uint8_t> skel((size_t)sl);
+                io.begin_member(0, sl);
+                for (uint8_t &x : skel) x = nctr_read_byte(io, NctrByteClass::StoredOutput);
+                io.end_member();
+                std::vector<pipr_gif::ImageInfo> ims;
+                if (!pipr_gif::skeleton_images(skel.data(), skel.size(), ims)) throw nctr::Error(nctr::ErrorKind::Invalid, "bad GIF skeleton");
+                size_t npix = 0;
+                for (const pipr_gif::ImageInfo &im : ims) npix += (size_t)im.w * im.h;
+                std::vector<uint8_t> pix(npix);
+                for (const pipr_gif::ImageInfo &im : ims) io.transfer_plane(pix.data() + im.pix_off, im.w, im.h);
+                if (!pipr_gif::rebuild(skel.data(), skel.size(), pix.data(), pix.size(), output)) {
+                    throw nctr::Error(nctr::ErrorKind::Invalid, "GIF rebuild failed");
+                }
+            } else {
+                const uint64_t us = nctr_read_uv(io, NctrByteClass::Metadata);
+                if (us > 512ull * 1024 * 1024) throw nctr::Error(nctr::ErrorKind::Resource, "predictive member too large");
+                output.resize((size_t)us);
+                io.begin_member(m.png_row_bytes, us);
+                for (uint8_t &x : output) x = nctr_read_byte(io, NctrByteClass::StoredOutput);
+                io.end_member();
+            }
+            nctr::ParseResult base;
+            base.output_size = output.size();
+            m.uncompressed_size = output.size();
+            m.parse = nctr::make_predictive_parse(base, output, preset);
+            m.compressed_size = nctr::encode_predictive_deflate(m.parse).size();
+            size_t fragment_offset_p = m.data_start;
+            for (const nctr::DeflateFragment &stored : extension_fragments[(size_t)mi]) {
+                if (stored.outer_offset > std::numeric_limits<size_t>::max() - fragment_offset_p) {
+                    throw nctr::Error(nctr::ErrorKind::Resource, "NCTR fragment offset overflow");
+                }
+                fragment_offset_p += stored.outer_offset;
+                m.fragments.push_back({fragment_offset_p, stored.size});
+            }
+            if (!nctr::validate_member_fragments(m)) throw nctr::Error(nctr::ErrorKind::Invalid, "invalid serialized NCTR fragment map");
+            predictive_member.push_back(1);
+            members.push_back(std::move(m));
+            continue;
+        }
+        predictive_member.push_back(0);
+        m.compressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
+        m.uncompressed_size = (size_t)nctr_read_uv(io, NctrByteClass::Metadata);
         size_t fragment_offset = m.data_start;
         for (const nctr::DeflateFragment &stored : extension_fragments[(size_t)mi]) {
             if (stored.outer_offset > std::numeric_limits<size_t>::max() - fragment_offset ||
@@ -14139,7 +14274,9 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
         bit_cursor += n;
     }
     bit_cursor = 0;
-    for (nctr::ZipMember &m : members) {
+    for (size_t mi = 0; mi < members.size(); ++mi) {
+        nctr::ZipMember &m = members[mi];
+        if (v9 && predictive_member[mi]) continue;
         for (nctr::Block &b : m.parse.blocks) {
             if (b.btype != 0) continue;
             size_t n = b.stored_pad_bits.size();
@@ -14159,19 +14296,97 @@ static std::vector<nctr::ZipMember> nctr_decode_logical_events(NctrDecoderIo &io
     return members;
 }
 
+static std::vector<pipr_zipfix::Member> nctr_zipfix_members(const std::vector<nctr::ZipMember> &members) {
+    std::vector<pipr_zipfix::Member> zm;
+    for (const nctr::ZipMember &m : members) {
+        if (m.container != nctr::ContainerKind::Zip) continue;
+        pipr_zipfix::Member z;
+        z.data_start = m.data_start;
+        z.csize = m.compressed_size;
+        z.usize = m.uncompressed_size;
+        z.crc = m.parse.crc32;
+        for (const nctr::DeflateFragment &f : nctr::effective_fragments(m)) z.payload.push_back({f.outer_offset, f.size});
+        zm.push_back(std::move(z));
+    }
+    return zm;
+}
+
+struct NctrResGif {
+    size_t off = 0;
+    size_t len = 0;
+    pipr_gif::Split split;
+};
+
+// GIF files embedded verbatim in the residual (stored archive members, tar
+// entries, plain files) that re-encode exactly.  Spans are disjoint, in order.
+static std::vector<NctrResGif> nctr_find_residual_gifs(const uint8_t *r, size_t n) {
+    std::vector<NctrResGif> out;
+    size_t i = 0;
+    while (i + 14 <= n) {
+        const void *hit = std::memchr(r + i, 'G', n - i);
+        if (!hit) break;
+        const size_t o = (size_t)((const uint8_t *)hit - r);
+        if (pipr_gif::is_gif(r + o, n - o)) {
+            std::vector<pipr_gif::WalkImage> ims;
+            size_t tend = 0;
+            if (pipr_gif::walk(r + o, n - o, true, ims, tend) && !ims.empty()) {
+                NctrResGif g;
+                g.off = o;
+                g.len = tend;
+                if (pipr_gif::split(r + o, tend, g.split)) {
+                    out.push_back(std::move(g));
+                    i = o + tend;
+                    continue;
+                }
+            }
+        }
+        i = o + 1;
+    }
+    return out;
+}
+
 static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &residual,
                                                    const std::vector<uint8_t> &logical,
                                                    const std::vector<nctr::ZipMember> &members,
                                                    int level, bool use_virtual, bool direct_extra_bits,
                                                    uint64_t &semantic_stream_size,
+                                                   uint64_t &coded_residual_size,
+                                                   bool zipfix,
                                                    const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
+    const std::vector<NctrResGif> rgifs = nctr_find_residual_gifs(residual.data(), residual.size());
+    std::vector<uint8_t> coded_residual;
+    coded_residual.reserve(residual.size());
+    {
+        size_t at = 0;
+        for (const NctrResGif &g : rgifs) {
+            coded_residual.insert(coded_residual.end(), residual.begin() + (ptrdiff_t)at, residual.begin() + (ptrdiff_t)g.off);
+            at = g.off + g.len;
+        }
+        coded_residual.insert(coded_residual.end(), residual.begin() + (ptrdiff_t)at, residual.end());
+    }
+    coded_residual_size = coded_residual.size();
     size_t capacity = residual.size() + logical.size() + 1024 * 1024;
     std::vector<uint8_t> work(capacity, 0);
     std::vector<uint8_t> payload;
     payload.reserve(capacity / 3 + 64);
     NctrEncoderIo io(work.data(), work.size(), level, use_virtual, payload, ncfg);
-    for (uint8_t b : residual) nctr_emit_byte(io, b, NctrByteClass::Residual);
+#ifdef PIPR_COST_DUMP
+    for (const auto &m : members) std::fprintf(stderr, "MEMBER %zu %zu %zu %zu %d\n", m.local_offset, m.data_start, m.compressed_size, m.uncompressed_size, (int)m.container);
+#endif
+    for (uint8_t b : coded_residual) nctr_emit_byte(io, b, NctrByteClass::Residual);
     nctr_encode_logical_events(io, members, direct_extra_bits);
+    nctr_emit_uv(io, rgifs.size(), NctrByteClass::Metadata);
+    {
+        size_t prev_end = 0;
+        for (const NctrResGif &g : rgifs) {
+            nctr_emit_uv(io, g.off - prev_end, NctrByteClass::Metadata);
+            nctr_emit_uv(io, g.split.skeleton.size(), NctrByteClass::Metadata);
+            for (uint8_t x : g.split.skeleton) nctr_emit_byte(io, x, NctrByteClass::Residual);
+            for (const pipr_gif::ImageInfo &im : g.split.images) io.transfer_plane(g.split.pixels.data() + im.pix_off, im.w, im.h);
+            prev_end = g.off + g.len;
+        }
+    }
+    nctr_emit_uv(io, zipfix ? 1 : 0, NctrByteClass::Metadata);
     io.finish();
     semantic_stream_size = io.pos();
     return payload;
@@ -14189,9 +14404,48 @@ static std::vector<uint8_t> decompress_nctr_semantic(const uint8_t *payload, siz
     std::vector<uint8_t> residual;
     residual.reserve((size_t)residual_len);
     for (uint64_t i = 0; i < residual_len; ++i) residual.push_back(io.transfer(0, NctrByteClass::Residual));
-    std::vector<nctr::ZipMember> members = nctr_decode_logical_events(io, direct_extra_bits);
+    bool v9 = false;
+    uint64_t zipfix = 0;
+    std::vector<nctr::ZipMember> members = nctr_decode_logical_events(io, direct_extra_bits, v9);
+    if (v9) {
+        const uint64_t ng = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (ng > stream_size) throw nctr::Error(nctr::ErrorKind::Invalid, "bad residual GIF count");
+        std::vector<uint8_t> full;
+        full.reserve(raw_size);
+        size_t ex = 0;
+        for (uint64_t gi = 0; gi < ng; ++gi) {
+            const uint64_t gap = nctr_read_uv(io, NctrByteClass::Metadata);
+            if (gap > residual.size() - ex) throw nctr::Error(nctr::ErrorKind::Invalid, "bad residual GIF offset");
+            full.insert(full.end(), residual.begin() + (ptrdiff_t)ex, residual.begin() + (ptrdiff_t)(ex + gap));
+            ex += (size_t)gap;
+            const uint64_t sl = nctr_read_uv(io, NctrByteClass::Metadata);
+            if (sl > 64ull * 1024 * 1024 || sl > stream_size) throw nctr::Error(nctr::ErrorKind::Resource, "GIF skeleton too large");
+            std::vector<uint8_t> skel((size_t)sl);
+            for (uint8_t &x : skel) x = io.transfer(0, NctrByteClass::Residual);
+            std::vector<pipr_gif::ImageInfo> ims;
+            if (!pipr_gif::skeleton_images(skel.data(), skel.size(), ims)) throw nctr::Error(nctr::ErrorKind::Invalid, "bad GIF skeleton");
+            size_t npix = 0;
+            for (const pipr_gif::ImageInfo &im : ims) npix += (size_t)im.w * im.h;
+            std::vector<uint8_t> pix(npix), gif;
+            for (const pipr_gif::ImageInfo &im : ims) io.transfer_plane(pix.data() + im.pix_off, im.w, im.h);
+            if (!pipr_gif::rebuild(skel.data(), skel.size(), pix.data(), pix.size(), gif)) throw nctr::Error(nctr::ErrorKind::Invalid, "GIF rebuild failed");
+            if (gif.size() > raw_size) throw nctr::Error(nctr::ErrorKind::Invalid, "GIF exceeds archive size");
+            full.insert(full.end(), gif.begin(), gif.end());
+        }
+        full.insert(full.end(), residual.begin() + (ptrdiff_t)ex, residual.end());
+        residual = std::move(full);
+        zipfix = nctr_read_uv(io, NctrByteClass::Metadata);
+        if (zipfix > 1) throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR zipfix flag");
+    }
     if (io.pos() != stream_size) throw nctr::Error(nctr::ErrorKind::Invalid, "NCTR semantic decoder length mismatch");
-    return nctr::reconstruct_outer_bytes(residual.data(), residual.size(), raw_size, members);
+    std::vector<uint8_t> outer = nctr::reconstruct_outer_bytes(residual.data(), residual.size(), raw_size, members);
+    if (zipfix) {
+        std::vector<pipr_zipfix::Member> zm = nctr_zipfix_members(members);
+        std::vector<pipr_zipfix::Patch> zp;
+        pipr_zipfix::plan(outer.data(), outer.size(), zm, zp);
+        pipr_zipfix::apply(outer.data(), outer.size(), zp);
+    }
+    return outer;
 }
 
 static std::vector<uint8_t> serialize_dict(const DynDict &d) {
@@ -15632,7 +15886,13 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     if (fsize >= 7) {
         try {
             nctr_scan = nctr::scan_universal_deflate_members(input_data, input_size);
-            if (!nctr_scan.members.empty()) {
+            bool gif_lane = false;
+            if (nctr_scan.members.empty() && nctr_mode != 1 && fsize <= 64ull * 1024 * 1024) {
+                size_t gif_bytes = 0;
+                for (const NctrResGif &g : nctr_find_residual_gifs(input_data, input_size)) gif_bytes += g.len;
+                gif_lane = gif_bytes * 20 >= fsize;
+            }
+            if (!nctr_scan.members.empty() || gif_lane) {
                 nctr_residual = nctr::excise_deflate_residual(input_data, input_size, nctr_scan.members);
                 nctr_logical = nctr::serialize_nctr_logical(nctr_scan.members);
                 nctr_stream.reserve(nctr_residual.size() + nctr_logical.size());
@@ -15676,9 +15936,15 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             bool use_virtual = (nctr_mode == 2 || nctr_mode == 4);
             bool direct_extra_bits = (nctr_mode >= 4);
             uint64_t semantic_stream_size = 0;
+            uint64_t coded_residual_size = 0;
+            for (nctr::ZipMember &m : nctr_scan.members) nctr::finalize_output_stats(m.parse);
+            std::vector<uint8_t> zf_outer;
+            const bool zipfix = pipr_zipfix::make(input_data, input_size, nctr_zipfix_members(nctr_scan.members), zf_outer);
+            std::vector<uint8_t> zf_residual;
+            if (zipfix) zf_residual = nctr::excise_deflate_residual(zf_outer.data(), zf_outer.size(), nctr_scan.members);
             std::vector<uint8_t> payload = compress_nctr_semantic(
-                nctr_residual, nctr_logical, nctr_scan.members, level, use_virtual,
-                direct_extra_bits, semantic_stream_size, ncfg);
+                zipfix ? zf_residual : nctr_residual, nctr_logical, nctr_scan.members, level, use_virtual,
+                direct_extra_bits, semantic_stream_size, coded_residual_size, zipfix, ncfg);
             stream_size = semantic_stream_size;
             std::vector<uint8_t> header;
             write_u32(header, MAGIC);
@@ -15689,7 +15955,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             write_u64(header, fsize);
             if (ncfg.enabled()) write_neural_config(header, ncfg);
             write_u64(header, stream_size);
-            write_u64(header, (uint64_t)nctr_residual.size());
+            write_u64(header, coded_residual_size);
             write_u32(header, (uint32_t)nctr_mode);
             uint64_t total_comp = (uint64_t)header.size() + payload.size();
             result.archive = std::move(header);
