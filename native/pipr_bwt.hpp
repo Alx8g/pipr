@@ -2189,7 +2189,21 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
         const double t_bwt = tsec();
         if (fwd.rate == 0 || ((fwd.rate & (fwd.rate - 1)) != 0 && fwd.rate != work_len)) return false;
 
-        const size_t seg_len = entropy_segment_length(work_len, opt.entropy_segment);
+        // For large blocks, eight independent segments are the best operating
+        // point on this engine: enough concurrency to fill the performance
+        // cores, while avoiding the repeated model warm-up cost of the former
+        // small fixed-size segments.  The explicit PIPR_BWT_SEG_KB override is
+        // still honored for experiments; normal archives remain independent of
+        // the runtime thread count because this choice depends only on n.
+        static const bool explicit_segments = std::getenv("PIPR_BWT_SEG_KB") != nullptr;
+        size_t seg_len;
+        if (!explicit_segments && work_len >= ((size_t)16 << 20)) {
+            const size_t target_segments = 8;
+            seg_len = (work_len + target_segments - 1) / target_segments;
+            seg_len = (seg_len + 4095) & ~(size_t)4095;
+        } else {
+            seg_len = entropy_segment_length(work_len, opt.entropy_segment);
+        }
         const size_t seg_count = (work_len + seg_len - 1) / seg_len;
         if (seg_count == 0 || seg_count > kMaxSegments) return false;
         struct Segment {

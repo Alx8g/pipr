@@ -32,9 +32,9 @@
 namespace pipr_wrt {
 
 struct Options {
-    uint32_t max_dict = 1u << 16;     // max dictionary entries
+    uint32_t max_dict = 24576;           // max dictionary entries
     uint32_t min_count = 3;           // min occurrences in the sample
-    size_t sample_bytes = size_t(16) << 20;
+    size_t sample_bytes = 0;  // 0: exact parallel full-input counting
     size_t chunk_bytes = size_t(4) << 20;
     int threads = 1;
     int force_k = 0;                  // 0 = auto code alphabet size
@@ -146,6 +146,78 @@ inline int case_pattern(const uint8_t *p, size_t L) {
 }
 
 struct CountSlot { uint64_t h; uint32_t cnt; uint32_t pos_lo; uint16_t pos_hi; uint8_t len; uint8_t kind; };
+
+// Exact associative token-count table used by the parallel counting pass.
+// Entries are keyed by the token bytes (not merely their hash), so a rare hash
+// collision can never change the selected dictionary.  Repetition of the same
+// insertion sequence in any interleaving is order-independent: counts are
+// integer sums and the representative position is the earliest occurrence.
+struct CountMap {
+    std::vector<CountSlot> tab;
+    size_t mask = 0, used = 0;
+    explicit CountMap(size_t bits = 16) { reset(bits); }
+    void reset(size_t bits) {
+        size_t sz = size_t(1) << bits;
+        tab.assign(sz, CountSlot{});
+        mask = sz - 1;
+        used = 0;
+    }
+    static inline size_t posof(const CountSlot &s) {
+        return size_t(s.pos_lo) | (size_t(s.pos_hi) << 32);
+    }
+    static inline bool same_tok(const uint8_t *in, const CountSlot &s, const uint8_t *p, size_t len, uint8_t kind) {
+        if (s.len != len || s.kind != kind) return false;
+        const uint8_t *q = in + posof(s);
+        if (kind == 1) {
+            for (size_t i = 0; i < len; ++i)
+                if (uint8_t(q[i] | 0x20) != uint8_t(p[i] | 0x20)) return false;
+            return true;
+        }
+        return std::memcmp(q, p, len) == 0;
+    }
+    void grow() {
+        std::vector<CountSlot> old = std::move(tab);
+        const size_t nsz = old.size() * 2;
+        tab.assign(nsz, CountSlot{});
+        mask = nsz - 1;
+        used = 0;
+        for (const CountSlot &e : old) if (e.cnt) insert_existing(e);
+    }
+    inline void insert_existing(const CountSlot &e) {
+        size_t i = size_t(e.h) & mask;
+        while (tab[i].cnt) i = (i + 1) & mask;
+        tab[i] = e;
+        ++used;
+    }
+    inline void add(const uint8_t *in, uint64_t h, const uint8_t *p, size_t len, uint8_t kind, uint32_t inc = 1) {
+        if ((used + 1) * 10 >= tab.size() * 7) grow();
+        const size_t pos = size_t(p - in);
+        for (;;) {
+            size_t i = size_t(h) & mask;
+            while (tab[i].cnt) {
+                if (tab[i].h == h && same_tok(in, tab[i], p, len, kind)) {
+                    tab[i].cnt += inc;
+                    if (pos < posof(tab[i])) {
+                        tab[i].pos_lo = uint32_t(pos);
+                        tab[i].pos_hi = uint16_t(uint64_t(pos) >> 32);
+                    }
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+            tab[i].h = h; tab[i].cnt = inc;
+            tab[i].pos_lo = uint32_t(pos);
+            tab[i].pos_hi = uint16_t(uint64_t(pos) >> 32);
+            tab[i].len = uint8_t(len); tab[i].kind = kind;
+            ++used;
+            return;
+        }
+    }
+    void merge(const uint8_t *in, const CountMap &o) {
+        for (const CountSlot &e : o.tab) if (e.cnt)
+            add(in, e.h, in + posof(e), e.len, e.kind, e.cnt);
+    }
+};
 
 struct Entry { uint64_t h; uint32_t off; uint8_t len; uint8_t clen; uint8_t code[3]; };
 
@@ -431,11 +503,30 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     const double t_start = now_s();
     if (n < 4096) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
 
-    // ---- sampling pass: byte histogram + token counts
+    // ---- counting pass: byte histogram + token counts
+    // Large inputs can either use the traditional strided sample or, when
+    // sample_bytes is zero, the whole input.  Work decomposition depends only
+    // on the input length, never on the worker count; counts are merged as
+    // exact integer sums with the earliest representative position, so T=1 and
+    // T=8 produce the same dictionary.
     const size_t BLK = 256 << 10;
     std::vector<std::pair<size_t, size_t>> blocks;
-    if (n <= opt.sample_bytes) blocks.push_back({0, n});
-    else {
+    const bool full_count = (opt.sample_bytes == 0);
+    const bool contiguous = full_count || n <= opt.sample_bytes;
+    if (contiguous) {
+        size_t pieces = 1;
+        if (full_count) {
+            pieces = std::min<size_t>(64, std::max<size_t>(1, n / ((size_t)1 << 20)));
+        } else {
+            pieces = std::min<size_t>(16, std::max<size_t>(1, n / BLK));
+        }
+        size_t begin = 0;
+        for (size_t k = 0; k < pieces; ++k) {
+            const size_t end = (k + 1 == pieces) ? n : n * (k + 1) / pieces;
+            if (end > begin) blocks.push_back({begin, end - begin});
+            begin = end;
+        }
+    } else {
         size_t nb = std::max<size_t>(1, opt.sample_bytes / BLK);
         size_t stride = n / nb;
         for (size_t i = 0; i < nb; ++i) blocks.push_back({i * stride, std::min(BLK, n - i * stride)});
@@ -443,49 +534,72 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     size_t sampled = 0;
     for (auto &bk : blocks) sampled += bk.second;
     uint64_t hist[256] = {0};
-    size_t TS = size_t(1) << 16;
-    while (TS < (size_t(1) << 20) && TS < sampled / 8) TS <<= 1;
-    struct TabFree { void operator()(CountSlot *q) const { std::free(q); } };
-    std::unique_ptr<CountSlot, TabFree> tabp(static_cast<CountSlot *>(std::calloc(TS, sizeof(CountSlot))));
-    if (!tabp) { store_raw(in, n, out); S.out_size = out.size(); if (st) *st = S; return; }
-    CountSlot *tab = tabp.get();
-    size_t used = 0;
-    const size_t usedmax = TS * 7 / 10;
     const bool other_kinds = (opt.kinds & 0x1c) != 0;
     const uint64_t LOW = 0x2020202020202020ULL;
-    auto count = [&](uint64_t h, const uint8_t *p, size_t len, uint8_t kind) {
-        size_t s = size_t(h) & (TS - 1);
-        while (tab[s].cnt && tab[s].h != h) s = (s + 1) & (TS - 1);
-        if (tab[s].cnt) { ++tab[s].cnt; return; }
-        if (used >= usedmax) return;
-        size_t pos = size_t(p - in);
-        tab[s].h = h; tab[s].cnt = 1; tab[s].pos_lo = uint32_t(pos);
-        tab[s].pos_hi = uint16_t(uint64_t(pos) >> 32);
-        tab[s].len = uint8_t(len); tab[s].kind = kind; ++used;
+
+    struct LocalCounts {
+        CountMap map{16};
+        uint64_t hist[256] = {0};
     };
-    for (auto &bk : blocks) {
-        const uint8_t *p = in + bk.first, *e = p + bk.second;
-        for (const uint8_t *q = p; q < e; ++q) ++hist[*q];
-        while (p < e) {
-            uint8_t k = kTab.c[*p];
-            if (k == K_LOWER || k == K_UPPER) {
-                size_t L = letter_run(p, e);
-                if (L >= 2 && L <= MAXTOK) {
-                    size_t up = 0;
-                    for (size_t i = 0; i < L; ++i) up += !(p[i] & 0x20);
-                    int cp = up == 0 ? 0 : (up == 1 && !(p[0] & 0x20)) ? 1 : (up == L) ? 2 : -1;
-                    if (cp == 0 || (cp > 0 && opt.case_xform)) count(hash_tok(p, L, e, LOW, nullptr), p, L, 1);
+    const size_t worker_count = std::max<size_t>(1, std::min<size_t>(std::max(1, opt.threads), blocks.size()));
+    std::vector<std::unique_ptr<LocalCounts>> locals(worker_count);
+    for (auto &x : locals) x = std::make_unique<LocalCounts>();
+    std::atomic_size_t next_block{0};
+    parallel_for(worker_count, opt.threads, [&](size_t tid) {
+        LocalCounts &lc = *locals[tid];
+        for (;;) {
+            const size_t bi = next_block.fetch_add(1, std::memory_order_relaxed);
+            if (bi >= blocks.size()) break;
+            const auto &bk = blocks[bi];
+            const uint8_t *p = in + bk.first;
+            const uint8_t *e = p + bk.second;
+            const uint8_t *scan_limit = contiguous ? in + n : e;
+            for (const uint8_t *q = p; q < e; ++q) ++lc.hist[*q];
+            // In a contiguous full-input scan, do not count the continuation of
+            // a run whose first byte belongs to the previous piece.  A token
+            // starting in this piece may extend into the next piece, exactly as
+            // it would in one serial scan.
+            if (contiguous && p != in) {
+                const uint8_t k0 = kTab.c[p[-1]], k1 = kTab.c[p[0]];
+                if ((k0 == K_LOWER || k0 == K_UPPER) && (k1 == K_LOWER || k1 == K_UPPER)) {
+                    while (p < e && is_letter(*p)) ++p;
+                } else if (k0 == K_DIGIT && k1 == K_DIGIT) {
+                    while (p < e && kTab.c[*p] == K_DIGIT) ++p;
+                } else if (k0 == K_OTHER && k1 == K_OTHER) {
+                    while (p < e && kTab.c[*p] == K_OTHER) ++p;
                 }
-                p += L;
-                continue;
             }
-            if (!other_kinds || k == K_SPACE || k == K_NL) { ++p; continue; }
-            Tok t = scan(p, e);
-            if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK && ((opt.kinds >> t.kind) & 1))
-                count(hash_tok(p, t.len, e, 0, nullptr), p, t.len, t.kind);
-            p += t.len;
+            while (p < e) {
+                uint8_t k = kTab.c[*p];
+                if (k == K_LOWER || k == K_UPPER) {
+                    size_t L = letter_run(p, scan_limit);
+                    if (L >= 2 && L <= MAXTOK) {
+                        size_t up = 0;
+                        for (size_t i = 0; i < L; ++i) up += !(p[i] & 0x20);
+                        int cp = up == 0 ? 0 : (up == 1 && !(p[0] & 0x20)) ? 1 : (up == L) ? 2 : -1;
+                        if (cp == 0 || (cp > 0 && opt.case_xform))
+                            lc.map.add(in, hash_tok(p, L, scan_limit, LOW, nullptr), p, L, 1);
+                    }
+                    p += L;
+                    continue;
+                }
+                if (!other_kinds || k == K_SPACE || k == K_NL) { ++p; continue; }
+                Tok t = scan(p, scan_limit);
+                if (t.kind != 0 && t.len >= 2 && t.len <= MAXTOK && ((opt.kinds >> t.kind) & 1))
+                    lc.map.add(in, hash_tok(p, t.len, scan_limit, 0, nullptr), p, t.len, t.kind);
+                p += t.len;
+            }
         }
+    });
+
+    CountMap merged(18);
+    for (auto &lp : locals) {
+        for (int b = 0; b < 256; ++b) hist[b] += lp->hist[b];
+        merged.merge(in, lp->map);
     }
+    locals.clear();
+    CountSlot *tab = merged.tab.data();
+    const size_t TS = merged.tab.size();
 
     S.t_sample = now_s() - t_start;
     // ---- candidate selection
@@ -496,7 +610,9 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
             if (tab[i].cnt >= opt.min_count) ids.push_back(uint32_t(i));
         std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
             uint64_t ga = uint64_t(tab[a].cnt) * (tab[a].len - 1), gb = uint64_t(tab[b].cnt) * (tab[b].len - 1);
-            return ga != gb ? ga > gb : tab[a].h < tab[b].h;
+            if (ga != gb) return ga > gb;
+            if (tab[a].h != tab[b].h) return tab[a].h < tab[b].h;
+            return CountMap::posof(tab[a]) < CountMap::posof(tab[b]);
         });
         size_t keep = std::min<size_t>(ids.size(), size_t(opt.max_dict) * 2);
         cands.reserve(keep);
@@ -508,7 +624,6 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
             cands.push_back({cs.h, cs.cnt, cs.len, std::move(s)});
         }
     }
-    tabp.reset();
 
     // ---- reserved byte candidates: everything but letters, digits, space, LF, '&'
     std::vector<int> rb;
@@ -523,7 +638,9 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
     const double scale = double(sampled) / double(n);
     auto plan = [&](std::vector<Cand> &cs, bool final_pass) {
         std::sort(cs.begin(), cs.end(), [](const Cand &a, const Cand &b) {
-            return a.cnt != b.cnt ? a.cnt > b.cnt : a.h < b.h;
+            if (a.cnt != b.cnt) return a.cnt > b.cnt;
+            if (a.h != b.h) return a.h < b.h;
+            return a.s < b.s;
         });
         size_t D = cs.size();
         std::vector<double> G1(D + 1, 0), G2(D + 1, 0), G3(D + 1, 0);
@@ -563,7 +680,7 @@ inline void forward(const uint8_t *in, size_t n, std::vector<uint8_t> &out, cons
         C.build_types();
         // drop entries that contain reserved bytes, exceed capacity or do not pay
         std::vector<Cand> keep;
-        uint64_t cap = C.capacity();
+        uint64_t cap = std::min<uint64_t>(C.capacity(), opt.max_dict);
         for (size_t i = 0; i < D && keep.size() < cap; ++i) {
             const Cand &x = cs[i];
             bool bad = false;
