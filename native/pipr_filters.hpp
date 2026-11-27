@@ -43,6 +43,10 @@ struct Stats {
     size_t media_bytes = 0;
     size_t jpeg_items = 0;
     size_t jpeg_bytes = 0;
+    size_t embedded_jpeg_items = 0;
+    size_t embedded_jpeg_bytes = 0;
+    size_t raw_image_items = 0;
+    size_t raw_image_bytes = 0;
     size_t csv_rows = 0;
     size_t csv_columns = 0;
     size_t wav2_blocks = 0;
@@ -72,6 +76,8 @@ static constexpr uint64_t OP_JPEG = 6;
 static constexpr uint64_t OP_JSON = 7;
 static constexpr uint64_t OP_B64V2 = 8;
 static constexpr uint64_t OP_WAV2 = 9;
+static constexpr uint64_t OP_RAW_IMAGE = 10;
+static constexpr uint64_t OP_EMBED_JPEG = 11;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
@@ -2338,6 +2344,324 @@ inline bool parse_tga_at(const uint8_t *d, size_t n, size_t pos, RgbRec &rec) {
     return true;
 }
 
+
+struct RawImageRec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t width = 0;
+    uint64_t height = 0;
+    uint64_t channels = 0;
+    uint64_t bits = 0;
+    uint64_t format = 0;
+    uint64_t mode = 0;
+};
+
+static constexpr uint64_t RAW_FORMAT_PPM = 1;
+static constexpr uint64_t RAW_FORMAT_PGM = 2;
+static constexpr uint64_t RAW_FORMAT_TGA = 3;
+static constexpr uint64_t RAW_PRED_MED = 4;
+
+inline bool raw_ascii_ws(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+inline bool raw_dimensions_valid(uint64_t width, uint64_t height, uint64_t channels, uint64_t bits) {
+    if (!width || !height || width > 32768 || height > 32768) return false;
+    if (width > 16777216ull / height) return false;
+    if ((bits != 8 && bits != 16) || !channels || channels > 4) return false;
+    return true;
+}
+
+inline bool raw_image_len_exact(uint64_t width, uint64_t height, uint64_t channels, uint64_t bits, uint64_t len) {
+    if (!raw_dimensions_valid(width, height, channels, bits)) return false;
+    const uint64_t pixels = width * height;
+    const uint64_t bytes_per_sample = bits / 8;
+    if (pixels > std::numeric_limits<uint64_t>::max() / channels / bytes_per_sample) return false;
+    return len == pixels * channels * bytes_per_sample;
+}
+
+inline bool parse_netpbm_raw_at(const uint8_t *d, size_t n, size_t pos, RawImageRec &rec) {
+    if (pos + 3 > n || d[pos] != 'P' || (d[pos + 1] != '5' && d[pos + 1] != '6')) return false;
+    const uint64_t format = d[pos + 1] == '6' ? RAW_FORMAT_PPM : RAW_FORMAT_PGM;
+    size_t p = pos + 2;
+    auto skip_separators = [&]() {
+        for (;;) {
+            while (p < n && raw_ascii_ws(d[p])) ++p;
+            if (p < n && d[p] == '#') {
+                while (p < n && d[p] != '\n') ++p;
+                continue;
+            }
+            return;
+        }
+    };
+    auto token = [&](uint64_t &v) {
+        skip_separators();
+        if (p >= n || d[p] < '0' || d[p] > '9') return false;
+        v = 0;
+        while (p < n && d[p] >= '0' && d[p] <= '9') {
+            const unsigned digit = (unsigned)(d[p] - '0');
+            if (v > 100000 || (v == 100000 && digit)) return false;
+            v = v * 10 + digit;
+            ++p;
+        }
+        return true;
+    };
+    uint64_t width = 0, height = 0, maxval = 0;
+    if (!token(width) || !token(height) || !token(maxval)) return false;
+    if (!maxval || maxval > 65535) return false;
+    const uint64_t bits = maxval < 256 ? 8 : 16;
+    const uint64_t channels = format == RAW_FORMAT_PPM ? 3 : 1;
+    if (format == RAW_FORMAT_PPM && bits != 8) return false;
+    if (!raw_dimensions_valid(width, height, channels, bits)) return false;
+    if (p >= n || !raw_ascii_ws(d[p])) return false;
+    ++p;
+    const uint64_t pixels = width * height;
+    const uint64_t len = pixels * channels * (bits / 8);
+    if (len != n - p) return false;
+    rec.start = p;
+    rec.len = len;
+    rec.width = width;
+    rec.height = height;
+    rec.channels = channels;
+    rec.bits = bits;
+    rec.format = format;
+    rec.mode = RAW_PRED_MED;
+    return true;
+}
+
+inline bool parse_tga_raw_at(const uint8_t *d, size_t n, size_t pos, RawImageRec &rec) {
+    if (pos + 18 > n) return false;
+    const uint8_t *h = d + pos;
+    const uint8_t idlen = h[0];
+    const uint8_t cmaptype = h[1];
+    const uint8_t type = h[2];
+    const uint16_t width = le16(h + 12);
+    const uint16_t height = le16(h + 14);
+    const uint8_t bpp = h[16];
+    const uint8_t desc = h[17];
+    if (cmaptype > 1 || (type != 2 && type != 3) || (desc & 0xc0) != 0) return false;
+    uint64_t colormap_bytes = 0;
+    if (!cmaptype) {
+        if (h[3] || h[4] || h[5] || h[6] || h[7]) return false;
+    } else {
+        const uint16_t cmap_len = le16(h + 5);
+        const uint8_t entry_bits = h[7];
+        if (!cmap_len || (entry_bits != 15 && entry_bits != 16 && entry_bits != 24 && entry_bits != 32)) return false;
+        const uint64_t entry_bytes = ((uint64_t)entry_bits + 7) / 8;
+        colormap_bytes = (uint64_t)cmap_len * entry_bytes;
+    }
+    uint64_t channels = 0;
+    if (type == 2) {
+        if (bpp == 24) channels = 3;
+        else if (bpp == 32) channels = 4;
+        else return false;
+    } else {
+        if (bpp != 8) return false;
+        channels = 1;
+    }
+    if (!raw_dimensions_valid(width, height, channels, 8)) return false;
+    const uint64_t start = (uint64_t)pos + 18 + idlen + colormap_bytes;
+    if (start > n) return false;
+    const uint64_t len = (uint64_t)width * height * channels;
+    if (len > n - (size_t)start) return false;
+    const size_t trailing = n - (size_t)start - (size_t)len;
+    if (trailing) {
+        static constexpr char footer_sig[] = "TRUEVISION-XFILE.";
+        if (trailing < 26 || n < 18) return false;
+        const uint8_t *sig = d + n - 18;
+        if (std::memcmp(sig, footer_sig, 17) != 0 || sig[17] != 0) return false;
+    }
+    rec.start = start;
+    rec.len = len;
+    rec.width = width;
+    rec.height = height;
+    rec.channels = channels;
+    rec.bits = 8;
+    rec.format = RAW_FORMAT_TGA;
+    rec.mode = RAW_PRED_MED;
+    return true;
+}
+
+inline bool detect_raw_image(const uint8_t *d, size_t n, RawImageRec &rec) {
+    if (!d || n < 4) return false;
+    return parse_netpbm_raw_at(d, n, 0, rec) || parse_tga_raw_at(d, n, 0, rec);
+}
+
+inline uint8_t med8(uint8_t a, uint8_t b, uint8_t c) {
+    const uint8_t mn = std::min(a, b);
+    const uint8_t mx = std::max(a, b);
+    if (c >= mx) return mn;
+    if (c <= mn) return mx;
+    return (uint8_t)((unsigned)a + (unsigned)b - (unsigned)c);
+}
+
+inline uint16_t med16(uint16_t a, uint16_t b, uint16_t c) {
+    const uint16_t mn = std::min(a, b);
+    const uint16_t mx = std::max(a, b);
+    if (c >= mx) return mn;
+    if (c <= mn) return mx;
+    return (uint16_t)((uint32_t)a + (uint32_t)b - (uint32_t)c);
+}
+
+inline bool raw_image_geometry_valid(uint64_t width, uint64_t height, uint64_t channels,
+                                     uint64_t bits, uint64_t format, uint64_t len) {
+    if (!raw_image_len_exact(width, height, channels, bits, len)) return false;
+    if (format == RAW_FORMAT_PPM) return channels == 3 && bits == 8;
+    if (format == RAW_FORMAT_PGM) return channels == 1 && (bits == 8 || bits == 16);
+    if (format == RAW_FORMAT_TGA) return bits == 8 && (channels == 1 || channels == 3 || channels == 4);
+    return false;
+}
+
+inline bool raw_image_forward_core(const uint8_t *src, size_t len, size_t width, size_t height,
+                                   size_t channels, unsigned bits, uint64_t format, uint64_t mode,
+                                   std::vector<uint8_t> &out) {
+    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid(width, height, channels, bits, format, len)) return false;
+    const size_t pixels = width * height;
+    out.assign(len, 0);
+    if (bits == 16) {
+        if (channels != 1 || format != RAW_FORMAT_PGM || len != pixels * 2) return false;
+        std::vector<uint16_t> plane(pixels);
+        for (size_t i = 0; i < pixels; ++i) plane[i] = (uint16_t)(((uint16_t)src[i * 2] << 8) | src[i * 2 + 1]);
+        uint8_t *hi = out.data();
+        uint8_t *lo = out.data() + pixels;
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const size_t idx = y * width + x;
+                uint16_t pred = 0;
+                if (x && y) pred = med16(plane[idx - 1], plane[idx - width], plane[idx - width - 1]);
+                else if (x) pred = plane[idx - 1];
+                else if (y) pred = plane[idx - width];
+                const uint16_t residual = (uint16_t)(plane[idx] - pred);
+                hi[idx] = (uint8_t)(residual >> 8);
+                lo[idx] = (uint8_t)residual;
+            }
+        }
+        return true;
+    }
+    if (bits != 8 || len != pixels * channels) return false;
+    std::vector<uint8_t> planes(pixels * channels);
+    if (channels >= 3) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t *px = src + i * channels;
+            uint8_t r = 0, g = 0, b = 0, a = 0;
+            if (format == RAW_FORMAT_PPM) {
+                r = px[0];
+                g = px[1];
+                b = px[2];
+            } else {
+                b = px[0];
+                g = px[1];
+                r = px[2];
+                if (channels == 4) a = px[3];
+            }
+            planes[i] = g;
+            planes[pixels + i] = (uint8_t)(r - g);
+            planes[pixels * 2 + i] = (uint8_t)(b - g);
+            if (channels == 4) planes[pixels * 3 + i] = a;
+        }
+    } else {
+        std::memcpy(planes.data(), src, pixels);
+    }
+    for (size_t c = 0; c < channels; ++c) {
+        const uint8_t *plane = planes.data() + c * pixels;
+        uint8_t *dst = out.data() + c * pixels;
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const size_t idx = y * width + x;
+                uint8_t pred = 0;
+                if (x && y) pred = med8(plane[idx - 1], plane[idx - width], plane[idx - width - 1]);
+                else if (x) pred = plane[idx - 1];
+                else if (y) pred = plane[idx - width];
+                dst[idx] = (uint8_t)(plane[idx] - pred);
+            }
+        }
+    }
+    return true;
+}
+
+inline bool raw_image_inverse_core(const uint8_t *src, size_t len, size_t width, size_t height,
+                                   size_t channels, unsigned bits, uint64_t format, uint64_t mode,
+                                   std::vector<uint8_t> &out) {
+    if (!src || mode != RAW_PRED_MED || !raw_image_geometry_valid(width, height, channels, bits, format, len)) return false;
+    const size_t pixels = width * height;
+    out.assign(len, 0);
+    if (bits == 16) {
+        if (channels != 1 || format != RAW_FORMAT_PGM || len != pixels * 2) return false;
+        std::vector<uint16_t> plane(pixels);
+        const uint8_t *hi = src;
+        const uint8_t *lo = src + pixels;
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const size_t idx = y * width + x;
+                uint16_t pred = 0;
+                if (x && y) pred = med16(plane[idx - 1], plane[idx - width], plane[idx - width - 1]);
+                else if (x) pred = plane[idx - 1];
+                else if (y) pred = plane[idx - width];
+                const uint16_t residual = (uint16_t)(((uint16_t)hi[idx] << 8) | lo[idx]);
+                plane[idx] = (uint16_t)(residual + pred);
+            }
+        }
+        for (size_t i = 0; i < pixels; ++i) {
+            out[i * 2] = (uint8_t)(plane[i] >> 8);
+            out[i * 2 + 1] = (uint8_t)plane[i];
+        }
+        return true;
+    }
+    if (bits != 8 || len != pixels * channels) return false;
+    std::vector<uint8_t> planes(pixels * channels);
+    for (size_t c = 0; c < channels; ++c) {
+        const uint8_t *residual = src + c * pixels;
+        uint8_t *plane = planes.data() + c * pixels;
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const size_t idx = y * width + x;
+                uint8_t pred = 0;
+                if (x && y) pred = med8(plane[idx - 1], plane[idx - width], plane[idx - width - 1]);
+                else if (x) pred = plane[idx - 1];
+                else if (y) pred = plane[idx - width];
+                plane[idx] = (uint8_t)(residual[idx] + pred);
+            }
+        }
+    }
+    if (channels >= 3) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t g = planes[i];
+            const uint8_t r = (uint8_t)(planes[pixels + i] + g);
+            const uint8_t b = (uint8_t)(planes[pixels * 2 + i] + g);
+            uint8_t *px = out.data() + i * channels;
+            if (format == RAW_FORMAT_PPM) {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            } else {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                if (channels == 4) px[3] = planes[pixels * 3 + i];
+            }
+        }
+    } else {
+        std::memcpy(out.data(), planes.data(), pixels);
+    }
+    return true;
+}
+
+inline bool raw_image_forward_file(std::vector<uint8_t> &data, RawImageRec &rec) {
+    if (!detect_raw_image(data.data(), data.size(), rec)) return false;
+    if (!add_leq(rec.start, rec.len, data.size()) || rec.len > std::numeric_limits<size_t>::max()) return false;
+    std::vector<uint8_t> transformed;
+    if (!raw_image_forward_core(data.data() + rec.start, (size_t)rec.len, (size_t)rec.width,
+                                (size_t)rec.height, (size_t)rec.channels, (unsigned)rec.bits,
+                                rec.format, rec.mode, transformed) || transformed.size() != rec.len) return false;
+    std::vector<uint8_t> verify;
+    if (!raw_image_inverse_core(transformed.data(), transformed.size(), (size_t)rec.width,
+                                (size_t)rec.height, (size_t)rec.channels, (unsigned)rec.bits,
+                                rec.format, rec.mode, verify) || verify.size() != rec.len ||
+        std::memcmp(verify.data(), data.data() + rec.start, (size_t)rec.len) != 0) return false;
+    std::memcpy(data.data() + rec.start, transformed.data(), transformed.size());
+    return true;
+}
+
 struct CsvRowInfo {
     uint32_t start = 0;
     uint32_t content_end = 0;
@@ -3413,19 +3737,6 @@ inline std::vector<MediaItem> scan_media_items(const uint8_t *d, size_t n) {
             }
         }
     }
-    RgbRec r;
-    if (parse_ppm_at(d, n, 0, r)) {
-        MediaItem it;
-        it.kind = 2;
-        it.rgb = r;
-        items.push_back(it);
-    }
-    if (parse_tga_at(d, n, 0, r)) {
-        MediaItem it;
-        it.kind = 2;
-        it.rgb = r;
-        items.push_back(it);
-    }
     std::sort(items.begin(), items.end(), [](const MediaItem &a, const MediaItem &b) {
         const uint64_t as = a.kind == 1 ? a.wav.start : a.rgb.start;
         const uint64_t bs = b.kind == 1 ? b.wav.start : b.rgb.start;
@@ -3442,6 +3753,270 @@ inline std::vector<MediaItem> scan_media_items(const uint8_t *d, size_t n) {
         }
     }
     return clean;
+}
+
+
+struct ContainerByteRange {
+    uint64_t start = 0;
+    uint64_t len = 0;
+};
+
+inline bool valid_pdf_container(const uint8_t *d, size_t n) {
+    if (!d || n < 4096 || std::memcmp(d, "%PDF-", 5) != 0) return false;
+    if (n < 10 || d[5] < '0' || d[5] > '9' || d[6] != '.' || d[7] < '0' || d[7] > '9') return false;
+    const size_t tail = n > 2048 ? n - 2048 : 0;
+    for (size_t i = tail; i + 5 <= n; ++i) {
+        if (std::memcmp(d + i, "%%EOF", 5) == 0) return true;
+    }
+    return false;
+}
+
+inline bool tar_octal_field(const uint8_t *p, size_t len, uint64_t &v) {
+    size_t i = 0;
+    while (i < len && p[i] == ' ') ++i;
+    v = 0;
+    size_t digits = 0;
+    for (; i < len; ++i) {
+        const uint8_t c = p[i];
+        if (c >= '0' && c <= '7') {
+            if (v > (std::numeric_limits<uint64_t>::max() - 7) / 8) return false;
+            v = v * 8 + (unsigned)(c - '0');
+            ++digits;
+        } else if (c == 0 || c == ' ') {
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (!digits) return false;
+    for (; i < len; ++i) {
+        if (p[i] != 0 && p[i] != ' ') return false;
+    }
+    return true;
+}
+
+inline bool tar_block_zero(const uint8_t *p) {
+    for (size_t i = 0; i < 512; ++i) {
+        if (p[i]) return false;
+    }
+    return true;
+}
+
+inline bool valid_tar_container(const uint8_t *d, size_t n, std::vector<ContainerByteRange> &file_regions) {
+    file_regions.clear();
+    if (!d || n < 1024 || (n & 511) != 0) return false;
+    size_t pos = 0;
+    size_t entries = 0;
+    bool end_seen = false;
+    while (pos + 512 <= n) {
+        const uint8_t *h = d + pos;
+        if (tar_block_zero(h)) {
+            size_t zero_blocks = 0;
+            size_t z = pos;
+            while (z + 512 <= n && tar_block_zero(d + z)) {
+                ++zero_blocks;
+                z += 512;
+            }
+            if (z != n || zero_blocks < 2) return false;
+            end_seen = true;
+            break;
+        }
+        if (++entries > 4096) return false;
+        if (std::memcmp(h + 257, "ustar\0", 6) != 0 && std::memcmp(h + 257, "ustar  ", 8) != 0) return false;
+        uint64_t stored_sum = 0, size = 0;
+        if (!tar_octal_field(h + 148, 8, stored_sum) || !tar_octal_field(h + 124, 12, size)) return false;
+        uint64_t actual_sum = 0;
+        for (size_t i = 0; i < 512; ++i) actual_sum += (i >= 148 && i < 156) ? (uint64_t)' ' : (uint64_t)h[i];
+        if (stored_sum != actual_sum || h[0] == 0) return false;
+        if (size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+        const size_t file_size = (size_t)size;
+        if (file_size > n - pos - 512) return false;
+        const size_t data_start = pos + 512;
+        const size_t rounded = (file_size + 511) & ~(size_t)511;
+        if (rounded > n - data_start) return false;
+        const uint8_t type = h[156];
+        if ((type == 0 || type == '0' || type == '7') && file_size) {
+            file_regions.push_back({(uint64_t)data_start, (uint64_t)file_size});
+            if (file_regions.size() > 4096) return false;
+        }
+        pos = data_start + rounded;
+    }
+    return end_seen && entries != 0;
+}
+
+inline bool validated_embed_container(const uint8_t *d, size_t n, uint8_t &kind,
+                                      std::vector<ContainerByteRange> &regions) {
+    regions.clear();
+    if (valid_pdf_container(d, n)) {
+        kind = 1;
+        regions.push_back({0, (uint64_t)n});
+        return true;
+    }
+    if (valid_tar_container(d, n, regions)) {
+        kind = 2;
+        return true;
+    }
+    kind = 0;
+    return false;
+}
+
+struct EmbedJpegRec {
+    uint64_t start = 0;
+    uint64_t len = 0;
+    uint64_t outlen = 0;
+};
+
+inline bool jpeg_decompress_expected(const uint8_t *data, size_t size, uint64_t expected_len,
+                                     std::vector<uint8_t> &out) {
+    if (!data || size < 16 || expected_len > std::numeric_limits<size_t>::max()) return false;
+    if (std::memcmp(data, "PJG1", 4) != 0 && std::memcmp(data, "PJG2", 4) != 0) return false;
+    const uint8_t *p = data + 8;
+    const uint8_t *end = data + size;
+    uint64_t original_len = 0;
+    if (!get_uvar(p, end, original_len) || original_len != expected_len) return false;
+    return pipr_jpeg::decompress(data, size, out);
+}
+
+inline bool embedded_jpeg_forward(std::vector<uint8_t> &data, std::vector<uint8_t> &payload, Stats *stats) {
+    payload.clear();
+    uint8_t container_kind = 0;
+    std::vector<ContainerByteRange> regions;
+    if (!validated_embed_container(data.data(), data.size(), container_kind, regions)) return false;
+
+    struct AcceptedSpan {
+        EmbedJpegRec rec;
+        std::vector<uint8_t> packed;
+    };
+    std::vector<AcceptedSpan> accepted;
+    size_t candidates = 0;
+    bool stop = false;
+    for (const ContainerByteRange &zone : regions) {
+        if (stop || accepted.size() >= 256) break;
+        if (!add_leq(zone.start, zone.len, data.size())) return false;
+        size_t pos = (size_t)zone.start;
+        const size_t end = (size_t)(zone.start + zone.len);
+        while (pos + 4 <= end && accepted.size() < 256) {
+            if (data[pos] == 0xff && data[pos + 1] == 0xd8 && data[pos + 2] == 0xff) {
+                if (++candidates > 1024) {
+                    stop = true;
+                    break;
+                }
+                std::vector<uint8_t> packed;
+                size_t consumed = 0;
+                if (pipr_jpeg::compress(data.data() + pos, end - pos, packed, consumed) &&
+                    consumed >= 4096 && consumed <= end - pos) {
+                    if (!packed.empty() && packed.size() + 24 < consumed &&
+                        (uint64_t)consumed <= (uint64_t)packed.size() * 16) {
+                        std::vector<uint8_t> verify;
+                        if (jpeg_decompress_expected(packed.data(), packed.size(), consumed, verify) &&
+                            verify.size() == consumed &&
+                            std::memcmp(verify.data(), data.data() + pos, consumed) == 0) {
+                            AcceptedSpan a;
+                            a.rec = {(uint64_t)pos, (uint64_t)consumed, (uint64_t)packed.size()};
+                            a.packed = std::move(packed);
+                            accepted.push_back(std::move(a));
+                        }
+                    }
+                    pos += consumed;
+                    continue;
+                }
+            }
+            ++pos;
+        }
+    }
+    if (accepted.empty()) return false;
+
+    uint64_t sum_original = 0;
+    uint64_t sum_packed = 0;
+    uint64_t prev_end = 0;
+    for (const AcceptedSpan &a : accepted) {
+        if (a.rec.start < prev_end || !add_leq(a.rec.start, a.rec.len, data.size()) ||
+            sum_original > data.size() - a.rec.len ||
+            sum_packed > std::numeric_limits<uint64_t>::max() - a.rec.outlen) return false;
+        prev_end = a.rec.start + a.rec.len;
+        sum_original += a.rec.len;
+        sum_packed += a.rec.outlen;
+    }
+
+    put_uvar(payload, accepted.size());
+    put_uvar(payload, data.size());
+    put_uvar(payload, container_kind);
+    for (const AcceptedSpan &a : accepted) {
+        put_uvar(payload, a.rec.start);
+        put_uvar(payload, a.rec.len);
+        put_uvar(payload, a.rec.outlen);
+    }
+    for (const AcceptedSpan &a : accepted) payload.insert(payload.end(), a.packed.begin(), a.packed.end());
+
+    std::vector<uint8_t> stripped;
+    stripped.reserve(data.size() - (size_t)sum_original);
+    size_t cursor = 0;
+    for (const AcceptedSpan &a : accepted) {
+        if (a.rec.start < cursor) return false;
+        stripped.insert(stripped.end(), data.begin() + (ptrdiff_t)cursor, data.begin() + (ptrdiff_t)a.rec.start);
+        cursor = (size_t)(a.rec.start + a.rec.len);
+        if (stats) {
+            ++stats->embedded_jpeg_items;
+            stats->embedded_jpeg_bytes += (size_t)a.rec.len;
+        }
+    }
+    stripped.insert(stripped.end(), data.begin() + (ptrdiff_t)cursor, data.end());
+    data = std::move(stripped);
+    return true;
+}
+
+inline bool expand_embedded_jpeg_inverse(const std::vector<uint8_t> &cur, const uint8_t *payload,
+                                         size_t payload_len, std::vector<uint8_t> &out) {
+    if (!payload || !payload_len) return false;
+    const uint8_t *p = payload;
+    const uint8_t *end = payload + payload_len;
+    uint64_t count = 0, pre_size = 0, container_kind = 0;
+    if (!get_uvar(p, end, count) || !get_uvar(p, end, pre_size) || !get_uvar(p, end, container_kind) ||
+        !count || count > 256 || (container_kind != 1 && container_kind != 2) ||
+        pre_size > (uint64_t)std::numeric_limits<size_t>::max()) return false;
+    std::vector<EmbedJpegRec> recs((size_t)count);
+    uint64_t prev_end = 0;
+    uint64_t sum_original = 0;
+    uint64_t sum_packed = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        EmbedJpegRec &r = recs[(size_t)i];
+        if (!get_uvar(p, end, r.start) || !get_uvar(p, end, r.len) || !get_uvar(p, end, r.outlen) ||
+            r.len < 4096 || !r.outlen || r.outlen >= r.len - 24 ||
+            r.outlen > std::numeric_limits<uint64_t>::max() / 16 || r.len > r.outlen * 16 ||
+            r.start < prev_end || !add_leq(r.start, r.len, pre_size)) return false;
+        prev_end = r.start + r.len;
+        if (sum_original > pre_size - r.len || sum_packed > std::numeric_limits<uint64_t>::max() - r.outlen) return false;
+        sum_original += r.len;
+        sum_packed += r.outlen;
+    }
+    if (sum_original > pre_size || pre_size - sum_original != cur.size() ||
+        sum_packed != (uint64_t)(end - p)) return false;
+
+    out.clear();
+    out.reserve((size_t)pre_size);
+    size_t gap_pos = 0;
+    size_t packed_pos = (size_t)(p - payload);
+    uint64_t logical = 0;
+    for (const EmbedJpegRec &r : recs) {
+        if (r.start < logical) return false;
+        const uint64_t gap64 = r.start - logical;
+        if (gap64 > cur.size() - gap_pos) return false;
+        const size_t gap = (size_t)gap64;
+        out.insert(out.end(), cur.begin() + (ptrdiff_t)gap_pos, cur.begin() + (ptrdiff_t)(gap_pos + gap));
+        gap_pos += gap;
+        if (r.outlen > payload_len - packed_pos) return false;
+        std::vector<uint8_t> jpeg;
+        if (!jpeg_decompress_expected(payload + packed_pos, (size_t)r.outlen, r.len, jpeg) ||
+            jpeg.size() != r.len) return false;
+        out.insert(out.end(), jpeg.begin(), jpeg.end());
+        packed_pos += (size_t)r.outlen;
+        logical = r.start + r.len;
+    }
+    if (logical > pre_size) return false;
+    const uint64_t tail64 = pre_size - logical;
+    if (tail64 != cur.size() - gap_pos) return false;
+    out.insert(out.end(), cur.begin() + (ptrdiff_t)gap_pos, cur.end());
+    return packed_pos == payload_len && out.size() == pre_size;
 }
 
 struct JpegRec {
@@ -3612,6 +4187,35 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
             std::vector<uint8_t> expanded;
             if (!expand_jpeg_inverse(cur, op.payload, op.len, expanded)) return false;
             cur.swap(expanded);
+        } else if (op.type == OP_EMBED_JPEG) {
+            std::vector<uint8_t> expanded;
+            if (!expand_embedded_jpeg_inverse(cur, op.payload, op.len, expanded)) return false;
+            cur.swap(expanded);
+        } else if (op.type == OP_RAW_IMAGE) {
+            uint64_t count;
+            if (!get_uvar(q, qe, count) || !count || count > 16) return false;
+            std::vector<RawImageRec> recs((size_t)count);
+            uint64_t prev_end = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                RawImageRec &r = recs[(size_t)i];
+                if (!get_uvar(q, qe, r.start) || !get_uvar(q, qe, r.len) ||
+                    !get_uvar(q, qe, r.width) || !get_uvar(q, qe, r.height) ||
+                    !get_uvar(q, qe, r.channels) || !get_uvar(q, qe, r.bits) ||
+                    !get_uvar(q, qe, r.format) || !get_uvar(q, qe, r.mode) ||
+                    r.width > std::numeric_limits<size_t>::max() || r.height > std::numeric_limits<size_t>::max() ||
+                    r.channels > std::numeric_limits<size_t>::max() || r.bits > std::numeric_limits<unsigned>::max() ||
+                    !raw_image_geometry_valid(r.width, r.height, r.channels, r.bits, r.format, r.len) ||
+                    r.start < prev_end || !add_leq(r.start, r.len, cur.size())) return false;
+                prev_end = r.start + r.len;
+            }
+            if (q != qe) return false;
+            for (const RawImageRec &r : recs) {
+                std::vector<uint8_t> tmp;
+                if (!raw_image_inverse_core(cur.data() + r.start, (size_t)r.len, (size_t)r.width,
+                                            (size_t)r.height, (size_t)r.channels, (unsigned)r.bits,
+                                            r.format, r.mode, tmp) || tmp.size() != r.len) return false;
+                std::memcpy(cur.data() + r.start, tmp.data(), tmp.size());
+            }
         } else if (op.type == OP_B64V2) {
             std::vector<uint8_t> expanded;
             if (!expand_base64_inverse_v2(cur, op.payload, op.len, expanded)) return false;
@@ -3632,6 +4236,38 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
     if (!data && size) return result;
     if (size) result.data.assign(data, data + size);
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ops;
+    bool skip_generic_jpeg_container = false;
+
+    if (ops.empty() && options.enable_media && result.data.size() >= 4096) {
+        std::vector<uint8_t> payload;
+        if (embedded_jpeg_forward(result.data, payload, &result.stats)) {
+            ops.push_back({OP_EMBED_JPEG, std::move(payload)});
+        } else {
+            uint8_t container_kind = 0;
+            std::vector<ContainerByteRange> regions;
+            skip_generic_jpeg_container = validated_embed_container(result.data.data(), result.data.size(),
+                                                                    container_kind, regions);
+        }
+    }
+
+    if (ops.empty() && options.enable_media && result.data.size() >= 32) {
+        RawImageRec raw;
+        if (raw_image_forward_file(result.data, raw)) {
+            std::vector<uint8_t> payload;
+            put_uvar(payload, 1);
+            put_uvar(payload, raw.start);
+            put_uvar(payload, raw.len);
+            put_uvar(payload, raw.width);
+            put_uvar(payload, raw.height);
+            put_uvar(payload, raw.channels);
+            put_uvar(payload, raw.bits);
+            put_uvar(payload, raw.format);
+            put_uvar(payload, raw.mode);
+            ++result.stats.raw_image_items;
+            result.stats.raw_image_bytes += (size_t)raw.len;
+            ops.push_back({OP_RAW_IMAGE, std::move(payload)});
+        }
+    }
 
     if (ops.empty() && options.enable_json && size >= 512) {
         std::vector<uint8_t> json;
@@ -3776,7 +4412,7 @@ inline ApplyResult apply(const uint8_t *data, size_t size, const Options &option
         }
     }
 
-    if (options.enable_media && ops.empty() && result.data.size() >= 32) {
+    if (options.enable_media && ops.empty() && !skip_generic_jpeg_container && result.data.size() >= 32) {
         const std::vector<uint8_t> &src = result.data;
         std::vector<uint8_t> replaced;
         std::vector<JpegRec> recs;

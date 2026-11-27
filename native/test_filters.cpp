@@ -256,6 +256,200 @@ static std::vector<uint8_t> make_tga() {
     return v;
 }
 
+
+static std::vector<uint8_t> make_pgm8() {
+    const unsigned width = 73, height = 41;
+    const char *h = "P5\t# comment with whitespace\n  73 \r\n 41\t255\n";
+    std::vector<uint8_t> v;
+    v.insert(v.end(), h, h + std::strlen(h));
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) v.push_back((uint8_t)(x * 2 + y * 3 + ((x * y) & 7)));
+    }
+    return v;
+}
+
+static std::vector<uint8_t> make_pgm16() {
+    const unsigned width = 67, height = 39;
+    const char *h = "P5\n# sixteen bit\n67 39\n65535\n";
+    std::vector<uint8_t> v;
+    v.insert(v.end(), h, h + std::strlen(h));
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            const uint16_t z = (uint16_t)((x * 997 + y * 1517 + ((x * y) & 255)) & 65535);
+            v.push_back((uint8_t)(z >> 8));
+            v.push_back((uint8_t)z);
+        }
+    }
+    return v;
+}
+
+static std::vector<uint8_t> make_tga32() {
+    const unsigned width = 43, height = 37;
+    std::vector<uint8_t> v(18 + width * height * 4, 0);
+    v[2] = 2;
+    put16(v, 12, width);
+    put16(v, 14, height);
+    v[16] = 32;
+    v[17] = 0x28;
+    size_t p = 18;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            v[p++] = (uint8_t)(x + y * 5);
+            v[p++] = (uint8_t)(x * 3 + y);
+            v[p++] = (uint8_t)(x * 2 + y * 2);
+            v[p++] = (uint8_t)(192 + ((x + y) & 31));
+        }
+    }
+    for (int i = 0; i < 8; ++i) v.push_back(0);
+    const char sig[] = "TRUEVISION-XFILE.";
+    v.insert(v.end(), sig, sig + 17);
+    v.push_back(0);
+    return v;
+}
+
+
+static std::vector<uint8_t> make_tga24_colormap() {
+    const unsigned width = 31, height = 23;
+    std::vector<uint8_t> v(18 + 6 + width * height * 3, 0);
+    v[1] = 1;
+    v[2] = 2;
+    put16(v, 5, 2);
+    v[7] = 24;
+    v[18] = 0;
+    v[19] = 0;
+    v[20] = 0;
+    v[21] = 255;
+    v[22] = 255;
+    v[23] = 255;
+    put16(v, 12, width);
+    put16(v, 14, height);
+    v[16] = 24;
+    size_t p = 24;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            v[p++] = (uint8_t)(x + y);
+            v[p++] = (uint8_t)(x * 2 + y);
+            v[p++] = (uint8_t)(x + y * 3);
+        }
+    }
+    return v;
+}
+
+static std::vector<uint8_t> make_tga_gray() {
+    const unsigned width = 59, height = 29;
+    std::vector<uint8_t> v(18 + width * height, 0);
+    v[2] = 3;
+    put16(v, 12, width);
+    put16(v, 14, height);
+    v[16] = 8;
+    size_t p = 18;
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) v[p++] = (uint8_t)(x * 4 + y * 2);
+    }
+    return v;
+}
+
+struct PdfTestObject {
+    int num = 0;
+    std::vector<uint8_t> body;
+};
+
+static void append_pdf_text(std::vector<uint8_t> &out, const std::string &s) {
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+static std::vector<uint8_t> make_pdf_fixture(const std::vector<uint8_t> &jpeg_a,
+                                              const std::vector<uint8_t> &jpeg_b) {
+    std::vector<PdfTestObject> objects;
+    auto add_text = [&](int num, const std::string &body) {
+        objects.push_back({num, std::vector<uint8_t>(body.begin(), body.end())});
+    };
+    auto add_image = [&](int num, const std::vector<uint8_t> &jpeg) {
+        std::vector<uint8_t> body;
+        append_pdf_text(body, "<< /Type /XObject /Subtype /Image /Width 640 /Height 420 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + std::to_string(jpeg.size()) + " >>\nstream\n");
+        body.insert(body.end(), jpeg.begin(), jpeg.end());
+        append_pdf_text(body, "\nendstream");
+        objects.push_back({num, std::move(body)});
+    };
+    add_text(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    add_text(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    add_text(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 640 420] /Resources << /XObject << /Im1 4 0 R /Im2 5 0 R /Font << /F1 6 0 R >> >> >> /Contents 7 0 R >>");
+    add_image(4, jpeg_a);
+    add_image(5, jpeg_b);
+    add_text(6, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    std::string text;
+    for (int i = 0; i < 24; ++i) text += "BT /F1 18 Tf 40 390 Td (Embedded JPEG test document line " + std::to_string(i) + ") Tj ET\n";
+    std::vector<uint8_t> content;
+    append_pdf_text(content, "<< /Length " + std::to_string(text.size()) + " >>\nstream\n");
+    content.insert(content.end(), text.begin(), text.end());
+    append_pdf_text(content, "endstream");
+    objects.push_back({7, std::move(content)});
+
+    std::vector<uint8_t> out;
+    append_pdf_text(out, "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    std::vector<size_t> offsets(objects.size() + 1, 0);
+    for (const PdfTestObject &obj : objects) {
+        offsets[(size_t)obj.num] = out.size();
+        append_pdf_text(out, std::to_string(obj.num) + " 0 obj\n");
+        out.insert(out.end(), obj.body.begin(), obj.body.end());
+        append_pdf_text(out, "\nendobj\n");
+    }
+    const size_t xref = out.size();
+    append_pdf_text(out, "xref\n0 8\n0000000000 65535 f \n");
+    char line[64];
+    for (int i = 1; i <= 7; ++i) {
+        std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[(size_t)i]);
+        append_pdf_text(out, line);
+    }
+    append_pdf_text(out, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n");
+    return out;
+}
+
+static void tar_put_octal(std::vector<uint8_t> &h, size_t pos, size_t width, uint64_t value) {
+    std::string digits;
+    do {
+        digits.push_back((char)('0' + (value & 7)));
+        value >>= 3;
+    } while (value);
+    if (digits.size() + 1 > width) return;
+    for (size_t i = 0; i < digits.size(); ++i) h[pos + i] = (uint8_t)digits[digits.size() - 1 - i];
+}
+
+static void append_tar_file(std::vector<uint8_t> &tar, const std::string &name,
+                            const std::vector<uint8_t> &data) {
+    std::vector<uint8_t> h(512, 0);
+    for (size_t i = 0; i < name.size() && i < 100; ++i) h[i] = (uint8_t)name[i];
+    tar_put_octal(h, 100, 8, 0644);
+    tar_put_octal(h, 108, 8, 0);
+    tar_put_octal(h, 116, 8, 0);
+    tar_put_octal(h, 124, 12, data.size());
+    tar_put_octal(h, 136, 12, 1700000000);
+    for (size_t i = 148; i < 156; ++i) h[i] = ' ';
+    h[156] = '0';
+    std::memcpy(h.data() + 257, "ustar\0", 6);
+    std::memcpy(h.data() + 263, "00", 2);
+    uint64_t sum = 0;
+    for (uint8_t c : h) sum += c;
+    tar_put_octal(h, 148, 8, sum);
+    h[154] = 0;
+    h[155] = ' ';
+    tar.insert(tar.end(), h.begin(), h.end());
+    tar.insert(tar.end(), data.begin(), data.end());
+    const size_t pad = (512 - (data.size() & 511)) & 511;
+    for (size_t i = 0; i < pad; ++i) tar.push_back(0);
+}
+
+static std::vector<uint8_t> make_tar_fixture(const std::vector<uint8_t> &jpeg_a,
+                                              const std::vector<uint8_t> &jpeg_b) {
+    std::vector<uint8_t> tar;
+    append_tar_file(tar, "photos/a.jpg", jpeg_a);
+    append_tar_file(tar, "photos/b.jpg", jpeg_b);
+    const std::string text = "source.cpp\nint main() { return 0; }\nreadme json {\"ok\":true}\n";
+    append_tar_file(tar, "src/source.cpp", std::vector<uint8_t>(text.begin(), text.end()));
+    tar.resize(tar.size() + 1024, 0);
+    return tar;
+}
+
 static std::vector<uint8_t> make_elf64(uint16_t machine) {
     constexpr size_t textoff = 0x100;
     constexpr size_t textlen = 0x300;
@@ -896,6 +1090,142 @@ static void test_speed_probe() {
 }
 
 
+
+static void test_raw_image_filter() {
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>> fixtures = {
+        {"ppm comments", make_ppm()},
+        {"pgm8 comments", make_pgm8()},
+        {"pgm16", make_pgm16()},
+        {"tga24", make_tga()},
+        {"tga32 footer", make_tga32()},
+        {"tga24 colormap", make_tga24_colormap()},
+        {"tga gray", make_tga_gray()}
+    };
+    for (const auto &fixture : fixtures) {
+        pipr_filters::ApplyResult r = pipr_filters::apply(fixture.second);
+        std::vector<uint8_t> out;
+        CHECK(r.active() && r.stats.raw_image_items == 1 && r.stats.raw_image_bytes != 0,
+              "raw image filter activation");
+        CHECK(pipr_filters::invert(r.data, r.metadata, out) && out == fixture.second,
+              "raw image bit-exact roundtrip");
+        CHECK(r.data.size() == fixture.second.size(), "raw image transform is span-local");
+    }
+
+    const std::string evil_text = "P6 65535 65535 255\n";
+    const std::vector<uint8_t> evil(evil_text.begin(), evil_text.end());
+    const auto t0 = std::chrono::steady_clock::now();
+    pipr_filters::ApplyResult bad = pipr_filters::apply(evil);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<uint8_t> out;
+    CHECK(bad.stats.raw_image_items == 0 && pipr_filters::invert(bad.data, bad.metadata, out) && out == evil,
+          "raw image dimension bomb rejected bit-exactly");
+    CHECK(ms < 20.0, "raw image dimension bomb rejected quickly");
+
+    pipr_filters::ApplyResult valid = pipr_filters::apply(make_tga32());
+    CHECK(valid.active(), "raw image metadata-fuzz seed active");
+    Rng rng(0x51a6b123);
+    for (int t = 0; t < 420; ++t) {
+        std::vector<uint8_t> data = valid.data;
+        std::vector<uint8_t> meta = valid.metadata;
+        if (!data.empty() && (rng.next() & 1)) data[rng.below(data.size())] ^= (uint8_t)rng.next();
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 7) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+}
+
+static void test_embedded_jpeg_filter() {
+    const std::vector<uint8_t> jpeg = make_jpeg();
+    CHECK(jpeg.size() >= 4096, "embedded JPEG fixture meets span floor");
+    const std::vector<uint8_t> pdf = make_pdf_fixture(jpeg, jpeg);
+    pipr_filters::ApplyResult rp = pipr_filters::apply(pdf);
+    std::vector<uint8_t> out;
+    CHECK(rp.active() && rp.stats.embedded_jpeg_items == 2 &&
+          rp.stats.embedded_jpeg_bytes == jpeg.size() * 2 && rp.stats.jpeg_items == 0,
+          "PDF embedded JPEG activation and stats");
+    CHECK(pipr_filters::invert(rp.data, rp.metadata, out) && out == pdf,
+          "PDF embedded JPEG bit-exact roundtrip");
+    CHECK(rp.data.size() + jpeg.size() * 2 == pdf.size(),
+          "PDF non-JPEG bytes remain contiguous");
+
+    const std::vector<uint8_t> tar = make_tar_fixture(jpeg, jpeg);
+    pipr_filters::ApplyResult rt = pipr_filters::apply(tar);
+    CHECK(rt.active() && rt.stats.embedded_jpeg_items == 2 &&
+          rt.stats.embedded_jpeg_bytes == jpeg.size() * 2 && rt.stats.jpeg_items == 0,
+          "TAR embedded JPEG activation and stats");
+    CHECK(pipr_filters::invert(rt.data, rt.metadata, out) && out == tar,
+          "TAR embedded JPEG bit-exact roundtrip");
+
+    static const uint8_t bomb[] = {
+        0xff,0xd8,0xff,0xc4,0x00,0x26,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x10,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xc0,0x00,0x0b,0x08,0x40,
+        0x00,0x40,0x00,0x01,0x01,0x11,0x00,0xff,0xda,0x00,0x08,0x01,0x01,0x00,0x00,0x3f,
+        0x00
+    };
+    std::vector<uint8_t> fake_pdf;
+    const std::string pre = "%PDF-1.7\n1 0 obj\n<< /Length 65 >>\nstream\n";
+    fake_pdf.insert(fake_pdf.end(), pre.begin(), pre.end());
+    fake_pdf.insert(fake_pdf.end(), bomb, bomb + sizeof(bomb));
+    const std::string post = "\nendstream\nendobj\ntrailer\n<<>>\n%%EOF\n";
+    fake_pdf.insert(fake_pdf.end(), post.begin(), post.end());
+    const auto t0 = std::chrono::steady_clock::now();
+    pipr_filters::ApplyResult rb = pipr_filters::apply(fake_pdf);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(rb.stats.embedded_jpeg_items == 0 && pipr_filters::invert(rb.data, rb.metadata, out) && out == fake_pdf,
+          "embedded 65-byte JPEG bomb rejected bit-exactly");
+    CHECK(ms < 30.0, "embedded 65-byte JPEG bomb rejected quickly");
+
+    pipr_filters::ApplyResult valid = pipr_filters::apply(pdf);
+    CHECK(valid.active(), "embedded metadata-fuzz seed active");
+    Rng rng(0xebeddad);
+    for (int t = 0; t < 420; ++t) {
+        std::vector<uint8_t> data = valid.data;
+        std::vector<uint8_t> meta = valid.metadata;
+        if (!data.empty() && (rng.next() & 1)) data[rng.below(data.size())] ^= (uint8_t)rng.next();
+        if (!meta.empty()) meta[rng.below(meta.size())] ^= (uint8_t)rng.next();
+        if ((rng.next() & 7) == 0 && !meta.empty()) meta.resize(rng.below(meta.size() + 1));
+        if ((rng.next() & 7) == 0 && !data.empty()) data.resize(rng.below(data.size() + 1));
+        (void)pipr_filters::invert(data.data(), data.size(), meta.data(), meta.size(), out);
+    }
+
+    for (int t = 0; t < 160; ++t) {
+        std::vector<uint8_t> v = (t & 1) ? pdf : tar;
+        if (!v.empty() && (rng.next() & 3) == 0) v.resize(rng.below(v.size() + 1));
+        const unsigned mutations = 1 + (unsigned)rng.below(4);
+        for (unsigned k = 0; k < mutations && !v.empty(); ++k) v[rng.below(v.size())] ^= (uint8_t)rng.next();
+        pipr_filters::ApplyResult r = pipr_filters::apply(v);
+        const bool ok = pipr_filters::invert(r.data, r.metadata, out);
+        CHECK(ok && out == v, "embedded JPEG truncation/mutation fuzz roundtrip");
+    }
+
+    std::vector<uint8_t> badtar = tar;
+    badtar[148] ^= 1;
+    pipr_filters::ApplyResult rbadtar = pipr_filters::apply(badtar);
+    CHECK(rbadtar.stats.embedded_jpeg_items == 0, "bad-checksum TAR rejected by embedded filter");
+    std::vector<uint8_t> noeof;
+    const std::string almost = "%PDF-1.7\nbody without eof marker\n";
+    noeof.insert(noeof.end(), almost.begin(), almost.end());
+    noeof.insert(noeof.end(), jpeg.begin(), jpeg.end());
+    pipr_filters::ApplyResult rnoeof = pipr_filters::apply(noeof);
+    CHECK(rnoeof.stats.embedded_jpeg_items == 0, "PDF without EOF rejected by embedded filter");
+
+    std::vector<uint8_t> hostile_payload;
+    pipr_filters::detail::put_uvar(hostile_payload, 1);
+    pipr_filters::detail::put_uvar(hostile_payload, uint64_t(1) << 30);
+    pipr_filters::detail::put_uvar(hostile_payload, 1);
+    pipr_filters::detail::put_uvar(hostile_payload, 0);
+    pipr_filters::detail::put_uvar(hostile_payload, uint64_t(1) << 30);
+    pipr_filters::detail::put_uvar(hostile_payload, 1);
+    hostile_payload.push_back(0);
+    const std::vector<uint8_t> hostile_meta = pipr_filters::detail::make_envelope(
+        uint64_t(1) << 30, {{pipr_filters::detail::OP_EMBED_JPEG, hostile_payload}});
+    const auto hb0 = std::chrono::steady_clock::now();
+    const bool hostile_ok = pipr_filters::detail::invert(nullptr, 0, hostile_meta.data(), hostile_meta.size(), out);
+    const double hostile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hb0).count();
+    CHECK(!hostile_ok && hostile_ms < 20.0, "embedded JPEG hostile expansion rejected before allocation");
+}
+
 static void test_jpeg_allocation_bomb() {
     static const uint8_t bomb[] = {
         0xff,0xd8,0xff,0xc4,0x00,0x26,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -929,6 +1259,8 @@ int main() {
     test_crafted_bombs();
     test_fuzz();
     test_speed_probe();
+    test_raw_image_filter();
+    test_embedded_jpeg_filter();
     test_jpeg_allocation_bomb();
     std::printf("test_filters: checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures == 0) std::printf("PASS\n");
