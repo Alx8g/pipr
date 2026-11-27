@@ -19,8 +19,12 @@ UNAME_M := $(shell uname -m 2>/dev/null)
 # can actually compile a probe object with it.  Set ACCEL=0 for portable binaries.
 cc-option = $(shell printf 'int main(){return 0;}\n' | $(CXX) -x c++ -std=c++20 $(1) -c -o /dev/null - >/dev/null 2>&1 && echo $(1))
 ARCH_FLAGS :=
+ACCEL_DEFS :=
+ACCEL_LDFLAGS :=
 ifeq ($(ACCEL),1)
 ifeq ($(UNAME_S),Darwin)
+ACCEL_DEFS := -DPIPR_USE_ACCELERATE=1
+ACCEL_LDFLAGS := -framework Accelerate
 ifeq ($(UNAME_M),arm64)
 ARCH_FLAGS := $(call cc-option,-mcpu=apple-m1)
 endif
@@ -31,9 +35,10 @@ endif
 endif
 
 CXXFLAGS ?= -O3 -std=c++20 -pthread -Wall -Wextra
-CXXFLAGS += $(ARCH_FLAGS)
+CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS)
 ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) -fsanitize=address,undefined
 LDFLAGS ?=
+LDFLAGS += $(ACCEL_LDFLAGS)
 
 NATIVE_HEADERS := $(wildcard native/*.hpp)
 PIPR_DEPS := native/pipr_v2.cpp native/exp_fusion.cpp native/exp_lzpfinal.cpp native/exp_fastcm.cpp $(NATIVE_HEADERS)

@@ -827,6 +827,14 @@
 #define FUS_META_MAX 4000
 #endif
 
+// Geometry policy used by the opt-in neural max tier.  It remains fully
+// self-describing through the existing packed geometry id in the archive.
+#ifndef FUS_NEURAL_MAX_GEOM
+#define FUS_NEURAL_MAX_GEOM 3
+#endif
+
+#include "pipr_neural.hpp"
+
 namespace pipr_fusion {
 
 static constexpr uint32_t MAGIC = 0x52504950u; // "PIPR"
@@ -5947,7 +5955,10 @@ static constexpr int W4_END = CROWN_DOMAIN_END + 8;
 static constexpr int U16_DOMAIN_BASE = W4_END;
 static constexpr int U16_DOMAIN_END = U16_DOMAIN_BASE + 8;
 static constexpr int ZIP_DOMAIN_END = U16_DOMAIN_END + 8;
-static constexpr int NUM_MODELS = 96;
+static constexpr int DYNAMIC_DOMAIN_END = ZIP_DOMAIN_END + 24;
+static constexpr int NEURAL_DOMAIN_BASE = DYNAMIC_DOMAIN_END;
+static constexpr int NEURAL_DOMAIN_END = NEURAL_DOMAIN_BASE + 16;
+static constexpr int NUM_MODELS = NEURAL_DOMAIN_END;
 
 class Mixer {
 public:
@@ -10234,7 +10245,7 @@ class Predictor {
 public:
     explicit Predictor(const uint8_t *buf, int level = 1, const DynDict *dict = nullptr,
                        uint16_t cm_bits = 0, int lr_shift = 7, int apm_rate = 7,
-                       const ModelGeom &geom = ModelGeom{})
+                       const ModelGeom &geom = ModelGeom{}, const NeuralLaneConfig &ncfg = NeuralLaneConfig())
         : buf_(buf),
           dict_((cm_bits & 1) && dict && dict->active ? dict : nullptr),
           bits_(dict_ ? cm_bits : 0),
@@ -10295,6 +10306,7 @@ public:
           mix3_(16 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(3), FUS_RMS_MIXER_ENABLED(3)),
           mix4_(32 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(4), FUS_RMS_MIXER_ENABLED(4)),
           mix5_(8 * 16 * 8, lr_shift, FUS_RMS_MIXER_LR(5), FUS_RMS_MIXER_ENABLED(5)),
+          neural_mix_(8 * 8 * 16, lr_shift, 100, false),
           apm0_(((bits_ & 4) ? 512 : 256) * 16, apm_rate),
           apm1_(256 * ((bits_ & 8) ? 16 : 8), apm_rate),
           meta_(8 * 2 * 4 * 8, FUS_USE_EXTRA_MIXERS != 0),
@@ -10302,6 +10314,7 @@ public:
 #if FUS_USE_SSE_CASCADE
           , sse_(geom.sse_shift)
 #endif
+          , neural_(ncfg)
     {
 #if FUS_PPMD_ENABLE && FUS_TRIE_ENABLE
         ppmd_.set_text(buf_);
@@ -10368,6 +10381,35 @@ public:
             m->set_initial_input_weight(FUS_PPMD_SECOND_REPLACE, (int16_t)FUS_TRIE_FAST_MIX_INIT);
 #endif
 #endif
+        }
+        if (ncfg.enabled()) {
+            for (Mixer *m : {&mix0_, &mix1_, &mix2_, &mix3_, &mix4_, &mix5_}) {
+                m->set_initial_input_weight(NEURAL_DOMAIN_BASE + 0, (int16_t)PIPR_MGU_INITW);
+                m->set_initial_input_weight(NEURAL_DOMAIN_BASE + 5, (int16_t)PIPR_CACHE_INITW);
+                if (ncfg.use_deep()) {
+                    m->set_initial_input_weight(NEURAL_DOMAIN_BASE + 10, (int16_t)PIPR_NEURAL_DEEP_INITW);
+                    m->set_initial_input_weight(NEURAL_DOMAIN_BASE + 15, (int16_t)PIPR_NEURAL_ENSEMBLE_INITW);
+                }
+                if (PIPR_CACHE2_INITW != 0)
+                    m->set_initial_input_weight(NEURAL_DOMAIN_BASE + 1, (int16_t)PIPR_CACHE2_INITW);
+                if (PIPR_NEURAL_COPY_INITW != 0) {
+                    for (int lane = 2; lane <= 4; ++lane)
+                        m->set_initial_input_weight(NEURAL_DOMAIN_BASE + lane, (int16_t)PIPR_NEURAL_COPY_INITW);
+                    for (int lane = 6; lane <= 7; ++lane)
+                        m->set_initial_input_weight(NEURAL_DOMAIN_BASE + lane, (int16_t)PIPR_NEURAL_COPY_INITW);
+                }
+            }
+            neural_mix_.zero_input_weights_from(0);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 0, (int16_t)PIPR_MGU_INITW);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 1, 24);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 5, (int16_t)PIPR_CACHE_INITW);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 8, 16);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 9, 16);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 10, (int16_t)PIPR_NEURAL_DEEP_INITW);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 11, 20);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 12, 24);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 13, 12);
+            neural_mix_.set_initial_input_weight(NEURAL_DOMAIN_BASE + 14, 12);
         }
 #if FUS_USE_O2D
         o2d_mask_ = (level < 0 ? (1 << 14) : (1 << 21)) - 1;
@@ -10497,7 +10539,8 @@ public:
             if (zip_.awake()) active_models_ = ZIP_DOMAIN_END;
         }
         domain_.prepare(pos);
-        if (domain_.lane_mask() != 0) active_models_ = NUM_MODELS;
+        if (domain_.lane_mask() != 0) active_models_ = DYNAMIC_DOMAIN_END;
+        if (neural_.enabled()) active_models_ = NEURAL_DOMAIN_END;
 #if FUS_PPMD_ENABLE
 #if FUS_PPMD_MATCH_GATE
         ppmd_skip_ = (match_.length() >= FUS_PPMD_MATCH_GATE);
@@ -10894,7 +10937,8 @@ public:
                     w4_tok_aux, dict_ != nullptr, u16_.awake() || zip_.awake());
         active_models_ = W4_END;
         if (u16_.awake() || zip_.awake()) active_models_ = ZIP_DOMAIN_END;
-        if (domain_.lane_mask() != 0) active_models_ = NUM_MODELS;
+        if (domain_.lane_mask() != 0) active_models_ = DYNAMIC_DOMAIN_END;
+        if (neural_.enabled()) active_models_ = NEURAL_DOMAIN_END;
 
         const int start_ml = match_.length();
         match_start_live_ = (start_ml > 0);
@@ -10902,6 +10946,20 @@ public:
         if (match_broke_prev_byte_) mstate_ = 4;
         else if (match_start_live_) mstate_ = (start_ml < 6) ? 1 : 2;
         else mstate_ = 0;
+        if (neural_.enabled()) {
+            NeuralContext nc;
+            nc.pos = pos_;
+            nc.c1 = c1_; nc.c2 = c2_; nc.c3 = c3_; nc.c4 = c4_; nc.c5 = c5_; nc.c6 = c6_;
+            nc.w0 = w0_; nc.w1 = w1_; nc.w2 = w2_; nc.sep = sep_; nc.wlen = wlen_;
+            nc.stem = s1_; nc.stem2 = s2_; nc.tokid = t1_;
+            nc.col = col_; nc.tcol = tcol_;
+            nc.c1_class = c1_class_; nc.c2_class = c2_class_;
+            nc.is_b2 = is_b2_; nc.after_tok2 = after_tok2_; nc.tok_state = tok_state_;
+            nc.match_len = start_ml;
+            nc.match_state = mstate_;
+            nc.uncertainty_q8 = surp_ema_q8_;
+            neural_.start_byte(nc);
+        }
         byte_cost_q8_ = 0;
         c0_ = 1;
 #if FUS_USE_SSE_CASCADE
@@ -10929,6 +10987,36 @@ public:
 
     inline bool crown_evidence_active() const noexcept {
         return !u16_.awake() && (!FUS_CROWN_ZIP_GATE || !zip_.awake());
+    }
+
+    inline void neural_mix_inputs(int16_t *nin) const noexcept {
+        for (int i = 0; i < NUM_MODELS; ++i) nin[i] = 0;
+        nin[NEURAL_DOMAIN_BASE + 0] = in_[NEURAL_DOMAIN_BASE + 0];
+        nin[NEURAL_DOMAIN_BASE + 1] = in_[NEURAL_DOMAIN_BASE + 1];
+        nin[NEURAL_DOMAIN_BASE + 5] = in_[NEURAL_DOMAIN_BASE + 5];
+        for (int lane = 8; lane <= 14; ++lane) nin[NEURAL_DOMAIN_BASE + lane] = in_[NEURAL_DOMAIN_BASE + lane];
+    }
+
+    inline int neural_mix_context(int bit_idx, int ml) const noexcept {
+        const int mb = (ml == 0) ? 0 : (ml < 4 ? 1 : (ml < 7 ? 2 : (ml < 12 ? 3 : (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7))))));
+        return ((bit_idx & 7) << 7) | (mb << 4) | (c1_class_ & 15);
+    }
+
+    inline int16_t neural_ensemble_lane(int bit_idx, int ml, int train_bit = -1) noexcept {
+        if (!neural_.enabled()) return 0;
+        alignas(16) int16_t nin[NUM_MODELS];
+        neural_mix_inputs(nin);
+        const int cx = neural_mix_context(bit_idx, ml);
+        const int d = (train_bit >= 0)
+            ? neural_mix_.predict_update<NEURAL_DOMAIN_END>(cx, nin, train_bit)
+            : neural_mix_.predict<NEURAL_DOMAIN_END>(cx, nin);
+        return (int16_t)G_TAB.stretch_p16(G_TAB.squash(d));
+    }
+
+    inline void train_neural_ensemble(int bit) noexcept {
+        alignas(16) int16_t nin[NUM_MODELS];
+        neural_mix_inputs(nin);
+        neural_mix_.update<NEURAL_DOMAIN_END>(bit, nin, 0xffffffffu);
     }
 
     template <int ACTIVE_MODELS>
@@ -11274,14 +11362,56 @@ public:
             }
         }
 
-        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+        if constexpr (ACTIVE_MODELS >= DYNAMIC_DOMAIN_END) {
             if (domain_.needs_inputs()) {
                 uint8_t dom_partial = (uint8_t)(c0_ - (1 << bit_idx));
                 domain_.fill_inputs(bit_idx, dom_partial, (uint8_t)c0_, in_);
             }
         }
 
+        if constexpr (ACTIVE_MODELS >= NEURAL_DOMAIN_END) {
+            for (int i = NEURAL_DOMAIN_BASE; i < NEURAL_DOMAIN_END; ++i) in_[i] = 0;
+            int16_t ncache3 = 0, nattn = 0;
+            int16_t auxcore = 0, auxcache2 = 0, auxcache = 0, auxcache3 = 0, auxattn = 0;
+            if (neural_.enabled()) {
+                neural_.predict_bit(bit_idx, c0_ & 15,
+                                    in_[NEURAL_DOMAIN_BASE + 0], in_[NEURAL_DOMAIN_BASE + 1],
+                                    in_[NEURAL_DOMAIN_BASE + 5], ncache3, nattn,
+                                    auxcore, auxcache2, auxcache, auxcache3, auxattn);
+            }
+            const int ml_gate = match_.length();
+            if constexpr (PIPR_CACHE3_GATE == 0) in_[NEURAL_DOMAIN_BASE + 8] = ncache3;
+            else if constexpr (PIPR_CACHE3_GATE == 1) in_[NEURAL_DOMAIN_BASE + 8] = (ml_gate == 0) ? ncache3 : 0;
+            else if constexpr (PIPR_CACHE3_GATE == 2) in_[NEURAL_DOMAIN_BASE + 8] = (ml_gate != 0) ? ncache3 : 0;
+            else if constexpr (PIPR_CACHE3_GATE == 3) in_[NEURAL_DOMAIN_BASE + 8] = (bit_idx < 4) ? ncache3 : 0;
+            else in_[NEURAL_DOMAIN_BASE + 8] = (bit_idx >= 4) ? ncache3 : 0;
+            if constexpr (PIPR_ATTN_GATE == 0) in_[NEURAL_DOMAIN_BASE + 9] = nattn;
+            else if constexpr (PIPR_ATTN_GATE == 1) in_[NEURAL_DOMAIN_BASE + 9] = (ml_gate == 0) ? nattn : 0;
+            else if constexpr (PIPR_ATTN_GATE == 2) in_[NEURAL_DOMAIN_BASE + 9] = (ml_gate != 0) ? nattn : 0;
+            else if constexpr (PIPR_ATTN_GATE == 3) in_[NEURAL_DOMAIN_BASE + 9] = (bit_idx < 4) ? nattn : 0;
+            else in_[NEURAL_DOMAIN_BASE + 9] = (bit_idx >= 4) ? nattn : 0;
+            in_[NEURAL_DOMAIN_BASE + 10] = auxcore;
+            in_[NEURAL_DOMAIN_BASE + 11] = auxcache2;
+            in_[NEURAL_DOMAIN_BASE + 12] = auxcache;
+            in_[NEURAL_DOMAIN_BASE + 13] = auxcache3;
+            in_[NEURAL_DOMAIN_BASE + 14] = auxattn;
+            in_[NEURAL_DOMAIN_BASE + 15] = neural_ensemble_lane(bit_idx, ml_gate);
+        }
+
         int ml = match_.length();
+        if constexpr (ACTIVE_MODELS >= NEURAL_DOMAIN_END) {
+            if (neural_.enabled()) {
+                if constexpr (PIPR_NEURAL_MATCH_COPY) {
+                    in_[NEURAL_DOMAIN_BASE + 2] = (ml == 0) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 3] = (ml > 0 && ml < 6) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 4] = (ml >= 6) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                }
+                if constexpr (PIPR_NEURAL_BIT_COPY) {
+                    in_[NEURAL_DOMAIN_BASE + 6] = (bit_idx < 4) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 7] = (bit_idx >= 4) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                }
+            }
+        }
         int mb = dict_
             ? ((ml == 0) ? 0 : (ml < 4 ? 1 : (ml < 7 ? 2 : (ml < 12 ? 3 : (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7)))))))
             : ((ml == 0) ? 0 : (ml < 6 ? 1 : (ml < 10 ? 2 : (ml < 16 ? 3 : (ml < 32 ? 4 : (ml < 64 ? 5 : (ml < 128 ? 6 : 7)))))));
@@ -11751,16 +11881,58 @@ public:
             }
         }
 
-        if constexpr (ACTIVE_MODELS == NUM_MODELS) {
+        if constexpr (ACTIVE_MODELS >= DYNAMIC_DOMAIN_END) {
             if (domain_.needs_inputs()) {
                 uint8_t dom_partial = (uint8_t)(c0_ - (1 << bit_idx));
                 domain_.fill_inputs(bit_idx, dom_partial, (uint8_t)c0_, in_);
             }
         }
+
+        if constexpr (ACTIVE_MODELS >= NEURAL_DOMAIN_END) {
+            for (int i = NEURAL_DOMAIN_BASE; i < NEURAL_DOMAIN_END; ++i) in_[i] = 0;
+            int16_t ncache3 = 0, nattn = 0;
+            int16_t auxcore = 0, auxcache2 = 0, auxcache = 0, auxcache3 = 0, auxattn = 0;
+            if (neural_.enabled()) {
+                neural_.predict_bit(bit_idx, c0_ & 15,
+                                    in_[NEURAL_DOMAIN_BASE + 0], in_[NEURAL_DOMAIN_BASE + 1],
+                                    in_[NEURAL_DOMAIN_BASE + 5], ncache3, nattn,
+                                    auxcore, auxcache2, auxcache, auxcache3, auxattn);
+            }
+            const int ml_gate = ml_pre;
+            if constexpr (PIPR_CACHE3_GATE == 0) in_[NEURAL_DOMAIN_BASE + 8] = ncache3;
+            else if constexpr (PIPR_CACHE3_GATE == 1) in_[NEURAL_DOMAIN_BASE + 8] = (ml_gate == 0) ? ncache3 : 0;
+            else if constexpr (PIPR_CACHE3_GATE == 2) in_[NEURAL_DOMAIN_BASE + 8] = (ml_gate != 0) ? ncache3 : 0;
+            else if constexpr (PIPR_CACHE3_GATE == 3) in_[NEURAL_DOMAIN_BASE + 8] = (bit_idx < 4) ? ncache3 : 0;
+            else in_[NEURAL_DOMAIN_BASE + 8] = (bit_idx >= 4) ? ncache3 : 0;
+            if constexpr (PIPR_ATTN_GATE == 0) in_[NEURAL_DOMAIN_BASE + 9] = nattn;
+            else if constexpr (PIPR_ATTN_GATE == 1) in_[NEURAL_DOMAIN_BASE + 9] = (ml_gate == 0) ? nattn : 0;
+            else if constexpr (PIPR_ATTN_GATE == 2) in_[NEURAL_DOMAIN_BASE + 9] = (ml_gate != 0) ? nattn : 0;
+            else if constexpr (PIPR_ATTN_GATE == 3) in_[NEURAL_DOMAIN_BASE + 9] = (bit_idx < 4) ? nattn : 0;
+            else in_[NEURAL_DOMAIN_BASE + 9] = (bit_idx >= 4) ? nattn : 0;
+            in_[NEURAL_DOMAIN_BASE + 10] = auxcore;
+            in_[NEURAL_DOMAIN_BASE + 11] = auxcache2;
+            in_[NEURAL_DOMAIN_BASE + 12] = auxcache;
+            in_[NEURAL_DOMAIN_BASE + 13] = auxcache3;
+            in_[NEURAL_DOMAIN_BASE + 14] = auxattn;
+            in_[NEURAL_DOMAIN_BASE + 15] = neural_ensemble_lane(bit_idx, ml_gate, bit);
+        }
         w4_.update_bit(bit);
         domain_.update_bit(bit);
 
         int ml = ml_pre;
+        if constexpr (ACTIVE_MODELS >= NEURAL_DOMAIN_END) {
+            if (neural_.enabled()) {
+                if constexpr (PIPR_NEURAL_MATCH_COPY) {
+                    in_[NEURAL_DOMAIN_BASE + 2] = (ml == 0) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 3] = (ml > 0 && ml < 6) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 4] = (ml >= 6) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                }
+                if constexpr (PIPR_NEURAL_BIT_COPY) {
+                    in_[NEURAL_DOMAIN_BASE + 6] = (bit_idx < 4) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                    in_[NEURAL_DOMAIN_BASE + 7] = (bit_idx >= 4) ? in_[NEURAL_DOMAIN_BASE + 0] : 0;
+                }
+            }
+        }
         int mb = dict_
             ? ((ml == 0) ? 0 : (ml < 4 ? 1 : (ml < 7 ? 2 : (ml < 12 ? 3 : (ml < 20 ? 4 : (ml < 40 ? 5 : (ml < 80 ? 6 : 7)))))))
             : ((ml == 0) ? 0 : (ml < 6 ? 1 : (ml < 10 ? 2 : (ml < 16 ? 3 : (ml < 32 ? 4 : (ml < 64 ? 5 : (ml < 128 ? 6 : 7)))))));
@@ -11894,6 +12066,7 @@ public:
 #if FUS_FINALMIX
         finalmix_.update(bit);
 #endif
+        if (neural_.enabled()) neural_.update_bit(bit);
         last_p_final_ = (uint16_t)p_ret;
         byte_cost_q8_ += bitcost::cost_q8(last_p_final_, bit);
         c0_ = (c0_ << 1) | bit;
@@ -12058,6 +12231,7 @@ public:
 #if FUS_FINALMIX
         finalmix_.update(bit);
 #endif
+        if (neural_.enabled()) { neural_.update_bit(bit); train_neural_ensemble(bit); }
         byte_cost_q8_ += bitcost::cost_q8(last_p_final_, bit);
 
         c0_ = (c0_ << 1) | bit;
@@ -12068,7 +12242,8 @@ public:
         if (active_models_ == W4_END) return predict_bit_impl<W4_END>(bit_idx);
         if (active_models_ == U16_DOMAIN_END) return predict_bit_impl<U16_DOMAIN_END>(bit_idx);
         if (active_models_ == ZIP_DOMAIN_END) return predict_bit_impl<ZIP_DOMAIN_END>(bit_idx);
-        return predict_bit_impl<NUM_MODELS>(bit_idx);
+        if (active_models_ == DYNAMIC_DOMAIN_END) return predict_bit_impl<DYNAMIC_DOMAIN_END>(bit_idx);
+        return predict_bit_impl<NEURAL_DOMAIN_END>(bit_idx);
     }
 
     inline void update_bit(int bit, int bit_idx) noexcept {
@@ -12080,8 +12255,10 @@ public:
             update_bit_impl<U16_DOMAIN_END>(bit, bit_idx);
         } else if (active_models_ == ZIP_DOMAIN_END) {
             update_bit_impl<ZIP_DOMAIN_END>(bit, bit_idx);
+        } else if (active_models_ == DYNAMIC_DOMAIN_END) {
+            update_bit_impl<DYNAMIC_DOMAIN_END>(bit, bit_idx);
         } else {
-            update_bit_impl<NUM_MODELS>(bit, bit_idx);
+            update_bit_impl<NEURAL_DOMAIN_END>(bit, bit_idx);
         }
     }
 
@@ -12113,6 +12290,7 @@ public:
 #if FUS_TL_TEXT || FUS_TL_GAP
         topx_.finish_byte(b);
 #endif
+        if (neural_.enabled()) neural_.end_byte(b);
         if (FUS_USE_U16RES) {
             bool was_awake = u16_.awake();
             u16_.update_byte(b, pos_);
@@ -12340,6 +12518,7 @@ private:
     IndirectModel icm_;
     W4Model w4_;
     Mixer mix0_, mix1_, mix2_, mix3_, mix4_, mix5_;
+    Mixer neural_mix_;
 #if FUS_PCMIX
     PCMix6 pc_;
 #endif
@@ -12357,6 +12536,7 @@ private:
     uint32_t sse_bankbit_ = 0;
     BitSseCascade sse_;
 #endif
+    NeuralLane neural_;
 };
 
 // ---------------------------------------------------------------------------
@@ -12616,8 +12796,10 @@ static inline void encode_byte_dispatch(Predictor &pred, RangeEncoder &enc, uint
         encode_byte_bits<U16_DOMAIN_END>(pred, enc, b);
     } else if (pred.active_models() == ZIP_DOMAIN_END) {
         encode_byte_bits<ZIP_DOMAIN_END>(pred, enc, b);
+    } else if (pred.active_models() == DYNAMIC_DOMAIN_END) {
+        encode_byte_bits<DYNAMIC_DOMAIN_END>(pred, enc, b);
     } else {
-        encode_byte_bits<NUM_MODELS>(pred, enc, b);
+        encode_byte_bits<NEURAL_DOMAIN_END>(pred, enc, b);
     }
 }
 
@@ -12638,7 +12820,8 @@ static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
     if (pred.active_models() == W4_END) return decode_byte_bits<W4_END>(pred, dec);
     if (pred.active_models() == U16_DOMAIN_END) return decode_byte_bits<U16_DOMAIN_END>(pred, dec);
     if (pred.active_models() == ZIP_DOMAIN_END) return decode_byte_bits<ZIP_DOMAIN_END>(pred, dec);
-    return decode_byte_bits<NUM_MODELS>(pred, dec);
+    if (pred.active_models() == DYNAMIC_DOMAIN_END) return decode_byte_bits<DYNAMIC_DOMAIN_END>(pred, dec);
+    return decode_byte_bits<NEURAL_DOMAIN_END>(pred, dec);
 }
 
 // ---------------------------------------------------------------------------
@@ -12647,10 +12830,11 @@ static inline uint8_t decode_byte_dispatch(Predictor &pred, RangeDecoder &dec) {
 static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                                            int lr_shift = 7, int apm_rate = 7,
-                                           const ModelGeom &geom = ModelGeom{}) {
+                                           const ModelGeom &geom = ModelGeom{},
+                                           const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     std::vector<uint8_t> out;
     out.reserve(len + 64);
-    Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    Predictor pred(in, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     pred.enable_plaintext_lookahead(len);
     RangeEncoder enc(out);
     for (uint32_t pos = 0; pos < len; ++pos) {
@@ -12670,7 +12854,8 @@ static std::vector<uint8_t> compress_block(const uint8_t *in, uint32_t len, int 
 static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32_t len, int level,
                                                        const DynDict *dict, uint16_t cm_bits,
                                                        int lr_shift, int apm_rate,
-                                                       const ModelGeom &geom = ModelGeom{}) {
+                                                       const ModelGeom &geom = ModelGeom{},
+                                                      const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     const qrecord::Detected det = qrecord::detect(in, len);
     if (!det.stride) return {};
     std::vector<uint8_t> xfm;
@@ -12680,7 +12865,7 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
     // raster, so reject that statistical false positive before spending a full
     // CM pass. Genuine quantized scientific tables pass with a wide margin.
     if (!qrecord::transform_entropy_gate(in, len, xfm.data(), xfm.size())) return {};
-    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom);
+    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     std::vector<uint8_t> out;
     out.reserve(cm.size() + 16 + det.fields.size() * 24);
     qrecord::serialize_header(out, det, (uint32_t)xfm.size());
@@ -12691,12 +12876,13 @@ static std::vector<uint8_t> compress_qrecord_candidate(const uint8_t *in, uint32
 static std::vector<uint8_t> compress_varrec_candidate(const uint8_t *in, uint32_t len, int level,
                                                       const DynDict *dict, uint16_t cm_bits,
                                                       int lr_shift, int apm_rate,
-                                                      const ModelGeom &geom = ModelGeom{}) {
+                                                      const ModelGeom &geom = ModelGeom{},
+                                                      const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     varrec::Detected det = varrec::detect(in, len);
     if (det.frames.empty()) return {};
     std::vector<uint8_t> xfm;
     if (!varrec::build_transform(in, len, det, xfm) || xfm.empty() || xfm.size() > UINT32_MAX) return {};
-    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom);
+    std::vector<uint8_t> cm = compress_block(xfm.data(), (uint32_t)xfm.size(), level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     std::vector<uint8_t> out;
     out.reserve(cm.size() + 64 + det.ops.size() * 32);
     varrec::serialize_header(out, det, (uint32_t)xfm.size());
@@ -12707,7 +12893,8 @@ static std::vector<uint8_t> compress_varrec_candidate(const uint8_t *in, uint32_
 static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int level,
                                            const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                                            int lr_shift = 7, int apm_rate = 7,
-                                           const ModelGeom &geom = ModelGeom{}) {
+                                           const ModelGeom &geom = ModelGeom{},
+                                           const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
 #if FUS_USE_RLESTORE
     const size_t rle_size = rle_encoded_size(in, len);
 
@@ -12738,7 +12925,7 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
     // the completed CM payload below.
     if (raster_ready && raster_payload.size() * 20 < (size_t)len * 9) {
         uint32_t probe_len = std::min<uint32_t>(len, 8192);
-        std::vector<uint8_t> cm_probe = compress_block(in, probe_len, level, dict, cm_bits, lr_shift, apm_rate, geom);
+        std::vector<uint8_t> cm_probe = compress_block(in, probe_len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
         double raster_ratio = (double)raster_payload.size() / (double)len;
         double probe_ratio = (double)cm_probe.size() / (double)probe_len;
         if (raster_ratio + 0.03 < probe_ratio) {
@@ -12746,7 +12933,7 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
         }
     }
 
-    std::vector<uint8_t> best_payload = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    std::vector<uint8_t> best_payload = compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     size_t best_size = best_payload.size();
     uint8_t best_method = METHOD_CM;
     if ((size_t)len < best_size) {
@@ -12761,13 +12948,13 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
             best_payload = std::move(rle);
         }
     }
-    std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    std::vector<uint8_t> qr = compress_qrecord_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     if (!qr.empty() && qr.size() < best_size) {
         best_size = qr.size();
         best_method = METHOD_QRECORD;
         best_payload = std::move(qr);
     }
-    std::vector<uint8_t> vr = compress_varrec_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    std::vector<uint8_t> vr = compress_varrec_candidate(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     if (!vr.empty() && vr.size() < best_size) {
         best_size = vr.size();
         best_method = METHOD_VARREC;
@@ -12783,16 +12970,17 @@ static CompressedBlock compress_block_auto(const uint8_t *in, uint32_t len, int 
     }
     return CompressedBlock{best_method, std::move(best_payload)};
 #else
-    return CompressedBlock{METHOD_CM, compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom)};
+    return CompressedBlock{METHOD_CM, compress_block(in, len, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg)};
 #endif
 }
 
 static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len, int level,
                              const DynDict *dict = nullptr, uint16_t cm_bits = 0,
                              int lr_shift = 7, int apm_rate = 7,
-                             const ModelGeom &geom = ModelGeom{}) {
+                             const ModelGeom &geom = ModelGeom{},
+                             const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
-    Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
         if (dec.eof_error()) return false;
@@ -12807,7 +12995,8 @@ static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
 static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
                                      int level, const DynDict *dict, uint16_t cm_bits,
                                      int lr_shift, int apm_rate,
-                                     const ModelGeom &geom = ModelGeom{}) {
+                                     const ModelGeom &geom = ModelGeom{},
+                                     const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     qrecord::PayloadInfo info;
     if (!qrecord::parse_header(in, in_len, info) || info.header_len >= in_len) return false;
     if (info.base >= raw_len || info.stride < qrecord::MIN_STRIDE || info.stride > qrecord::MAX_STRIDE) return false;
@@ -12815,7 +13004,7 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
     if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
     std::vector<uint8_t> xfm(info.xfm_len);
     if (!decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
-                          level, dict, cm_bits, lr_shift, apm_rate, geom)) return false;
+                          level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg)) return false;
     return qrecord::inverse_transform(xfm.data(), xfm.size(), raw_len, info.stride, info.base,
                                       info.fields, out);
 }
@@ -12823,14 +13012,15 @@ static bool decompress_qrecord_block(const uint8_t *in, size_t in_len, uint8_t *
 static bool decompress_varrec_block(const uint8_t *in, size_t in_len, uint8_t *out, uint32_t raw_len,
                                     int level, const DynDict *dict, uint16_t cm_bits,
                                     int lr_shift, int apm_rate,
-                                    const ModelGeom &geom = ModelGeom{}) {
+                                    const ModelGeom &geom = ModelGeom{},
+                                    const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     varrec::PayloadInfo info;
     if (!varrec::parse_header(in, in_len, info) || info.header_len >= in_len) return false;
     const uint64_t max_xfm = (uint64_t)raw_len * 8 + 8192;
     if (info.xfm_len == 0 || (uint64_t)info.xfm_len > max_xfm) return false;
     std::vector<uint8_t> xfm(info.xfm_len);
     if (!decompress_block(in + info.header_len, in_len - info.header_len, xfm.data(), info.xfm_len,
-                          level, dict, cm_bits, lr_shift, apm_rate, geom)) return false;
+                          level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg)) return false;
     return varrec::inverse_transform(xfm.data(), xfm.size(), raw_len, info, out);
 }
 
@@ -12838,10 +13028,11 @@ static std::vector<uint8_t> compress_block_capture(const uint8_t *in, uint32_t l
                                                    const DynDict *dict, uint16_t cm_bits,
                                                    int lr_shift, int apm_rate,
                                                    std::unique_ptr<Predictor> &trained,
-                                                   const ModelGeom &geom = ModelGeom{}) {
+                                                   const ModelGeom &geom = ModelGeom{},
+                                                   const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     std::vector<uint8_t> out;
     out.reserve(len / 4 + 64);
-    trained = std::make_unique<Predictor>(in, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    trained = std::make_unique<Predictor>(in, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     Predictor &pred = *trained;
     pred.enable_plaintext_lookahead(len);
     RangeEncoder enc(out);
@@ -12881,7 +13072,8 @@ static std::vector<uint8_t> compress_block_seeded(const uint8_t *seed, uint32_t 
 
 static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t seed_len,
                                                   const uint8_t *blk, uint32_t blk_len,
-                                                  const Predictor &seed_pred, SeedMode mode) {
+                                                  const Predictor &seed_pred, SeedMode mode,
+                                                  const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
 #if FUS_USE_RLESTORE
     const size_t rle_size = rle_encoded_size(blk, blk_len);
     if (blk_len >= 128 && rle_size * 16 + 32 < (size_t)blk_len) {
@@ -12920,13 +13112,13 @@ static CompressedBlock compress_block_seeded_auto(const uint8_t *seed, uint32_t 
             best_payload = std::move(rle);
         }
     }
-    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7, ModelGeom{}, ncfg);
     if (!qr.empty() && qr.size() < best_size) {
         best_size = qr.size();
         best_method = METHOD_QRECORD;
         best_payload = std::move(qr);
     }
-    std::vector<uint8_t> vr = compress_varrec_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    std::vector<uint8_t> vr = compress_varrec_candidate(blk, blk_len, 0, nullptr, 0, 7, 7, ModelGeom{}, ncfg);
     if (!vr.empty() && vr.size() < best_size) {
         best_size = vr.size();
         best_method = METHOD_VARREC;
@@ -12980,7 +13172,8 @@ static std::vector<uint8_t> compress_block_seeded_global(const uint8_t *stream,
 static CompressedBlock compress_block_seeded_global_auto(const uint8_t *stream,
                                                          uint32_t blk_off, uint32_t blk_len,
                                                          uint32_t warm_begin, uint32_t warm_end,
-                                                         const Predictor &seed_pred, SeedMode mode) {
+                                                         const Predictor &seed_pred, SeedMode mode,
+                                                         const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
 #if FUS_USE_RLESTORE
     const uint8_t *blk = stream + blk_off;
     const size_t rle_size = rle_encoded_size(blk, blk_len);
@@ -13022,13 +13215,13 @@ static CompressedBlock compress_block_seeded_global_auto(const uint8_t *stream,
             best_payload = std::move(rle);
         }
     }
-    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    std::vector<uint8_t> qr = compress_qrecord_candidate(blk, blk_len, 0, nullptr, 0, 7, 7, ModelGeom{}, ncfg);
     if (!qr.empty() && qr.size() < best_size) {
         best_size = qr.size();
         best_method = METHOD_QRECORD;
         best_payload = std::move(qr);
     }
-    std::vector<uint8_t> vr = compress_varrec_candidate(blk, blk_len, 0, nullptr, 0, 7, 7);
+    std::vector<uint8_t> vr = compress_varrec_candidate(blk, blk_len, 0, nullptr, 0, 7, 7, ModelGeom{}, ncfg);
     if (!vr.empty() && vr.size() < best_size) {
         best_size = vr.size();
         best_method = METHOD_VARREC;
@@ -13126,9 +13319,10 @@ static bool decompress_block_capture(const uint8_t *in, size_t in_len, uint8_t *
                                      int level, const DynDict *dict, uint16_t cm_bits,
                                      int lr_shift, int apm_rate,
                                      std::unique_ptr<Predictor> &trained,
-                                     const ModelGeom &geom = ModelGeom{}) {
+                                     const ModelGeom &geom = ModelGeom{},
+                                     const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
-    trained = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate, geom);
+    trained = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
     Predictor &pred = *trained;
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
@@ -13296,9 +13490,9 @@ static inline bool nctr_uses_virtual_context(NctrByteClass cls) noexcept {
 class NctrEncoderIo {
 public:
     NctrEncoderIo(uint8_t *work, size_t work_size, int level, bool use_virtual,
-                  std::vector<uint8_t> &compressed)
+                  std::vector<uint8_t> &compressed, const NeuralLaneConfig &ncfg = NeuralLaneConfig())
         : work_(work), work_size_(work_size), use_virtual_(use_virtual),
-          pred_(work, level, nullptr, 0, 7, 7), enc_(compressed) {}
+          pred_(work, level, nullptr, 0, 7, 7, ModelGeom{}, ncfg), enc_(compressed) {}
 
     inline uint8_t transfer(uint8_t v, NctrByteClass cls) {
         if (pos_ >= work_size_) throw nctr::Error(nctr::ErrorKind::Resource, "NCTR logical stream position overflow");
@@ -13420,9 +13614,10 @@ private:
 class NctrDecoderIo {
 public:
     NctrDecoderIo(uint8_t *work, size_t work_size, int level, bool use_virtual,
-                  const uint8_t *compressed, size_t compressed_size)
+                  const uint8_t *compressed, size_t compressed_size,
+                  const NeuralLaneConfig &ncfg = NeuralLaneConfig())
         : work_(work), work_size_(work_size), use_virtual_(use_virtual),
-          pred_(work, level, nullptr, 0, 7, 7), dec_(compressed, compressed_size) {}
+          pred_(work, level, nullptr, 0, 7, 7, ModelGeom{}, ncfg), dec_(compressed, compressed_size) {}
 
     inline uint8_t transfer(uint8_t, NctrByteClass cls) {
         if (pos_ >= work_size_) throw nctr::Error(nctr::ErrorKind::Resource, "NCTR logical stream position overflow");
@@ -13968,12 +14163,13 @@ static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &r
                                                    const std::vector<uint8_t> &logical,
                                                    const std::vector<nctr::ZipMember> &members,
                                                    int level, bool use_virtual, bool direct_extra_bits,
-                                                   uint64_t &semantic_stream_size) {
+                                                   uint64_t &semantic_stream_size,
+                                                   const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     size_t capacity = residual.size() + logical.size() + 1024 * 1024;
     std::vector<uint8_t> work(capacity, 0);
     std::vector<uint8_t> payload;
     payload.reserve(capacity / 3 + 64);
-    NctrEncoderIo io(work.data(), work.size(), level, use_virtual, payload);
+    NctrEncoderIo io(work.data(), work.size(), level, use_virtual, payload, ncfg);
     for (uint8_t b : residual) nctr_emit_byte(io, b, NctrByteClass::Residual);
     nctr_encode_logical_events(io, members, direct_extra_bits);
     io.finish();
@@ -13983,12 +14179,13 @@ static std::vector<uint8_t> compress_nctr_semantic(const std::vector<uint8_t> &r
 
 static std::vector<uint8_t> decompress_nctr_semantic(const uint8_t *payload, size_t payload_size,
                                                      uint64_t stream_size, uint64_t residual_len,
-                                                     size_t raw_size, int level, bool use_virtual, bool direct_extra_bits) {
+                                                     size_t raw_size, int level, bool use_virtual, bool direct_extra_bits,
+                                                     const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     if (residual_len > stream_size || stream_size > UINT32_MAX) {
         throw nctr::Error(nctr::ErrorKind::Invalid, "bad NCTR stream geometry");
     }
     std::vector<uint8_t> work((size_t)stream_size, 0);
-    NctrDecoderIo io(work.data(), work.size(), level, use_virtual, payload, payload_size);
+    NctrDecoderIo io(work.data(), work.size(), level, use_virtual, payload, payload_size, ncfg);
     std::vector<uint8_t> residual;
     residual.reserve((size_t)residual_len);
     for (uint64_t i = 0; i < residual_len; ++i) residual.push_back(io.transfer(0, NctrByteClass::Residual));
@@ -15394,7 +15591,21 @@ struct CompressResult {
 inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
                                       int threads, int level, uint64_t block_size,
                                       const XfmConfig &cfg, int seed_kb, SeedMode seed_mode,
-                                      int nctr_mode) {
+                                      int nctr_mode, const NeuralLaneConfig &ncfg = NeuralLaneConfig(),
+                                      bool force_max_geom = false, bool select_neural = true) {
+    if (select_neural && ncfg.enabled() && input_size >= 256 * 1024) {
+        NeuralLaneConfig off_cfg = ncfg;
+        off_cfg.mode = 0;
+        CompressResult neural_r = compress_buffer(input_data, input_size, threads, level, block_size,
+                                                  cfg, seed_kb, seed_mode, nctr_mode, ncfg,
+                                                  true, false);
+        CompressResult base_r = compress_buffer(input_data, input_size, threads, level, block_size,
+                                                cfg, seed_kb, seed_mode, nctr_mode, off_cfg,
+                                                true, false);
+        if (base_r.ok && (!neural_r.ok || base_r.compressed_size <= neural_r.compressed_size)) return base_r;
+        if (neural_r.ok) return neural_r;
+        return base_r;
+    }
     CompressResult result;
     if (!input_data && input_size != 0) {
         result.error = "null input buffer";
@@ -15467,15 +15678,16 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
             uint64_t semantic_stream_size = 0;
             std::vector<uint8_t> payload = compress_nctr_semantic(
                 nctr_residual, nctr_logical, nctr_scan.members, level, use_virtual,
-                direct_extra_bits, semantic_stream_size);
+                direct_extra_bits, semantic_stream_size, ncfg);
             stream_size = semantic_stream_size;
             std::vector<uint8_t> header;
             write_u32(header, MAGIC);
             header.push_back(8);
             header.push_back((uint8_t)level);
-            header.push_back(2); // NCTR transform, semantic-coder container
+            header.push_back((uint8_t)(2u | (ncfg.enabled() ? 8u : 0u))); // NCTR semantic container (+ neural bit)
             header.push_back((uint8_t)((7 & 15) | ((7 & 15) << 4)));
             write_u64(header, fsize);
+            if (ncfg.enabled()) write_neural_config(header, ncfg);
             write_u64(header, stream_size);
             write_u64(header, (uint64_t)nctr_residual.size());
             write_u32(header, (uint32_t)nctr_mode);
@@ -15502,7 +15714,8 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     }
 
     const bool scale_models = stream_size > (3ULL * 1024 * 1024) / 2;
-    const int geom_hs = scale_models ? 2 : 0;
+    const bool neural_max = ncfg.use_deep() && ncfg.hidden >= 128;
+    const int geom_hs = ((neural_max || force_max_geom) && fsize >= 1024 * 1024) ? FUS_NEURAL_MAX_GEOM : (scale_models ? 2 : 0);
     const ModelGeom geom = ModelGeom::policy_geom(geom_hs, threads <= 1);
 
     uint32_t npar = 1;
@@ -15608,7 +15821,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         std::unique_ptr<Predictor> seed_pred;
         comp_blocks[0].payload = compress_block_capture(
             stream_ptr, seed_len, level, use_xfm ? &dict : nullptr,
-            eff_bits, eff_lr, eff_apm, seed_pred, geom);
+            eff_bits, eff_lr, eff_apm, seed_pred, geom, ncfg);
         seed_pred->set_seed_match_clone(seed_mode == SeedMode::Full);
 
         // Continue the seed predictor through the warm block and hand that
@@ -15653,12 +15866,12 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                         const uint32_t scan_end = (bi >= wave_b_begin) ? wave_scan_end : warm_end;
                         comp_blocks[bi] = compress_block_seeded_global_auto(
                             stream_ptr, (uint32_t)ranges[bi].off, ranges[bi].len,
-                            warm_end, scan_end, *parallel_pred, seed_mode);
+                            warm_end, scan_end, *parallel_pred, seed_mode, ncfg);
                     } else {
                         comp_blocks[bi] = compress_block_seeded_auto(
                             stream_ptr, seed_len,
                             stream_ptr + ranges[bi].off, ranges[bi].len,
-                            *seed_pred, seed_mode);
+                            *seed_pred, seed_mode, ncfg);
                     }
                 }
             });
@@ -15676,7 +15889,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                     if (bi >= nblocks) break;
                     comp_blocks[bi] = compress_block_auto(
                         stream_ptr + ranges[bi].off, ranges[bi].len, level,
-                        use_xfm ? &dict : nullptr, eff_bits, eff_lr, eff_apm, geom);
+                        use_xfm ? &dict : nullptr, eff_bits, eff_lr, eff_apm, geom, ncfg);
                 }
             });
         }
@@ -15689,10 +15902,11 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     uint8_t archive_version = use_nctr ? 7 : ((seed_len > 0) ? 6 : 5);
     header.push_back(archive_version);
     header.push_back((uint8_t)level);
-    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u) |
+    header.push_back((uint8_t)((use_xfm ? 1u : 0u) | (use_nctr ? 2u : 0u) | (ncfg.enabled() ? 8u : 0u) |
                                (cascade_archive ? 128u : 0u) | ((uint8_t)geom.policy_id() << 4)));
     header.push_back((uint8_t)((eff_lr & 15) | ((eff_apm & 15) << 4)));
     write_u64(header, fsize);
+    if (ncfg.enabled()) write_neural_config(header, ncfg);
     if (use_xfm) {
         write_u16(header, eff_bits);
         write_u64(header, stream_size);
@@ -15752,7 +15966,8 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
 #ifndef PIPR_EMBEDDED_LIB
 static int run_compress(const std::string &inpath, const std::string &outpath,
                         int threads, int level, uint64_t block_size, uint64_t max_bytes,
-                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode) {
+                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode,
+                        const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
     if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
     uint64_t fsize = (uint64_t)fin.tellg();
@@ -15763,7 +15978,7 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
     fin.close();
 
     CompressResult result = compress_buffer(data.data(), data.size(), threads, level, block_size,
-                                            cfg, seed_kb, seed_mode, nctr_mode);
+                                            cfg, seed_kb, seed_mode, nctr_mode, ncfg);
     if (!result.ok) {
         std::fprintf(stderr, "compression failed: %s\n", result.error.c_str());
         return 1;
@@ -15851,6 +16066,18 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         std::fprintf(stderr, "archive output too large\n");
         return result;
     }
+    NeuralLaneConfig ncfg;
+    if ((comp[6] & 8u) != 0) {
+        if (!read_neural_config(comp, csize, off, ncfg)) {
+            std::fprintf(stderr, "truncated neural archive header\n");
+            return result;
+        }
+        const bool archive_accelerate = (ncfg.reserved & 1) != 0;
+        if (archive_accelerate != (PIPR_GEMM_ACCELERATE != 0)) {
+            std::fprintf(stderr, "neural archive uses a different floating-point backend\n");
+            return result;
+        }
+    }
     if (ver == 8) {
         if (!use_nctr || use_xfm) {
             std::fprintf(stderr, "inconsistent semantic NCTR archive flags\n");
@@ -15867,7 +16094,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         try {
             result.data = decompress_nctr_semantic(
                 comp + off, csize - off, stream_size_v8, residual_len_v8,
-                (size_t)raw_size, level, nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4);
+                (size_t)raw_size, level, nctr_mode_archive == 2 || nctr_mode_archive == 4, nctr_mode_archive >= 4, ncfg);
             result.ok = true;
             result.raw_size = raw_size;
             result.blocks = 1;
@@ -16003,7 +16230,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         if (!decompress_block_capture(comp + metas[0].comp_off, metas[0].comp_len,
                                       stream_out.data(), seed_len, level,
                                       use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
-                                      lr_shift, apm_rate, seed_pred, geom) || !seed_pred) {
+                                      lr_shift, apm_rate, seed_pred, geom, ncfg) || !seed_pred) {
             std::fprintf(stderr, "corrupt seed payload\n");
             return result;
         }
@@ -16050,13 +16277,13 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             } else if (m.method == METHOD_QRECORD) {
                 if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
                                               stream_out.data() + m.raw_off, m.raw_len,
-                                              0, nullptr, 0, 7, 7)) {
+                                              0, nullptr, 0, 7, 7, ModelGeom{}, ncfg)) {
                     blocks_ok = false;
                 }
             } else if (m.method == METHOD_VARREC) {
                 if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
                                              stream_out.data() + m.raw_off, m.raw_len,
-                                             0, nullptr, 0, 7, 7)) {
+                                             0, nullptr, 0, 7, 7, ModelGeom{}, ncfg)) {
                     blocks_ok = false;
                 }
             } else if (m.method == METHOD_RASTER2D) {
@@ -16134,7 +16361,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                         if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
                                                       stream_out.data() + m.raw_off, m.raw_len,
                                                       level, use_xfm ? &dict : nullptr,
-                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom)) {
+                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
                             blocks_ok = false;
                             break;
                         }
@@ -16142,7 +16369,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                         if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
                                                      stream_out.data() + m.raw_off, m.raw_len,
                                                      level, use_xfm ? &dict : nullptr,
-                                                     use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom)) {
+                                                     use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
                             blocks_ok = false;
                             break;
                         }
@@ -16155,7 +16382,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
                     } else {
                         if (!decompress_block(comp + m.comp_off, m.comp_len,
                                               stream_out.data() + m.raw_off, m.raw_len, level,
-                                              use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom)) {
+                                              use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
                             blocks_ok = false;
                             break;
                         }
@@ -16256,6 +16483,8 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
             "Usage: %s c|d <in> <out> [--threads N] [--level 0|1|2|3] [--block-mb M] [--max-bytes B]\n"
             "          [--seed-kb N] [--seed-mode stats|full] [--nctr-mode 1|2|3]\n"
+            "          [--neural off|mgu|delta|both|deep|ultra|max] [--neural-hidden H] [--neural-hidden2 H]\n"
+            "          [--neural-bptt K] [--neural-surp BITS] [--neural-lr LR] [--neural-head factored|full]\n"
             "          [--xfm none|subword|subword_dual|subword_fold] [--order1 O] [--order2 O]\n"
             "          [--max-p2 P] [--max-n2 N] [--min-freq1 F] [--min-freq2 F] [--min-save S]\n"
             "          [--reclaim 0|1|2] [--brackets 0|1] [--cm-bits M] [--lr-shift L] [--apm-rate R]\n",
@@ -16274,6 +16503,7 @@ int main(int argc, char **argv) {
     pipr_fusion::SeedMode seed_mode = pipr_fusion::SeedMode::Full;
     int nctr_mode = 2;
     pipr_fusion::XfmConfig cfg;
+    NeuralLaneConfig ncfg;
 
     for (int i = 4; i < argc; ++i) {
         std::string a = argv[i];
@@ -16323,13 +16553,69 @@ int main(int argc, char **argv) {
         else if (a == "--cm-bits" && i + 1 < argc) cfg.cm_bits = (uint16_t)std::atoi(argv[++i]);
         else if (a == "--lr-shift" && i + 1 < argc) cfg.lr_shift = std::atoi(argv[++i]);
         else if (a == "--apm-rate" && i + 1 < argc) cfg.apm_rate = std::atoi(argv[++i]);
+        else if (a == "--neural" && i + 1 < argc) {
+            std::string m = argv[++i];
+            auto deep_common = [&]() {
+                ncfg.mode = 12; // deep + ngram embeddings
+                ncfg.hidden = 64; ncfg.hidden2 = 64; ncfg.dim = 16; ncfg.dim2 = 16;
+                ncfg.bptt = 32; ncfg.surp_q4 = 4; ncfg.lr_x1000 = 6; ncfg.flags = 0xc7;
+                ncfg.deep_core = 1 | 2 | (2 << 2); // coupled-cell LSTM, output embeddings, OE LR x2
+                ncfg.deep_head = 1; ncfg.deep_embdim = 16; ncfg.deep_flags = 5;
+                ncfg.deep_lr1 = 92; ncfg.deep_lr2 = 108;
+            };
+            if (m == "off") ncfg.mode = 0;
+            else if (m == "mgu") ncfg.mode = 1;
+            else if (m == "delta") ncfg.mode = 2;
+            else if (m == "both") ncfg.mode = 3;
+            else if (m == "deep") deep_common();
+            else if (m == "ultra") {
+                deep_common();
+                ncfg.hidden2 = 32; ncfg.bptt = 24; ncfg.deep_head = 1;
+            }
+            else if (m == "max") {
+                deep_common();
+                ncfg.hidden = 128; ncfg.hidden2 = 64; ncfg.bptt = 32; ncfg.deep_head = 1;
+                ncfg.deep_embdim = 32;
+            }
+            else { std::fprintf(stderr, "unknown neural mode %s\n", m.c_str()); return 1; }
+        }
+        else if (a == "--neural-hidden" && i + 1 < argc) ncfg.hidden = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-hidden2" && i + 1 < argc) ncfg.hidden2 = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-dim" && i + 1 < argc) ncfg.dim = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-dim2" && i + 1 < argc) ncfg.dim2 = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-bptt" && i + 1 < argc) ncfg.bptt = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-surp" && i + 1 < argc) ncfg.surp_q4 = (uint8_t)std::clamp((int)std::llround(std::atof(argv[++i]) * 4.0), 0, 255);
+        else if (a == "--neural-lr" && i + 1 < argc) ncfg.lr_x1000 = (uint8_t)std::clamp((int)std::llround(std::atof(argv[++i]) * 1000.0), 1, 255);
+        else if (a == "--neural-flags" && i + 1 < argc) ncfg.flags = (uint8_t)std::strtoul(argv[++i], nullptr, 0);
+        else if (a == "--neural-deep-flags" && i + 1 < argc) ncfg.deep_flags = (uint8_t)std::strtoul(argv[++i], nullptr, 0);
+        else if (a == "--neural-embdim" && i + 1 < argc) ncfg.deep_embdim = (uint8_t)std::atoi(argv[++i]);
+        else if (a == "--neural-head" && i + 1 < argc) {
+            std::string hm = argv[++i];
+            if (hm == "factored") ncfg.deep_head = 0;
+            else if (hm == "full") ncfg.deep_head = 1;
+            else { std::fprintf(stderr, "unknown neural head %s\n", hm.c_str()); return 1; }
+        }
+        else if (a == "--neural-core" && i + 1 < argc) {
+            std::string cm = argv[++i];
+            if (cm == "mgu") ncfg.deep_core &= (uint8_t)~1;
+            else if (cm == "lstm") ncfg.deep_core |= 1;
+            else { std::fprintf(stderr, "unknown neural core %s\n", cm.c_str()); return 1; }
+        }
+        else if (a == "--neural-outemb") ncfg.deep_core |= 2;
+        else if (a == "--neural-noaux") ncfg.deep_core |= 16;
+        else if (a == "--neural-oelr" && i + 1 < argc) {
+            int om = std::clamp(std::atoi(argv[++i]), 0, 3);
+            ncfg.deep_core = (uint8_t)((ncfg.deep_core & ~12) | (om << 2));
+        }
+        else if (a == "--neural-lr1" && i + 1 < argc) ncfg.deep_lr1 = (uint8_t)std::clamp(std::atoi(argv[++i]), 1, 255);
+        else if (a == "--neural-lr2" && i + 1 < argc) ncfg.deep_lr2 = (uint8_t)std::clamp(std::atoi(argv[++i]), 1, 255);
     }
     if (mode == "c") {
         if (nctr_mode < 1 || nctr_mode > 5) {
             std::fprintf(stderr, "unsupported NCTR mode %d (expected 1..5)\n", nctr_mode);
             return 1;
         }
-        return pipr_fusion::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode);
+        return pipr_fusion::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode, ncfg);
     }
     if (mode == "d") return pipr_fusion::run_decompress(inpath, outpath, threads);
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
