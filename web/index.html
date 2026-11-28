@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>pipr extractor</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="app">
+    <section id="dropZone" class="drop-zone" tabindex="0" aria-label="Drop pipr archives or choose files">
+      <input id="fileInput" type="file" accept=".pipr" multiple hidden>
+      <div id="emptyState" class="empty-state">
+        <svg class="drop-icon" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M32 10v27" />
+          <path d="M20 27l12 12 12-12" />
+          <path d="M15 47h34" />
+          <path d="M22 53h20" />
+        </svg>
+        <p class="drop-title">Drop pipr archives</p>
+        <p class="drop-subtitle">or click to choose</p>
+      </div>
+      <div id="archiveList" class="archive-list"></div>
+      <div id="addMore" class="add-more" hidden>
+        <button id="addButton" class="secondary-button" type="button">Add archives</button>
+      </div>
+      <p class="privacy">Files never leave this device.</p>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

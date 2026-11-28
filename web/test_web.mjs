@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createZip, crc32 } from './zip_writer.js';
+import { decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
+
+const encoder = new TextEncoder();
+
+function writeBe64(bytes, offset, value) {
+  let remaining = BigInt(value);
+  for (let i = 7; i >= 0; i -= 1) {
+    bytes[offset + i] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+}
+
+function makePprx({ declaredPlainSize = 5, actualPlainSize = 5, mutate } = {}) {
+  const bytes = new Uint8Array(48 + actualPlainSize + 16);
+  bytes.set([0x50, 0x50, 0x52, 0x58, 1, 1, 1, 0, 17, 8, 1, 0], 0);
+  for (let i = 0; i < 16; i += 1) bytes[12 + i] = i + 1;
+  for (let i = 0; i < 12; i += 1) bytes[28 + i] = 0xa0 + i;
+  writeBe64(bytes, 40, declaredPlainSize);
+  for (let i = 0; i < actualPlainSize + 16; i += 1) bytes[48 + i] = i & 0xff;
+  if (mutate) mutate(bytes);
+  return bytes;
+}
+
+function throwsCode(fn, code) {
+  assert.throws(fn, (error) => error && error.code === code);
+}
+
+assert.equal(crc32(new Uint8Array(0)), 0);
+assert.equal(crc32(encoder.encode('123456789')), 0xcbf43926);
+assert.equal(crc32(encoder.encode('hello world')), 0x0d4a1185);
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pipr-web-test-'));
+try {
+  const textBytes = encoder.encode('hello from pipr\n');
+  const binaryBytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i += 1) binaryBytes[i] = i;
+  const zip = createZip([
+    { name: 'folder/hello.txt', data: textBytes, mode: 0o644, mtime: new Date('2024-01-02T03:04:05Z') },
+    { name: 'folder', isDir: true, mode: 0o755 },
+    { name: 'folder/unicode-é.bin', data: binaryBytes, mode: 0o600 },
+    { name: 'empty.txt', data: new Uint8Array(0) },
+  ]);
+
+  const zipBuffer = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength);
+  assert.equal(zipBuffer.readUInt32LE(0), 0x04034b50);
+  assert.equal(zipBuffer.readUInt16LE(6) & 0x0800, 0x0800);
+  assert.equal(zipBuffer.readUInt16LE(8), 0);
+  assert.equal(zipBuffer.readUInt32LE(14), crc32(textBytes));
+  const eocdOffset = zipBuffer.length - 22;
+  assert.equal(zipBuffer.readUInt32LE(eocdOffset), 0x06054b50);
+  assert.equal(zipBuffer.readUInt16LE(eocdOffset + 8), 4);
+  const centralOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+  const centralSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  assert.equal(zipBuffer.readUInt32LE(centralOffset), 0x02014b50);
+  assert.equal(centralOffset + centralSize, eocdOffset);
+  assert.equal(zipBuffer.readUInt16LE(centralOffset + 8) & 0x0800, 0x0800);
+  assert.equal(zipBuffer.readUInt16LE(centralOffset + 10), 0);
+
+  const zipPath = path.join(tempRoot, 'test.zip');
+  const extractPath = path.join(tempRoot, 'extracted');
+  fs.writeFileSync(zipPath, zipBuffer);
+  execFileSync('unzip', ['-t', zipPath], { stdio: 'pipe' });
+  fs.mkdirSync(extractPath);
+  execFileSync('unzip', ['-qq', zipPath, '-d', extractPath], { stdio: 'pipe' });
+  assert.deepEqual(fs.readFileSync(path.join(extractPath, 'folder/hello.txt')), Buffer.from(textBytes));
+  assert.deepEqual(fs.readFileSync(path.join(extractPath, 'folder/unicode-é.bin')), Buffer.from(binaryBytes));
+  assert.equal(fs.readFileSync(path.join(extractPath, 'empty.txt')).length, 0);
+  assert.equal(fs.statSync(path.join(extractPath, 'folder')).isDirectory(), true);
+
+  assert.throws(() => createZip([{ name: '../evil.txt', data: textBytes }]), /unsafe path component/);
+  assert.throws(() => createZip([{ name: '/absolute.txt', data: textBytes }]), /absolute/);
+  assert.throws(() => createZip([
+    { name: 'same.txt', data: textBytes },
+    { name: 'same.txt', data: textBytes },
+  ]), /duplicate ZIP entry path/);
+} finally {
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+}
+
+const valid = makePprx();
+const parsed = parsePprxHeader(valid);
+assert.equal(parsed.plainSize, 5);
+assert.equal(parsed.logN, 17);
+assert.equal(parsed.r, 8);
+assert.equal(parsed.p, 1);
+assert.deepEqual(Array.from(parsed.salt), Array.from({ length: 16 }, (_, i) => i + 1));
+assert.deepEqual(Array.from(parsed.nonce), Array.from({ length: 12 }, (_, i) => 0xa0 + i));
+assert.equal(parsed.header.length, 48);
+valid[12] = 99;
+assert.equal(parsed.salt[0], 1);
+
+throwsCode(() => parsePprxHeader(new Uint8Array(64)), 'invalid-container');
+throwsCode(() => parsePprxHeader(makePprx({ mutate: (bytes) => { bytes[8] = 16; } })), 'unsupported-container');
+throwsCode(() => parsePprxHeader(makePprx({ declaredPlainSize: 6, actualPlainSize: 5 })), 'invalid-container');
+throwsCode(() => parsePprxHeader(makePprx().slice(0, 50)), 'invalid-container');
+
+{
+  const plain = encoder.encode('encrypted payload');
+  const keyBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) keyBytes[i] = 255 - i;
+  const container = makePprx({ declaredPlainSize: plain.length, actualPlainSize: plain.length });
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: container.slice(28, 40), additionalData: container.slice(0, 48), tagLength: 128 },
+    key,
+    plain,
+  ));
+  container.set(encrypted, 48);
+
+  let nextPtr = 1024;
+  const memory = new Uint8Array(65536);
+  const fakeModule = {
+    HEAPU8: memory,
+    _malloc(size) {
+      const ptr = nextPtr;
+      nextPtr = (nextPtr + size + 7) & ~7;
+      return ptr;
+    },
+    _free() {},
+    _pipr_wasm_scrypt(passwordPtr, passwordLength, saltPtr, saltLength, logN, r, p, outPtr) {
+      assert.equal(new TextDecoder().decode(memory.slice(passwordPtr, passwordPtr + passwordLength)), 'correct password');
+      assert.deepEqual(Array.from(memory.slice(saltPtr, saltPtr + saltLength)), Array.from({ length: 16 }, (_, i) => i + 1));
+      assert.equal(logN, 17);
+      assert.equal(r, 8);
+      assert.equal(p, 1);
+      memory.set(keyBytes, outPtr);
+      return 1;
+    },
+  };
+  const decrypted = await decryptPprx(fakeModule, container, 'correct password', 0);
+  assert.deepEqual(Array.from(decrypted), Array.from(plain));
+}
+
+const singleMeta = validateMetadata({ solid: false, filename: 'example.txt', rawSize: 4, backend: 'balanced' }, 4);
+assert.equal(singleMeta.filename, 'example.txt');
+const solidMeta = validateMetadata({
+  solid: true,
+  rawSize: 6,
+  backend: 'balanced',
+  entries: [
+    { path: 'b.txt', offset: 3, size: 3, isDir: false, mode: 420 },
+    { path: 'a.txt', offset: 0, size: 3, isDir: false, mode: 420 },
+  ],
+}, 6);
+assert.deepEqual(solidMeta.entries.map((entry) => entry.path), ['a.txt', 'b.txt']);
+throwsCode(() => validateMetadata({
+  solid: true,
+  rawSize: 6,
+  backend: 'balanced',
+  entries: [
+    { path: 'a.txt', offset: 0, size: 4, isDir: false },
+    { path: 'b.txt', offset: 2, size: 4, isDir: false },
+  ],
+}, 6), 'decoder-error');
+
+console.log('web tests passed');
