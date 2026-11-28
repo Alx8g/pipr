@@ -1932,6 +1932,7 @@ struct CliOptions {
     bool events = false;
     bool encrypt = false;
     bool password_stdin = false;
+    bool plaintext_zip = false;
     bool help = false;
 };
 
@@ -1944,6 +1945,7 @@ inline void usage(const char *argv0) {
         "  %s c [options] <input> [more inputs...] -o <output.pipr>\n"
         "  %s c [options] <input>                  # writes <input>.pipr\n"
         "  %s d [options] <archive.pipr> [output-path]\n"
+        "  %s tozip [options] <archive.pipr> [output.zip]\n"
         "  %s l|list|info <archive.pipr>\n"
         "  %s t [options] <archive.pipr>\n"
         "\n"
@@ -1971,6 +1973,7 @@ inline void usage(const char *argv0) {
         "      --events          emit newline-delimited JSON events to stderr (machine diagnostics)\n"
         "      --encrypt         encrypt a pipr archive with scrypt and AES-256-GCM\n"
         "      --password-stdin  read the encryption password as one stdin line\n"
+        "      --plaintext-zip   permit conversion of an encrypted pipr archive to plaintext ZIP\n"
         "  -q, --quiet           suppress non-error status output on stderr\n"
         "  -h, --help            show this help\n"
         "\n"
@@ -1981,7 +1984,7 @@ inline void usage(const char *argv0) {
         "auto-selects backend, solid/single extraction, inverse filters, and verifies\n"
         "SHA-256 + CRC-32.  An output name ending in .zip creates a ZIP32 archive;\n"
         "ZIP output uses deflate and maps fast/auto/smallest to speed/size presets.\n",
-        argv0, argv0, argv0, argv0, argv0, argv0);
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
@@ -2695,6 +2698,163 @@ inline int cmd_decode(int argc, char **argv) {
     return 0;
 }
 
+inline bool encrypted_archive_file(const std::string &path) {
+    if (path == "-") return false;
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t magic[4];
+    const ssize_t n = ::read(fd, magic, sizeof(magic));
+    ::close(fd);
+    return n == 4 && pipr_crypt::is_encrypted_container(magic, sizeof(magic));
+}
+
+inline int cmd_tozip(int argc, char **argv) {
+    progress_events().configure(cli_requests_events(argc, argv), "transcode");
+    CliOptions opt;
+    std::vector<std::string> positional;
+    std::string error;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--plaintext-zip") {
+            opt.plaintext_zip = true;
+            continue;
+        }
+        if (is_option_token(a)) {
+            bool matched = false;
+            if (!parse_common_option(i, argc, argv, opt, error, matched)) {
+                report_cli_error(error);
+                return 2;
+            }
+            if (matched) continue;
+            report_cli_error("unknown option " + a);
+            return 2;
+        }
+        positional.push_back(a);
+    }
+    if (opt.events) opt.quiet = true;
+    if (opt.help) {
+        usage(argv[0]);
+        return 0;
+    }
+    if (positional.empty() || positional.size() > 2) {
+        report_cli_error("tozip requires <archive.pipr> and optional <output.zip>");
+        return 2;
+    }
+    const std::string archive_path = positional[0];
+    if (archive_path == "-") {
+        report_cli_error("tozip requires a filesystem archive path");
+        return 2;
+    }
+    fs::path archive_fs(archive_path);
+    std::string stem = archive_fs.filename().string();
+    if (ends_with_case_insensitive(stem, ".pipr")) stem.resize(stem.size() - 5);
+    if (stem.empty()) stem = "payload";
+    std::string output;
+    if (positional.size() == 2) output = positional[1];
+    else output = (archive_fs.parent_path() / (stem + ".zip")).string();
+    if (output == "-") {
+        report_cli_error("tozip does not support binary stdout");
+        return 2;
+    }
+    if (fs::absolute(output).lexically_normal() == fs::absolute(archive_path).lexically_normal()) {
+        report_cli_error("refusing to overwrite the input archive as its own output");
+        return 1;
+    }
+    if (opt.unique_output) output = unique_output_path(output).string();
+    if (!validate_output_target(output, opt.force, error)) {
+        report_cli_error(error);
+        return 1;
+    }
+    const bool encrypted_input = encrypted_archive_file(archive_path);
+    if (encrypted_input && !opt.plaintext_zip) {
+        report_cli_error("encrypted archives require --plaintext-zip because the ZIP copy is not encrypted");
+        return 2;
+    }
+
+    progress_events().job_start(file_size_or_unknown(archive_path));
+    std::vector<uint8_t> archive;
+    DecodedArchive dec;
+    const int threads = opt.threads ? opt.threads : auto_decode_threads();
+    if (!load_and_decode(archive_path, threads, archive, dec, opt.password_stdin)) {
+        report_cli_error("decode failed: " + dec.error);
+        return 1;
+    }
+
+    const fs::path output_absolute = fs::absolute(output).lexically_normal();
+    const fs::path output_parent = output_absolute.parent_path();
+    pipr_zip::detail::UniqueFd parent_fd(::open(output_parent.empty() ? "." : output_parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!parent_fd) {
+        report_cli_error((std::string("cannot open ZIP output directory: ") + std::strerror(errno)));
+        return 1;
+    }
+    pipr_zip::detail::StagingDir staging;
+    if (!pipr_zip::detail::create_staging(parent_fd.get(), staging, error)) {
+        report_cli_error(error);
+        return 1;
+    }
+    const fs::path staging_path = output_parent / staging.leaf;
+    const fs::path payload_root = staging_path / "payload";
+    std::error_code ec;
+    if (!fs::create_directories(payload_root, ec)) {
+        report_cli_error("cannot create transcode payload directory: " + ec.message());
+        return 1;
+    }
+
+    const std::string root_name = !dec.info.input_name.empty() ? dec.info.input_name : stem;
+    fs::path transcode_input;
+    uint64_t staged_bytes = 0;
+    progress_events().stage_start("payload-stage", dec.info.raw_size);
+    if (dec.info.solid) {
+        transcode_input = payload_root / root_name;
+        EventProgressReporter extract_progress("payload-stage");
+        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(
+            dec.raw.data(), dec.raw.size(), transcode_input, extract_progress.callback());
+        if (!ex.ok) {
+            progress_events().stage_end("payload-stage", false, EVENT_BYTES_UNKNOWN, dec.info.raw_size);
+            report_cli_error("extraction refused/failed while transcoding: " + ex.error, "payload-stage");
+            return 1;
+        }
+        staged_bytes = ex.bytes_written;
+    } else {
+        transcode_input = payload_root / root_name;
+        EventProgressReporter write_progress("payload-stage");
+        if (!write_file(transcode_input, dec.raw, error, false, write_progress.callback())) {
+            progress_events().stage_end("payload-stage", false, EVENT_BYTES_UNKNOWN, dec.info.raw_size);
+            report_cli_error(error, "payload-stage");
+            return 1;
+        }
+        staged_bytes = dec.raw.size();
+    }
+    progress_events().stage_end("payload-stage", true, staged_bytes, dec.info.raw_size);
+
+    pipr_zip_write::WriteOptions zip_options;
+    zip_options.overwrite_output = opt.force;
+    zip_options.name_collision_policy = pipr_zip_write::NameCollisionPolicy::make_unique;
+    zip_options.compression = pipr_zip_write::CompressionPreset::automatic;
+    zip_options.max_total_uncompressed_bytes = 0;
+    progress_events().stage_start("zip-write");
+    EventProgressReporter zip_progress("zip-write");
+    zip_options.progress = zip_progress.callback();
+    const auto zip_t0 = std::chrono::steady_clock::now();
+    pipr_zip_write::WriteResult zr = pipr_zip_write::write(std::vector<std::string>{transcode_input.string()}, output, zip_options);
+    const double zip_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - zip_t0).count();
+    if (!zr.ok) {
+        progress_events().stage_end("zip-write", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+        report_cli_error("ZIP conversion failed: " + zr.error, "zip-write");
+        return 1;
+    }
+    progress_events().stage_end("zip-write", true, zr.uncompressed_bytes, zr.uncompressed_bytes,
+                                ProgressEvents::u64_field("outputBytes", zr.output_bytes));
+    report_machine_result(opt.json_output, "transcode", {zr.output_path}, archive.size(), zr.output_bytes, zip_seconds);
+    if (!opt.quiet) {
+        std::fprintf(stderr, "pipr: converted archive to ZIP output=%s\n", zr.output_path.c_str());
+        std::fprintf(stderr, "  input=%llu bytes  output=%llu bytes  time=%.3fs\n",
+                     (unsigned long long)archive.size(), (unsigned long long)zr.output_bytes, zip_seconds);
+    }
+    if (!dec.raw.empty()) pipr_scrypt::secure_zero(dec.raw.data(), dec.raw.size());
+    return 0;
+}
+
 inline bool verify_solid_manifest(const DecodedArchive &dec, pipr_solid::ParseResult *parsed,
                                   std::string &error) {
     if (!dec.info.solid) return true;
@@ -2910,6 +3070,7 @@ int main(int argc, char **argv) {
         }
         if (cmd == "c") return pipr_product::cmd_compress(argc, argv);
         if (cmd == "d") return pipr_product::cmd_decode(argc, argv);
+        if (cmd == "tozip") return pipr_product::cmd_tozip(argc, argv);
         if (cmd == "l" || cmd == "list") return pipr_product::cmd_list(argc, argv, false);
         if (cmd == "info") return pipr_product::cmd_list(argc, argv, true);
         if (cmd == "t") return pipr_product::cmd_test(argc, argv);

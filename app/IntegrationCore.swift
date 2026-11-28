@@ -10,6 +10,7 @@ import AppKit
 enum PiprIntegrationOperation: String, Equatable {
     case compress
     case extract
+    case convertToZip
 }
 
 enum PiprIntegrationSource: String, Equatable {

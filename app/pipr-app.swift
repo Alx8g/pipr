@@ -477,6 +477,14 @@ final class Runner {
     private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation?, encrypt: Bool, password: String?, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
         let urls = input.filter(\.isFileURL), fm = FileManager.default
         guard let first = urls.first else { throw PiprError.failed("Couldn’t complete.") }
+        if operation == .convertToZip {
+            guard first.pathExtension.lowercased() == "pipr" else { throw PiprError.failed("Only pipr archives can be converted to ZIP.") }
+            let out = unique(first.deletingPathExtension().appendingPathExtension("zip"))
+            let arguments = ["tozip", "-q", "--json", "--events", first.path, out.path]
+            let result = try jsonResult(run(arguments, progress: progress))
+            guard result.outputs.contains(out), fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
+            return .done(inputBytes: result.inputBytes, outputBytes: result.outputBytes, outputURL: out)
+        }
         let automaticExtraction = operation != .compress && urls.allSatisfy { ["pipr", "zip"].contains($0.pathExtension.lowercased()) }
         if operation == .extract || automaticExtraction {
             var inputBytes: UInt64 = 0, outputBytes: UInt64 = 0, firstOutput = first.deletingPathExtension()
@@ -723,8 +731,7 @@ struct ContentView: View {
 
     private var canConvertFinishedResult: Bool {
         guard case .done(_, _, let outputURL) = state, lastOperation == .compress else { return false }
-        guard !encryptedArchive(outputURL), !lastInputURLs.isEmpty else { return false }
-        return lastInputURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+        return outputURL.pathExtension.lowercased() == "pipr" && !encryptedArchive(outputURL)
     }
 
     private var controlsUnavailable: Bool {
@@ -1049,9 +1056,8 @@ struct ContentView: View {
         }
         .onChange(of: format) { newFormat in
             if newFormat == .zip { encrypt = false }
-            if hasFinishedResult && canConvertFinishedResult {
-                let inputs = lastInputURLs
-                DispatchQueue.main.async { handle(inputs, operation: .compress) }
+            if newFormat == .zip, case .done(_, _, let outputURL) = state, canConvertFinishedResult {
+                DispatchQueue.main.async { handle([outputURL], operation: .convertToZip) }
             }
         }
         .onAppear {

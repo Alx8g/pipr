@@ -19,3 +19,6 @@
 - Product decision: no paid Apple Developer account is currently available. Near term prototypes must not depend on Developer ID signing or notarization.
 - Product decision: skip the recipient website for now.
 - Product decision: prototype native sharing, recipient note copying, and an extraction focused interface.
+- Product decision: pursue web compatible normal archives plus browser rescue extraction. Smallest may remain native experimental compression.
+- Product decision: implement true archive snapshot transcoding rather than recompressing mutable original inputs.
+- Product decision: use the MIT license for the format and decoder.
