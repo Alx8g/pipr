@@ -1295,6 +1295,75 @@ static const uint8_t kGoldenV3UnicodeName[] = {
 static const std::string kGoldenUnicodeNameUtf8 = "h\xc3\xa9llo w\xc3\xb6rld.txt";
 
 // Golden vectors: byte-exact layout, forward decode, and re-encode stability.
+
+static void run_encrypted_container_tests(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "encrypted";
+    fs::create_directories(dir);
+    const fs::path input = dir / "secret-name.txt";
+    const fs::path archive = dir / "secret-name.txt.pipr";
+    const fs::path out = dir / "roundtrip.txt";
+    const fs::path badout = dir / "bad.txt";
+    expect(write_text(input, "correct secret payload\n"), "encrypted-write-input");
+    const std::string base = pipr_cmd(pipr);
+    const std::string pass = "printf 'correct horse\\n' | ";
+    const std::string wrong = "printf 'wrong horse\\n' | ";
+    CmdResult c = run_cmd(pass + base + " c -q --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(archive) + " 2>&1");
+    expect(c.rc == 0, "encrypted-compress" + (c.rc == 0 ? "" : (":" + c.output)));
+    std::vector<uint8_t> encrypted;
+    expect(read_bytes(archive, encrypted) && encrypted.size() > 64 && std::memcmp(encrypted.data(), "PPRX", 4) == 0,
+           "encrypted-container-magic");
+    expect(!contains(std::string((const char *)encrypted.data(), encrypted.size()), "secret-name.txt"),
+           "encrypted-container-hides-filename");
+
+    CmdResult d = run_cmd(pass + base + " d -q --password-stdin " + shell_quote(archive) + " " + shell_quote(out) + " 2>&1");
+    std::string roundtrip_text;
+        expect(d.rc == 0 && read_text_file(out, roundtrip_text) && roundtrip_text == "correct secret payload\n", "encrypted-roundtrip" + (d.rc == 0 ? "" : (":" + d.output)));
+    CmdResult t = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(archive) + " 2>&1");
+    expect(t.rc == 0, "encrypted-test" + (t.rc == 0 ? "" : (":" + t.output)));
+    CmdResult l = run_cmd(pass + base + " l --password-stdin " + shell_quote(archive) + " 2>&1");
+    expect(l.rc == 0 && contains(l.output, "secret-name.txt"), "encrypted-list" + (l.rc == 0 ? "" : (":" + l.output)));
+    CmdResult info = run_cmd(pass + base + " info --password-stdin " + shell_quote(archive) + " 2>&1");
+    expect(info.rc == 0 && contains(info.output, "secret-name.txt"), "encrypted-info" + (info.rc == 0 ? "" : (":" + info.output)));
+    CmdResult w = run_cmd(wrong + base + " d -q --password-stdin " + shell_quote(archive) + " " + shell_quote(badout) + " 2>&1");
+    expect(w.rc != 0 && contains(w.output, "wrong password") && !fs::exists(badout), "encrypted-wrong-password-rejected");
+
+    if (!encrypted.empty()) {
+        encrypted.back() ^= 1;
+        const fs::path corrupt = dir / "corrupt.pipr";
+        expect(write_bytes(corrupt, encrypted), "encrypted-corrupt-fixture-write");
+        const fs::path corruptout = dir / "corrupt-out.txt";
+        CmdResult x = run_cmd(pass + base + " d -q --password-stdin " + shell_quote(corrupt) + " " + shell_quote(corruptout) + " 2>&1");
+        expect(x.rc != 0 && contains(x.output, "corrupt") && !fs::exists(corruptout), "encrypted-tag-corruption-rejected");
+    }
+
+    if (encrypted.size() > 12) {
+        std::vector<uint8_t> bad_header = encrypted;
+        bad_header[8] ^= 1;
+        const fs::path badparam = dir / "bad-params.pipr";
+        expect(write_bytes(badparam, bad_header), "encrypted-param-fixture-write");
+        CmdResult hp = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(badparam) + " 2>&1");
+        expect(hp.rc != 0 && contains(hp.output, "unsupported encrypted"), "encrypted-header-corruption-rejected");
+    }
+
+    const fs::path zipout = dir / "encrypted.zip";
+    CmdResult zr = run_cmd(pass + base + " c -q --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(zipout) + " 2>&1");
+    expect(zr.rc != 0 && !fs::exists(zipout), "encrypted-zip-output-rejected");
+
+    const fs::path emptyout = dir / "empty-password.pipr";
+    CmdResult ep = run_cmd("printf '\n' | " + base + " c -q --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(emptyout) + " 2>&1");
+    expect(ep.rc != 0 && contains(ep.output, "empty password") && !fs::exists(emptyout), "encrypted-empty-password-rejected");
+
+    const fs::path folder = dir / "secret folder";
+    expect(create_directory(folder) && write_text(folder / "nested.txt", "nested secret\n"), "encrypted-folder-fixture");
+    const fs::path folderarc = dir / "folder.pipr";
+    const fs::path folderout = dir / "folder-out";
+    CmdResult fc = run_cmd(pass + base + " c -q --encrypt --password-stdin " + shell_quote(folder) + " " + shell_quote(folderarc) + " 2>&1");
+    CmdResult fd = run_cmd(pass + base + " d -q --password-stdin " + shell_quote(folderarc) + " " + shell_quote(folderout) + " 2>&1");
+    std::string nested;
+    expect(fc.rc == 0 && fd.rc == 0 && read_text_file(folderout / "nested.txt", nested) && nested == "nested secret\n",
+           "encrypted-folder-roundtrip");
+}
+
 static void run_v3_golden_tests(const fs::path &pipr, const fs::path &root) {
     const fs::path dir = root / "sec_golden";
     fs::create_directories(dir);
@@ -2564,6 +2633,7 @@ static void run_mutation_fuzz(const fs::path &pipr, const fs::path &root) {
 // Entry point for the persistent v3/extraction security regression coverage.
 static void run_security_regression_suites(const fs::path &pipr, const fs::path &root) {
     run_v3_golden_tests(pipr, root);
+    run_encrypted_container_tests(pipr, root);
     run_v3_filename_security(pipr, root);
     run_solid_manifest_security(pipr, root);
     run_extraction_hardening_security(pipr, root);

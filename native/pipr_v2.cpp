@@ -52,6 +52,7 @@
 #include "pipr_solid.hpp"
 #include "pipr_zip.hpp"
 #include "pipr_zip_write.hpp"
+#include "pipr_crypt.hpp"
 
 #define PIPR_EMBEDDED_LIB 1
 #include "exp_fusion.cpp"
@@ -1929,6 +1930,8 @@ struct CliOptions {
     bool unique_output = false;
     bool json_output = false;
     bool events = false;
+    bool encrypt = false;
+    bool password_stdin = false;
     bool help = false;
 };
 
@@ -1966,6 +1969,8 @@ inline void usage(const char *argv0) {
         "      --unique          choose a non-conflicting default extraction output name\n"
         "      --json            print a machine-readable result object to stdout\n"
         "      --events          emit newline-delimited JSON events to stderr (machine diagnostics)\n"
+        "      --encrypt         encrypt a pipr archive with scrypt and AES-256-GCM\n"
+        "      --password-stdin  read the encryption password as one stdin line\n"
         "  -q, --quiet           suppress non-error status output on stderr\n"
         "  -h, --help            show this help\n"
         "\n"
@@ -2036,9 +2041,60 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     else if (a == "--unique") opt.unique_output = true;
     else if (a == "--json") opt.json_output = true;
     else if (a == "--events") opt.events = true;
+    else if (a == "--encrypt") opt.encrypt = true;
+    else if (a == "--password-stdin") opt.password_stdin = true;
     else if (a == "-h" || a == "--help") opt.help = true;
     else return true;
     matched = true;
+    return true;
+}
+
+
+inline void wipe_password(std::string &password) noexcept {
+    if (!password.empty()) pipr_scrypt::secure_zero(password.data(), password.size());
+    password.clear();
+}
+
+inline bool read_password_stdin_line(std::string &password, std::string &error) {
+    password.clear();
+    char ch;
+    while (password.size() < 4096) {
+        const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error = std::string("failed reading password from stdin: ") + std::strerror(errno);
+            return false;
+        }
+        if (n == 0 || ch == '\n') break;
+        if (ch != '\r') password.push_back(ch);
+    }
+    if (password.empty()) {
+        error = "empty password";
+        return false;
+    }
+    return true;
+}
+
+inline bool acquire_password(bool encryption, bool password_stdin, std::string &password, std::string &error) {
+    if (password_stdin) return read_password_stdin_line(password, error);
+    if (!::isatty(STDIN_FILENO)) {
+        error = "password required; use --password-stdin for noninteractive operation";
+        return false;
+    }
+    const char *first = ::getpass(encryption ? "New archive password: " : "Archive password: ");
+    if (!first || !*first) {
+        error = "empty password";
+        return false;
+    }
+    password = first;
+    if (encryption) {
+        const char *second = ::getpass("Confirm archive password: ");
+        if (!second || password != second) {
+            wipe_password(password);
+            error = "password confirmation did not match";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2244,6 +2300,10 @@ inline int cmd_compress(int argc, char **argv) {
     progress_events().job_start(job_input_bytes, mode_name(opt.mode));
 
     if (!output_stdout && ends_with_case_insensitive(output, ".zip")) {
+        if (opt.encrypt) {
+            report_cli_error("ZIP creation does not support pipr encryption; use pipr format");
+            return 2;
+        }
         if (input_stdin) {
             report_cli_error("ZIP creation requires filesystem input paths");
             return 1;
@@ -2357,6 +2417,24 @@ inline int cmd_compress(int argc, char **argv) {
     st.file_count = file_count;
     st.directory_count = dir_count;
     if (solid && !opt.no_filter && solid_filtered_files) st.filters = true;
+    if (opt.encrypt) {
+        std::string password;
+        if (!acquire_password(true, opt.password_stdin, password, error)) {
+            report_cli_error(error, "encrypt");
+            return 1;
+        }
+        progress_events().stage_start("encrypt");
+        std::vector<uint8_t> encrypted_archive;
+        const bool encrypted = pipr_crypt::encrypt_container(archive, password, encrypted_archive, error);
+        wipe_password(password);
+        if (!encrypted) {
+            progress_events().stage_end("encrypt", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            report_cli_error(error, "encrypt");
+            return 1;
+        }
+        archive = std::move(encrypted_archive);
+        progress_events().stage_end("encrypt", true, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+    }
     progress_events().stage_start("output-write", (uint64_t)archive.size());
     EventProgressReporter write_progress("output-write");
     bool write_ok = false;
@@ -2388,7 +2466,8 @@ inline int cmd_compress(int argc, char **argv) {
 }
 
 inline bool load_and_decode(const std::string &archive_path, int threads,
-                            std::vector<uint8_t> &archive, DecodedArchive &decoded) {
+                            std::vector<uint8_t> &archive, DecodedArchive &decoded,
+                            bool password_stdin = false) {
     std::string error;
     const bool stdin_archive = archive_path == "-";
     const uint64_t archive_total = file_size_or_unknown(archive_path);
@@ -2406,6 +2485,25 @@ inline bool load_and_decode(const std::string &archive_path, int threads,
         return false;
     }
     progress_events().stage_end("archive-read", true, (uint64_t)archive.size(), (uint64_t)archive.size());
+    if (!archive.empty() && pipr_crypt::is_encrypted_container(archive.data(), archive.size())) {
+        std::string password;
+        if (!acquire_password(false, password_stdin, password, error)) {
+            decoded.error = error;
+            return false;
+        }
+        progress_events().stage_start("decrypt");
+        std::vector<uint8_t> plain_archive;
+        const bool decrypted = pipr_crypt::decrypt_container(archive, password, plain_archive, error);
+        wipe_password(password);
+        if (!decrypted) {
+            progress_events().stage_end("decrypt", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            decoded.error = error;
+            return false;
+        }
+        pipr_scrypt::secure_zero(archive.data(), archive.size());
+        archive = std::move(plain_archive);
+        progress_events().stage_end("decrypt", true, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+    }
     decoded = decode_archive(archive, threads);
     return decoded.ok;
 }
@@ -2527,7 +2625,7 @@ inline int cmd_decode(int argc, char **argv) {
     std::vector<uint8_t> archive;
     DecodedArchive dec;
     int threads = opt.threads ? opt.threads : auto_decode_threads();
-    if (!load_and_decode(archive_path, threads, archive, dec)) {
+    if (!load_and_decode(archive_path, threads, archive, dec, opt.password_stdin)) {
         report_cli_error("decode failed: " + dec.error);
         return 1;
     }
@@ -2652,7 +2750,7 @@ inline int cmd_test(int argc, char **argv) {
     std::vector<uint8_t> archive;
     DecodedArchive dec;
     int threads = opt.threads ? opt.threads : auto_decode_threads();
-    if (!load_and_decode(positional[0], threads, archive, dec)) {
+    if (!load_and_decode(positional[0], threads, archive, dec, opt.password_stdin)) {
         std::fprintf(stderr, "pipr: test failed: %s\n", dec.error.c_str());
         return 1;
     }
@@ -2673,6 +2771,7 @@ inline int cmd_test(int argc, char **argv) {
 
 inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     std::vector<std::string> positional;
+    bool password_stdin = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") {
@@ -2680,6 +2779,10 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
             return 0;
         }
         if (is_option_token(a)) {
+            if (a == "--password-stdin") {
+                password_stdin = true;
+                continue;
+            }
             std::fprintf(stderr, "pipr: unknown list option %s\n", a.c_str());
             return 2;
         }
@@ -2730,7 +2833,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
-    if (!load_and_decode(positional[0], auto_threads(4ull * 1024 * 1024), archive, dec)) {
+    if (!load_and_decode(positional[0], auto_threads(4ull * 1024 * 1024), archive, dec, password_stdin)) {
         std::fprintf(stderr, "pipr: %s failed: %s\n", info_mode ? "info" : "list", dec.error.c_str());
         return 1;
     }

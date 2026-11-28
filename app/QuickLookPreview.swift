@@ -244,6 +244,13 @@ struct PiprPPR2Metadata {
         )
     }
 
+    static func isEncryptedContainer(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let bytes = try? handle.read(upToCount: 4) else { return false }
+        try? handle.close()
+        return bytes == Data([0x50, 0x50, 0x52, 0x58])
+    }
+
     private static func isValidStoredName(_ name: String, byteCount: Int) -> Bool {
         guard !name.isEmpty, byteCount <= 255, name != ".", name != ".." else { return false }
         guard !name.contains("/") else { return false }
@@ -412,6 +419,22 @@ final class PiprPPR2MetadataView: NSView {
         footerLabel.stringValue = "Header verified locally. File listing and payload verification require decompression and are intentionally outside this fast metadata preview."
     }
 
+    func configureEncrypted(for url: URL) {
+        titleLabel.stringValue = url.lastPathComponent
+        subtitleLabel.stringValue = "Encrypted pipr archive"
+        replaceRows([
+            ("Archive size", Self.byteString(fileSize(url))),
+            ("Encryption", "scrypt plus AES-256-GCM"),
+            ("Contents", "Encrypted")
+        ])
+        footerLabel.stringValue = "Filenames and archive metadata are encrypted. Enter the archive password during extraction to inspect the contents."
+    }
+
+    private func fileSize(_ url: URL) -> UInt64 {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return UInt64(max(0, values?.fileSize ?? 0))
+    }
+
     func showError(_ error: Error, for url: URL) {
         titleLabel.stringValue = url.lastPathComponent
         subtitleLabel.stringValue = "Unable to read PPR2 metadata"
@@ -491,6 +514,13 @@ final class PiprQuickLookPreviewViewController: NSViewController, QLPreviewingCo
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
+                if PiprPPR2Metadata.isEncryptedContainer(url) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.metadataView?.configureEncrypted(for: url)
+                        completionHandler(nil)
+                    }
+                    return
+                }
                 let metadata = try PiprPPR2Metadata.parse(url: url)
                 DispatchQueue.main.async { [weak self] in
                     self?.metadataView?.configure(with: metadata)

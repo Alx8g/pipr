@@ -41,6 +41,11 @@ CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS)
 ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) -fsanitize=address,undefined
 LDFLAGS ?=
 LDFLAGS += $(ACCEL_LDFLAGS)
+
+SWIFTC := /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc
+SWIFT_SDK := /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+SWIFT_TARGET := $(UNAME_M)-apple-macosx13.0
+SWIFT_BRIDGE_LDFLAGS := -framework CryptoKit -framework Foundation -L/usr/lib/swift -lswiftCore -lswiftCoreFoundation -lswiftDarwin -lswiftDispatch -lswiftObjectiveC
 ifeq ($(UNAME_S),Darwin)
 LDFLAGS += -Wl,-dead_strip
 else
@@ -63,15 +68,17 @@ TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_
 
 all: pipr
 
-pipr: $(PIPR_DEPS)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive -lz
+pipr: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) -larchive -lz $(SWIFT_BRIDGE_LDFLAGS)
 	strip $@
 
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BUILD_DIR)/pipr: $(PIPR_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive -lz
+$(BUILD_DIR)/pipr: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) -larchive -lz $(SWIFT_BRIDGE_LDFLAGS)
 	strip $@
 
 $(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)

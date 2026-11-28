@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import Security
 import Darwin
 
 enum CompressMode: String, CaseIterable, Identifiable {
@@ -170,6 +171,91 @@ final class JobProgressTracker {
     }
 }
 
+
+enum PiprKeychain {
+    private static let service = "com.pipr.archiver"
+
+    static func password(for account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ password: String, account: String) {
+        guard let data = password.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+
+struct PasswordPromptResult {
+    let password: String
+    let remember: Bool
+}
+
+enum PasswordPrompt {
+    static func prompt(title: String, confirm: Bool, window: NSWindow?, completion: @escaping (PasswordPromptResult?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+
+        let first = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        first.placeholderString = "Password"
+        let remember = NSButton(checkboxWithTitle: "Remember in Keychain", target: nil, action: nil)
+        remember.state = .off
+
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 260, height: confirm ? 88 : 60))
+        stack.orientation = .vertical
+        stack.spacing = 8
+        stack.addArrangedSubview(first)
+
+        var second: NSSecureTextField?
+        if confirm {
+            let confirmation = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            confirmation.placeholderString = "Confirm password"
+            stack.addArrangedSubview(confirmation)
+            second = confirmation
+        }
+        stack.addArrangedSubview(remember)
+        alert.accessoryView = stack
+        alert.window.initialFirstResponder = first
+
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .alertFirstButtonReturn, !first.stringValue.isEmpty else {
+                completion(nil)
+                return
+            }
+            if let second, first.stringValue != second.stringValue {
+                completion(nil)
+                return
+            }
+            completion(PasswordPromptResult(password: first.stringValue, remember: remember.state == .on))
+        }
+
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
+    }
+}
+
 enum PiprError: LocalizedError {
     case failed(String)
     case cancelled
@@ -329,12 +415,13 @@ final class Runner {
         return url
     }
 
-    private func run(_ arguments: [String], progress: @escaping (WorkProgress) -> Void) throws -> String {
-        let process = Process(), outputPipe = Pipe(), errorPipe = Pipe()
+    private func run(_ arguments: [String], password: String? = nil, progress: @escaping (WorkProgress) -> Void) throws -> String {
+        let process = Process(), outputPipe = Pipe(), errorPipe = Pipe(), inputPipe = Pipe()
         process.executableURL = try executable()
         process.arguments = arguments
         process.standardOutput = outputPipe
         process.standardError = errorPipe
+        process.standardInput = inputPipe
         let tracker = JobProgressTracker(sink: progress)
         let output = PipeCapture(pipe: outputPipe)
         let errorOutput = EventPipeCapture(pipe: errorPipe) { tracker.consume($0) }
@@ -347,6 +434,10 @@ final class Runner {
         }
         do {
             try process.run()
+            if let password, let data = (password + "\n").data(using: .utf8) {
+                inputPipe.fileHandleForWriting.write(data)
+            }
+            inputPipe.fileHandleForWriting.closeFile()
             closeWrites([outputPipe, errorPipe])
         } catch {
             closeWrites([outputPipe, errorPipe])
@@ -379,18 +470,21 @@ final class Runner {
         return (outputStrings.map { URL(fileURLWithPath: $0) }, number("inputBytes"), number("outputBytes"))
     }
 
-    func process(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation? = nil, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
-        try workQueue.sync { try processLocked(input, mode: mode, format: format, operation: operation, progress: progress) }
+    func process(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation? = nil, encrypt: Bool = false, password: String? = nil, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
+        try workQueue.sync { try processLocked(input, mode: mode, format: format, operation: operation, encrypt: encrypt, password: password, progress: progress) }
     }
 
-    private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation?, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
+    private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation?, encrypt: Bool, password: String?, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
         let urls = input.filter(\.isFileURL), fm = FileManager.default
         guard let first = urls.first else { throw PiprError.failed("Couldn’t complete.") }
         let automaticExtraction = operation != .compress && urls.allSatisfy { ["pipr", "zip"].contains($0.pathExtension.lowercased()) }
         if operation == .extract || automaticExtraction {
             var inputBytes: UInt64 = 0, outputBytes: UInt64 = 0, firstOutput = first.deletingPathExtension()
             for archive in urls {
-                let result = try jsonResult(run(["d", "-q", "--json", "--events", "--unique", archive.path], progress: progress))
+                var arguments = ["d", "-q", "--json", "--events", "--unique"]
+                if password != nil { arguments.append("--password-stdin") }
+                arguments.append(archive.path)
+                let result = try jsonResult(run(arguments, password: password, progress: progress))
                 guard result.outputs.count == 1, let out = result.outputs.first, fm.fileExists(atPath: out.path) else {
                     throw PiprError.failed("Couldn’t complete.")
                 }
@@ -403,7 +497,13 @@ final class Runner {
         let out = unique(first.deletingLastPathComponent().appendingPathComponent(base + "." + format.ext))
         let existedBefore = fm.fileExists(atPath: out.path)
         do {
-            let result = try jsonResult(run(["c", "-q", "--json", "--events", "--mode", mode.rawValue, "-o", out.path] + urls.map(\.path), progress: progress))
+            var arguments = ["c", "-q", "--json", "--events", "--mode", mode.rawValue]
+            if encrypt {
+                arguments.append("--encrypt")
+                arguments.append("--password-stdin")
+            }
+            arguments += ["-o", out.path] + urls.map(\.path)
+            let result = try jsonResult(run(arguments, password: password, progress: progress))
             guard result.outputs.contains(out), fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
             return .done(inputBytes: result.inputBytes, outputBytes: result.outputBytes, outputURL: out)
         } catch {
@@ -594,6 +694,7 @@ private struct ProgressRing: View {
 struct ContentView: View {
     @State private var mode: CompressMode = .auto
     @State private var format: ArchiveFormat = .pipr
+    @State private var encrypt = false
     @State private var state: WorkState = .idle
     @State private var targeted = false
     @State private var cancelRequested = false
@@ -617,11 +718,53 @@ struct ContentView: View {
         Runner.shared.cancel()
     }
 
+    private func encryptedArchive(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url), let data = try? handle.read(upToCount: 4) else { return false }
+        try? handle.close()
+        return data == Data([0x50, 0x50, 0x52, 0x58])
+    }
+
     private func handle(_ urls: [URL], operation requestedOperation: PiprIntegrationOperation? = nil) {
         guard !urls.isEmpty else { return }
         let operation = requestedOperation ?? PiprArchiveClassifier.operationForAutomaticOpen(urls)
         let request = PiprWorkRequest(urls: urls, operation: operation, source: .programmatic)
         if state == .working { queued.append(request); return }
+
+        let useEncryption = operation == .compress && encrypt && format == .pipr
+        if useEncryption {
+            DispatchQueue.main.async {
+                PasswordPrompt.prompt(title: "Encrypt archive", confirm: true, window: hostWindow()) { prompt in
+                    guard let prompt else { return }
+                    start(urls, operation: operation, encrypt: true, password: prompt.password,
+                          compressionPasswordToSave: prompt.remember ? prompt.password : nil)
+                }
+            }
+            return
+        }
+
+        if operation == .extract, let archive = urls.first(where: encryptedArchive) {
+            let account = archive.path
+            if let saved = PiprKeychain.password(for: account) {
+                start(urls, operation: operation, encrypt: false, password: saved)
+            } else {
+                DispatchQueue.main.async {
+                    PasswordPrompt.prompt(title: "Encrypted archive", confirm: false, window: hostWindow()) { prompt in
+                        guard let prompt else { return }
+                        let credential = prompt.remember ? (account: account, password: prompt.password) : nil
+                        start(urls, operation: operation, encrypt: false, password: prompt.password, credentialToSave: credential)
+                    }
+                }
+            }
+            return
+        }
+
+        start(urls, operation: operation, encrypt: false)
+    }
+
+    private func start(_ urls: [URL], operation: PiprIntegrationOperation, encrypt useEncryption: Bool,
+                       password: String? = nil,
+                       credentialToSave: (account: String, password: String)? = nil,
+                       compressionPasswordToSave: String? = nil) {
         Runner.shared.beginJob()
         cancelRequested = false
         progress = .indeterminate
@@ -634,7 +777,7 @@ struct ContentView: View {
         var lastProgressTime: CFAbsoluteTime = 0
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try Runner.shared.process(urls, mode: selected, format: selectedFormat, operation: operation, progress: { update in
+                let result = try Runner.shared.process(urls, mode: selected, format: selectedFormat, operation: operation, encrypt: useEncryption, password: password, progress: { update in
                     if update != .indeterminate {
                         let now = CFAbsoluteTimeGetCurrent()
                         progressLock.lock()
@@ -650,9 +793,9 @@ struct ContentView: View {
                         progress = update
                     }
                 })
-                DispatchQueue.main.async { finish(with: result, job: job) }
+                DispatchQueue.main.async { finish(with: result, job: job, credential: credentialToSave, compressionPassword: compressionPasswordToSave) }
             } catch {
-                DispatchQueue.main.async { finish(with: .failed(error.localizedDescription), job: job) }
+                DispatchQueue.main.async { finish(with: .failed(error.localizedDescription), job: job, credential: nil) }
             }
         }
     }
@@ -661,7 +804,7 @@ struct ContentView: View {
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: message])
     }
 
-    private func finish(with result: WorkState, job: UUID) {
+    private func finish(with result: WorkState, job: UUID, credential: (account: String, password: String)? = nil, compressionPassword: String? = nil) {
         guard activeJob == job else { return }
         activeJob = nil
         let wasCancelled = cancelRequested
@@ -673,6 +816,10 @@ struct ContentView: View {
             cancelRequested = false
             queued.removeAll()
             return
+        }
+        if case .done(_, _, let outputURL) = result {
+            if let credential { PiprKeychain.save(credential.password, account: credential.account) }
+            if let compressionPassword { PiprKeychain.save(compressionPassword, account: outputURL.path) }
         }
         switch result {
         case .done: announce("Complete")
@@ -740,7 +887,20 @@ struct ContentView: View {
 
                 VStack(spacing: 8) {
                     ModeSelector(mode: $mode)
-                    FormatSelector(format: $format)
+                    HStack(spacing: 6) {
+                        FormatSelector(format: $format)
+                        Button(action: { encrypt.toggle(); if encrypt { format = .pipr } }) {
+                            Image(systemName: encrypt ? "lock.fill" : "lock.open")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(encrypt ? .primary : .secondary)
+                                .frame(width: 20, height: 20)
+                                .background(Capsule().fill(Color.primary.opacity(encrypt ? 0.15 : 0.0001)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(format == .zip)
+                        .opacity(format == .zip ? 0.3 : 1)
+                        .accessibilityLabel(encrypt ? "Encryption on" : "Encryption off")
+                    }
                 }
                 .opacity(state == .working ? 0.45 : 1)
                 .allowsHitTesting(state != .working)
@@ -779,6 +939,9 @@ struct ContentView: View {
         .onDrop(of: [UTType.fileURL], isTargeted: $targeted) { providers in
             loadURLs(providers) { handle($0) }
             return true
+        }
+        .onChange(of: format) { newFormat in
+            if newFormat == .zip { encrypt = false }
         }
         .onAppear {
             PiprIntegrationCenter.shared.installWorkHandler { request in
