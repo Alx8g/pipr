@@ -769,8 +769,11 @@ struct ContentView: View {
         NSSharingServicePicker(items: [url]).show(relativeTo: anchor, of: view, preferredEdge: .minY)
     }
 
-    private func copyRecipientNote() {
-        let note = "This is a pipr archive. If it does not open, tell me and I will send a ZIP copy instead."
+    private func copyRecipientNote(_ outputURL: URL) {
+        var note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alexafoot911-web.github.io/pipr/"
+        if encryptedArchive(outputURL) {
+            note += " It is password protected. Use the password I sent separately."
+        }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(note, forType: .string)
         withAnimation(.easeInOut(duration: 0.14)) { noteCopied = true }
@@ -970,7 +973,7 @@ struct ContentView: View {
                                 .accessibilityLabel("Share output")
 
                                 if lastOperation == .compress && outputURL.pathExtension.lowercased() == "pipr" {
-                                    Button(action: copyRecipientNote) {
+                                    Button(action: { copyRecipientNote(outputURL) }) {
                                         Image(systemName: noteCopied ? "checkmark" : "doc.on.doc")
                                             .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(noteCopied ? .green : .secondary)
