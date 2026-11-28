@@ -13,7 +13,7 @@ enum CompressMode: String, CaseIterable, Identifiable {
 enum ArchiveFormat: String, CaseIterable, Identifiable {
     case pipr, zip
     var id: String { rawValue }
-    var title: String { self == .pipr ? "pipr · smaller" : "zip · larger" }
+    var title: String { self == .pipr ? "pipr · smaller" : "zip · compatible" }
     var ext: String { rawValue }
 }
 
@@ -560,7 +560,7 @@ struct FormatSelector: View {
                 Text(item.title)
                     .font(.system(size: 10, weight: format == item ? .semibold : .regular))
                     .foregroundStyle(format == item ? .primary : .secondary)
-                    .frame(width: item == .pipr ? 82 : 78, height: 20)
+                    .frame(width: item == .pipr ? 82 : 104, height: 20)
                     .background(Capsule().fill(Color.primary.opacity(format == item ? 0.15 : 0.0001)))
                     .contentShape(Capsule())
                     .onTapGesture {
@@ -646,17 +646,22 @@ struct ModeSelector: View {
 }
 
 private struct IndeterminateRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinning = false
+    @State private var pulsing = false
 
     var body: some View {
         Circle()
             .trim(from: 0, to: 0.28)
             .stroke(Color.primary.opacity(0.72), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-            .rotationEffect(.degrees(spinning ? 270 : -90))
+            .rotationEffect(.degrees(reduceMotion ? -90 : (spinning ? 270 : -90)))
+            .opacity(reduceMotion ? (pulsing ? 0.42 : 0.78) : 1)
             .onAppear {
                 spinning = false
-                withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
-                    spinning = true
+                if reduceMotion {
+                    withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) { pulsing = true }
+                } else {
+                    withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) { spinning = true }
                 }
             }
     }
@@ -671,11 +676,13 @@ private struct ProgressRing: View {
                 Circle().stroke(Color.primary.opacity(0.13), lineWidth: 3)
                 if progress.percent == nil {
                     IndeterminateRing()
+                        .transition(.opacity)
                 } else {
                     Circle()
                         .trim(from: 0, to: progress.fraction)
                         .stroke(Color.primary.opacity(0.72), style: StrokeStyle(lineWidth: 3, lineCap: .round))
                         .rotationEffect(.degrees(-90))
+                        .transition(.opacity)
                 }
             }
             .frame(width: 44, height: 44)
@@ -684,16 +691,18 @@ private struct ProgressRing: View {
                 .foregroundStyle(.secondary)
                 .frame(height: 14)
         }
-        .animation(.easeOut(duration: 0.15), value: progress)
+        .animation(.linear(duration: 0.12), value: progress)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Current stage progress")
         .accessibilityValue(progress.percent.map { "\($0) percent" } ?? "Indeterminate")
     }
 }
 
+
 struct ContentView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: CompressMode = .auto
-    @State private var format: ArchiveFormat = .pipr
+    @AppStorage("archiveFormat") private var format: ArchiveFormat = .pipr
     @State private var encrypt = false
     @State private var state: WorkState = .idle
     @State private var targeted = false
@@ -701,8 +710,37 @@ struct ContentView: View {
     @State private var progress: WorkProgress = .indeterminate
     @State private var activeJob: UUID?
     @State private var queued: [PiprWorkRequest] = []
+    @State private var lastInputURLs: [URL] = []
+    @State private var lastOperation: PiprIntegrationOperation?
     @State private var chromeVisible = false
     @State private var chromeHot = false
+
+    private var hasFinishedResult: Bool {
+        if case .done = state { return true }
+        return false
+    }
+
+    private var canConvertFinishedResult: Bool {
+        guard case .done(_, _, let outputURL) = state, lastOperation == .compress else { return false }
+        guard !encryptedArchive(outputURL), !lastInputURLs.isEmpty else { return false }
+        return lastInputURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private var controlsUnavailable: Bool {
+        state == .working || (hasFinishedResult && !canConvertFinishedResult)
+    }
+
+    private var stateAnimation: Animation {
+        reduceMotion ? .easeInOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.86)
+    }
+
+    private var stateTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.96)),
+            removal: .opacity.combined(with: .scale(scale: 1.02))
+        )
+    }
 
     private func bytes(_ n: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
     private func savings(_ input: UInt64, _ output: UInt64) -> String {
@@ -734,7 +772,7 @@ struct ContentView: View {
         if useEncryption {
             DispatchQueue.main.async {
                 PasswordPrompt.prompt(title: "Encrypt archive", confirm: true, window: hostWindow()) { prompt in
-                    guard let prompt else { return }
+                    guard let prompt else { queued.removeAll(); return }
                     start(urls, operation: operation, encrypt: true, password: prompt.password,
                           compressionPasswordToSave: prompt.remember ? prompt.password : nil)
                 }
@@ -749,7 +787,7 @@ struct ContentView: View {
             } else {
                 DispatchQueue.main.async {
                     PasswordPrompt.prompt(title: "Encrypted archive", confirm: false, window: hostWindow()) { prompt in
-                        guard let prompt else { return }
+                        guard let prompt else { queued.removeAll(); return }
                         let credential = prompt.remember ? (account: account, password: prompt.password) : nil
                         start(urls, operation: operation, encrypt: false, password: prompt.password, credentialToSave: credential)
                     }
@@ -770,7 +808,11 @@ struct ContentView: View {
         progress = .indeterminate
         let job = UUID()
         activeJob = job
-        state = .working
+        lastInputURLs = urls
+        lastOperation = operation
+        withAnimation(stateAnimation) {
+            state = .working
+        }
         let selected = mode
         let selectedFormat = format
         let progressLock = NSLock()
@@ -808,7 +850,7 @@ struct ContentView: View {
         guard activeJob == job else { return }
         activeJob = nil
         let wasCancelled = cancelRequested
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
+        withAnimation(stateAnimation) {
             state = wasCancelled ? .idle : result
         }
         progress = .indeterminate
@@ -826,7 +868,16 @@ struct ContentView: View {
         case .failed(let message): announce("Error. \(message)")
         default: break
         }
-        if !queued.isEmpty { let next = queued.removeFirst(); handle(next.urls, operation: next.operation) }
+        if case .failed = result {
+            queued.removeAll()
+            return
+        }
+        if !queued.isEmpty {
+            let next = queued.removeFirst()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                handle(next.urls, operation: next.operation)
+            }
+        }
     }
 
     var body: some View {
@@ -837,7 +888,7 @@ struct ContentView: View {
                 .shadow(color: .black.opacity(targeted ? 0.18 : 0.08), radius: targeted ? 18 : 10, y: 4)
 
             VStack(spacing: 16) {
-                Group {
+                ZStack {
                     switch state {
                     case .idle:
                         Button(action: chooseFiles) {
@@ -850,6 +901,7 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                         .keyboardShortcut("o", modifiers: .command)
                         .accessibilityLabel("Choose files")
+                        .transition(stateTransition)
                     case .working:
                         VStack(spacing: 8) {
                             ProgressRing(progress: progress)
@@ -861,6 +913,7 @@ struct ContentView: View {
                             .disabled(cancelRequested)
                             .accessibilityLabel("Cancel")
                         }
+                        .transition(stateTransition)
                     case .done(let inputBytes, let outputBytes, let outputURL):
                         VStack(spacing: 12) {
                             Image(systemName: "checkmark").font(.system(size: 54, weight: .light)).foregroundStyle(.green)
@@ -876,14 +929,17 @@ struct ContentView: View {
                             .accessibilityLabel("Show output in Finder")
                         }
                         .draggable(outputURL)
+                        .transition(stateTransition)
                     case .failed(let message):
                         VStack(spacing: 8) {
                             Image(systemName: "exclamationmark").font(.system(size: 52, weight: .light)).foregroundStyle(.red)
                             Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 290)
                         }
+                        .transition(stateTransition)
                     }
                 }
                 .frame(height: 112)
+                .animation(stateAnimation, value: state)
 
                 VStack(spacing: 8) {
                     ModeSelector(mode: $mode)
@@ -897,13 +953,16 @@ struct ContentView: View {
                                 .background(Capsule().fill(Color.primary.opacity(encrypt ? 0.15 : 0.0001)))
                         }
                         .buttonStyle(.plain)
+                        .animation(.easeOut(duration: 0.14), value: encrypt)
                         .disabled(format == .zip)
                         .opacity(format == .zip ? 0.3 : 1)
                         .accessibilityLabel(encrypt ? "Encryption on" : "Encryption off")
                     }
                 }
-                .opacity(state == .working ? 0.45 : 1)
-                .allowsHitTesting(state != .working)
+                .opacity(controlsUnavailable ? 0.45 : 1)
+                .allowsHitTesting(!controlsUnavailable)
+                .disabled(controlsUnavailable)
+                .animation(.easeInOut(duration: 0.18), value: controlsUnavailable)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(28)
@@ -921,6 +980,7 @@ struct ContentView: View {
             .allowsHitTesting(chromeVisible)
         }
         .animation(.easeOut(duration: 0.15), value: chromeVisible)
+        .animation(.easeOut(duration: 0.15), value: targeted)
         .padding(2)
         .frame(width: 420, height: 320)
         .ignoresSafeArea(.all, edges: .top)
@@ -942,6 +1002,10 @@ struct ContentView: View {
         }
         .onChange(of: format) { newFormat in
             if newFormat == .zip { encrypt = false }
+            if hasFinishedResult && canConvertFinishedResult {
+                let inputs = lastInputURLs
+                DispatchQueue.main.async { handle(inputs, operation: .compress) }
+            }
         }
         .onAppear {
             PiprIntegrationCenter.shared.installWorkHandler { request in
@@ -951,8 +1015,10 @@ struct ContentView: View {
         }
         .onExitCommand { if state == .working { cancelWork() } }
         .onTapGesture {
-            if case .done = state { state = .idle }
-            if case .failed = state { state = .idle }
+            withAnimation(stateAnimation) {
+                if case .done = state { state = .idle }
+                if case .failed = state { state = .idle }
+            }
         }
     }
 
@@ -962,7 +1028,7 @@ struct ContentView: View {
         Button(action: action) {
             ZStack {
                 Circle().fill(Color(white: 0.58))
-                if chromeHot { Image(systemName: symbol).font(.system(size: 8, weight: .black)).foregroundStyle(.black.opacity(0.58)) }
+                Image(systemName: symbol).font(.system(size: 8, weight: .black)).foregroundStyle(.black.opacity(0.58)).opacity(chromeHot ? 1 : 0)
             }
             .frame(width: 14, height: 14)
         }

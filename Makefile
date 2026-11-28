@@ -109,6 +109,7 @@ dmg: app
 	rm -rf build/dmgroot
 	mkdir -p build/dmgroot
 	cp -R build/pipr.app build/dmgroot/pipr.app
+	ln -s /Applications build/dmgroot/Applications
 	diskutil image create from --format ULMO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
 
 test: pipr $(TEST_BINS)
