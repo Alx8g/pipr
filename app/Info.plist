@@ -25,6 +25,21 @@
 <key>LSHandlerRank</key><string>Alternate</string>
 <key>LSItemContentTypes</key><array><string>public.zip-archive</string></array>
 </dict></array>
+<key>NSServices</key><array><dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Compress with pipr</string></dict>
+<key>NSMessage</key><string>compressWithPipr</string>
+<key>NSPortName</key><string>pipr</string>
+<key>NSRequiredContext</key><dict/>
+<key>NSSendFileTypes</key><array><string>public.item</string></array>
+<key>NSTimeout</key><integer>30000</integer>
+</dict><dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Extract with pipr</string></dict>
+<key>NSMessage</key><string>extractWithPipr</string>
+<key>NSPortName</key><string>pipr</string>
+<key>NSRequiredContext</key><dict/>
+<key>NSSendFileTypes</key><array><string>com.pipr.archive</string><string>public.zip-archive</string></array>
+<key>NSTimeout</key><integer>30000</integer>
+</dict></array>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>com.pipr.archive</string>
 <key>UTTypeDescription</key><string>pipr Archive</string>

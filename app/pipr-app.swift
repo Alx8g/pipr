@@ -379,14 +379,15 @@ final class Runner {
         return (outputStrings.map { URL(fileURLWithPath: $0) }, number("inputBytes"), number("outputBytes"))
     }
 
-    func process(_ input: [URL], mode: CompressMode, format: ArchiveFormat, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
-        try workQueue.sync { try processLocked(input, mode: mode, format: format, progress: progress) }
+    func process(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation? = nil, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
+        try workQueue.sync { try processLocked(input, mode: mode, format: format, operation: operation, progress: progress) }
     }
 
-    private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
+    private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, operation: PiprIntegrationOperation?, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
         let urls = input.filter(\.isFileURL), fm = FileManager.default
         guard let first = urls.first else { throw PiprError.failed("Couldn’t complete.") }
-        if urls.allSatisfy({ ["pipr", "zip"].contains($0.pathExtension.lowercased()) }) {
+        let automaticExtraction = operation != .compress && urls.allSatisfy { ["pipr", "zip"].contains($0.pathExtension.lowercased()) }
+        if operation == .extract || automaticExtraction {
             var inputBytes: UInt64 = 0, outputBytes: UInt64 = 0, firstOutput = first.deletingPathExtension()
             for archive in urls {
                 let result = try jsonResult(run(["d", "-q", "--json", "--events", "--unique", archive.path], progress: progress))
@@ -598,7 +599,7 @@ struct ContentView: View {
     @State private var cancelRequested = false
     @State private var progress: WorkProgress = .indeterminate
     @State private var activeJob: UUID?
-    @State private var queued: [[URL]] = []
+    @State private var queued: [PiprWorkRequest] = []
     @State private var chromeVisible = false
     @State private var chromeHot = false
 
@@ -616,9 +617,11 @@ struct ContentView: View {
         Runner.shared.cancel()
     }
 
-    private func handle(_ urls: [URL]) {
+    private func handle(_ urls: [URL], operation requestedOperation: PiprIntegrationOperation? = nil) {
         guard !urls.isEmpty else { return }
-        if state == .working { queued.append(urls); return }
+        let operation = requestedOperation ?? PiprArchiveClassifier.operationForAutomaticOpen(urls)
+        let request = PiprWorkRequest(urls: urls, operation: operation, source: .programmatic)
+        if state == .working { queued.append(request); return }
         Runner.shared.beginJob()
         cancelRequested = false
         progress = .indeterminate
@@ -631,7 +634,7 @@ struct ContentView: View {
         var lastProgressTime: CFAbsoluteTime = 0
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try Runner.shared.process(urls, mode: selected, format: selectedFormat, progress: { update in
+                let result = try Runner.shared.process(urls, mode: selected, format: selectedFormat, operation: operation, progress: { update in
                     if update != .indeterminate {
                         let now = CFAbsoluteTimeGetCurrent()
                         progressLock.lock()
@@ -676,7 +679,7 @@ struct ContentView: View {
         case .failed(let message): announce("Error. \(message)")
         default: break
         }
-        if !queued.isEmpty { handle(queued.removeFirst()) }
+        if !queued.isEmpty { let next = queued.removeFirst(); handle(next.urls, operation: next.operation) }
     }
 
     var body: some View {
@@ -777,7 +780,12 @@ struct ContentView: View {
             loadURLs(providers) { handle($0) }
             return true
         }
-        .onOpenURL { handle([$0]) }
+        .onAppear {
+            PiprIntegrationCenter.shared.installWorkHandler { request in
+                handle(request.urls, operation: request.operation)
+                return true
+            }
+        }
         .onExitCommand { if state == .working { cancelWork() } }
         .onTapGesture {
             if case .done = state { state = .idle }
@@ -825,6 +833,8 @@ struct ContentView: View {
 
 @main
 struct PiprApp: App {
+    @NSApplicationDelegateAdaptor(PiprAppDelegate.self) private var appDelegate
+
     var body: some Scene {
         Window("pipr", id: "main") { ContentView() }
             .windowStyle(.hiddenTitleBar)

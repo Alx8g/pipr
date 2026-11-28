@@ -12,3 +12,7 @@
 - Stable test baseline before current prototype work: commit `c5a4bf3`, integration suite `246/246` passing.
 - Product decision: preserve compression speed even when the DMG is slightly above 1 MB. Do not use globally slower size optimization merely to cross that threshold.
 - Product decision: keep progress inside the existing squircle. Do not add menu bar or Dock progress chrome.
+- Product decision: integrate Finder Services for compression and extraction.
+- Product decision: integrate metadata-only Quick Look previews.
+- Product decision: do not add archive preview or selective extraction to the main app; keep extraction simple.
+- Product decision: encrypted pipr archives are a core feature. Prefer encrypted filenames and metadata where practical.

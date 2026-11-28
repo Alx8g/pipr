@@ -11,10 +11,17 @@ mkdir -p build/pipr.app/Contents/MacOS build/pipr.app/Contents/Resources
 SWIFTC=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc
 SDK=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 "$SWIFTC" -Osize -whole-module-optimization -lto=llvm-thin -parse-as-library -target arm64-apple-macosx13.0 -sdk "$SDK" \
-  app/pipr-app.swift \
+  app/pipr-app.swift app/IntegrationCore.swift app/Services.swift app/AppDelegate.swift \
   -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
   -o build/pipr.app/Contents/MacOS/pipr-ui
 strip build/pipr.app/Contents/MacOS/pipr-ui
+mkdir -p build/pipr.app/Contents/PlugIns/pipr-quicklook.appex/Contents/MacOS
+"$SWIFTC" -Osize -whole-module-optimization -lto=llvm-thin -parse-as-library -application-extension -module-name pipr_quicklook -target arm64-apple-macosx13.0 -sdk "$SDK" \
+  app/QuickLookPreview.swift \
+  -framework AppKit -framework QuickLookUI -Xlinker -e -Xlinker _NSExtensionMain \
+  -o build/pipr.app/Contents/PlugIns/pipr-quicklook.appex/Contents/MacOS/pipr-quicklook
+strip build/pipr.app/Contents/PlugIns/pipr-quicklook.appex/Contents/MacOS/pipr-quicklook
+cp app/QuickLookInfo.plist build/pipr.app/Contents/PlugIns/pipr-quicklook.appex/Contents/Info.plist
 cp pipr build/pipr.app/Contents/Resources/pipr
 cp app/Info.plist build/pipr.app/Contents/Info.plist
 if [ -f build/AppIcon.icns ]; then cp build/AppIcon.icns build/pipr.app/Contents/Resources/AppIcon.icns; fi
