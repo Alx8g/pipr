@@ -6,14 +6,58 @@
 ifeq ($(origin CXX),default)
 CXX := c++
 endif
+STRIP ?= strip
 
 BUILD_DIR ?= build
 INPUTS_DIR ?= /tmp/pipr2/inputs
 TEST_ROOT ?= /tmp/pipr2/pipr_v2_test_make
 ACCEL ?= 1
+PORTABLE ?= 0
 
 UNAME_S := $(shell uname -s 2>/dev/null)
 UNAME_M := $(shell uname -m 2>/dev/null)
+
+EXEEXT :=
+ifeq ($(OS),Windows_NT)
+EXEEXT := .exe
+endif
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+EXEEXT := .exe
+endif
+
+# libarchive is part of the default Unix build.  Native Windows builds usually
+# do not have it, so zip transcoding starts disabled there unless NO_ZIP=0 is
+# requested explicitly.
+ifeq ($(OS),Windows_NT)
+NO_ZIP ?= 1
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+NO_ZIP ?= 1
+else
+NO_ZIP ?= 0
+endif
+
+# Native non-Darwin builds cannot use CryptoKit or Accelerate, so they always
+# select the portable cryptographic implementation.  On macOS PORTABLE=1 does
+# the same while leaving the default build unchanged.
+ifeq ($(UNAME_S),Darwin)
+ifneq ($(filter 1 true yes on TRUE YES ON,$(PORTABLE)),)
+override PORTABLE := 1
+else
+override PORTABLE := 0
+endif
+else
+override PORTABLE := 1
+endif
+
+ifneq ($(filter 1 true yes on TRUE YES ON,$(NO_ZIP)),)
+override NO_ZIP := 1
+else
+override NO_ZIP := 0
+endif
+
+ifeq ($(PORTABLE),1)
+override ACCEL := 0
+endif
 
 # Probe CPU-specific flags rather than assuming them.  On Apple Silicon this
 # selects -mcpu=apple-m1; elsewhere -march=native is used only if the compiler
@@ -36,9 +80,29 @@ ARCH_FLAGS := $(call cc-option,-march=native)
 endif
 endif
 
-CXXFLAGS ?= -Os -flto -fno-rtti -std=c++20 -pthread -Wall -Wextra
-CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS)
-ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) -fsanitize=address,undefined
+CRYPTO_DEFS :=
+ifeq ($(PORTABLE),1)
+CRYPTO_DEFS := -DPIPR_USE_PORTABLE_CRYPTO=1
+endif
+
+ZIP_DEFS :=
+ZIP_LIBS := -larchive -lz
+ifeq ($(NO_ZIP),1)
+ZIP_DEFS := -DPIPR_NO_ZIP=1
+ZIP_LIBS :=
+endif
+
+LTO_FLAG := -flto
+ifeq ($(OS),Windows_NT)
+LTO_FLAG :=
+endif
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+LTO_FLAG :=
+endif
+
+CXXFLAGS ?= -Os $(LTO_FLAG) -fno-rtti -std=c++20 -pthread -Wall -Wextra
+CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS) $(CRYPTO_DEFS) $(ZIP_DEFS)
+ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) $(ZIP_DEFS) -fsanitize=address,undefined
 LDFLAGS ?=
 LDFLAGS += $(ACCEL_LDFLAGS)
 
@@ -53,33 +117,83 @@ CXXFLAGS += -ffunction-sections -fdata-sections
 LDFLAGS += -Wl,--gc-sections
 endif
 
+# The explicit portable artifact is useful on macOS, where the default pipr
+# binary intentionally keeps the CryptoKit bridge.  It intentionally omits CPU
+# and Accelerate flags even when the default build uses them.
+PORTABLE_CXXFLAGS := $(filter-out $(ARCH_FLAGS) $(ACCEL_DEFS) -DPIPR_USE_PORTABLE_CRYPTO=1,$(CXXFLAGS)) -DPIPR_USE_PORTABLE_CRYPTO=1
+PORTABLE_LDFLAGS := $(filter-out $(ACCEL_LDFLAGS),$(LDFLAGS))
+CRYPTOKIT_CXXFLAGS := $(filter-out -DPIPR_USE_PORTABLE_CRYPTO=1,$(PORTABLE_CXXFLAGS))
+PIPR_ROOT_BIN := pipr$(EXEEXT)
+PIPR_BUILD_BIN := $(BUILD_DIR)/pipr$(EXEEXT)
+PIPR_CLI := ./pipr$(EXEEXT)
+PORTABLE_BIN := $(BUILD_DIR)/pipr-portable$(EXEEXT)
+TEST_AESGCM_BIN := $(BUILD_DIR)/test_aesgcm$(EXEEXT)
+
+PLATFORM_LIBS :=
+ifeq ($(OS),Windows_NT)
+PLATFORM_LIBS += -lbcrypt
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+PLATFORM_LIBS += -lbcrypt
+endif
+
 NATIVE_HEADERS := $(wildcard native/*.hpp)
 PIPR_DEPS := native/pipr_v2.cpp native/exp_fusion.cpp native/exp_lzpfinal.cpp native/exp_fastcm.cpp $(NATIVE_HEADERS)
 TOOL_DEPS := $(NATIVE_HEADERS)
 TEST_PIPR_DEPS := native/test_pipr_v2.cpp native/pipr_solid.hpp
 TEST_FILTER_DEPS := native/test_filters.cpp $(NATIVE_HEADERS)
 NCTR_TEST_DEPS := native/nctr_test.cpp native/nctr_codec.hpp native/nctr_deflate.hpp
+TEST_AESGCM_DEPS := native/test_aesgcm.cpp native/pipr_aesgcm.hpp
 
-TOOL_BINS := $(BUILD_DIR)/pipr $(BUILD_DIR)/exp_lzpfinal $(BUILD_DIR)/exp_fastcm $(BUILD_DIR)/exp_fusion
+TOOL_BINS := $(PIPR_BUILD_BIN) $(BUILD_DIR)/exp_lzpfinal $(BUILD_DIR)/exp_fastcm $(BUILD_DIR)/exp_fusion
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
 
-.PHONY: all tools test asan app dmg clean
+.PHONY: all tools test test-aesgcm asan app dmg clean pipr-portable
 .DELETE_ON_ERROR:
 
 all: pipr
 
-pipr: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+ifneq ($(EXEEXT),)
+.PHONY: pipr
+pipr: $(PIPR_ROOT_BIN)
+endif
+
+ifeq ($(PORTABLE),1)
+$(PIPR_ROOT_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
+	$(STRIP) $@
+else
+$(PIPR_ROOT_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) -larchive -lz $(SWIFT_BRIDGE_LDFLAGS)
-	strip $@
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
+	$(STRIP) $@
+endif
 
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BUILD_DIR)/pipr: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+ifeq ($(PORTABLE),1)
+$(PIPR_BUILD_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
+	$(STRIP) $@
+else
+$(PIPR_BUILD_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) -larchive -lz $(SWIFT_BRIDGE_LDFLAGS)
-	strip $@
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
+	$(STRIP) $@
+endif
+
+$(PORTABLE_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
+	$(CXX) $(PORTABLE_CXXFLAGS) native/pipr_v2.cpp -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
+	$(STRIP) $@
+
+pipr-portable: $(PORTABLE_BIN)
+
+ifeq ($(UNAME_S),Darwin)
+$(BUILD_DIR)/pipr-cryptokit: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge_test.o
+	$(CXX) $(CRYPTOKIT_CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge_test.o -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
+	$(STRIP) $@
+endif
 
 $(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/exp_lzpfinal.cpp -o $@ $(LDFLAGS)
@@ -101,6 +215,9 @@ $(BUILD_DIR)/nctr_test: $(NCTR_TEST_DEPS) | $(BUILD_DIR)
 $(BUILD_DIR)/test_pipr_v2: $(TEST_PIPR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/test_pipr_v2.cpp -o $@ $(LDFLAGS)
 
+$(TEST_AESGCM_BIN): $(TEST_AESGCM_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) native/test_aesgcm.cpp -o $@
+
 app: pipr
 	./app/build-app.sh
 
@@ -115,7 +232,35 @@ dmg: app
 test: pipr $(TEST_BINS)
 	$(BUILD_DIR)/test_filters
 	$(BUILD_DIR)/nctr_test
-	$(BUILD_DIR)/test_pipr_v2 ./pipr . $(INPUTS_DIR) $(TEST_ROOT)
+	$(BUILD_DIR)/test_pipr_v2 $(PIPR_CLI) . $(INPUTS_DIR) $(TEST_ROOT)
+
+ifeq ($(UNAME_S),Darwin)
+ifeq ($(PORTABLE),1)
+CRYPTOKIT_TEST_DEP := $(BUILD_DIR)/pipr-cryptokit
+CRYPTOKIT_TEST_BIN := $(BUILD_DIR)/pipr-cryptokit
+else
+CRYPTOKIT_TEST_DEP := pipr
+CRYPTOKIT_TEST_BIN := $(PIPR_CLI)
+endif
+
+test-aesgcm: $(TEST_AESGCM_BIN) $(PORTABLE_BIN) $(CRYPTOKIT_TEST_DEP)
+	$(TEST_AESGCM_BIN)
+	@set -e; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	printf 'portable CryptoKit interoperability test\nsecond line\n' > "$$tmpdir/input.txt"; \
+	printf 'pipr-aesgcm-test-password\n' | "$(CRYPTOKIT_TEST_BIN)" c -1 --encrypt --password-stdin -q "$$tmpdir/input.txt" "$$tmpdir/cryptokit.pipr"; \
+	printf 'pipr-aesgcm-test-password\n' | "$(PORTABLE_BIN)" d --password-stdin -q "$$tmpdir/cryptokit.pipr" "$$tmpdir/from-cryptokit.txt"; \
+	cmp "$$tmpdir/input.txt" "$$tmpdir/from-cryptokit.txt"; \
+	printf 'pipr-aesgcm-test-password\n' | "$(PORTABLE_BIN)" c -1 --encrypt --password-stdin -q "$$tmpdir/input.txt" "$$tmpdir/portable.pipr"; \
+	printf 'pipr-aesgcm-test-password\n' | "$(CRYPTOKIT_TEST_BIN)" d --password-stdin -q "$$tmpdir/portable.pipr" "$$tmpdir/from-portable.txt"; \
+	cmp "$$tmpdir/input.txt" "$$tmpdir/from-portable.txt"; \
+	echo "test-aesgcm: CryptoKit and portable encryption interoperability OK"
+else
+test-aesgcm: $(TEST_AESGCM_BIN) $(PORTABLE_BIN)
+	$(TEST_AESGCM_BIN)
+	@echo "test-aesgcm: CryptoKit interoperability is unavailable on non-Darwin hosts"
+endif
 
 $(BUILD_DIR)/test_filters_asan: $(TEST_FILTER_DEPS) | $(BUILD_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) native/test_filters.cpp -o $@ $(LDFLAGS)
@@ -130,4 +275,4 @@ clean:
 		exit 2; \
 	fi
 	rm -rf "$(BUILD_DIR)"
-	rm -f pipr
+	rm -f pipr pipr.exe

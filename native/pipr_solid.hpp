@@ -37,6 +37,7 @@
 #endif
 
 #include "pipr_filters.hpp"
+#include "pipr_portability.hpp"
 
 namespace pipr_solid {
 
@@ -761,6 +762,13 @@ namespace detail {
 
 #if defined(__APPLE__)
 inline timespec stat_mtime(const struct stat &st) noexcept { return st.st_mtimespec; }
+#elif defined(_WIN32)
+inline timespec stat_mtime(const struct stat &st) noexcept {
+    timespec out{};
+    out.tv_sec = st.st_mtime;
+    out.tv_nsec = 0;
+    return out;
+}
 #else
 inline timespec stat_mtime(const struct stat &st) noexcept { return st.st_mtim; }
 #endif
@@ -788,7 +796,7 @@ struct DedupKeyHash {
 };
 
 inline bool stat_path(const fs::path &path, struct stat &st, std::string &error) {
-    if (::lstat(path.c_str(), &st) != 0) {
+    if (pipr_os::lstat_path(path, &st) != 0) {
         error = "cannot stat " + path.string() + ": " + std::strerror(errno);
         return false;
     }
@@ -890,7 +898,7 @@ inline bool path_conflict(const fs::path &base, const std::string &relative,
         const size_t end = slash == std::string::npos ? relative.size() : slash;
         cur /= relative.substr(pos, end - pos);
         struct stat st{};
-        if (::lstat(cur.c_str(), &st) == 0) {
+        if (pipr_os::lstat_path(cur, &st) == 0) {
             const bool final = slash == std::string::npos;
             if (S_ISLNK(st.st_mode)) {
                 error = "refusing to follow symlink while extracting: " + cur.string();
@@ -932,7 +940,7 @@ inline bool ensure_parent_dirs(const fs::path &base, const std::string &relative
         const size_t end = slash == std::string::npos ? last : slash;
         cur /= relative.substr(pos, end - pos);
         struct stat st{};
-        if (::lstat(cur.c_str(), &st) == 0) {
+        if (pipr_os::lstat_path(cur, &st) == 0) {
             if (S_ISLNK(st.st_mode)) {
                 error = "refusing to follow symlink while extracting: " + cur.string();
                 return false;
@@ -942,7 +950,7 @@ inline bool ensure_parent_dirs(const fs::path &base, const std::string &relative
                 return false;
             }
         } else if (errno == ENOENT) {
-            if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+            if (pipr_os::mkdir_path(cur, 0755) != 0 && errno != EEXIST) {
                 error = "cannot create directory " + cur.string() + ": " + std::strerror(errno);
                 return false;
             }
@@ -957,31 +965,14 @@ inline bool ensure_parent_dirs(const fs::path &base, const std::string &relative
 }
 
 inline bool set_file_metadata_fd(int fd, uint32_t mode, int64_t sec, uint32_t nsec) {
-    if (::fchmod(fd, (mode_t)(mode & 0777)) != 0) return false;
-#if defined(__APPLE__)
-    timespec times[2];
-    times[0].tv_sec = (time_t)sec; times[0].tv_nsec = (long)nsec;
-    times[1] = times[0];
-    return ::futimens(fd, times) == 0;
-#else
-    timespec times[2];
-    times[0].tv_sec = (time_t)sec; times[0].tv_nsec = (long)nsec;
-    times[1] = times[0];
-    return ::futimens(fd, times) == 0;
-#endif
+    if (pipr_os::fchmod_fd(fd, (mode_t)(mode & 0777)) != 0) return false;
+    return pipr_os::set_file_times_fd(fd, sec, nsec) == 0;
 }
 
 inline bool set_path_metadata_nofollow(const fs::path &path, uint32_t mode,
                                        int64_t sec, uint32_t nsec) {
-    if (::chmod(path.c_str(), (mode_t)(mode & 0777)) != 0) return false;
-    timespec times[2];
-    times[0].tv_sec = (time_t)sec; times[0].tv_nsec = (long)nsec;
-    times[1] = times[0];
-#if defined(AT_SYMLINK_NOFOLLOW)
-    return ::utimensat(AT_FDCWD, path.c_str(), times, AT_SYMLINK_NOFOLLOW) == 0;
-#else
-    return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
-#endif
+    if (pipr_os::chmod_path(path, (mode_t)(mode & 0777)) != 0) return false;
+    return pipr_os::set_path_times_nofollow(path, sec, nsec) == 0;
 }
 
 } // namespace detail
@@ -1345,7 +1336,7 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
     }
 
     struct stat dst{};
-    if (::lstat(destination.c_str(), &dst) == 0) {
+    if (pipr_os::lstat_path(destination, &dst) == 0) {
         if (S_ISLNK(dst.st_mode)) {
             result.error = "destination is a symlink: " + destination.string();
             return result;
@@ -1383,11 +1374,11 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
         if (e.type == EntryType::Directory) {
             const fs::path target = destination / fs::path(e.path);
             struct stat before{};
-            const bool existed_before = ::lstat(target.c_str(), &before) == 0;
+            const bool existed_before = pipr_os::lstat_path(target, &before) == 0;
             if (!detail::ensure_parent_dirs(destination, e.path + "/x", result.error)) return result;
             struct stat st{};
-            if (::lstat(target.c_str(), &st) != 0 && errno == ENOENT) {
-                if (::mkdir(target.c_str(), 0755) != 0 && errno != EEXIST) {
+            if (pipr_os::lstat_path(target, &st) != 0 && errno == ENOENT) {
+                if (pipr_os::mkdir_path(target, 0755) != 0 && errno != EEXIST) {
                     result.error = "cannot create directory " + target.string() + ": " + std::strerror(errno);
                     return result;
                 }
@@ -1399,7 +1390,7 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
 
         if (!detail::ensure_parent_dirs(destination, e.path, result.error)) return result;
         const fs::path target = destination / fs::path(e.path);
-        int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        int fd = pipr_os::open_path(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0) {
             result.error = "cannot create file " + target.string() + ": " + std::strerror(errno);
             return result;

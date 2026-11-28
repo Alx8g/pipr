@@ -2036,9 +2036,11 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
         if (n < (size_t{8} << 20)) {
             fwd_t = 1;
         } else {
+#if !defined(_WIN32)
             double la[1] = {0.0};
             const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
             if (getloadavg(la, 1) == 1 && la[0] + (double)fwd_t > 1.25 * (double)hw) fwd_t = 1;
+#endif
         }
     }
     const int32_t rc = fwd_t > 1

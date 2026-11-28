@@ -45,13 +45,18 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
+#include "pipr_portability.hpp"
 #include "pipr_filters.hpp"
 #include "pipr_wrt.hpp"
 #include "pipr_solid.hpp"
+#ifndef PIPR_NO_ZIP
 #include "pipr_zip.hpp"
 #include "pipr_zip_write.hpp"
+#endif
 #include "pipr_crypt.hpp"
 
 #define PIPR_EMBEDDED_LIB 1
@@ -369,7 +374,7 @@ inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
     int flags = O_RDONLY | O_NOFOLLOW;
     int fd = -1;
     do {
-        fd = ::open(path.c_str(), flags);
+        fd = pipr_os::open_path(path, flags);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         error = errno == ELOOP ? "refusing to follow symlink input: " + path.string()
@@ -455,7 +460,7 @@ inline bool write_stdout_bytes(const std::vector<uint8_t> &data, std::string &er
 
 inline bool validate_output_target(const fs::path &path, bool force, std::string &error) {
     struct stat st {};
-    if (::lstat(path.c_str(), &st) == 0) {
+    if (pipr_os::lstat_path(path, &st) == 0) {
         if (S_ISLNK(st.st_mode)) {
             error = "refusing to overwrite symlink output: " + path.string();
             return false;
@@ -478,7 +483,7 @@ inline bool validate_output_target(const fs::path &path, bool force, std::string
 inline fs::path unique_output_path(const fs::path &path) {
     auto exists = [](const fs::path &p) {
         struct stat st {};
-        return ::lstat(p.c_str(), &st) == 0;
+        return pipr_os::lstat_path(p, &st) == 0;
     };
     if (!exists(path)) return path;
     const fs::path parent = path.parent_path();
@@ -516,15 +521,16 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
         return false;
     }
     const std::string temp_string(temp_path.data());
+    const fs::path temp_fs_path(temp_string);
     auto cleanup = [&]() {
         if (fd >= 0) ::close(fd);
-        ::unlink(temp_string.c_str());
+        pipr_os::unlink_path(temp_fs_path);
     };
 
     mode_t output_mode = 0644;
     struct stat existing {};
-    if (::lstat(path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode)) output_mode = existing.st_mode & 0777;
-    if (::fchmod(fd, output_mode) != 0) {
+    if (pipr_os::lstat_path(path, &existing) == 0 && S_ISREG(existing.st_mode)) output_mode = existing.st_mode & 0777;
+    if (pipr_os::fchmod_fd(fd, output_mode) != 0) {
         const int saved = errno;
         cleanup();
         error = "cannot set temporary output permissions for " + path.string() + ": " + std::strerror(saved);
@@ -534,7 +540,7 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
         cleanup();
         return false;
     }
-    if (::fsync(fd) != 0) {
+    if (pipr_os::fsync_fd(fd) != 0) {
         const int saved = errno;
         cleanup();
         error = "cannot synchronize output " + path.string() + ": " + std::strerror(saved);
@@ -549,27 +555,10 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
     }
     fd = -1;
 
-#if defined(__APPLE__)
-    const int rename_rc = force ? ::rename(temp_string.c_str(), path.c_str())
-                                : ::renamex_np(temp_string.c_str(), path.c_str(), RENAME_EXCL);
-#else
-    int rename_rc = -1;
-    if (force) {
-        rename_rc = ::rename(temp_string.c_str(), path.c_str());
-    } else if (::link(temp_string.c_str(), path.c_str()) == 0) {
-        if (::unlink(temp_string.c_str()) == 0) rename_rc = 0;
-        else {
-            const int saved = errno;
-            ::unlink(path.c_str());
-            errno = saved;
-        }
-    } else {
-        errno = errno == EEXIST ? EEXIST : errno;
-    }
-#endif
+    const int rename_rc = pipr_os::install_file_rename(temp_fs_path, path, force);
     if (rename_rc != 0) {
         const int saved = errno;
-        ::unlink(temp_string.c_str());
+        pipr_os::unlink_path(temp_fs_path);
         if (!force && saved == EEXIST) {
             error = "refusing to overwrite existing output " + path.string() + " (use -f/--force)";
         } else {
@@ -578,10 +567,9 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
         return false;
     }
 
-    const std::string parent_string = parent.string();
-    int dirfd = ::open(parent_string.c_str(), O_RDONLY);
+    int dirfd = pipr_os::open_path(parent, O_RDONLY);
     if (dirfd >= 0) {
-        ::fsync(dirfd);
+        pipr_os::fsync_fd(dirfd);
         ::close(dirfd);
     }
     return true;
@@ -1252,7 +1240,11 @@ public:
         std::fflush(stderr);
         saved_fd_ = ::dup(STDERR_FILENO);
         if (saved_fd_ < 0) return;
-        const int devnull = ::open("/dev/null", O_WRONLY);
+#if defined(_WIN32)
+        const int devnull = pipr_os::open_cpath("NUL", O_WRONLY);
+#else
+        const int devnull = pipr_os::open_cpath("/dev/null", O_WRONLY);
+#endif
         if (devnull < 0 || ::dup2(devnull, STDERR_FILENO) < 0) {
             if (devnull >= 0) ::close(devnull);
             ::close(saved_fd_);
@@ -2084,14 +2076,14 @@ inline bool acquire_password(bool encryption, bool password_stdin, std::string &
         error = "password required; use --password-stdin for noninteractive operation";
         return false;
     }
-    const char *first = ::getpass(encryption ? "New archive password: " : "Archive password: ");
+    const char *first = pipr_os::getpass(encryption ? "New archive password: " : "Archive password: ");
     if (!first || !*first) {
         error = "empty password";
         return false;
     }
     password = first;
     if (encryption) {
-        const char *second = ::getpass("Confirm archive password: ");
+        const char *second = pipr_os::getpass("Confirm archive password: ");
         if (!second || password != second) {
             wipe_password(password);
             error = "password confirmation did not match";
@@ -2303,6 +2295,10 @@ inline int cmd_compress(int argc, char **argv) {
     progress_events().job_start(job_input_bytes, mode_name(opt.mode));
 
     if (!output_stdout && ends_with_case_insensitive(output, ".zip")) {
+#ifdef PIPR_NO_ZIP
+        report_cli_error("ZIP support is disabled in this build");
+        return 2;
+#else
         if (opt.encrypt) {
             report_cli_error("ZIP creation does not support pipr encryption; use pipr format");
             return 2;
@@ -2340,6 +2336,7 @@ inline int cmd_compress(int argc, char **argv) {
                          (unsigned long long)zr.uncompressed_bytes, (unsigned long long)zr.output_bytes, zip_seconds);
         }
         return 0;
+#endif
     }
 
     const std::string single_input_name = (!input_stdin && inputs.size() == 1) ? stored_input_name(inputs[0]) : std::string();
@@ -2597,6 +2594,10 @@ inline int cmd_decode(int argc, char **argv) {
             report_cli_error("refusing to extract ZIP archives to stdout");
             return 1;
         }
+#ifdef PIPR_NO_ZIP
+        report_cli_error("ZIP support is disabled in this build");
+        return 2;
+#else
         progress_events().job_start(file_size_or_unknown(archive_path));
         pipr_zip::ExtractOptions zip_options;
         if (!output_default) zip_options.output_root = output;
@@ -2623,6 +2624,7 @@ inline int cmd_decode(int argc, char **argv) {
                          (unsigned long long)zr.uncompressed_bytes);
         }
         return 0;
+#endif
     }
     progress_events().job_start(file_size_or_unknown(archive_path));
     std::vector<uint8_t> archive;
@@ -2700,7 +2702,7 @@ inline int cmd_decode(int argc, char **argv) {
 
 inline bool encrypted_archive_file(const std::string &path) {
     if (path == "-") return false;
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = pipr_os::open_path(fs::path(path), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t magic[4];
     const ssize_t n = ::read(fd, magic, sizeof(magic));
@@ -2709,6 +2711,12 @@ inline bool encrypted_archive_file(const std::string &path) {
 }
 
 inline int cmd_tozip(int argc, char **argv) {
+#ifdef PIPR_NO_ZIP
+    (void)argc;
+    (void)argv;
+    report_cli_error("ZIP support is disabled in this build");
+    return 2;
+#else
     progress_events().configure(cli_requests_events(argc, argv), "transcode");
     CliOptions opt;
     std::vector<std::string> positional;
@@ -2853,6 +2861,7 @@ inline int cmd_tozip(int argc, char **argv) {
     }
     if (!dec.raw.empty()) pipr_scrypt::secure_zero(dec.raw.data(), dec.raw.size());
     return 0;
+#endif
 }
 
 inline bool verify_solid_manifest(const DecodedArchive &dec, pipr_solid::ParseResult *parsed,
@@ -2895,6 +2904,10 @@ inline int cmd_test(int argc, char **argv) {
         return 2;
     }
     if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
+#ifdef PIPR_NO_ZIP
+        std::fprintf(stderr, "pipr: ZIP support is disabled in this build\n");
+        return 2;
+#else
         pipr_zip::ZipTestResult zr = pipr_zip::test_zip(positional[0]);
         if (!zr.ok) {
             std::fprintf(stderr, "pipr: ZIP test failed: %s\n", zr.error.c_str());
@@ -2906,6 +2919,7 @@ inline int cmd_test(int argc, char **argv) {
                          (unsigned long long)zr.uncompressed_bytes);
         }
         return 0;
+#endif
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
@@ -2953,6 +2967,10 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
         return 2;
     }
     if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
+#ifdef PIPR_NO_ZIP
+        std::fprintf(stderr, "pipr: ZIP support is disabled in this build\n");
+        return 2;
+#else
         pipr_zip::ZipListResult zr = pipr_zip::list_zip(positional[0]);
         if (!zr.ok) {
             std::fprintf(stderr, "pipr: ZIP %s failed: %s\n", info_mode ? "info" : "list", zr.error.c_str());
@@ -2990,6 +3008,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
                         cli_escape(entry.path).c_str());
         }
         return 0;
+#endif
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
@@ -3058,6 +3077,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
 
 #ifndef PIPR_V2_NO_MAIN
 int main(int argc, char **argv) {
+    pipr_os::configure_binary_stdio();
     try {
         if (argc < 2) {
             pipr_product::usage(argv[0]);
