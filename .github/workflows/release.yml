@@ -66,6 +66,7 @@ jobs:
         if: matrix.kind == 'macos'
         run: |
           test "$(uname -m)" = "arm64"
+          python3 -m pip install --user --break-system-packages pillow || python3 -m pip install --user pillow
           make pipr
           make dmg
           ./pipr --help >/dev/null
