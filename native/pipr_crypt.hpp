@@ -1,20 +1,40 @@
 #pragma once
 
 #include <array>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 #include "pipr_scrypt.hpp"
 
+#if defined(PIPR_USE_PORTABLE_CRYPTO) || !defined(__APPLE__)
+#include "pipr_aesgcm.hpp"
+#else
 extern "C" int pipr_aesgcm_encrypt(const uint8_t *, const uint8_t *, const uint8_t *, long,
                                    const uint8_t *, long, uint8_t *, long);
 extern "C" int pipr_aesgcm_decrypt(const uint8_t *, const uint8_t *, const uint8_t *, long,
                                    const uint8_t *, long, uint8_t *, long);
+#endif
 
 namespace pipr_crypt {
 
@@ -34,16 +54,45 @@ inline bool is_encrypted_container(const uint8_t *data, size_t size) noexcept {
 }
 
 inline bool random_bytes(uint8_t *out, size_t size) noexcept {
-    int fd = ::open("/dev/random", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+#if defined(_WIN32)
     size_t done = 0;
     while (done < size) {
+        const size_t remaining = size - done;
+        const ULONG chunk = (ULONG)(remaining > (size_t)ULONG_MAX ? (size_t)ULONG_MAX : remaining);
+        if (::BCryptGenRandom(nullptr, out + done, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
+        done += chunk;
+    }
+    return true;
+#else
+    size_t done = 0;
+#if defined(__linux__)
+    while (done < size) {
+        const ssize_t n = ::getrandom(out + done, size - done, 0);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (done == size) return true;
+#endif
+#if defined(__APPLE__)
+    const char *random_path = "/dev/random";
+#else
+    const char *random_path = "/dev/urandom";
+#endif
+    int fd = ::open(random_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (done < size) {
         const ssize_t n = ::read(fd, out + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ::close(fd); return false; }
         done += (size_t)n;
     }
     ::close(fd);
     return true;
+#endif
 }
 
 inline void append_be64(std::array<uint8_t, kHeaderSize> &header, size_t offset, uint64_t value) noexcept {
@@ -69,6 +118,10 @@ inline bool encrypt_container(const std::vector<uint8_t> &plain, const std::stri
                               std::vector<uint8_t> &encrypted, std::string &error) {
     if (password.empty()) {
         error = "encryption requires a nonempty password";
+        return false;
+    }
+    if (plain.size() > (size_t)LONG_MAX) {
+        error = "encrypted input exceeds the AES-GCM interface size limit";
         return false;
     }
     std::array<uint8_t, kHeaderSize> header{};
@@ -120,6 +173,10 @@ inline bool decrypt_container(const std::vector<uint8_t> &encrypted, const std::
     if (plain_size > SIZE_MAX - kHeaderSize - kTagSize ||
         encrypted.size() - kHeaderSize - kTagSize != plain_size) {
         error = "encrypted pipr container size is inconsistent";
+        return false;
+    }
+    if (encrypted.size() - kHeaderSize > (size_t)LONG_MAX || plain_size > (uint64_t)LONG_MAX) {
+        error = "encrypted input exceeds the AES-GCM interface size limit";
         return false;
     }
     if (password.empty()) {

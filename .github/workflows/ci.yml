@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - v2-native
+  pull_request:
+    branches:
+      - main
+      - v2-native
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS integration
+            kind: macos
+          - os: ubuntu-latest
+            label: Linux portable
+            kind: linux
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev
+
+      - name: Install macOS test tools
+        if: matrix.kind == 'macos'
+        run: |
+          command -v zstd >/dev/null 2>&1 || brew install zstd
+          command -v xz >/dev/null 2>&1 || brew install xz
+
+      - name: Create integration inputs
+        if: matrix.kind == 'macos'
+        run: |
+          mkdir -p /tmp/pipr2/inputs
+          python3 - <<'PY'
+          from pathlib import Path
+          import random
+
+          root = Path("/tmp/pipr2/inputs")
+          root.mkdir(parents=True, exist_ok=True)
+
+          def repeated(name, seed, size):
+              unit = seed.encode("utf-8") + b"\n"
+              data = (unit * (size // len(unit) + 1))[:size]
+              (root / name).write_bytes(data)
+
+          repeated(
+              "enwik1m.bin",
+              "<page><title>pipr integration article</title><text>lossless compression test data</text></page>",
+              1048576,
+          )
+          repeated(
+              "lean1m.bin",
+              "The quick brown fox jumps over the lazy dog while archiving source trees and plain text.",
+              1048576,
+          )
+          repeated(
+              "mozilla1m.bin",
+              "\x00\x01\x02\x03binary-archive-record\x7f",
+              1048576,
+          )
+          xray = bytes((i * i + 17 * i) % 251 for i in range(1048576))
+          (root / "xray1m.bin").write_bytes(xray)
+          (root / "zeros1m.bin").write_bytes(bytes(1048576))
+          rng = random.Random(911)
+          (root / "random64k.bin").write_bytes(rng.randbytes(65536))
+          PY
+
+      - name: Run macOS integration suite
+        if: matrix.kind == 'macos'
+        run: make test
+
+      - name: Build and test Linux portable binary
+        if: matrix.kind == 'linux'
+        run: |
+          make PORTABLE=1 pipr
+          make PORTABLE=1 test-aesgcm

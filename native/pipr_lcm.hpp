@@ -58,6 +58,9 @@
 #include <pthread.h>
 #include <sys/qos.h>
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #if defined(__ARM_NEON) && !defined(LCM_NO_NEON)
 #define LCM_NEON 1  // -DLCM_NO_NEON builds the scalar reference paths
 #include <arm_neon.h>
@@ -784,7 +787,11 @@ struct Lane {
         uint32_t cap = 1024;
         while (cap < (uint32_t)S * (uint32_t)LCM_OV_MUL * (uint32_t)NM && cap < (1u << 18)) cap <<= 1;
         okey.assign(cap, OKey{0, 0});
+#if defined(_WIN32)
+        obk = (Bucket *)::_aligned_malloc((size_t)cap * sizeof(Bucket), 32);
+#else
         obk = (Bucket *)std::aligned_alloc(32, (size_t)cap * sizeof(Bucket));
+#endif
         if (!obk) throw std::bad_alloc();
         omask = cap - 1;
         olimit = cap - cap / 4;
@@ -811,7 +818,13 @@ struct Lane {
         return &obk[i];
     }
 
-    ~Lane() { std::free(obk); }
+    ~Lane() {
+#if defined(_WIN32)
+        ::_aligned_free(obk);
+#else
+        std::free(obk);
+#endif
+    }
     Lane() {
         init_w(&wm[0][0]);
         for (int i = 0; i < 16; ++i) fast_p[i] = 58982;

@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import createPiprDecoder from './pipr_decoder.js';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const piprCandidates = [path.join(repo, 'pipr'), '/Users/alex/pipr/pipr'];
+const pipr = piprCandidates.find((p) => fs.existsSync(p));
+assert.ok(pipr, 'pipr binary not found');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pipr-wasm-test-'));
+const modulePromise = createPiprDecoder();
+let passed = 0;
+
+function note(message) {
+  console.log(`ok ${++passed} - ${message}`);
+}
+
+function writeFileRel(root, rel, data) {
+  const file = path.join(root, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, data);
+}
+
+function runPipr(args, input) {
+  return execFileSync(pipr, args, {
+    input,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    maxBuffer: 32 * 1024 * 1024,
+  });
+}
+
+function compress(inputPath, outputPath, mode, extra = [], stdin) {
+  runPipr(['c', '-q', '-f', '--mode', mode, ...extra, inputPath, outputPath], stdin);
+  assert.ok(fs.existsSync(outputPath), `archive was not created: ${outputPath}`);
+}
+
+function readCString(mod, ptr) {
+  if (!ptr) return '';
+  const bytes = [];
+  for (let p = ptr; mod.HEAPU8[p] !== 0; ++p) bytes.push(mod.HEAPU8[p]);
+  return Buffer.from(bytes).toString('utf8');
+}
+
+async function decodePlain(mod, archive, label) {
+  const ptr = mod._malloc(Math.max(1, archive.length));
+  assert.notEqual(ptr, 0, `${label}: malloc failed`);
+  mod.HEAPU8.set(archive, ptr);
+  let ok;
+  try {
+    ok = mod._pipr_wasm_decode(ptr, archive.length);
+  } finally {
+    mod._free(ptr);
+  }
+  const error = readCString(mod, mod._pipr_wasm_last_error_ptr());
+  const resultLen = mod._pipr_wasm_result_len();
+  const resultPtr = mod._pipr_wasm_result_ptr();
+  const data = resultLen ? Buffer.from(mod.HEAPU8.slice(resultPtr, resultPtr + resultLen)) : Buffer.alloc(0);
+  const metaLen = mod._pipr_wasm_result_meta_len();
+  const metaPtr = mod._pipr_wasm_result_meta_ptr();
+  const metaText = metaLen ? Buffer.from(mod.HEAPU8.slice(metaPtr, metaPtr + metaLen)).toString('utf8') : '';
+  let meta = null;
+  if (metaText) meta = JSON.parse(metaText);
+  mod._pipr_wasm_free_result();
+  return { ok, error, data, meta, metaText };
+}
+
+async function expectSingle(mod, archive, original, expectedName, label) {
+  const r = await decodePlain(mod, archive, label);
+  assert.equal(r.ok, 1, `${label}: decode failed: ${r.error}`);
+  assert.equal(r.error, '', `${label}: unexpected error string`);
+  assert.ok(r.meta, `${label}: missing metadata`);
+  assert.equal(r.meta.solid, false, `${label}: archive should not be solid`);
+  assert.equal(r.meta.filename, expectedName, `${label}: filename metadata mismatch`);
+  assert.equal(r.meta.rawSize, original.length, `${label}: raw size mismatch`);
+  assert.equal(typeof r.meta.backend, 'string', `${label}: backend metadata missing`);
+  assert.ok(r.data.equals(original), `${label}: decoded bytes differ`);
+  note(`${label} single file bit exact (${r.meta.backend})`);
+}
+
+function collectFiles(root, base = root, out = new Map()) {
+  for (const name of fs.readdirSync(base).sort()) {
+    const full = path.join(base, name);
+    const st = fs.lstatSync(full);
+    const rel = path.relative(root, full).split(path.sep).join('/');
+    if (st.isDirectory()) collectFiles(root, full, out);
+    else if (st.isFile()) out.set(rel, fs.readFileSync(full));
+  }
+  return out;
+}
+
+async function expectSolid(mod, archive, folder, label) {
+  const r = await decodePlain(mod, archive, label);
+  assert.equal(r.ok, 1, `${label}: decode failed: ${r.error}`);
+  assert.equal(r.error, '', `${label}: unexpected error string`);
+  assert.ok(r.meta, `${label}: missing metadata`);
+  assert.equal(r.meta.solid, true, `${label}: archive should be solid`);
+  assert.equal(typeof r.meta.backend, 'string', `${label}: backend metadata missing`);
+  assert.ok(Array.isArray(r.meta.entries), `${label}: entries missing`);
+
+  const expected = collectFiles(folder);
+  const files = r.meta.entries.filter((e) => !e.isDir);
+  const dirs = r.meta.entries.filter((e) => e.isDir);
+  assert.ok(dirs.length >= 1, `${label}: directory entries missing`);
+  assert.equal(files.length, expected.size, `${label}: file entry count mismatch`);
+
+  const seen = new Set();
+  for (const entry of files) {
+    assert.ok(!path.isAbsolute(entry.path), `${label}: absolute output path rejected`);
+    assert.ok(!entry.path.split('/').includes('..'), `${label}: traversal output path rejected`);
+    assert.ok(Number.isInteger(entry.offset) && Number.isInteger(entry.size), `${label}: invalid entry geometry`);
+    assert.ok(entry.offset >= 0 && entry.size >= 0 && entry.offset + entry.size <= r.data.length,
+      `${label}: entry outside concatenated payload`);
+    assert.ok(expected.has(entry.path), `${label}: unexpected entry ${entry.path}`);
+    assert.ok(!seen.has(entry.path), `${label}: duplicate entry ${entry.path}`);
+    seen.add(entry.path);
+    const actual = r.data.subarray(entry.offset, entry.offset + entry.size);
+    assert.ok(actual.equals(expected.get(entry.path)), `${label}: bytes differ for ${entry.path}`);
+  }
+  assert.equal(seen.size, expected.size, `${label}: missing file entries`);
+  note(`${label} solid archive bit exact (${files.length} files, ${r.meta.backend})`);
+}
+
+function parsePprx(archive) {
+  assert.ok(archive.length >= 64, 'PPRX archive too short');
+  assert.equal(archive.subarray(0, 4).toString('latin1'), 'PPRX', 'PPRX magic mismatch');
+  assert.equal(archive[4], 1, 'unsupported PPRX version');
+  assert.equal(archive[5], 1, 'unsupported PPRX KDF');
+  assert.equal(archive[6], 1, 'unsupported PPRX cipher');
+  return {
+    header: archive.subarray(0, 48),
+    logN: archive[8],
+    r: archive[9],
+    p: archive[10],
+    salt: archive.subarray(12, 28),
+    nonce: archive.subarray(28, 40),
+    plaintextLength: Number(archive.readBigUInt64BE(40)),
+    ciphertextAndTag: archive.subarray(48),
+  };
+}
+
+function deriveKey(mod, password, pprx) {
+  const passwordBytes = Buffer.from(password, 'utf8');
+  const passPtr = mod._malloc(Math.max(1, passwordBytes.length));
+  const saltPtr = mod._malloc(pprx.salt.length);
+  const keyPtr = mod._malloc(32);
+  assert.ok(passPtr && saltPtr && keyPtr, 'scrypt allocation failed');
+  mod.HEAPU8.set(passwordBytes, passPtr);
+  mod.HEAPU8.set(pprx.salt, saltPtr);
+  const ok = mod._pipr_wasm_scrypt(passPtr, passwordBytes.length, saltPtr, pprx.salt.length,
+    pprx.logN, pprx.r, pprx.p, keyPtr);
+  const key = Buffer.from(mod.HEAPU8.slice(keyPtr, keyPtr + 32));
+  mod._free(passPtr);
+  mod._free(saltPtr);
+  mod._free(keyPtr);
+  assert.equal(ok, 1, 'WASM scrypt failed');
+  return key;
+}
+
+async function decryptPprx(mod, archive, password) {
+  const pprx = parsePprx(archive);
+  const keyBytes = deriveKey(mod, password, pprx);
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: pprx.nonce, additionalData: pprx.header }, key, pprx.ciphertextAndTag);
+  const result = Buffer.from(plain);
+  assert.equal(result.length, pprx.plaintextLength, 'PPRX plaintext length mismatch');
+  assert.equal(result.subarray(0, 4).toString('latin1'), 'PPR2', 'decrypted payload is not PPR2');
+  return result;
+}
+
+async function main() {
+  console.log(`using pipr: ${pipr}`);
+  console.log(`test dir: ${tmp}`);
+  const mod = await modulePromise;
+  assert.equal(typeof mod._pipr_wasm_decode, 'function', 'decode export missing');
+  assert.equal(typeof mod._pipr_wasm_scrypt, 'function', 'scrypt export missing');
+  assert.ok(mod.HEAPU8 instanceof Uint8Array, 'HEAPU8 runtime export missing');
+
+  const text = Buffer.from('abc'.repeat(1667), 'utf8');
+  const binary = Buffer.alloc(8192);
+  for (let i = 0; i < binary.length; ++i) binary[i] = (i * 31 + (i >> 3) * 17) & 255;
+
+  const fastInput = path.join(tmp, 'fast-input.txt');
+  fs.writeFileSync(fastInput, text);
+  const fastArchive = path.join(tmp, 'fast.pipr');
+  compress(fastInput, fastArchive, 'fast');
+  await expectSingle(mod, fs.readFileSync(fastArchive), text, 'fast-input.txt', 'fast mode');
+
+  const autoInput = path.join(tmp, 'auto-input.js');
+  writeFileRel(tmp, 'auto-input.js', text);
+  const autoArchive = path.join(tmp, 'auto.pipr');
+  compress(autoInput, autoArchive, 'auto');
+  await expectSingle(mod, fs.readFileSync(autoArchive), text, 'auto-input.js', 'auto mode');
+
+  const smallestInput = path.join(tmp, 'smallest-input.txt');
+  fs.writeFileSync(smallestInput, text);
+  const smallestArchive = path.join(tmp, 'smallest.pipr');
+  compress(smallestInput, smallestArchive, 'smallest');
+  await expectSingle(mod, fs.readFileSync(smallestArchive), text, 'smallest-input.txt', 'smallest mode');
+
+  for (const [mode, payload] of [
+    ['balanced', text], ['cmx', text],
+    ['turbo', binary], ['pcm', binary], ['swift', binary], ['hutter', binary],
+  ]) {
+    const input = path.join(tmp, `${mode}-input.bin`);
+    fs.writeFileSync(input, payload);
+    const archive = path.join(tmp, `${mode}.pipr`);
+    compress(input, archive, mode);
+    await expectSingle(mod, fs.readFileSync(archive), payload, `${mode}-input.bin`, `${mode} mode`);
+  }
+
+  const filteredInput = path.join(tmp, 'filtered.b64');
+  fs.writeFileSync(filteredInput, Buffer.alloc(900).map((_, i) => (i * 37 + 11) & 255).toString('base64'));
+  const filteredArchive = path.join(tmp, 'filtered.pipr');
+  compress(filteredInput, filteredArchive, 'auto');
+  await expectSingle(mod, fs.readFileSync(filteredArchive), fs.readFileSync(filteredInput), 'filtered.b64', 'reversible filter');
+  const filteredHeader = fs.readFileSync(filteredArchive);
+  assert.notEqual(filteredHeader[5] & 2, 0, 'test input did not exercise reversible filters');
+
+  const folder = path.join(tmp, 'folder');
+  writeFileRel(folder, 'a.txt', Buffer.from('alpha alpha alpha\n'.repeat(120)));
+  writeFileRel(folder, 'sub/nested/b.txt', Buffer.from('beta beta beta\n'.repeat(110)));
+  writeFileRel(folder, 'sub/copy-of-a.txt', Buffer.from('alpha alpha alpha\n'.repeat(120)));
+  writeFileRel(folder, 'empty.bin', Buffer.alloc(0));
+  writeFileRel(folder, 'assets/photo.jpg', Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), binary]));
+  const solidArchive = path.join(tmp, 'folder.pipr');
+  compress(folder, solidArchive, 'fast');
+  await expectSolid(mod, fs.readFileSync(solidArchive), folder, 'multi file');
+
+  const password = 'correct horse battery staple';
+  const passwordInput = `${password}\n`;
+  const encryptedInput = path.join(tmp, 'secret.txt');
+  fs.writeFileSync(encryptedInput, text);
+  const encryptedArchive = path.join(tmp, 'secret.pipr');
+  compress(encryptedInput, encryptedArchive, 'fast', ['--encrypt', '--password-stdin'], passwordInput);
+  const decryptedSingle = await decryptPprx(mod, fs.readFileSync(encryptedArchive), password);
+  await expectSingle(mod, decryptedSingle, text, 'secret.txt', 'encrypted');
+  note('encrypted archive scrypt and AES-GCM unwrap');
+
+  const encryptedSolidArchive = path.join(tmp, 'folder-encrypted.pipr');
+  compress(folder, encryptedSolidArchive, 'fast', ['--encrypt', '--password-stdin'], passwordInput);
+  const decryptedSolid = await decryptPprx(mod, fs.readFileSync(encryptedSolidArchive), password);
+  await expectSolid(mod, decryptedSolid, folder, 'encrypted multi file');
+  note('encrypted solid archive scrypt and AES-GCM unwrap');
+
+  const corrupted = Buffer.from(fs.readFileSync(fastArchive));
+  corrupted[100] ^= 0x40;
+  const bad = await decodePlain(mod, corrupted, 'corrupted archive');
+  assert.equal(bad.ok, 0, 'corrupted archive unexpectedly decoded');
+  assert.ok(bad.error.length > 0, 'corrupted archive did not produce an error string');
+  note(`corrupted archive failed cleanly (${bad.error})`);
+
+  const invalid = Buffer.from(fs.readFileSync(fastArchive));
+  invalid[0] ^= 1;
+  const invalidResult = await decodePlain(mod, invalid, 'invalid archive');
+  assert.equal(invalidResult.ok, 0, 'invalid magic unexpectedly decoded');
+  assert.ok(invalidResult.error.length > 0, 'invalid magic did not produce an error string');
+  note(`invalid archive failed cleanly (${invalidResult.error})`);
+
+  console.log(`\n${passed} checks passed`);
+}
+
+main().catch((err) => {
+  console.error(err?.stack || err);
+  process.exitCode = 1;
+});

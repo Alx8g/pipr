@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag such as v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          case "$tag" in
+            v?*) ;;
+            *) echo "release tag must start with v and include a version: $tag" >&2; exit 1 ;;
+          esac
+          git check-ref-format "refs/tags/$tag"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            kind: macos
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            kind: linux
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev
+
+      - name: Build macOS arm64 assets
+        if: matrix.kind == 'macos'
+        run: |
+          test "$(uname -m)" = "arm64"
+          make pipr
+          make dmg
+          ./pipr --help >/dev/null
+          mkdir -p dist
+          cp pipr dist/pipr-macos-arm64
+          cp build/pipr-mvp.dmg dist/pipr-mvp.dmg
+
+      - name: Build Linux x86_64 asset
+        if: matrix.kind == 'linux'
+        run: |
+          test "$(uname -m)" = "x86_64"
+          make PORTABLE=1 pipr
+          ./pipr --help >/dev/null
+          mkdir -p dist
+          cp pipr dist/pipr-linux-x86_64
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: pipr-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pipr-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          test -f pipr-macos-arm64
+          test -f pipr-linux-x86_64
+          test -f pipr-mvp.dmg
+          sha256sum pipr-macos-arm64 pipr-linux-x86_64 pipr-mvp.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: pipr ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/pipr-macos-arm64
+            dist/pipr-linux-x86_64
+            dist/pipr-mvp.dmg
+            dist/SHA256SUMS.txt
