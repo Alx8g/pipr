@@ -30,6 +30,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1250,31 +1252,79 @@ inline bool compress(const uint8_t *in, size_t n, const Options &opt, std::vecto
     return true;
 }
 
+// Decoder resource policy.  The BWT/BCM backend can encode very long constant
+// runs in almost constant space (measured above 1.3 million:1 at 512 MiB), so
+// its ratio ceiling is necessarily high; CM lanes are much tighter.  The
+// absolute ceiling matches the encoder's BWT input limit instead of the old
+// attacker-controlled 1 TiB upper bound.
+#ifndef H50_DECODE_EXPANSION_BWT
+#define H50_DECODE_EXPANSION_BWT (1u << 22)
+#endif
+#ifndef H50_DECODE_EXPANSION_CM
+#define H50_DECODE_EXPANSION_CM 16384u
+#endif
+#ifndef H50_DECODE_OUTPUT_FLOOR
+#define H50_DECODE_OUTPUT_FLOOR (1ull << 20)
+#endif
+#ifndef H50_DECODE_MAX_OUTPUT
+#define H50_DECODE_MAX_OUTPUT (((uint64_t)1 << 31) - ((uint64_t)1 << 20))
+#endif
+#ifndef H50_DECODE_LANE_MEMORY_CAP
+#define H50_DECODE_LANE_MEMORY_CAP (1ull << 28)
+#endif
+
+inline bool h50_output_plausible(uint64_t n, size_t compressed_len, bool bwt_backend) {
+    const uint64_t ratio = bwt_backend ? H50_DECODE_EXPANSION_BWT : H50_DECODE_EXPANSION_CM;
+    const uint64_t scaled = compressed_len > std::numeric_limits<uint64_t>::max() / ratio
+        ? std::numeric_limits<uint64_t>::max() : (uint64_t)compressed_len * ratio;
+    return n <= std::max<uint64_t>(H50_DECODE_OUTPUT_FLOOR, scaled) &&
+           n <= H50_DECODE_MAX_OUTPUT && n <= (uint64_t)std::numeric_limits<size_t>::max();
+}
+
+inline int h50_decode_threads(int threads, int ht_bits) {
+    const int mm = mm_bits_for(ht_bits);
+    uint64_t per = (64ull << ht_bits) + (4ull << mm) + (32ull << 20);
+    uint64_t width = per ? H50_DECODE_LANE_MEMORY_CAP / per : 1;
+    if (!width) width = 1;
+    const int64_t want = std::max(1, threads);
+    const int64_t cap = (int64_t)std::min<uint64_t>(width, 64);
+    return (int)std::max<int64_t>(1, std::min<int64_t>(want, cap));
+}
+
 inline bool decompress(const uint8_t *a, size_t an, int threads, std::vector<uint8_t> &out, std::string &err) {
     if (an < 16 || std::memcmp(a, "H50A", 4) != 0 || a[4] != 1) { err = "not an H50A stream"; return false; }
     const int flags = a[5];
     const int L = a[6];
     const uint64_t n = get64(a + 8);
-    if (n > ((uint64_t)1 << 40) || (flags & ~7) || ((flags & 4) && !(flags & 2))) { err = "bad header"; return false; }
-    out.assign((size_t)n, 0);
+    const bool bwt_backend = (flags & 2) != 0;
+    if ((flags & ~7) || ((flags & 4) && !(flags & 2)) || L > 64 ||
+        !h50_output_plausible(n, an, bwt_backend)) { err = "bad header"; return false; }
+    if (L > 1 && n / (uint64_t)L < ((uint64_t)1 << 20)) { err = "implausible lane count"; return false; }
     if (L == 0) {
-        if (an < 16 + n) { err = "truncated stored stream"; return false; }
-        std::memcpy(out.data(), a + 16, (size_t)n);
+        if (n > (uint64_t)an - 16) { err = "truncated stored stream"; return false; }
+        try { out.assign(a + 16, a + 16 + (size_t)n); } catch (const std::bad_alloc &) { err = "output allocation failed"; return false; }
         return true;
     }
+
     Params prm;
     prm.ht_bits = a[7];
-    if (!(flags & 2) && (prm.ht_bits < 10 || prm.ht_bits > 26)) { err = "bad table size"; return false; }
+    // Encoder-generated streams use 18..22 by size (callers may explicitly use
+    // up to 24); 24 is therefore the hard decoder table bound rather than 26.
+    if (!bwt_backend && (prm.ht_bits < 10 || prm.ht_bits > 24)) { err = "bad table size"; return false; }
     prm.mm_bits = mm_bits_for(prm.ht_bits);
     size_t p = 16;
     pipr_hwrt::Dict dict;
     const bool use_wrt = flags & 1;
     if (use_wrt) {
-        if (an < p + 16) { err = "truncated dictionary"; return false; }
+        if (an - p < 16) { err = "truncated dictionary"; return false; }
         const uint64_t dn = get64(a + p), dsz = get64(a + p + 8);
         p += 16;
-        if (dn > ((uint64_t)64 << 20) || an < p + dsz) { err = "bad dictionary block"; return false; }
-        std::vector<uint8_t> ser((size_t)dn);
+        const uint64_t dscaled = dsz > UINT64_MAX / H50_DECODE_EXPANSION_CM
+            ? UINT64_MAX : dsz * H50_DECODE_EXPANSION_CM;
+        const uint64_t dcap = std::max<uint64_t>(H50_DECODE_OUTPUT_FLOOR, dscaled);
+        if (dn > ((uint64_t)64 << 20) || dn > dcap || dsz > (uint64_t)an - p) { err = "bad dictionary block"; return false; }
+        std::vector<uint8_t> ser;
+        try { ser.resize((size_t)dn); } catch (const std::bad_alloc &) { err = "dictionary allocation failed"; return false; }
         Params dp;
         dp.ht_bits = 16;
         dp.mm_bits = 16;
@@ -1283,75 +1333,101 @@ inline bool decompress(const uint8_t *a, size_t an, int threads, std::vector<uin
         if (!dict.deserialize(ser.data(), ser.size())) { err = "corrupt dictionary"; return false; }
         set_word_mask(prm, dict);
     }
-    if (flags & 2) {
-        if (an < p + 16 * (size_t)L + 8) { err = "truncated segment table"; return false; }
+
+    if (bwt_backend) {
+        if ((uint64_t)(an - p) < 16ull * (uint64_t)L + 8) { err = "truncated segment table"; return false; }
         std::vector<uint64_t> rn((size_t)L), cn((size_t)L), ro((size_t)L), co((size_t)L);
         uint64_t rsum = 0, csum = 0;
         for (int l = 0; l < L; ++l) {
             rn[(size_t)l] = get64(a + p); cn[(size_t)l] = get64(a + p + 8); p += 16;
             ro[(size_t)l] = rsum; co[(size_t)l] = csum;
+            if (rn[(size_t)l] > n - rsum || cn[(size_t)l] > 2 * rn[(size_t)l] + 16 ||
+                csum > UINT64_MAX - cn[(size_t)l]) { err = "corrupt segment table"; return false; }
             rsum += rn[(size_t)l]; csum += cn[(size_t)l];
-            if (cn[(size_t)l] > 2 * rn[(size_t)l] + 16) { err = "corrupt segment table"; return false; }
         }
-        if (rsum != n || an - p < 8) { err = "corrupt segment table"; return false; }
-        if (!use_wrt && csum != n) { err = "corrupt segment table"; return false; }
+        if (rsum != n || an - p < 8 || (!use_wrt && csum != n)) { err = "corrupt segment table"; return false; }
         const uint64_t NB = get64(a + p);
         p += 8;
-        if (NB < 1 || NB > (uint64_t)L || an - p < 8 * NB) { err = "corrupt block table"; return false; }
+        if (NB < 1 || NB > (uint64_t)L || (uint64_t)(an - p) < 8 * NB) { err = "corrupt block table"; return false; }
         std::vector<uint64_t> bsz((size_t)NB), bpo((size_t)NB);
         uint64_t bt = 0;
-        for (size_t b = 0; b < NB; ++b) { bsz[b] = get64(a + p + 8 * b); bpo[b] = bt; bt += bsz[b]; }
+        for (size_t b = 0; b < NB; ++b) {
+            bsz[b] = get64(a + p + 8 * b);
+            bpo[b] = bt;
+            if (bsz[b] > UINT64_MAX - bt) { err = "corrupt block table"; return false; }
+            bt += bsz[b];
+        }
         p += 8 * (size_t)NB;
-        if (bt > an - p) { err = "corrupt block table"; return false; }
+        if (bt > (uint64_t)(an - p)) { err = "corrupt block table"; return false; }
+        try { out.assign((size_t)n, 0); } catch (const std::bad_alloc &) { err = "output allocation failed"; return false; }
         std::vector<std::vector<uint8_t>> tb((size_t)NB);
         std::atomic<int> bad{0};
         const int inner = std::max(1, threads / (int)NB);
         run_parallel((int)NB, (int)NB, [&](int b) {
-            const int s0 = (int)((int64_t)L * b / (int64_t)NB), s1 = (int)((int64_t)L * (b + 1) / (int64_t)NB);
-            uint64_t want = 0;
-            for (int l = s0; l < s1; ++l) want += cn[(size_t)l];
-            std::vector<uint8_t> &t = tb[(size_t)b];
-            if (flags & 4) {
-                if (!bwt_bcm_decode(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], (size_t)want, inner, t)) { bad = 1; return; }
-            } else {
-                std::string berr;
-                if (!pipr_bwt::decompress(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], t, inner, &berr, std::max<uint64_t>(want, 1))) { bad = 1; return; }
+            try {
+                const int s0 = (int)((int64_t)L * b / (int64_t)NB), s1 = (int)((int64_t)L * (b + 1) / (int64_t)NB);
+                uint64_t want = 0;
+                for (int l = s0; l < s1; ++l) {
+                    if (want > csum - cn[(size_t)l]) { bad = 1; return; }
+                    want += cn[(size_t)l];
+                }
+                std::vector<uint8_t> &t = tb[(size_t)b];
+                if (flags & 4) {
+                    if (!bwt_bcm_decode(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], (size_t)want, inner, t)) { bad = 1; return; }
+                } else {
+                    std::string berr;
+                    if (!pipr_bwt::decompress(a + p + bpo[(size_t)b], (size_t)bsz[(size_t)b], t, inner, &berr, std::max<uint64_t>(want, 1))) { bad = 1; return; }
+                }
+                if (t.size() != want) { bad = 1; return; }
+                if (!use_wrt) { std::memcpy(out.data() + ro[(size_t)s0], t.data(), t.size()); return; }
+                size_t q = 0;
+                for (int l = s0; l < s1; ++l) {
+                    const size_t li = (size_t)l;
+                    if (!pipr_hwrt::decode(dict, t.data() + q, (size_t)cn[li], out.data() + ro[li], (size_t)rn[li])) bad = 1;
+                    q += (size_t)cn[li];
+                }
+                std::vector<uint8_t>().swap(t);
+            } catch (...) {
+                bad = 2;
             }
-            if (t.size() != want) { bad = 1; return; }
-            if (!use_wrt) { std::memcpy(out.data() + ro[(size_t)s0], t.data(), t.size()); return; }
-            size_t q = 0;
-            for (int l = s0; l < s1; ++l) {
-                const size_t li = (size_t)l;
-                if (!pipr_hwrt::decode(dict, t.data() + q, (size_t)cn[li], out.data() + ro[li], (size_t)rn[li])) bad = 1;
-                q += (size_t)cn[li];
-            }
-            std::vector<uint8_t>().swap(t);
         });
-        if (bad) { err = "bwt block or word transform decode failed"; return false; }
+        if (bad) { err = bad == 2 ? "bwt block allocation failed" : "bwt block or word transform decode failed"; out.clear(); return false; }
         return true;
     }
-    if (an < p + 24 * (size_t)L) { err = "truncated lane table"; return false; }
+
+    if ((uint64_t)(an - p) < 24ull * (uint64_t)L) { err = "truncated lane table"; return false; }
     std::vector<uint64_t> rn((size_t)L), cn((size_t)L), sn((size_t)L), so((size_t)L), ro((size_t)L);
     uint64_t rsum = 0, ssum = 0;
     for (int l = 0; l < L; ++l) {
         rn[(size_t)l] = get64(a + p); cn[(size_t)l] = get64(a + p + 8); sn[(size_t)l] = get64(a + p + 16); p += 24;
-        ro[(size_t)l] = rsum; rsum += rn[(size_t)l];
-        if (cn[(size_t)l] > 2 * rn[(size_t)l] + 16) { err = "corrupt lane table"; return false; }
+        ro[(size_t)l] = rsum;
+        if (rn[(size_t)l] > n - rsum || cn[(size_t)l] > 2 * rn[(size_t)l] + 16) { err = "corrupt lane table"; return false; }
+        rsum += rn[(size_t)l];
     }
-    for (int l = 0; l < L; ++l) { so[(size_t)l] = p + ssum; ssum += sn[(size_t)l]; }
-    if (rsum != n || p + ssum > an) { err = "corrupt lane table"; return false; }
+    for (int l = 0; l < L; ++l) {
+        so[(size_t)l] = p + ssum;
+        if (sn[(size_t)l] > UINT64_MAX - ssum) { err = "corrupt lane table"; return false; }
+        ssum += sn[(size_t)l];
+    }
+    if (rsum != n || ssum > (uint64_t)(an - p)) { err = "corrupt lane table"; return false; }
+    try { out.assign((size_t)n, 0); } catch (const std::bad_alloc &) { err = "output allocation failed"; return false; }
     std::atomic<int> bad{0};
-    run_parallel(L, threads, [&](int l) {
-        const size_t li = (size_t)l;
-        if (use_wrt) {
-            std::vector<uint8_t> t((size_t)cn[li]);
-            decode_lane(a + so[li], (size_t)sn[li], (size_t)cn[li], prm, t.data());
-            if (!pipr_hwrt::decode(dict, t.data(), t.size(), out.data() + ro[li], (size_t)rn[li])) bad = 1;
-        } else {
-            decode_lane(a + so[li], (size_t)sn[li], (size_t)rn[li], prm, out.data() + ro[li]);
+    const int lane_threads = h50_decode_threads(threads, prm.ht_bits);
+    run_parallel(L, lane_threads, [&](int l) {
+        try {
+            const size_t li = (size_t)l;
+            if (use_wrt) {
+                std::vector<uint8_t> t((size_t)cn[li]);
+                decode_lane(a + so[li], (size_t)sn[li], (size_t)cn[li], prm, t.data());
+                if (!pipr_hwrt::decode(dict, t.data(), t.size(), out.data() + ro[li], (size_t)rn[li])) bad = 1;
+            } else {
+                decode_lane(a + so[li], (size_t)sn[li], (size_t)rn[li], prm, out.data() + ro[li]);
+            }
+        } catch (...) {
+            bad = 2;
         }
     });
-    if (bad) { err = "word transform decode failed"; return false; }
+    if (bad) { err = bad == 2 ? "lane allocation failed" : "word transform decode failed"; out.clear(); return false; }
     return true;
 }
 

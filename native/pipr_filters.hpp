@@ -100,6 +100,25 @@ static constexpr uint64_t OP_GIF = 16;
 static constexpr uint32_t ARCH_X86 = 1;
 static constexpr uint32_t ARCH_ARM64 = 2;
 
+// Whole-pipeline inverse expansion policy.  Size-changing filters already have
+// tighter per-format limits (16:1 for JPEG/PDF, 64:1 for JSON, about 2:1 for
+// hex/base64); 256:1 is a deliberately generous bound for their worst valid
+// composition.  It is enforced before the metadata-declared output size can be
+// used as an allocation size.
+#ifndef PIPR_FILTER_DECODE_EXPANSION
+#define PIPR_FILTER_DECODE_EXPANSION 256u
+#endif
+#ifndef PIPR_FILTER_DECODE_OUTPUT_FLOOR
+#define PIPR_FILTER_DECODE_OUTPUT_FLOOR (1ull << 20)
+#endif
+
+inline bool filter_output_plausible(uint64_t original, size_t transformed_size) {
+    const uint64_t scaled = transformed_size > std::numeric_limits<uint64_t>::max() / PIPR_FILTER_DECODE_EXPANSION
+        ? std::numeric_limits<uint64_t>::max() : (uint64_t)transformed_size * PIPR_FILTER_DECODE_EXPANSION;
+    return original <= std::max<uint64_t>(PIPR_FILTER_DECODE_OUTPUT_FLOOR, scaled) &&
+           original <= (uint64_t)std::numeric_limits<size_t>::max();
+}
+
 inline void put_uvar(std::vector<uint8_t> &out, uint64_t v) {
     while (v >= 0x80) {
         out.push_back((uint8_t)((v & 0x7f) | 0x80));
@@ -4376,7 +4395,10 @@ inline bool csv_inverse(const uint8_t *d, size_t n, std::vector<uint8_t> &out) {
     if (!get_uvar(p, end, original_len) || !get_uvar(p, end, row_count) ||
         !get_uvar(p, end, columns) || !get_uvar(p, end, regular_count) ||
         !get_uvar(p, end, irregular_count)) return false;
-    if (original_len > (uint64_t)std::numeric_limits<size_t>::max() || row_count > (1u << 22) ||
+    // CSV transposition preserves every field/separator byte and adds only
+    // metadata, so a valid inverse can never exceed the transformed input.
+    // Checking that here keeps original_len from becoming an allocation size.
+    if (original_len > (uint64_t)n || row_count > (1u << 22) ||
         !columns || columns > 64 || !regular_count || regular_count > row_count ||
         irregular_count > row_count || regular_count + irregular_count != row_count) return false;
     if ((uint64_t)regular_count * columns > (20u << 20)) return false;
@@ -5714,7 +5736,8 @@ inline bool expand_jpeg_inverse(const std::vector<uint8_t> &cur, const uint8_t *
     for (uint64_t i = 0; i < count; ++i) {
         JpegRec &r = recs[(size_t)i];
         if (!get_uvar(p, end, r.start) || !get_uvar(p, end, r.len) || !get_uvar(p, end, r.outlen) ||
-            !r.len || !r.outlen || r.start < prev_end || !add_leq(r.start, r.len, pre_size)) return false;
+            !r.len || !r.outlen || r.outlen > std::numeric_limits<uint64_t>::max() / 16 ||
+            r.len > r.outlen * 16 || r.start < prev_end || !add_leq(r.start, r.len, pre_size)) return false;
         prev_end = r.start + r.len;
     }
     if (p != end) return false;
@@ -5770,7 +5793,8 @@ inline bool invert(const uint8_t *data, size_t size, const uint8_t *meta, size_t
     const uint8_t *end = meta + meta_size;
     uint64_t version, original_size, opcount;
     if (!get_uvar(p, end, version) || version != META_VERSION || !get_uvar(p, end, original_size) ||
-        !get_uvar(p, end, opcount) || opcount > 1024) return false;
+        !get_uvar(p, end, opcount) || opcount > 1024 ||
+        !filter_output_plausible(original_size, size)) return false;
     struct OpRef {
         uint64_t type;
         const uint8_t *payload;

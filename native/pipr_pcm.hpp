@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -1134,12 +1135,76 @@ struct Layout {
 };
 
 // Runs fn(i) for every lane on its own thread, lane 0 on the calling thread.
+// Thread creation and lane-0 exceptions join already-started workers instead of
+// leaving joinable threads (whose destruction would terminate the process).
 template <class F>
 inline void run_lanes(int lanes, F &&fn) {
     std::vector<std::thread> th;
-    for (int i = 1; i < lanes; ++i) th.emplace_back([&fn, i] { fn(i); });
-    fn(0);
+    try {
+        for (int i = 1; i < lanes; ++i) th.emplace_back([&fn, i] { fn(i); });
+    } catch (...) {
+        for (auto &t : th) if (t.joinable()) t.join();
+        throw;
+    }
+    try {
+        fn(0);
+    } catch (...) {
+        for (auto &t : th) if (t.joinable()) t.join();
+        throw;
+    }
     for (auto &t : th) t.join();
+}
+
+// Decoder resource policy.  The arithmetic format has no information-theoretic
+// worst-case expansion ratio, so these are deliberately generous policy limits:
+// normal PCM output observed for constant data is below 3000:1.  The memory cap
+// bounds concurrent lane-model replication; oversized but structurally valid
+// streams are decoded in smaller independent waves rather than rejected.
+#ifndef PCM_DECODE_EXPANSION
+#define PCM_DECODE_EXPANSION 4096u
+#endif
+#ifndef PCM_DECODE_OUTPUT_FLOOR
+#define PCM_DECODE_OUTPUT_FLOOR (1ull << 20)
+#endif
+#ifndef PCM_DECODE_MAX_OUTPUT
+#define PCM_DECODE_MAX_OUTPUT (0xfffffffeull)
+#endif
+#ifndef PCM_DECODE_LANE_MEMORY_CAP
+#define PCM_DECODE_LANE_MEMORY_CAP (1ull << 28)
+#endif
+
+inline bool add_overflow_u64(U64 a, U64 b, U64 &out) {
+    out = a + b;
+    return out < a;
+}
+
+inline void validate_declared_output(U64 n, size_t slen) {
+    const U64 scaled = slen > std::numeric_limits<U64>::max() / PCM_DECODE_EXPANSION
+        ? std::numeric_limits<U64>::max() : U64(slen) * PCM_DECODE_EXPANSION;
+    const U64 limit = std::max<U64>(PCM_DECODE_OUTPUT_FLOOR, scaled);
+    if (n > limit || n > PCM_DECODE_MAX_OUTPUT || n > (U64)std::numeric_limits<size_t>::max())
+        throw std::runtime_error("pcm: implausible decoded size");
+}
+
+inline U64 model_memory_estimate(int hbits, int mbits, bool v3model) {
+    // Conservative virtual-memory estimate of one model: hashed states, match
+    // index, fixed order-1/2 nibble tables, mixer rows and APMs.  Version-3's
+    // 16-bit tables are roughly twice the fixed size of the v2 model.
+    const U64 hash = (v3model ? 32ull : 16ull) << hbits;
+    const U64 match = 4ull << mbits;
+    const U64 fixed = v3model ? (44ull << 20) : (24ull << 20);
+    U64 a = 0, b = 0;
+    if (add_overflow_u64(hash, match, a) || add_overflow_u64(a, fixed, b)) return ~0ull;
+    return b;
+}
+
+inline void validate_table_layout(const Layout &L, int hbits, int mbits) {
+    if (hbits < 10 || hbits > 24 || mbits < 10 || mbits > 23)
+        throw std::runtime_error("pcm: bad params");
+    if (L.head > L.n) throw std::runtime_error("pcm: bad head");
+    if (L.lanes < 0 || L.lanes > 64) throw std::runtime_error("pcm: bad lane count");
+    if (L.lanes > 1 && U64(L.lanes) > L.n / 65536 + 1) throw std::runtime_error("pcm: implausible lane count");
+    if ((L.n - L.head) > (~0ull) / (U64)std::max(1, L.lanes)) throw std::runtime_error("pcm: lane overflow");
 }
 
 // threads: number of lanes (one thread each).  head_bytes: serial warm-up span
@@ -1360,6 +1425,97 @@ inline std::vector<U8> compress_stored(const U8 *in, size_t n) {
     return out;
 }
 
+// Decode the lane streams after their header/table has been validated.  The
+// normal path is the original clone-per-lane parallel decoder.  If the
+// attacker-controlled lane count/table sizes would replicate that model past
+// PCM_DECODE_LANE_MEMORY_CAP, lanes instead run in bounded-width waves and each
+// lane re-decodes the warm-up head into a fresh model.  Redecoding the head is
+// exactly the encoder/clone state transition, so the archive format and bytes
+// are unchanged while peak replication stays bounded.
+template <class Model>
+inline void decode_lane_set(const U8 *src, const Layout &L, const Params &prm,
+                            const std::vector<U64> &len, const std::vector<U64> &off,
+                            std::vector<U8> &out, bool v3model) {
+    const int lanes = L.lanes;
+    const size_t H = (size_t)L.head;
+    size_t max_span = H + 8;
+    for (int i = 0; i < lanes; ++i) {
+        const size_t need = H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8;
+        max_span = std::max(max_span, need);
+    }
+    const U64 model_bytes = model_memory_estimate(prm.hbits, prm.mbits, v3model);
+    U64 per_lane = 0, all_fast = 0;
+    if (add_overflow_u64(model_bytes, (U64)max_span, per_lane) ||
+        per_lane > ~0ull / (U64)lanes)
+        throw std::runtime_error("pcm: lane memory overflow");
+    all_fast = per_lane * (U64)lanes;
+
+    if (all_fast <= PCM_DECODE_LANE_MEMORY_CAP) {
+        std::vector<std::vector<U8>> bufs(lanes);
+        for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
+        std::vector<std::unique_ptr<Model>> ms(lanes);
+        ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
+        if (H) decode_span(*ms[0], src + off[0], (size_t)len[0], H);
+        std::memcpy(out.data(), bufs[0].data(), H);
+        std::atomic<int> cloned{0};
+        std::atomic<int> bad{0};
+        run_lanes(lanes, [&](int i) {
+            bool counted = false;
+            try {
+                if (bad.load(std::memory_order_acquire)) return;
+                if (i > 0) {
+                    std::memcpy(bufs[i].data(), bufs[0].data(), H);
+                    ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
+                    cloned.fetch_add(1, std::memory_order_release);
+                    counted = true;
+                } else {
+                    while (cloned.load(std::memory_order_acquire) < lanes - 1 &&
+                           !bad.load(std::memory_order_acquire)) std::this_thread::yield();
+                    if (bad.load(std::memory_order_acquire)) return;
+                }
+                if (bad.load(std::memory_order_acquire)) return;
+                size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
+                decode_span(*ms[i], src + off[i + 1], (size_t)len[i + 1], b - a);
+                std::memcpy(out.data() + a, bufs[i].data() + H, b - a);
+                ms[i].reset();
+            } catch (...) {
+                bad.store(1, std::memory_order_release);
+                if (i > 0 && !counted) cloned.fetch_add(1, std::memory_order_release);
+            }
+        });
+        if (bad.load(std::memory_order_acquire)) throw std::runtime_error("pcm: lane allocation or decode failed");
+        return;
+    }
+
+    const U64 width64 = std::max<U64>(1, std::min<U64>((U64)lanes, PCM_DECODE_LANE_MEMORY_CAP / std::max<U64>(1, per_lane)));
+    const int width = (int)width64;
+    for (int base_lane = 0; base_lane < lanes; base_lane += width) {
+        const int wc = std::min(width, lanes - base_lane);
+        std::vector<std::vector<U8>> bufs(wc);
+        for (int wi = 0; wi < wc; ++wi) {
+            const int lane = base_lane + wi;
+            bufs[wi].resize(H + (size_t)(L.lane_end(lane) - L.lane_begin(lane)) + 8);
+        }
+        std::vector<std::unique_ptr<Model>> ms(wc);
+        std::atomic<int> bad{0};
+        run_lanes(wc, [&](int wi) {
+            try {
+                const int lane = base_lane + wi;
+                ms[wi] = std::make_unique<Model>(bufs[wi].data(), prm);
+                if (H) decode_span(*ms[wi], src + off[0], (size_t)len[0], H);
+                if (lane == 0 && H) std::memcpy(out.data(), bufs[wi].data(), H);
+                const size_t a = (size_t)L.lane_begin(lane), b = (size_t)L.lane_end(lane);
+                decode_span(*ms[wi], src + off[lane + 1], (size_t)len[lane + 1], b - a);
+                std::memcpy(out.data() + a, bufs[wi].data() + H, b - a);
+                ms[wi].reset();
+            } catch (...) {
+                bad.store(1, std::memory_order_release);
+            }
+        });
+        if (bad.load(std::memory_order_acquire)) throw std::runtime_error("pcm: lane allocation or decode failed");
+    }
+}
+
 template <bool W>
 inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     using Model = pipr_pcm::Model<W>;
@@ -1369,15 +1525,14 @@ inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     prm.hbits = src[6];
     prm.mbits = src[7] & 0x3f;
     prm.has_mask = (src[7] & 0x40) != 0;
-    if (prm.hbits < 10 || prm.hbits > 28 || prm.mbits < 10 || prm.mbits > 28) throw std::runtime_error("pcm: bad params");
     L.n = get64(src + 8);
     L.head = get64(src + 16);
+    validate_table_layout(L, prm.hbits, prm.mbits);
     if (L.lanes == 0) {
-        if (L.n > slen - 24) throw std::runtime_error("pcm: truncated stored block");
+        if (L.n > slen - 24 || L.n > (U64)std::numeric_limits<size_t>::max()) throw std::runtime_error("pcm: truncated stored block");
         return std::vector<U8>(src + 24, src + 24 + (size_t)L.n);
     }
-    std::vector<U8> out((size_t)L.n);
-    if (L.head > L.n) throw std::runtime_error("pcm: bad head");
+    validate_declared_output(L.n, slen);
     const int lanes = L.lanes;
     const size_t base = 24 + (prm.has_mask ? 32 : 0);
     size_t hdr = base + 8 * (size_t)(lanes + 1);
@@ -1385,29 +1540,15 @@ inline std::vector<U8> decompress_t(const U8 *src, size_t slen) {
     if (prm.has_mask) std::memcpy(prm.wmask, src + 24, 32);
     std::vector<U64> len(lanes + 1), off(lanes + 1);
     U64 o = hdr;
-    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + base + 8 * i); off[i] = o; o += len[i]; }
-    if (o > slen) throw std::runtime_error("pcm: truncated");
-    const size_t H = (size_t)L.head;
-    std::vector<std::vector<U8>> bufs(lanes);
-    for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
-    std::vector<std::unique_ptr<Model>> ms(lanes);
-    ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
-    if (H) decode_span(*ms[0], src + off[0], (size_t)len[0], H);
-    std::memcpy(out.data(), bufs[0].data(), H);
-    std::atomic<int> cloned{0};
-    run_lanes(lanes, [&](int i) {
-        if (i > 0) {
-            std::memcpy(bufs[i].data(), bufs[0].data(), H);
-            ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
-            cloned.fetch_add(1);
-        } else {
-            while (cloned.load() < lanes - 1) std::this_thread::yield();
-        }
-        size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
-        decode_span(*ms[i], src + off[i + 1], (size_t)len[i + 1], b - a);
-        std::memcpy(out.data() + a, bufs[i].data() + H, b - a);
-        ms[i].reset();
-    });
+    for (int i = 0; i <= lanes; ++i) {
+        len[i] = get64(src + base + 8 * i);
+        if (len[i] > (U64)slen - o) throw std::runtime_error("pcm: truncated");
+        off[i] = o;
+        o += len[i];
+    }
+    if (o != slen) throw std::runtime_error("pcm: trailing bytes");
+    std::vector<U8> out((size_t)L.n);
+    decode_lane_set<Model>(src, L, prm, len, off, out, false);
     return out;
 }
 
@@ -1427,16 +1568,14 @@ inline std::vector<U8> decompress3_t(const U8 *src, size_t slen) {
     prm.mbits = src[7] & 0x1f;
     prm.has_mask = (src[7] & 0x40) != 0;
     prm.has_wlen = (src[7] & 0x20) != 0;
-    if (prm.hbits < 10 || prm.hbits > 28 || prm.mbits < 10 || prm.mbits > 28) throw std::runtime_error("pcm: bad params");
     L.n = get64(src + 8);
     L.head = get64(src + 16);
+    validate_table_layout(L, prm.hbits, prm.mbits);
     if (L.lanes == 0) {
-        if (L.n > slen - 24) throw std::runtime_error("pcm: truncated stored block");
+        if (L.n > slen - 24 || L.n > (U64)std::numeric_limits<size_t>::max()) throw std::runtime_error("pcm: truncated stored block");
         return std::vector<U8>(src + 24, src + 24 + (size_t)L.n);
     }
-    if (L.lanes > 64) throw std::runtime_error("pcm: bad lane count");
-    std::vector<U8> out((size_t)L.n);
-    if (L.head > L.n) throw std::runtime_error("pcm: bad head");
+    validate_declared_output(L.n, slen);
     const int lanes = L.lanes;
     const size_t base = 24 + (prm.has_mask ? 32 : 0) + (prm.has_wlen ? 64 : 0);
     size_t hdr = base + 8 * (size_t)(lanes + 1);
@@ -1446,29 +1585,15 @@ inline std::vector<U8> decompress3_t(const U8 *src, size_t slen) {
     if (prm.has_wlen) std::memcpy(prm.wlenpack, src + meta_at, 64);
     std::vector<U64> len(lanes + 1), off(lanes + 1);
     U64 o = hdr;
-    for (int i = 0; i <= lanes; ++i) { len[i] = get64(src + base + 8 * i); off[i] = o; o += len[i]; }
-    if (o > slen) throw std::runtime_error("pcm: truncated");
-    const size_t H = (size_t)L.head;
-    std::vector<std::vector<U8>> bufs(lanes);
-    for (int i = 0; i < lanes; ++i) bufs[i].resize(H + (size_t)(L.lane_end(i) - L.lane_begin(i)) + 8);
-    std::vector<std::unique_ptr<Model>> ms(lanes);
-    ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
-    if (H) decode_span(*ms[0], src + off[0], (size_t)len[0], H);
-    std::memcpy(out.data(), bufs[0].data(), H);
-    std::atomic<int> cloned{0};
-    run_lanes(lanes, [&](int i) {
-        if (i > 0) {
-            std::memcpy(bufs[i].data(), bufs[0].data(), H);
-            ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
-            cloned.fetch_add(1);
-        } else {
-            while (cloned.load() < lanes - 1) std::this_thread::yield();
-        }
-        size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);
-        decode_span(*ms[i], src + off[i + 1], (size_t)len[i + 1], b - a);
-        std::memcpy(out.data() + a, bufs[i].data() + H, b - a);
-        ms[i].reset();
-    });
+    for (int i = 0; i <= lanes; ++i) {
+        len[i] = get64(src + base + 8 * i);
+        if (len[i] > (U64)slen - o) throw std::runtime_error("pcm: truncated");
+        off[i] = o;
+        o += len[i];
+    }
+    if (o != slen) throw std::runtime_error("pcm: trailing bytes");
+    std::vector<U8> out((size_t)L.n);
+    decode_lane_set<Model>(src, L, prm, len, off, out, PCM3_USE_V2MODEL ? false : true);
     if (internal_wrt) {
         std::vector<U8> raw;
         if (!pipr_wrt::inverse(out, raw, std::max(1, lanes))) throw std::runtime_error("pcm: WRT inversion failed");

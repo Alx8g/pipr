@@ -1,11 +1,19 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import Darwin
 
 enum CompressMode: String, CaseIterable, Identifiable {
     case fast, auto, smallest
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
+}
+
+enum ArchiveFormat: String, CaseIterable, Identifiable {
+    case pipr, zip
+    var id: String { rawValue }
+    var title: String { self == .pipr ? "pipr · smaller" : "zip · larger" }
+    var ext: String { rawValue }
 }
 
 enum WorkState: Equatable {
@@ -14,53 +22,296 @@ enum WorkState: Equatable {
     case failed(String)
 }
 
+enum WorkProgress: Equatable {
+    case indeterminate
+    case determinate(done: UInt64, total: UInt64)
+
+    var percent: Int? {
+        guard case .determinate(let done, let total) = self, total > 0 else { return nil }
+        let fraction = min(1, Double(done) / Double(total))
+        return max(0, min(100, Int((fraction * 100).rounded(.down))))
+    }
+
+    var fraction: Double {
+        guard case .determinate(let done, let total) = self, total > 0 else { return 0 }
+        return max(0, min(1, Double(done) / Double(total)))
+    }
+}
+
+struct ProgressEvent {
+    enum Kind {
+        case jobStart, stageStart, progress, stageEnd, jobEnd, error
+    }
+
+    let kind: Kind
+    let stage: String?
+    let doneBytes: UInt64?
+    let totalBytes: UInt64?
+    let message: String?
+
+    init?(object: [String: Any]) {
+        guard let rawKind = (object["event"] as? String) ?? (object["type"] as? String) else { return nil }
+        let normalized = rawKind.lowercased().replacingOccurrences(of: "_", with: "-")
+        switch normalized {
+        case "job-start", "jobstart": kind = .jobStart
+        case "stage-start", "stagestart": kind = .stageStart
+        case "progress": kind = .progress
+        case "stage-end", "stageend": kind = .stageEnd
+        case "job-end", "jobend", "complete", "completed": kind = .jobEnd
+        case "error", "job-error": kind = .error
+        default: return nil
+        }
+        stage = object["stage"] as? String
+        doneBytes = Self.bytes(object["doneBytes"])
+        totalBytes = Self.bytes(object["totalBytes"])
+        message = object["message"] as? String
+    }
+
+    private static func bytes(_ value: Any?) -> UInt64? {
+        if let number = value as? NSNumber {
+            guard !(value is Bool) else { return nil }
+            switch String(cString: number.objCType) {
+            case "Q", "L", "I", "S", "C":
+                return number.uint64Value
+            case "q", "l", "i", "s", "c":
+                let signed = number.int64Value
+                return signed >= 0 ? UInt64(signed) : nil
+            default:
+                return UInt64(exactly: number.doubleValue)
+            }
+        }
+        if let string = value as? String { return UInt64(string.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+}
+
+// The CLI's byte counters are exact for their named stage, but stages are not
+// weighted against one another.  Reset at boundaries rather than synthesizing
+// an overall percentage that the event stream does not actually know.
+final class JobProgressTracker {
+    private let lock = NSLock()
+    private let sink: (WorkProgress) -> Void
+    private var currentStage: String?
+    private var lastDone: UInt64?
+    private var total: UInt64?
+    private var lastEmitted: WorkProgress = .indeterminate
+    private var valid = true
+
+    init(sink: @escaping (WorkProgress) -> Void) { self.sink = sink }
+
+    func consume(_ event: ProgressEvent) {
+        var emission: WorkProgress?
+        lock.lock()
+        switch event.kind {
+        case .jobStart:
+            resetStage()
+            lastEmitted = .indeterminate
+            emission = .indeterminate
+        case .stageEnd, .jobEnd:
+            resetStage()
+            if lastEmitted != .indeterminate {
+                lastEmitted = .indeterminate
+                emission = .indeterminate
+            }
+        case .stageStart:
+            resetStage()
+            currentStage = event.stage
+            total = event.totalBytes
+            if lastEmitted != .indeterminate {
+                lastEmitted = .indeterminate
+                emission = .indeterminate
+            }
+        case .progress:
+            if let stage = event.stage, stage != currentStage {
+                resetStage()
+                currentStage = stage
+                if lastEmitted != .indeterminate {
+                    lastEmitted = .indeterminate
+                    emission = .indeterminate
+                }
+            }
+            guard let done = event.doneBytes else { break }
+            guard let eventTotal = event.totalBytes ?? total else {
+                if lastEmitted != .indeterminate {
+                    lastEmitted = .indeterminate
+                    emission = .indeterminate
+                }
+                break
+            }
+            if valid {
+                if eventTotal == 0 || done > eventTotal || done < (lastDone ?? 0) || (total != nil && total != eventTotal) {
+                    valid = false
+                    if lastEmitted != .indeterminate {
+                        lastEmitted = .indeterminate
+                        emission = .indeterminate
+                    }
+                } else {
+                    total = total ?? eventTotal
+                    lastDone = done
+                    let next = WorkProgress.determinate(done: done, total: eventTotal)
+                    if next != lastEmitted {
+                        lastEmitted = next
+                        emission = next
+                    }
+                }
+            }
+        case .error:
+            break
+        }
+        lock.unlock()
+        if let emission { sink(emission) }
+    }
+
+    private func resetStage() {
+        currentStage = nil
+        lastDone = nil
+        total = nil
+        valid = true
+    }
+}
+
 enum PiprError: LocalizedError {
     case failed(String)
+    case cancelled
+
     var errorDescription: String? {
-        guard case .failed(let message) = self else { return nil }
-        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? "Couldn’t complete." : text
+        switch self {
+        case .failed(let message):
+            let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? "Couldn’t complete." : text
+        case .cancelled:
+            return "Cancelled."
+        }
     }
 }
 
 final class Runner {
     static let shared = Runner()
     private var task: Process?
+    private var cancellationRequested = false
     private let taskLock = NSLock()
     private let workQueue = DispatchQueue(label: "pipr.runner.serial")
 
-    private final class PipeCapture {
+    private class PipeCapture {
         private let handle: FileHandle
-        private let lock = NSLock()
+        private let finished = DispatchSemaphore(value: 0)
         private var data = Data()
 
         init(pipe: Pipe) { handle = pipe.fileHandleForReading }
 
         func start() {
-            handle.readabilityHandler = { [weak self] fileHandle in
-                self?.append(fileHandle.availableData)
+            DispatchQueue.global(qos: .userInitiated).async { self.readLoop() }
+        }
+
+        private func readLoop() {
+            defer { finished.signal() }
+            while true {
+                // availableData returns as soon as any pipe bytes arrive, which keeps
+                // progress events live while stdout and stderr are drained concurrently.
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else {
+                    finishReading()
+                    return
+                }
+                consume(chunk)
             }
         }
 
-        func finish() -> Data {
-            handle.readabilityHandler = nil
-            append(handle.readDataToEndOfFile())
-            lock.lock()
-            defer { lock.unlock() }
-            return data
-        }
+        func consume(_ chunk: Data) { data.append(chunk) }
+        func finishReading() {}
 
-        private func append(_ chunk: Data) {
-            guard !chunk.isEmpty else { return }
-            lock.lock()
-            data.append(chunk)
-            lock.unlock()
+        func finish() -> Data {
+            finished.wait()
+            return data
         }
     }
 
+    private final class EventPipeCapture: PipeCapture {
+        private var pending = Data()
+        private var diagnosticData = Data()
+        private let onEvent: (ProgressEvent) -> Void
+
+        init(pipe: Pipe, onEvent: @escaping (ProgressEvent) -> Void) {
+            self.onEvent = onEvent
+            super.init(pipe: pipe)
+        }
+
+        override func consume(_ chunk: Data) {
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: 0x0a) {
+                let line = pending.subdata(in: pending.startIndex..<newline)
+                pending.removeSubrange(pending.startIndex...newline)
+                processLine(line)
+            }
+        }
+
+        override func finishReading() {
+            guard !pending.isEmpty else { return }
+            processLine(pending)
+            pending.removeAll()
+        }
+
+        func finishDiagnostics() -> Data {
+            _ = finish()
+            return diagnosticData
+        }
+
+        private func processLine(_ rawLine: Data) {
+            var line = rawLine
+            if line.last == 0x0d { line.removeLast() }
+            guard line.contains(where: { $0 != 0x20 && $0 != 0x09 }) else { return }
+            if let object = try? JSONSerialization.jsonObject(with: line, options: [.fragmentsAllowed]) {
+                if let dictionary = object as? [String: Any], let event = ProgressEvent(object: dictionary) {
+                    if event.kind == .error, let message = event.message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        appendDiagnostic(Data((message + "\n").utf8))
+                    } else {
+                        onEvent(event)
+                    }
+                }
+                return
+            }
+            appendDiagnostic(line)
+        }
+
+        private func appendDiagnostic(_ line: Data) {
+            diagnosticData.append(line)
+            diagnosticData.append(0x0a)
+        }
+    }
+
+    func beginJob() {
+        taskLock.lock()
+        cancellationRequested = false
+        taskLock.unlock()
+    }
+
     func cancel() {
-        taskLock.lock(); let current = task; taskLock.unlock()
-        current?.terminate()
+        taskLock.lock()
+        cancellationRequested = true
+        let current = task
+        taskLock.unlock()
+        if let current, current.isRunning { terminate(current) }
+    }
+
+    private func terminate(_ process: Process) {
+        process.terminate()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.25) { [weak self] in
+            guard let self else { return }
+            taskLock.lock()
+            let stillCurrent = self.task === process
+            taskLock.unlock()
+            if stillCurrent && process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+    }
+
+    private func cancellationWasRequested() -> Bool {
+        taskLock.lock()
+        defer { taskLock.unlock() }
+        return cancellationRequested
+    }
+
+    private func closeWrites(_ pipes: [Pipe]) {
+        for pipe in pipes { try? pipe.fileHandleForWriting.close() }
     }
 
     private func executable() throws -> URL {
@@ -78,33 +329,44 @@ final class Runner {
         return url
     }
 
-    private func run(_ arguments: [String]) throws -> String {
+    private func run(_ arguments: [String], progress: @escaping (WorkProgress) -> Void) throws -> String {
         let process = Process(), outputPipe = Pipe(), errorPipe = Pipe()
         process.executableURL = try executable()
         process.arguments = arguments
         process.standardOutput = outputPipe
         process.standardError = errorPipe
-        let output = PipeCapture(pipe: outputPipe), errorOutput = PipeCapture(pipe: errorPipe)
+        let tracker = JobProgressTracker(sink: progress)
+        let output = PipeCapture(pipe: outputPipe)
+        let errorOutput = EventPipeCapture(pipe: errorPipe) { tracker.consume($0) }
         output.start(); errorOutput.start()
         taskLock.lock(); task = process; taskLock.unlock()
+        defer {
+            taskLock.lock()
+            if task === process { task = nil }
+            taskLock.unlock()
+        }
         do {
             try process.run()
+            closeWrites([outputPipe, errorPipe])
         } catch {
-            taskLock.lock(); task = nil; taskLock.unlock()
-            _ = output.finish(); _ = errorOutput.finish()
+            closeWrites([outputPipe, errorPipe])
+            _ = output.finish()
+            _ = errorOutput.finishDiagnostics()
             throw error
         }
+        if cancellationWasRequested() { terminate(process) }
         process.waitUntilExit()
-        taskLock.lock(); task = nil; taskLock.unlock()
-        let stdoutData = output.finish(), stderrData = errorOutput.finish()
+        let stdoutData = output.finish()
+        let stderrData = errorOutput.finishDiagnostics()
+        if cancellationWasRequested() { throw PiprError.cancelled }
         if process.terminationStatus != 0 {
-            throw PiprError.failed(String(data: stderrData, encoding: .utf8) ?? "Couldn’t complete.")
+            throw PiprError.failed(String(decoding: stderrData, as: UTF8.self))
         }
-        return String(data: stdoutData, encoding: .utf8) ?? ""
+        return String(decoding: stdoutData, as: UTF8.self)
     }
 
     private func jsonResult(_ text: String) throws -> (outputs: [URL], inputBytes: UInt64, outputBytes: UInt64) {
-        guard let line = text.split(whereSeparator: \.isNewline).first,
+        guard let line = text.split(whereSeparator: \.isNewline).last,
               let data = line.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outputStrings = object["outputs"] as? [String] else {
@@ -117,17 +379,17 @@ final class Runner {
         return (outputStrings.map { URL(fileURLWithPath: $0) }, number("inputBytes"), number("outputBytes"))
     }
 
-    func process(_ input: [URL], mode: CompressMode) throws -> WorkState {
-        try workQueue.sync { try processLocked(input, mode: mode) }
+    func process(_ input: [URL], mode: CompressMode, format: ArchiveFormat, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
+        try workQueue.sync { try processLocked(input, mode: mode, format: format, progress: progress) }
     }
 
-    private func processLocked(_ input: [URL], mode: CompressMode) throws -> WorkState {
+    private func processLocked(_ input: [URL], mode: CompressMode, format: ArchiveFormat, progress: @escaping (WorkProgress) -> Void) throws -> WorkState {
         let urls = input.filter(\.isFileURL), fm = FileManager.default
         guard let first = urls.first else { throw PiprError.failed("Couldn’t complete.") }
         if urls.allSatisfy({ ["pipr", "zip"].contains($0.pathExtension.lowercased()) }) {
             var inputBytes: UInt64 = 0, outputBytes: UInt64 = 0, firstOutput = first.deletingPathExtension()
             for archive in urls {
-                let result = try jsonResult(run(["d", "-q", "--json", "--unique", archive.path]))
+                let result = try jsonResult(run(["d", "-q", "--json", "--events", "--unique", archive.path], progress: progress))
                 guard result.outputs.count == 1, let out = result.outputs.first, fm.fileExists(atPath: out.path) else {
                     throw PiprError.failed("Couldn’t complete.")
                 }
@@ -137,10 +399,22 @@ final class Runner {
             return .done(inputBytes: inputBytes, outputBytes: outputBytes, outputURL: firstOutput)
         }
         let base = urls.count == 1 ? first.lastPathComponent : "Archive"
-        let out = unique(first.deletingLastPathComponent().appendingPathComponent(base + ".pipr"))
-        let result = try jsonResult(run(["c", "-q", "--json", "--mode", mode.rawValue, "-o", out.path] + urls.map(\.path)))
-        guard result.outputs.contains(out), fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
-        return .done(inputBytes: result.inputBytes, outputBytes: result.outputBytes, outputURL: out)
+        let out = unique(first.deletingLastPathComponent().appendingPathComponent(base + "." + format.ext))
+        let existedBefore = fm.fileExists(atPath: out.path)
+        do {
+            let result = try jsonResult(run(["c", "-q", "--json", "--events", "--mode", mode.rawValue, "-o", out.path] + urls.map(\.path), progress: progress))
+            guard result.outputs.contains(out), fm.fileExists(atPath: out.path) else { throw PiprError.failed("Couldn’t complete.") }
+            return .done(inputBytes: result.inputBytes, outputBytes: result.outputBytes, outputURL: out)
+        } catch {
+            if !existedBefore, let piprError = error as? PiprError, case .cancelled = piprError { removePartialOutput(out) }
+            throw error
+        }
+    }
+
+    private func removePartialOutput(_ url: URL) {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
@@ -173,6 +447,39 @@ struct WindowConfigurator: NSViewRepresentable {
             window.setFrame(frame, display: true)
         }
         [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].forEach { window.standardWindowButton($0)?.isHidden = true }
+    }
+}
+
+struct FormatSelector: View {
+    @Binding var format: ArchiveFormat
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ArchiveFormat.allCases) { item in
+                Text(item.title)
+                    .font(.system(size: 10, weight: format == item ? .semibold : .regular))
+                    .foregroundStyle(format == item ? .primary : .secondary)
+                    .frame(width: item == .pipr ? 82 : 78, height: 20)
+                    .background(Capsule().fill(Color.primary.opacity(format == item ? 0.15 : 0.0001)))
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.7)) { format = item }
+                    }
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Color.primary.opacity(0.055)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.11), lineWidth: 1))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Archive format")
+        .accessibilityValue(format == .pipr ? "pipr, smaller" : "zip, larger")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: format = .zip
+            case .decrement: format = .pipr
+            default: break
+            }
+        }
     }
 }
 
@@ -237,11 +544,60 @@ struct ModeSelector: View {
     }
 }
 
+private struct IndeterminateRing: View {
+    @State private var spinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.28)
+            .stroke(Color.primary.opacity(0.72), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            .rotationEffect(.degrees(spinning ? 270 : -90))
+            .onAppear {
+                spinning = false
+                withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                    spinning = true
+                }
+            }
+    }
+}
+
+private struct ProgressRing: View {
+    let progress: WorkProgress
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Circle().stroke(Color.primary.opacity(0.13), lineWidth: 3)
+                if progress.percent == nil {
+                    IndeterminateRing()
+                } else {
+                    Circle()
+                        .trim(from: 0, to: progress.fraction)
+                        .stroke(Color.primary.opacity(0.72), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+            }
+            .frame(width: 44, height: 44)
+            Text(progress.percent.map { "\($0)%" } ?? " ")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(height: 14)
+        }
+        .animation(.easeOut(duration: 0.15), value: progress)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Current stage progress")
+        .accessibilityValue(progress.percent.map { "\($0) percent" } ?? "Indeterminate")
+    }
+}
+
 struct ContentView: View {
     @State private var mode: CompressMode = .auto
+    @State private var format: ArchiveFormat = .pipr
     @State private var state: WorkState = .idle
     @State private var targeted = false
     @State private var cancelRequested = false
+    @State private var progress: WorkProgress = .indeterminate
+    @State private var activeJob: UUID?
     @State private var queued: [[URL]] = []
     @State private var chromeVisible = false
     @State private var chromeHot = false
@@ -251,20 +607,49 @@ struct ContentView: View {
         guard input > 0, output < input else { return "" }
         return " · −" + String(Int((Double(input - output) / Double(input) * 100).rounded())) + "%"
     }
-    private func cancelWork() { cancelRequested = true; queued.removeAll(); Runner.shared.cancel() }
+
+    private func cancelWork() {
+        guard state == .working, !cancelRequested else { return }
+        cancelRequested = true
+        queued.removeAll()
+        progress = .indeterminate
+        Runner.shared.cancel()
+    }
 
     private func handle(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         if state == .working { queued.append(urls); return }
+        Runner.shared.beginJob()
         cancelRequested = false
+        progress = .indeterminate
+        let job = UUID()
+        activeJob = job
         state = .working
         let selected = mode
+        let selectedFormat = format
+        let progressLock = NSLock()
+        var lastProgressTime: CFAbsoluteTime = 0
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try Runner.shared.process(urls, mode: selected)
-                DispatchQueue.main.async { finish(with: result) }
+                let result = try Runner.shared.process(urls, mode: selected, format: selectedFormat, progress: { update in
+                    if update != .indeterminate {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        progressLock.lock()
+                        if now - lastProgressTime < 0.04 {
+                            progressLock.unlock()
+                            return
+                        }
+                        lastProgressTime = now
+                        progressLock.unlock()
+                    }
+                    DispatchQueue.main.async {
+                        guard activeJob == job, state == .working, !cancelRequested else { return }
+                        progress = update
+                    }
+                })
+                DispatchQueue.main.async { finish(with: result, job: job) }
             } catch {
-                DispatchQueue.main.async { finish(with: .failed(error.localizedDescription)) }
+                DispatchQueue.main.async { finish(with: .failed(error.localizedDescription), job: job) }
             }
         }
     }
@@ -273,11 +658,19 @@ struct ContentView: View {
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: message])
     }
 
-    private func finish(with result: WorkState) {
+    private func finish(with result: WorkState, job: UUID) {
+        guard activeJob == job else { return }
+        activeJob = nil
+        let wasCancelled = cancelRequested
         withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-            state = cancelRequested ? .idle : result
+            state = wasCancelled ? .idle : result
         }
-        if cancelRequested { queued.removeAll(); return }
+        progress = .indeterminate
+        if wasCancelled {
+            cancelRequested = false
+            queued.removeAll()
+            return
+        }
         switch result {
         case .done: announce("Complete")
         case .failed(let message): announce("Error. \(message)")
@@ -308,13 +701,14 @@ struct ContentView: View {
                         .keyboardShortcut("o", modifiers: .command)
                         .accessibilityLabel("Choose files")
                     case .working:
-                        VStack(spacing: 10) {
-                            ProgressView().controlSize(.large).scaleEffect(1.25)
+                        VStack(spacing: 8) {
+                            ProgressRing(progress: progress)
                             Button(action: cancelWork) {
                                 Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
                             .keyboardShortcut(.cancelAction)
+                            .disabled(cancelRequested)
                             .accessibilityLabel("Cancel")
                         }
                     case .done(let inputBytes, let outputBytes, let outputURL):
@@ -341,9 +735,12 @@ struct ContentView: View {
                 }
                 .frame(height: 112)
 
-                ModeSelector(mode: $mode)
-                    .opacity(state == .working ? 0.45 : 1)
-                    .allowsHitTesting(state != .working)
+                VStack(spacing: 8) {
+                    ModeSelector(mode: $mode)
+                    FormatSelector(format: $format)
+                }
+                .opacity(state == .working ? 0.45 : 1)
+                .allowsHitTesting(state != .working)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(28)

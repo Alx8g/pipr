@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -823,27 +825,54 @@ inline bool inverse(const uint8_t *in, size_t n, std::vector<uint8_t> &out, int 
     C.build_types();
     uint32_t D = get32(p), CH = get32(p + 4), nch = get32(p + 8);
     p += 12;
-    if (CH == 0 || D > C.capacity()) return false;
-    if (uint64_t(nch) != (raw + CH - 1) / CH) return false;
-    if (size_t(e - p) < size_t(nch) * 4) return false;
+    if (CH == 0 || raw > (uint64_t)std::numeric_limits<size_t>::max() || D > C.capacity()) return false;
+    // Avoid raw+CH-1 overflow and bound every attacker-controlled count by
+    // bytes actually present before allocating count-sized memory.  Dictionary
+    // entries are non-empty and ESC-terminated, so each costs at least 2 bytes.
+    const uint64_t want_chunks = raw / CH + (raw % CH != 0);
+    if (uint64_t(nch) != want_chunks) return false;
+    if ((uint64_t)nch > (uint64_t)(e - p) / 4) return false;
     std::vector<size_t> esz(nch);
     for (uint32_t i = 0; i < nch; ++i) esz[i] = get32(p + 4 * i);
     p += size_t(nch) * 4;
-    C.ents.resize(D);
+    if ((uint64_t)D > (uint64_t)(e - p) / 2) return false;
+    try {
+        C.ents.resize(D);
+    } catch (const std::bad_alloc &) { return false; }
+    size_t max_entry_len = 1;
     for (uint32_t i = 0; i < D; ++i) {
         const uint8_t *q = p;
         while (q < e && *q != C.ESC) ++q;
         if (q >= e || q == p || size_t(q - p) > 255) return false;
         Entry &en = C.ents[i];
         en.off = uint32_t(C.blob.size()); en.len = uint8_t(q - p);
+        max_entry_len = std::max(max_entry_len, size_t(en.len));
         C.blob.append(reinterpret_cast<const char *>(p), size_t(q - p));
         p = q + 1;
     }
     std::vector<size_t> eoff(nch);
     size_t acc = 0;
-    for (uint32_t i = 0; i < nch; ++i) { eoff[i] = acc; acc += esz[i]; if (acc > size_t(e - p)) return false; }
-    if (acc != size_t(e - p)) return false;
-    out.resize(raw);
+    const size_t payload_left = size_t(e - p);
+    for (uint32_t i = 0; i < nch; ++i) {
+        eoff[i] = acc;
+        if (esz[i] > payload_left - acc) return false;
+        acc += esz[i];
+    }
+    if (acc != payload_left) return false;
+    // A one-byte code can expand to at most the longest dictionary entry plus
+    // the optional implied space; longer codes and escapes expand less.  Thus
+    // the declared raw size is never allowed to be decoupled from the actual
+    // encoded payload (256:1 is the format-wide worst case, 41:1 for streams
+    // written by this encoder's <=40-byte tokens).
+    const uint64_t expansion = uint64_t(max_entry_len) + (C.space_join ? 1u : 0u);
+    if (!acc || expansion > std::numeric_limits<uint64_t>::max() / acc ||
+        raw > uint64_t(acc) * expansion) return false;
+    try {
+        out.resize((size_t)raw);
+    } catch (const std::bad_alloc &) {
+        out.clear();
+        return false;
+    }
     std::atomic_bool good{true};
     parallel_for(nch, threads, [&](size_t i) {
         size_t off = i * size_t(CH), len = std::min<size_t>(CH, raw - off);

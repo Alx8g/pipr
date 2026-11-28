@@ -33,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <initializer_list>
 #include <limits>
@@ -50,6 +51,7 @@
 #include "pipr_wrt.hpp"
 #include "pipr_solid.hpp"
 #include "pipr_zip.hpp"
+#include "pipr_zip_write.hpp"
 
 #define PIPR_EMBEDDED_LIB 1
 #include "exp_fusion.cpp"
@@ -77,6 +79,10 @@ static constexpr size_t MAX_STORED_NAME_BYTES = 255;
 static constexpr uint8_t FLAG_BACKEND_EXT = 1u << 5;
 static constexpr unsigned BACKEND_SHIFT = 2;
 static constexpr uint64_t MAX_STDIN_INPUT_BYTES = 256ull * 1024ull * 1024ull;
+static constexpr uint64_t EVENT_BYTES_UNKNOWN = UINT64_MAX;
+using ByteProgressCallback = std::function<void(uint64_t doneBytes, uint64_t totalBytes)>;
+
+inline std::string json_escape(const std::string &s);
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
@@ -357,7 +363,8 @@ inline int auto_decode_threads() noexcept {
 
 inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
                                 pipr_solid::Sha256 *sha, pipr_solid::Crc32 *crc,
-                                std::string &error) {
+                                std::string &error,
+                                const ByteProgressCallback &progress = ByteProgressCallback()) {
     int flags = O_RDONLY | O_NOFOLLOW;
     int fd = -1;
     do {
@@ -384,6 +391,7 @@ inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
         out.reserve(out.size() + (size_t)st.st_size);
     }
     std::array<uint8_t, 1024 * 1024> buf{};
+    uint64_t read_done = 0;
     while (true) {
         const ssize_t got = ::read(fd, buf.data(), buf.size());
         if (got < 0) {
@@ -397,6 +405,8 @@ inline bool read_file_streaming(const fs::path &path, std::vector<uint8_t> &out,
         out.insert(out.end(), buf.data(), buf.data() + got);
         if (sha) sha->update(buf.data(), (size_t)got);
         if (crc) crc->update(buf.data(), (size_t)got);
+        read_done += (uint64_t)got;
+        if (progress) progress(read_done, (uint64_t)st.st_size);
     }
     struct stat end_st {};
     if (::fstat(fd, &end_st) != 0 || end_st.st_size != st.st_size || end_st.st_ino != st.st_ino) {
@@ -413,7 +423,10 @@ inline bool read_file(const fs::path &path, std::vector<uint8_t> &out, std::stri
 }
 
 inline bool write_all_to_fd(int fd, const uint8_t *data, size_t len,
-                            std::string &error, const char *target) {
+                            std::string &error, const char *target,
+                            const ByteProgressCallback &progress = ByteProgressCallback()) {
+    const uint64_t total = (uint64_t)len;
+    uint64_t written = 0;
     while (len > 0) {
         const size_t chunk = std::min(len, (size_t)1024 * 1024);
         const ssize_t n = ::write(fd, data, chunk);
@@ -428,12 +441,15 @@ inline bool write_all_to_fd(int fd, const uint8_t *data, size_t len,
         }
         data += (size_t)n;
         len -= (size_t)n;
+        written += (uint64_t)n;
+        if (progress) progress(written, total);
     }
     return true;
 }
 
-inline bool write_stdout_bytes(const std::vector<uint8_t> &data, std::string &error) {
-    return write_all_to_fd(STDOUT_FILENO, data.data(), data.size(), error, "stdout");
+inline bool write_stdout_bytes(const std::vector<uint8_t> &data, std::string &error,
+                               const ByteProgressCallback &progress = ByteProgressCallback()) {
+    return write_all_to_fd(STDOUT_FILENO, data.data(), data.size(), error, "stdout", progress);
 }
 
 inline bool validate_output_target(const fs::path &path, bool force, std::string &error) {
@@ -475,7 +491,8 @@ inline fs::path unique_output_path(const fs::path &path) {
 }
 
 inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
-                       std::string &error, bool force = false) {
+                       std::string &error, bool force = false,
+                       const ByteProgressCallback &progress = ByteProgressCallback()) {
     if (!validate_output_target(path, force, error)) return false;
 
     fs::path parent = path.parent_path();
@@ -512,7 +529,7 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
         error = "cannot set temporary output permissions for " + path.string() + ": " + std::strerror(saved);
         return false;
     }
-    if (!write_all_to_fd(fd, data.data(), data.size(), error, temp_string.c_str())) {
+    if (!write_all_to_fd(fd, data.data(), data.size(), error, temp_string.c_str(), progress)) {
         cleanup();
         return false;
     }
@@ -569,7 +586,8 @@ inline bool write_file(const fs::path &path, const std::vector<uint8_t> &data,
     return true;
 }
 
-inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error) {
+inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error,
+                               const ByteProgressCallback &progress = ByteProgressCallback()) {
     out.clear();
     std::array<uint8_t, 1024 * 1024> buf {};
     while (true) {
@@ -585,14 +603,18 @@ inline bool read_stdin_bounded(std::vector<uint8_t> &out, std::string &error) {
             return false;
         }
         out.insert(out.end(), buf.data(), buf.data() + n);
+        if (progress) progress((uint64_t)out.size(), EVENT_BYTES_UNKNOWN);
     }
 }
 
 inline void hash_memory(const std::vector<uint8_t> &data,
-                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out, bool allow_thread = false) {
+                        std::array<uint8_t, 32> &sha_out, uint32_t &crc_out, bool allow_thread = false,
+                        const ByteProgressCallback &progress = ByteProgressCallback()) {
     // SHA-256 is one serial chain; CRC-32 runs beside it on a second thread
     // for large buffers so the integrity pass costs max(SHA, CRC), not the sum.
-    if (allow_thread && data.size() >= (size_t{4} << 20)) {
+    // Progress callbacks require the serial chunked path; parallel CRC completion
+    // cannot truthfully be reported byte-by-byte from these opaque one-shot APIs.
+    if (allow_thread && !progress && data.size() >= (size_t{4} << 20)) {
         std::thread crc_thread([&] { crc_out = pipr_solid::Crc32::compute(data.data(), data.size()); });
         sha_out = pipr_solid::Sha256::compute(data.data(), data.size());
         crc_thread.join();
@@ -605,6 +627,7 @@ inline void hash_memory(const std::vector<uint8_t> &data,
         const size_t n = std::min(chunk, data.size() - pos);
         sha.update(data.data() + pos, n);
         crc.update(data.data() + pos, n);
+        if (progress) progress((uint64_t)(pos + n), (uint64_t)data.size());
     }
     if (data.empty()) {
         sha.update(nullptr, 0);
@@ -821,7 +844,148 @@ struct StageTimer {
     }
 };
 
-inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
+// Newline-delimited JSON progress events.  The emitter deliberately has no
+// percent fields or estimates: every doneBytes value is an exact cumulative
+// count supplied by the instrumented I/O or hashing loop, and absent totalBytes
+// means the total was not honestly knowable at that point.
+struct ProgressEvents {
+    bool enabled = false;
+    std::string op;
+    uint64_t seq = 0;
+
+    void configure(bool on, const char *operation) {
+        enabled = on;
+        op = operation ? operation : "";
+        seq = 0;
+    }
+
+    static std::string string_field(const char *name, const std::string &value) {
+        return std::string(",\"") + name + "\":\"" + json_escape(value) + "\"";
+    }
+
+    static std::string u64_field(const char *name, uint64_t value) {
+        return std::string(",\"") + name + "\":" + std::to_string(value);
+    }
+
+    void emit(const char *event, const std::string &fields = std::string()) {
+        if (!enabled) return;
+        std::string line = "{\"v\":1,\"seq\":" + std::to_string(++seq) +
+                           ",\"event\":\"" + event + "\"";
+        if (!op.empty()) line += ",\"op\":\"" + json_escape(op) + "\"";
+        line += fields;
+        line += "}\n";
+        std::fwrite(line.data(), 1, line.size(), stderr);
+        std::fflush(stderr);
+    }
+
+    void job_start(uint64_t input_bytes, const char *mode = nullptr) {
+        std::string fields;
+        if (input_bytes != EVENT_BYTES_UNKNOWN) fields += u64_field("inputBytes", input_bytes);
+        if (mode) fields += string_field("mode", mode);
+        emit("job-start", fields);
+    }
+
+    void stage_start(const char *stage, uint64_t total_bytes = EVENT_BYTES_UNKNOWN,
+                     const std::string &extra = std::string()) {
+        std::string fields = string_field("stage", stage);
+        if (total_bytes != EVENT_BYTES_UNKNOWN) fields += u64_field("totalBytes", total_bytes);
+        fields += extra;
+        emit("stage-start", fields);
+    }
+
+    void progress(const char *stage, uint64_t done_bytes, uint64_t total_bytes) {
+        std::string fields = string_field("stage", stage) + u64_field("doneBytes", done_bytes);
+        if (total_bytes != EVENT_BYTES_UNKNOWN) fields += u64_field("totalBytes", total_bytes);
+        emit("progress", fields);
+    }
+
+    void stage_end(const char *stage, bool ok, uint64_t done_bytes, uint64_t total_bytes,
+                   const std::string &extra = std::string()) {
+        std::string fields = string_field("stage", stage);
+        fields += ok ? ",\"ok\":true" : ",\"ok\":false";
+        if (done_bytes != EVENT_BYTES_UNKNOWN) fields += u64_field("doneBytes", done_bytes);
+        if (total_bytes != EVENT_BYTES_UNKNOWN) fields += u64_field("totalBytes", total_bytes);
+        fields += extra;
+        emit("stage-end", fields);
+    }
+
+    void result(const std::string &result_fields) {
+        emit("result", "," + result_fields);
+    }
+
+    void error(const std::string &message, const char *stage = nullptr) {
+        std::string fields;
+        if (stage) fields += string_field("stage", stage);
+        fields += string_field("message", message);
+        emit("error", fields);
+    }
+};
+
+inline ProgressEvents &progress_events() {
+    static ProgressEvents events;
+    return events;
+}
+
+inline bool cli_requests_events(int argc, char **argv) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]) == "--events") return true;
+    }
+    return false;
+}
+
+inline void report_cli_error(const std::string &message, const char *stage = nullptr) {
+    if (progress_events().enabled) progress_events().error(message, stage);
+    else std::fprintf(stderr, "pipr: %s\n", message.c_str());
+}
+
+// Coalesce noisy write/read syscalls without ever interpolating.  Intermediate
+// events are exact cumulative snapshots; the terminal byte count is carried by
+// stage-end rather than duplicated as a final progress line.
+struct EventProgressReporter {
+    const char *stage = "";
+    uint64_t last_done = 0;
+    std::chrono::steady_clock::time_point last_emit = std::chrono::steady_clock::now();
+
+    explicit EventProgressReporter(const char *stage_name) : stage(stage_name) {}
+
+    void operator()(uint64_t done, uint64_t total) {
+        if (!progress_events().enabled || done == last_done) return;
+        if (total != EVENT_BYTES_UNKNOWN && done == total) return;
+        const auto now = std::chrono::steady_clock::now();
+        const bool enough_bytes = done - last_done >= (uint64_t)1024 * 1024;
+        const bool enough_time = std::chrono::duration<double>(now - last_emit).count() >= 0.1;
+        if (!enough_bytes && !enough_time) return;
+        progress_events().progress(stage, done, total);
+        last_done = done;
+        last_emit = now;
+    }
+
+    ByteProgressCallback callback() {
+        if (!progress_events().enabled) return ByteProgressCallback();
+        return [this](uint64_t done, uint64_t total) { (*this)(done, total); };
+    }
+};
+
+inline uint64_t file_size_or_unknown(const std::string &path) {
+    if (path == "-") return EVENT_BYTES_UNKNOWN;
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(fs::path(path), ec);
+    return ec || size > UINT64_MAX ? EVENT_BYTES_UNKNOWN : (uint64_t)size;
+}
+
+inline uint64_t solid_output_size_or_unknown(const std::vector<uint8_t> &stream) {
+    pipr_solid::ParseResult parsed = pipr_solid::parse_manifest(stream.data(), stream.size());
+    if (!parsed.ok) return EVENT_BYTES_UNKNOWN;
+    uint64_t total = 0;
+    for (const pipr_solid::Entry &e : parsed.manifest.entries) {
+        if (e.type != pipr_solid::EntryType::File) continue;
+        if (UINT64_MAX - total < e.size) return EVENT_BYTES_UNKNOWN;
+        total += e.size;
+    }
+    return total;
+}
+
+inline EncodedPayload encode_store_backend_impl(Mode mode, const std::vector<uint8_t> &input) {
     EncodedPayload out;
     if (mode == Mode::Swift) {
         out.bytes = pipr_lcm::store(input.data(), input.size());
@@ -865,6 +1029,17 @@ inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t>
     }
     out.bytes.insert(out.bytes.end(), input.begin(), input.end());
     out.ok = true;
+    return out;
+}
+
+inline EncodedPayload encode_store_backend(Mode mode, const std::vector<uint8_t> &input) {
+    const std::string mode_field = ProgressEvents::string_field("mode", mode_name(mode));
+    progress_events().stage_start("backend-store", (uint64_t)input.size(), mode_field);
+    EncodedPayload out = encode_store_backend_impl(mode, input);
+    std::string end_extra = mode_field;
+    if (out.ok) end_extra += ProgressEvents::u64_field("outputBytes", (uint64_t)out.bytes.size());
+    progress_events().stage_end("backend-store", out.ok, out.ok ? (uint64_t)input.size() : EVENT_BYTES_UNKNOWN,
+                                (uint64_t)input.size(), end_extra);
     return out;
 }
 
@@ -981,7 +1156,7 @@ inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw) {
     return Mode::Fast;
 }
 
-inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &input, int threads) {
+inline EncodedPayload encode_backend_impl(Mode mode, const std::vector<uint8_t> &input, int threads) {
     EncodedPayload out;
     try {
         if (mode == Mode::Swift) {
@@ -1057,7 +1232,53 @@ inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &inpu
     return out;
 }
 
-inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_t size, int threads) {
+// Several experimental backends still write legacy plain-text diagnostics
+// directly to stderr when handed corrupt input.  In --events mode stderr is a
+// machine-readable event stream, so silence those leaf diagnostics only for
+// the synchronous backend call; v2 emits its own structured error afterwards.
+class BackendStderrSilencer {
+public:
+    explicit BackendStderrSilencer(bool active) {
+        if (!active) return;
+        std::fflush(stderr);
+        saved_fd_ = ::dup(STDERR_FILENO);
+        if (saved_fd_ < 0) return;
+        const int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull < 0 || ::dup2(devnull, STDERR_FILENO) < 0) {
+            if (devnull >= 0) ::close(devnull);
+            ::close(saved_fd_);
+            saved_fd_ = -1;
+            return;
+        }
+        ::close(devnull);
+    }
+    BackendStderrSilencer(const BackendStderrSilencer &) = delete;
+    BackendStderrSilencer &operator=(const BackendStderrSilencer &) = delete;
+    ~BackendStderrSilencer() {
+        if (saved_fd_ < 0) return;
+        std::fflush(stderr);
+        if (::dup2(saved_fd_, STDERR_FILENO) >= 0) ::close(saved_fd_);
+    }
+private:
+    int saved_fd_ = -1;
+};
+
+inline EncodedPayload encode_backend(Mode mode, const std::vector<uint8_t> &input, int threads) {
+    const std::string mode_field = ProgressEvents::string_field("mode", mode_name(mode));
+    progress_events().stage_start("backend-compress", (uint64_t)input.size(), mode_field);
+    EncodedPayload out;
+    {
+        const BackendStderrSilencer stderr_silencer(progress_events().enabled);
+        out = encode_backend_impl(mode, input, threads);
+    }
+    std::string end_extra = mode_field;
+    if (out.ok) end_extra += ProgressEvents::u64_field("outputBytes", (uint64_t)out.bytes.size());
+    progress_events().stage_end("backend-compress", out.ok, out.ok ? (uint64_t)input.size() : EVENT_BYTES_UNKNOWN,
+                                (uint64_t)input.size(), end_extra);
+    return out;
+}
+
+inline EncodedPayload decode_backend_impl(Backend backend, const uint8_t *data, size_t size, int threads) {
     EncodedPayload out;
     try {
         if (backend == Backend::Swift) {
@@ -1122,6 +1343,21 @@ inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_
     } catch (...) {
         out.error = "unknown backend decompression exception";
     }
+    return out;
+}
+
+inline EncodedPayload decode_backend(Backend backend, const uint8_t *data, size_t size, int threads) {
+    const std::string backend_field = ProgressEvents::string_field("backend", backend_name(backend));
+    progress_events().stage_start("backend-decompress", (uint64_t)size, backend_field);
+    EncodedPayload out;
+    {
+        const BackendStderrSilencer stderr_silencer(progress_events().enabled);
+        out = decode_backend_impl(backend, data, size, threads);
+    }
+    std::string end_extra = backend_field;
+    if (out.ok) end_extra += ProgressEvents::u64_field("outputBytes", (uint64_t)out.bytes.size());
+    progress_events().stage_end("backend-decompress", out.ok, out.ok ? (uint64_t)size : EVENT_BYTES_UNKNOWN,
+                                (uint64_t)size, end_extra);
     return out;
 }
 
@@ -1306,17 +1542,31 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
 
     std::vector<uint8_t> raw;
     if (out.info.filters && out.info.filter_meta_size == 4 && std::memcmp(meta, "WRTF", 4) == 0) {
+        const std::string kind_field = ProgressEvents::string_field("kind", "wrt");
+        progress_events().stage_start("filter-invert", (uint64_t)decoded.bytes.size(), kind_field);
         if (!pipr_wrt::inverse(decoded.bytes, raw, std::max(1, threads))) {
+            progress_events().stage_end("filter-invert", false, EVENT_BYTES_UNKNOWN,
+                                        (uint64_t)decoded.bytes.size(), kind_field);
             out.error = "WRT text transform inversion failed";
             return out;
         }
+        progress_events().stage_end("filter-invert", true, (uint64_t)decoded.bytes.size(),
+                                    (uint64_t)decoded.bytes.size(),
+                                    kind_field + ProgressEvents::u64_field("outputBytes", (uint64_t)raw.size()));
         dtt.mark("dec-wrt-inverse");
     } else if (out.info.filters) {
+        const std::string kind_field = ProgressEvents::string_field("kind", "reversible");
+        progress_events().stage_start("filter-invert", (uint64_t)decoded.bytes.size(), kind_field);
         if (!pipr_filters::invert(decoded.bytes.data(), decoded.bytes.size(), meta,
                                   (size_t)out.info.filter_meta_size, raw)) {
+            progress_events().stage_end("filter-invert", false, EVENT_BYTES_UNKNOWN,
+                                        (uint64_t)decoded.bytes.size(), kind_field);
             out.error = "reversible filter inversion failed";
             return out;
         }
+        progress_events().stage_end("filter-invert", true, (uint64_t)decoded.bytes.size(),
+                                    (uint64_t)decoded.bytes.size(),
+                                    kind_field + ProgressEvents::u64_field("outputBytes", (uint64_t)raw.size()));
     } else {
         raw = std::move(decoded.bytes);
     }
@@ -1327,16 +1577,20 @@ inline DecodedArchive decode_archive(const std::vector<uint8_t> &archive, int th
 
     std::array<uint8_t, 32> sha{};
     uint32_t crc = 0;
-    hash_memory(raw, sha, crc, threads > 1);
+    progress_events().stage_start("verify-hash", (uint64_t)raw.size());
+    EventProgressReporter verify_progress("verify-hash");
+    hash_memory(raw, sha, crc, threads > 1, verify_progress.callback());
     dtt.mark("dec-hash");
+    bool verification_ok = true;
     if (crc != out.info.raw_crc32) {
         out.error = "CRC-32 mismatch: archive integrity check failed";
-        return out;
-    }
-    if (sha != out.info.raw_sha256) {
+        verification_ok = false;
+    } else if (sha != out.info.raw_sha256) {
         out.error = "SHA-256 mismatch: archive integrity check failed";
-        return out;
+        verification_ok = false;
     }
+    progress_events().stage_end("verify-hash", verification_ok, (uint64_t)raw.size(), (uint64_t)raw.size());
+    if (!verification_ok) return out;
 
     out.raw = std::move(raw);
     out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1391,7 +1645,10 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         info.raw_sha256 = *precomputed_sha;
         info.raw_crc32 = *precomputed_crc;
     } else {
-        hash_memory(raw, info.raw_sha256, info.raw_crc32);
+        progress_events().stage_start("hash", (uint64_t)raw.size());
+        EventProgressReporter hash_progress("hash");
+        hash_memory(raw, info.raw_sha256, info.raw_crc32, false, hash_progress.callback());
+        progress_events().stage_end("hash", true, (uint64_t)raw.size(), (uint64_t)raw.size());
     }
     StageTimer stt;
     stt.mark("enc-hash");
@@ -1426,7 +1683,10 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
 
     if (!split_store_lane && enable_filters && !solid && fast_large_filter_gate(raw.data(), raw.size())) {
         pipr_filters::Options fopt;
+        progress_events().stage_start("filter-apply", (uint64_t)raw.size());
         pipr_filters::ApplyResult filtered = pipr_filters::apply(raw, fopt);
+        progress_events().stage_end("filter-apply", true, (uint64_t)raw.size(), (uint64_t)raw.size(),
+                                    ProgressEvents::u64_field("outputBytes", (uint64_t)filtered.data.size()));
         if (filtered.active()) {
             const uint64_t touched_bytes =
                 (uint64_t)filtered.stats.base64_encoded_bytes +
@@ -1508,7 +1768,10 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         wopt.threads = std::max(1, threads);
         std::vector<uint8_t> wbuf;
         pipr_wrt::Stats wst;
+        progress_events().stage_start("wrt-forward", (uint64_t)raw.size());
         pipr_wrt::forward(raw, wbuf, wopt, &wst);
+        progress_events().stage_end("wrt-forward", true, (uint64_t)raw.size(), (uint64_t)raw.size(),
+                                    ProgressEvents::u64_field("outputBytes", (uint64_t)wbuf.size()));
         stt.mark("enc-wrt-forward");
         if (!wst.bypass) {
             // Large inputs: a prefix trial decides whether the full raw-path
@@ -1657,6 +1920,7 @@ struct CliOptions {
     bool stdout_output = false;
     bool unique_output = false;
     bool json_output = false;
+    bool events = false;
     bool help = false;
 };
 
@@ -1693,6 +1957,7 @@ inline void usage(const char *argv0) {
         "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
         "      --unique          choose a non-conflicting default extraction output name\n"
         "      --json            print a machine-readable result object to stdout\n"
+        "      --events          emit newline-delimited JSON events to stderr (machine diagnostics)\n"
         "  -q, --quiet           suppress non-error status output on stderr\n"
         "  -h, --help            show this help\n"
         "\n"
@@ -1701,7 +1966,8 @@ inline void usage(const char *argv0) {
         "in 1 MiB chunks with a 256 MiB safety bound.  Outputs are not overwritten\n"
         "unless -f/--force or --unique is given.  Archives are self-describing PPR2 files: decode\n"
         "auto-selects backend, solid/single extraction, inverse filters, and verifies\n"
-        "SHA-256 + CRC-32.\n",
+        "SHA-256 + CRC-32.  An output name ending in .zip creates a ZIP32 archive;\n"
+        "ZIP output uses deflate and maps fast/auto/smallest to speed/size presets.\n",
         argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
@@ -1761,6 +2027,7 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
     else if (a == "-c" || a == "--stdout") opt.stdout_output = true;
     else if (a == "--unique") opt.unique_output = true;
     else if (a == "--json") opt.json_output = true;
+    else if (a == "--events") opt.events = true;
     else if (a == "-h" || a == "--help") opt.help = true;
     else return true;
     matched = true;
@@ -1815,18 +2082,30 @@ inline std::string absolute_json_path(const std::string &path) {
     return ec ? path : absolute.lexically_normal().string();
 }
 
-inline void print_json_result(const char *operation, const std::vector<std::string> &outputs,
-                              uint64_t input_bytes, uint64_t output_bytes, double seconds) {
-    std::printf("{\"v\":1,\"operation\":\"%s\",\"outputs\":[", operation);
+inline std::string machine_result_fields(const char *operation, const std::vector<std::string> &outputs,
+                                         uint64_t input_bytes, uint64_t output_bytes, double seconds) {
+    std::string fields = std::string("\"operation\":\"") + json_escape(operation) + "\",\"outputs\":[";
     for (size_t i = 0; i < outputs.size(); ++i) {
-        if (i) std::printf(",");
-        std::printf("\"%s\"", json_escape(absolute_json_path(outputs[i])).c_str());
+        if (i) fields.push_back(',');
+        fields += "\"" + json_escape(absolute_json_path(outputs[i])) + "\"";
     }
-    std::printf("],\"inputBytes\":%llu,\"outputBytes\":%llu,\"seconds\":%.6f}\n",
-                (unsigned long long)input_bytes, (unsigned long long)output_bytes, seconds);
+    char numbers[160];
+    std::snprintf(numbers, sizeof(numbers), "],\"inputBytes\":%llu,\"outputBytes\":%llu,\"seconds\":%.6f",
+                  (unsigned long long)input_bytes, (unsigned long long)output_bytes, seconds);
+    fields += numbers;
+    return fields;
+}
+
+inline void report_machine_result(bool print_stdout, const char *operation,
+                                  const std::vector<std::string> &outputs,
+                                  uint64_t input_bytes, uint64_t output_bytes, double seconds) {
+    const std::string fields = machine_result_fields(operation, outputs, input_bytes, output_bytes, seconds);
+    if (print_stdout) std::printf("{\"v\":1,%s}\n", fields.c_str());
+    progress_events().result(fields);
 }
 
 inline int cmd_compress(int argc, char **argv) {
+    progress_events().configure(cli_requests_events(argc, argv), "compress");
     CliOptions opt;
     std::vector<std::string> positional;
     std::string output;
@@ -1836,11 +2115,11 @@ inline int cmd_compress(int argc, char **argv) {
         const std::string a = argv[i];
         if (a == "-o" || a == "--output") {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "pipr: missing value for %s\n", a.c_str());
+                report_cli_error("missing value for " + a);
                 return 2;
             }
             if (output_option) {
-                std::fprintf(stderr, "pipr: output specified more than once\n");
+                report_cli_error("output specified more than once");
                 return 2;
             }
             output_option = true;
@@ -1850,15 +2129,16 @@ inline int cmd_compress(int argc, char **argv) {
         if (is_option_token(a)) {
             bool matched = false;
             if (!parse_common_option(i, argc, argv, opt, error, matched)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                report_cli_error(error);
                 return 2;
             }
             if (matched) continue;
-            std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
+            report_cli_error("unknown option " + a);
             return 2;
         }
         positional.push_back(a);
     }
+    if (opt.events) opt.quiet = true;
     if (opt.help) {
         usage(argv[0]);
         return 0;
@@ -1866,18 +2146,18 @@ inline int cmd_compress(int argc, char **argv) {
 
     if (opt.stdout_output) {
         if (output_option) {
-            std::fprintf(stderr, "pipr: cannot combine -c/--stdout with -o/--output\n");
+            report_cli_error("cannot combine -c/--stdout with -o/--output");
             return 2;
         }
         output = "-";
     } else if (!output_option) {
         if (positional.empty()) {
-            std::fprintf(stderr, "pipr: compress requires at least one input\n");
+            report_cli_error("compress requires at least one input");
             return 2;
         }
         if (positional.size() == 1) {
             if (positional[0] == "-") {
-                std::fprintf(stderr, "pipr: stdin compression requires an explicit output path or '-'\n");
+                report_cli_error("stdin compression requires an explicit output path or '-'");
                 return 2;
             }
             output = positional[0] + ".pipr";
@@ -1887,22 +2167,22 @@ inline int cmd_compress(int argc, char **argv) {
         }
     }
     if (positional.empty()) {
-        std::fprintf(stderr, "pipr: no input paths\n");
+        report_cli_error("no input paths");
         return 2;
     }
     if (output.empty()) {
-        std::fprintf(stderr, "pipr: empty output path\n");
+        report_cli_error("empty output path");
         return 2;
     }
 
     const bool output_stdout = output == "-";
     if (opt.json_output && output_stdout) {
-        std::fprintf(stderr, "pipr: cannot combine --json with binary stdout output\n");
+        report_cli_error("cannot combine --json with binary stdout output");
         return 2;
     }
     const size_t stdin_inputs = (size_t)std::count(positional.begin(), positional.end(), "-");
     if (stdin_inputs > 1 || (stdin_inputs == 1 && positional.size() != 1)) {
-        std::fprintf(stderr, "pipr: stdin input '-' cannot be combined with other input paths\n");
+        report_cli_error("stdin input '-' cannot be combined with other input paths");
         return 2;
     }
     const bool input_stdin = stdin_inputs == 1;
@@ -1911,13 +2191,13 @@ inline int cmd_compress(int argc, char **argv) {
         const fs::path output_absolute = fs::absolute(output).lexically_normal();
         for (const std::string &input : positional) {
             if (input != "-" && fs::absolute(input).lexically_normal() == output_absolute) {
-                std::fprintf(stderr, "pipr: refusing to use an input file as its own output\n");
+                report_cli_error("refusing to use an input file as its own output");
                 return 1;
             }
         }
     }
     if (!output_stdout && !validate_output_target(output, opt.force, error)) {
-        std::fprintf(stderr, "pipr: %s\n", error.c_str());
+        report_cli_error(error);
         return 1;
     }
 
@@ -1930,7 +2210,7 @@ inline int cmd_compress(int argc, char **argv) {
             fs::path p(s);
             bool is_file = false, is_dir = false;
             if (!path_is_regular_file_no_symlink(p, is_file, is_dir, error)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                report_cli_error(error);
                 return 1;
             }
             any_directory = any_directory || is_dir;
@@ -1939,6 +2219,58 @@ inline int cmd_compress(int argc, char **argv) {
     }
 
     const bool solid = !input_stdin && (any_directory || any_multi);
+    uint64_t job_input_bytes = EVENT_BYTES_UNKNOWN;
+    if (!input_stdin && !any_directory) {
+        uint64_t total = 0;
+        bool known = true;
+        for (const fs::path &input : inputs) {
+            const uint64_t size = file_size_or_unknown(input.string());
+            if (size == EVENT_BYTES_UNKNOWN || UINT64_MAX - total < size) {
+                known = false;
+                break;
+            }
+            total += size;
+        }
+        if (known) job_input_bytes = total;
+    }
+    progress_events().job_start(job_input_bytes, mode_name(opt.mode));
+
+    if (!output_stdout && ends_with_case_insensitive(output, ".zip")) {
+        if (input_stdin) {
+            report_cli_error("ZIP creation requires filesystem input paths");
+            return 1;
+        }
+        pipr_zip_write::WriteOptions zip_options;
+        zip_options.overwrite_output = opt.force;
+        zip_options.name_collision_policy = pipr_zip_write::NameCollisionPolicy::make_unique;
+        if (opt.mode == Mode::Fast) zip_options.compression = pipr_zip_write::CompressionPreset::fast;
+        else if (opt.mode == Mode::Smallest || opt.mode == Mode::Balanced || opt.mode == Mode::Ultra || opt.mode == Mode::Max)
+            zip_options.compression = pipr_zip_write::CompressionPreset::smallest;
+        else zip_options.compression = pipr_zip_write::CompressionPreset::automatic;
+
+        progress_events().stage_start("zip-write");
+        EventProgressReporter zip_progress("zip-write");
+        zip_options.progress = zip_progress.callback();
+        const auto zip_t0 = std::chrono::steady_clock::now();
+        pipr_zip_write::WriteResult zr = pipr_zip_write::write(positional, output, zip_options);
+        const double zip_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - zip_t0).count();
+        if (!zr.ok) {
+            progress_events().stage_end("zip-write", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            report_cli_error("ZIP creation failed: " + zr.error, "zip-write");
+            return 1;
+        }
+        progress_events().stage_end("zip-write", true, zr.uncompressed_bytes, zr.uncompressed_bytes,
+                                    ProgressEvents::u64_field("outputBytes", zr.output_bytes));
+        report_machine_result(opt.json_output, "compress", {zr.output_path}, zr.uncompressed_bytes, zr.output_bytes, zip_seconds);
+        if (!opt.quiet) {
+            std::fprintf(stderr, "pipr: wrote ZIP output=%s\n", zr.output_path.c_str());
+            std::fprintf(stderr, "  input=%llu files, %llu dirs, %llu bytes  output=%llu bytes  time=%.3fs\n",
+                         (unsigned long long)zr.files, (unsigned long long)zr.directories,
+                         (unsigned long long)zr.uncompressed_bytes, (unsigned long long)zr.output_bytes, zip_seconds);
+        }
+        return 0;
+    }
+
     const std::string single_input_name = (!input_stdin && inputs.size() == 1) ? stored_input_name(inputs[0]) : std::string();
     std::vector<uint8_t> raw;
     size_t file_count = 0;
@@ -1949,31 +2281,50 @@ inline int cmd_compress(int argc, char **argv) {
     uint32_t input_crc = 0;
     bool have_input_hash = false;
     if (input_stdin) {
-        if (!read_stdin_bounded(raw, error)) {
-            std::fprintf(stderr, "pipr: %s\n", error.c_str());
+        progress_events().stage_start("input-read");
+        EventProgressReporter input_progress("input-read");
+        if (!read_stdin_bounded(raw, error, input_progress.callback())) {
+            progress_events().stage_end("input-read", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            report_cli_error(error, "input-read");
             return 1;
         }
+        progress_events().stage_end("input-read", true, (uint64_t)raw.size(), (uint64_t)raw.size());
         file_count = 1;
     } else if (solid) {
+        progress_events().stage_start("solid-pack");
+        EventProgressReporter pack_progress("solid-pack");
         pipr_solid::PackOptions solid_options;
         solid_options.per_file_filters = !opt.no_filter;
+        solid_options.progress = pack_progress.callback();
         pipr_solid::PackResult packed = pipr_solid::pack_inputs(inputs, solid_options);
         if (!packed.ok) {
-            std::fprintf(stderr, "pipr: solid packing failed: %s\n", packed.error.c_str());
+            progress_events().stage_end("solid-pack", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            report_cli_error("solid packing failed: " + packed.error, "solid-pack");
             return 1;
         }
+        uint64_t solid_input_bytes = 0;
+        for (const pipr_solid::Entry &e : packed.manifest.entries) {
+            if (e.type == pipr_solid::EntryType::File) solid_input_bytes += e.size;
+        }
+        progress_events().stage_end("solid-pack", true, solid_input_bytes, solid_input_bytes,
+                                    ProgressEvents::u64_field("outputBytes", (uint64_t)packed.stream.size()));
         solid_bypass_size = packed.manifest.bypass_size;
         solid_filtered_files = packed.manifest.filtered_files;
         raw = std::move(packed.stream);
         file_count = packed.manifest.file_count;
         dir_count = packed.manifest.directory_count;
     } else {
+        const uint64_t input_total = file_size_or_unknown(inputs[0].string());
+        progress_events().stage_start("input-read-hash", input_total);
+        EventProgressReporter input_progress("input-read-hash");
         pipr_solid::Sha256 sha;
         pipr_solid::Crc32 crc;
-        if (!read_file_streaming(inputs[0], raw, &sha, &crc, error)) {
-            std::fprintf(stderr, "pipr: %s\n", error.c_str());
+        if (!read_file_streaming(inputs[0], raw, &sha, &crc, error, input_progress.callback())) {
+            progress_events().stage_end("input-read-hash", false, EVENT_BYTES_UNKNOWN, input_total);
+            report_cli_error(error, "input-read-hash");
             return 1;
         }
+        progress_events().stage_end("input-read-hash", true, (uint64_t)raw.size(), (uint64_t)raw.size());
         input_sha = sha.final();
         input_crc = crc.value();
         have_input_hash = true;
@@ -1992,33 +2343,38 @@ inline int cmd_compress(int argc, char **argv) {
                                 have_input_hash ? &input_sha : nullptr,
                                 have_input_hash ? &input_crc : nullptr,
                                 single_input_name.empty() ? nullptr : &single_input_name)) {
-        std::fprintf(stderr, "pipr: compression failed: %s\n", error.c_str());
+        report_cli_error("compression failed: " + error);
         return 1;
     }
     st.file_count = file_count;
     st.directory_count = dir_count;
     if (solid && !opt.no_filter && solid_filtered_files) st.filters = true;
+    progress_events().stage_start("output-write", (uint64_t)archive.size());
+    EventProgressReporter write_progress("output-write");
+    bool write_ok = false;
     if (output_stdout) {
-        if (!write_stdout_bytes(archive, error)) {
-            std::fprintf(stderr, "pipr: %s\n", error.c_str());
-            return 1;
-        }
-    } else if (!write_file(output, archive, error, opt.force)) {
-        std::fprintf(stderr, "pipr: %s\n", error.c_str());
+        write_ok = write_stdout_bytes(archive, error, write_progress.callback());
+    } else {
+        write_ok = write_file(output, archive, error, opt.force, write_progress.callback());
+    }
+    if (!write_ok) {
+        progress_events().stage_end("output-write", false, EVENT_BYTES_UNKNOWN, (uint64_t)archive.size());
+        report_cli_error(error, "output-write");
         return 1;
     }
-    if (opt.json_output) {
-        uint64_t input_original_bytes = raw.size();
-        if (solid) {
-            input_original_bytes = 0;
-            pipr_solid::ParseResult packed_parse = pipr_solid::parse_manifest(raw.data(), raw.size());
-            if (packed_parse.ok) {
-                for (const pipr_solid::Entry &e : packed_parse.manifest.entries) input_original_bytes += e.size;
-            }
+    progress_events().stage_end("output-write", true, (uint64_t)archive.size(), (uint64_t)archive.size());
+
+    uint64_t input_original_bytes = raw.size();
+    if (solid) {
+        input_original_bytes = 0;
+        pipr_solid::ParseResult packed_parse = pipr_solid::parse_manifest(raw.data(), raw.size());
+        if (packed_parse.ok) {
+            for (const pipr_solid::Entry &e : packed_parse.manifest.entries) input_original_bytes += e.size;
         }
-        print_json_result("compress", output_stdout ? std::vector<std::string>() : std::vector<std::string>{output},
-                          input_original_bytes, archive.size(), st.seconds);
     }
+    report_machine_result(opt.json_output, "compress",
+                          output_stdout ? std::vector<std::string>() : std::vector<std::string>{output},
+                          input_original_bytes, archive.size(), st.seconds);
     if (!opt.quiet) print_compress_summary(st, output_stdout ? "<stdout>" : output);
     return 0;
 }
@@ -2027,15 +2383,21 @@ inline bool load_and_decode(const std::string &archive_path, int threads,
                             std::vector<uint8_t> &archive, DecodedArchive &decoded) {
     std::string error;
     const bool stdin_archive = archive_path == "-";
+    const uint64_t archive_total = file_size_or_unknown(archive_path);
+    progress_events().stage_start("archive-read", archive_total);
+    EventProgressReporter archive_progress("archive-read");
+    bool read_ok = false;
     if (stdin_archive) {
-        if (!read_stdin_bounded(archive, error)) {
-            decoded.error = error;
-            return false;
-        }
-    } else if (!read_file(archive_path, archive, error)) {
+        read_ok = read_stdin_bounded(archive, error, archive_progress.callback());
+    } else {
+        read_ok = read_file_streaming(archive_path, archive, nullptr, nullptr, error, archive_progress.callback());
+    }
+    if (!read_ok) {
+        progress_events().stage_end("archive-read", false, EVENT_BYTES_UNKNOWN, archive_total);
         decoded.error = error;
         return false;
     }
+    progress_events().stage_end("archive-read", true, (uint64_t)archive.size(), (uint64_t)archive.size());
     decoded = decode_archive(archive, threads);
     return decoded.ok;
 }
@@ -2056,6 +2418,7 @@ inline bool looks_like_zip_file(const std::string &path) {
 }
 
 inline int cmd_decode(int argc, char **argv) {
+    progress_events().configure(cli_requests_events(argc, argv), "extract");
     CliOptions opt;
     std::vector<std::string> positional;
     std::string error;
@@ -2064,15 +2427,16 @@ inline int cmd_decode(int argc, char **argv) {
         if (is_option_token(a)) {
             bool matched = false;
             if (!parse_common_option(i, argc, argv, opt, error, matched)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                report_cli_error(error);
                 return 2;
             }
             if (matched) continue;
-            std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
+            report_cli_error("unknown option " + a);
             return 2;
         }
         positional.push_back(a);
     }
+    if (opt.events) opt.quiet = true;
     if (opt.help) {
         usage(argv[0]);
         return 0;
@@ -2084,7 +2448,7 @@ inline int cmd_decode(int argc, char **argv) {
     const bool zip_input = !positional.empty() && positional[0] != "-" && looks_like_zip_file(positional[0]);
     if (opt.stdout_output) {
         if (positional.size() != 1) {
-            std::fprintf(stderr, "pipr: -c/--stdout decode requires exactly one archive argument\n");
+            report_cli_error("-c/--stdout decode requires exactly one archive argument");
             return 2;
         }
         archive_path = positional[0];
@@ -2096,12 +2460,12 @@ inline int cmd_decode(int argc, char **argv) {
         } else {
             const std::string suffix = ".pipr";
             if (archive_path == "-" || !ends_with_case_insensitive(archive_path, suffix)) {
-                std::fprintf(stderr, "pipr: decode requires <archive.pipr> and <output-path> unless the archive name ends in .pipr\n");
+                report_cli_error("decode requires <archive.pipr> and <output-path> unless the archive name ends in .pipr");
                 return 2;
             }
             output = archive_path.substr(0, archive_path.size() - suffix.size());
             if (output.empty()) {
-                std::fprintf(stderr, "pipr: cannot derive default output path from %s\n", archive_path.c_str());
+                report_cli_error("cannot derive default output path from " + archive_path);
                 return 2;
             }
             output_default = true;
@@ -2110,34 +2474,39 @@ inline int cmd_decode(int argc, char **argv) {
         archive_path = positional[0];
         output = positional[1];
     } else {
-        std::fprintf(stderr, "pipr: decode requires <archive.pipr> and optional <output-path>\n");
+        report_cli_error("decode requires <archive.pipr> and optional <output-path>");
         return 2;
     }
 
     const bool output_stdout = output == "-";
     if (opt.json_output && output_stdout) {
-        std::fprintf(stderr, "pipr: cannot combine --json with binary stdout output\n");
+        report_cli_error("cannot combine --json with binary stdout output");
         return 2;
     }
     if (zip_input) {
         if (output_stdout) {
-            std::fprintf(stderr, "pipr: refusing to extract ZIP archives to stdout\n");
+            report_cli_error("refusing to extract ZIP archives to stdout");
             return 1;
         }
+        progress_events().job_start(file_size_or_unknown(archive_path));
         pipr_zip::ExtractOptions zip_options;
         if (!output_default) zip_options.output_root = output;
         if (opt.unique_output) zip_options.collision_policy = pipr_zip::CollisionPolicy::make_unique;
+        progress_events().stage_start("zip-extract");
+        EventProgressReporter zip_extract_progress("zip-extract");
+        zip_options.progress = zip_extract_progress.callback();
         pipr_zip::ExtractResult zr = pipr_zip::extract(archive_path, zip_options);
         if (!zr.ok) {
-            std::fprintf(stderr, "pipr: ZIP extraction refused/failed: %s\n", zr.error.c_str());
+            progress_events().stage_end("zip-extract", false, EVENT_BYTES_UNKNOWN, EVENT_BYTES_UNKNOWN);
+            report_cli_error("ZIP extraction refused/failed: " + zr.error, "zip-extract");
             return 1;
         }
-        if (opt.json_output) {
-            std::error_code zip_size_ec;
-            const uintmax_t zip_input_size = fs::file_size(archive_path, zip_size_ec);
-            print_json_result("extract", {zr.output_root}, zip_size_ec ? 0 : (uint64_t)zip_input_size,
+        progress_events().stage_end("zip-extract", true, zr.uncompressed_bytes, zr.uncompressed_bytes);
+        std::error_code zip_size_ec;
+        const uintmax_t zip_input_size = fs::file_size(archive_path, zip_size_ec);
+        report_machine_result(opt.json_output, "extract", {zr.output_root},
+                              zip_size_ec ? 0 : (uint64_t)zip_input_size,
                               zr.uncompressed_bytes, 0.0);
-        }
         if (!opt.quiet) {
             std::fprintf(stderr, "pipr: extracted ZIP output=%s\n", zr.output_root.c_str());
             std::fprintf(stderr, "  extracted=%llu files, %llu directories, %llu bytes\n",
@@ -2146,11 +2515,12 @@ inline int cmd_decode(int argc, char **argv) {
         }
         return 0;
     }
+    progress_events().job_start(file_size_or_unknown(archive_path));
     std::vector<uint8_t> archive;
     DecodedArchive dec;
     int threads = opt.threads ? opt.threads : auto_decode_threads();
     if (!load_and_decode(archive_path, threads, archive, dec)) {
-        std::fprintf(stderr, "pipr: decode failed: %s\n", dec.error.c_str());
+        report_cli_error("decode failed: " + dec.error);
         return 1;
     }
 
@@ -2161,50 +2531,59 @@ inline int cmd_decode(int argc, char **argv) {
     if (output_default && !opt.force && (opt.unique_output || dec.info.solid)) output = unique_output_path(output).string();
     if (!output_stdout && archive_path != "-" &&
         fs::absolute(output).lexically_normal() == fs::absolute(archive_path).lexically_normal()) {
-        std::fprintf(stderr, "pipr: refusing to overwrite the input archive as its own output\n");
+        report_cli_error("refusing to overwrite the input archive as its own output");
         return 1;
     }
 
     if (dec.info.solid) {
         if (output_stdout) {
-            std::fprintf(stderr, "pipr: refusing to extract solid multi-file archive to stdout\n");
+            report_cli_error("refusing to extract solid multi-file archive to stdout");
             return 1;
         }
-        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(dec.raw.data(), dec.raw.size(), output);
+        const uint64_t extract_total = solid_output_size_or_unknown(dec.raw);
+        progress_events().stage_start("solid-extract", extract_total);
+        EventProgressReporter extract_progress("solid-extract");
+        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(
+            dec.raw.data(), dec.raw.size(), output, extract_progress.callback());
         if (!ex.ok) {
-            std::fprintf(stderr, "pipr: extraction refused/failed: %s\n", ex.error.c_str());
+            progress_events().stage_end("solid-extract", false, EVENT_BYTES_UNKNOWN, extract_total);
+            report_cli_error("extraction refused/failed: " + ex.error, "solid-extract");
             return 1;
         }
-        if (opt.json_output) {
-            print_json_result("extract", {output}, archive.size(), ex.bytes_written, dec.seconds);
-        }
+        progress_events().stage_end("solid-extract", true, ex.bytes_written, extract_total,
+                                    ProgressEvents::u64_field("files", (uint64_t)ex.files_written));
+        report_machine_result(opt.json_output, "extract", {output}, archive.size(), ex.bytes_written, dec.seconds);
         if (!opt.quiet) {
             print_decode_summary(dec, archive.size(), "extracted");
             std::fprintf(stderr, "  extracted=%zu files, %zu directories, %" PRIu64 " bytes\n",
                          ex.files_written, ex.directories_written, ex.bytes_written);
         }
     } else {
-        if (output_stdout) {
-            if (!write_stdout_bytes(dec.raw, error)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
-                return 1;
-            }
-        } else {
+        if (!output_stdout) {
             const fs::path outpath(output);
             std::error_code ec;
             if (fs::is_directory(outpath, ec)) {
-                std::fprintf(stderr, "pipr: output path is a directory; single-file archives require a file path\n");
-                return 1;
-            }
-            if (!write_file(outpath, dec.raw, error, opt.force)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                report_cli_error("output path is a directory; single-file archives require a file path");
                 return 1;
             }
         }
-        if (opt.json_output) {
-            print_json_result("extract", output_stdout ? std::vector<std::string>() : std::vector<std::string>{output},
+        progress_events().stage_start("output-write", (uint64_t)dec.raw.size());
+        EventProgressReporter write_progress("output-write");
+        bool write_ok = false;
+        if (output_stdout) {
+            write_ok = write_stdout_bytes(dec.raw, error, write_progress.callback());
+        } else {
+            write_ok = write_file(fs::path(output), dec.raw, error, opt.force, write_progress.callback());
+        }
+        if (!write_ok) {
+            progress_events().stage_end("output-write", false, EVENT_BYTES_UNKNOWN, (uint64_t)dec.raw.size());
+            report_cli_error(error, "output-write");
+            return 1;
+        }
+        progress_events().stage_end("output-write", true, (uint64_t)dec.raw.size(), (uint64_t)dec.raw.size());
+        report_machine_result(opt.json_output, "extract",
+                              output_stdout ? std::vector<std::string>() : std::vector<std::string>{output},
                               archive.size(), dec.info.raw_size, dec.seconds);
-        }
         if (!opt.quiet) print_decode_summary(dec, archive.size(), "decoded");
     }
     return 0;
@@ -2232,11 +2611,11 @@ inline int cmd_test(int argc, char **argv) {
         if (is_option_token(a)) {
             bool matched = false;
             if (!parse_common_option(i, argc, argv, opt, error, matched)) {
-                std::fprintf(stderr, "pipr: %s\n", error.c_str());
+                report_cli_error(error);
                 return 2;
             }
             if (matched) continue;
-            std::fprintf(stderr, "pipr: unknown option %s\n", a.c_str());
+            report_cli_error("unknown option " + a);
             return 2;
         }
         positional.push_back(a);
@@ -2248,6 +2627,19 @@ inline int cmd_test(int argc, char **argv) {
     if (positional.size() != 1) {
         std::fprintf(stderr, "pipr: test requires exactly one archive\n");
         return 2;
+    }
+    if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
+        pipr_zip::ZipTestResult zr = pipr_zip::test_zip(positional[0]);
+        if (!zr.ok) {
+            std::fprintf(stderr, "pipr: ZIP test failed: %s\n", zr.error.c_str());
+            return 1;
+        }
+        if (!opt.quiet) {
+            std::fprintf(stderr, "pipr: ZIP archive OK: %llu files, %llu directories, %llu bytes verified\n",
+                         (unsigned long long)zr.files, (unsigned long long)zr.directories,
+                         (unsigned long long)zr.uncompressed_bytes);
+        }
+        return 0;
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
@@ -2288,6 +2680,45 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     if (positional.size() != 1) {
         std::fprintf(stderr, "pipr: %s requires exactly one archive\n", info_mode ? "info" : "list");
         return 2;
+    }
+    if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
+        pipr_zip::ZipListResult zr = pipr_zip::list_zip(positional[0]);
+        if (!zr.ok) {
+            std::fprintf(stderr, "pipr: ZIP %s failed: %s\n", info_mode ? "info" : "list", zr.error.c_str());
+            return 1;
+        }
+        std::error_code zip_size_ec;
+        const uintmax_t zip_archive_size = fs::file_size(positional[0], zip_size_ec);
+        if (info_mode) {
+            std::printf("format=zip\n");
+            std::printf("archive_size=%llu\n", zip_size_ec ? 0ull : (unsigned long long)zip_archive_size);
+            std::printf("entries=%llu\n", (unsigned long long)zr.entry_count);
+            std::printf("files=%llu\n", (unsigned long long)zr.files);
+            std::printf("directories=%llu\n", (unsigned long long)zr.directories);
+            std::printf("compressed_member_bytes=%llu\n", (unsigned long long)zr.compressed_member_bytes);
+            std::printf("declared_uncompressed_file_bytes=%llu\n", (unsigned long long)zr.declared_uncompressed_file_bytes);
+            std::printf("strip_single_root=%s\n", zr.strip_single_root ? "yes" : "no");
+            if (!zr.single_root.empty()) std::printf("single_root=%s\n", cli_escape(zr.single_root).c_str());
+            return 0;
+        }
+        std::printf("Archive: %s\n", positional[0].c_str());
+        std::printf("  kind=zip  entries=%llu total, %llu files, %llu directories\n",
+                    (unsigned long long)zr.entry_count, (unsigned long long)zr.files,
+                    (unsigned long long)zr.directories);
+        std::printf("  compressed_members=%llu B  declared_uncompressed=%llu B\n",
+                    (unsigned long long)zr.compressed_member_bytes,
+                    (unsigned long long)zr.declared_uncompressed_file_bytes);
+        if (zr.strip_single_root && !zr.single_root.empty())
+            std::printf("  extraction_root=%s\n", cli_escape(zr.single_root).c_str());
+        std::printf("  %14s  %14s  %6s  %s\n", "size", "compressed", "type", "path");
+        for (const pipr_zip::ZipEntryMetadata &entry : zr.entries) {
+            std::printf("  %14llu  %14llu  %6s  %s\n",
+                        (unsigned long long)entry.uncompressed_size,
+                        (unsigned long long)entry.compressed_size,
+                        entry.directory ? "dir" : (entry.symlink ? "link" : "file"),
+                        cli_escape(entry.path).c_str());
+        }
+        return 0;
     }
     std::vector<uint8_t> archive;
     DecodedArchive dec;
@@ -2347,7 +2778,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
     std::printf("  %14s  %6s  %s\n", "size", "type", "path");
     for (const pipr_solid::Entry &e : parsed.manifest.entries) {
         std::printf("  %14" PRIu64 "  %6s  %s\n", e.size,
-                    e.type == pipr_solid::EntryType::File ? "file" : "dir", e.path.c_str());
+                    e.type == pipr_solid::EntryType::File ? "file" : "dir", cli_escape(e.path).c_str());
     }
     return 0;
 }
@@ -2374,10 +2805,10 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "pipr: unknown command %s (try --help)\n", cmd.c_str());
         return 2;
     } catch (const std::exception &e) {
-        std::fprintf(stderr, "pipr: fatal exception: %s\n", e.what());
+        pipr_product::report_cli_error(std::string("fatal exception: ") + e.what());
         return 1;
     } catch (...) {
-        std::fprintf(stderr, "pipr: unknown fatal exception\n");
+        pipr_product::report_cli_error("unknown fatal exception");
         return 1;
     }
 }

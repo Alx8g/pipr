@@ -5,27 +5,74 @@
 // surface used here is declared.  Link the final binary with -larchive.
 //
 // Security format decisions (documented API behavior):
+//   * The central directory is parsed directly before extraction.  Filenames are
+//     decoded deterministically in this order: strict UTF-8 when general-purpose
+//     flag bit 11 is set; a valid version-1 Info-ZIP 0x7075 Unicode path whose
+//     filename CRC matches; UTF-8 when the raw bytes are valid UTF-8; otherwise
+//     CP437 for legacy names.  A malformed strict-UTF-8 name or a CRC-matching
+//     but malformed 0x7075 path is rejected.  Stale/unknown-version 0x7075
+//     fields are ignored, as the format intends.  Central and local filename,
+//     flag, method and local-header offset metadata must agree; ambiguous
+//     duplicates are rejected.
+//   * Decoded names are validated as Unicode UTF-8.  C0/C1 control characters,
+//     NUL, empty components, "." and "..", absolute paths, drive-letter-like
+//     components and paths over 4096 bytes are rejected.  Exactly one trailing
+//     slash is accepted for entries whose ZIP type is a directory (the
+//     conventional ZIP spelling) and removed before validation.  Additional
+//     trailing slashes are rejected.
 //   * Archive member backslashes are deterministically normalized to forward
 //     slashes before validation.  libarchive already performs this transformation
 //     for some Windows-created entries before exposing a pathname, so attempting
 //     to reject only the backslashes that remain would make behavior depend on
 //     internal libarchive heuristics.  Normalizing first and then applying the
-//     strict component rules below is deterministic; traversal components created
+//     strict component rules above is deterministic; traversal components created
 //     by that normalization are still rejected.
-//   * Exactly one trailing slash is accepted for entries whose ZIP type is a
-//     directory (the conventional ZIP spelling) and removed before validation.
-//     Additional trailing slashes, empty components, "." and ".." are rejected.
-//   * Pathnames must be valid UTF-8, relative, non-empty, at most 4096 bytes, and
-//     contain no NUL or drive-letter-like component (for example "C:" or "C:x").
-//   * Symlinks, hardlinks, devices, FIFOs, sockets, encrypted entries, and unknown
-//     entry types are rejected.  Only regular files and directories are extracted.
+//   * Exact duplicate decoded paths and file/directory prefix conflicts are
+//     rejected before extraction.  Before any compressed data is decoded, the
+//     output directory tree is also materialized once in the private staging
+//     directory.  On macOS this makes case-insensitive and Unicode-normalization
+//     file collisions fail early using the real destination filesystem semantics
+//     (APFS is commonly both case-insensitive and normalization-insensitive).
+//     This is filesystem-semantics detection, not a full independent Unicode
+//     collation implementation; directory entries whose names differ only by
+//     case/normalization can still be merged by the destination filesystem when
+//     their contents do not collide.
+//   * Only compression methods 0 (stored) and 8 (deflate) are accepted.  ZIP
+//     entries with traditional encryption, strong encryption, central-directory
+//     encryption or WinZip AES method 99 are rejected before extraction.
+//   * Hardlinks, devices, FIFOs, sockets, encrypted entries, and unknown entry
+//     types are rejected.  Regular files and directories are extracted.  Symlinks
+//     are extracted only when their targets are valid UTF-8, at most 1024 bytes,
+//     relative, free of unsafe components, and cannot escape the extraction root.
+//     Because libarchive exposes symlink targets as metadata rather than a payload
+//     stream, pipr independently inflates/reads symlink members and validates
+//     their exact bytes and central-directory CRC before creating them.
 //   * Extraction happens in a random mode-0700 sibling staging directory.  The
 //     output leaf is installed with RENAME_EXCL/RENAME_SWAP on macOS only after the archive
 //     reaches EOF and every byte passes the configured limits.  Staging is removed
 //     on failure.  Entries are written through openat/mkdirat with O_NOFOLLOW.
+//     renameatx_np is a macOS-specific operation and is not implemented by every
+//     destination filesystem (notably some FAT/exFAT-style volumes); on such a
+//     volume extraction can complete in staging but final installation fails
+//     cleanly rather than falling back to a non-atomic copy.
 //   * Permission restoration keeps only owner/group/other rwx bits, strips all
 //     setuid/setgid/sticky bits, and strips group/other write bits.  ZIP uid/gid,
-//     ACLs, xattrs, and file flags are never restored.
+//     ACLs, arbitrary xattrs and file flags are never restored.
+//   * On macOS only the input ZIP's com.apple.quarantine xattr (capped at 4096
+//     bytes) is propagated to extracted regular files and directories.  xattr
+//     read/write failures never fail extraction; the first such problem is
+//     reported as a warning.  No other xattr is copied.
+//   * Before extraction, fstatvfs/statvfs space accounting on the output parent
+//     requires the central-directory declared uncompressed bytes plus a
+//     conservative slack estimate (file data rounded up to filesystem blocks,
+//     1 MiB base, 512 bytes per entry, and one filesystem block for the root
+//     plus each explicit directory).  This is a preflight heuristic, not a guarantee: filesystem
+//     compression, sparse files, metadata implementation and lying ZIP size
+//     fields can make real consumption differ.  Streaming byte limits still
+//     apply while extracting.
+//   * libarchive's AppleDouble/__MACOSX resource-fork hiding is disabled so
+//     every central-directory member is accounted for explicitly.  Resource-fork
+//     payloads are treated as ordinary bytes, never as xattrs or metadata.
 //
 // The output root represents the payload.  If every archive member is inside one
 // top-level directory, that directory name is the automatic output leaf and the
@@ -50,6 +97,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <string>
 #include <system_error>
@@ -60,10 +108,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <zlib.h>
 #if defined(__APPLE__)
 #include <sys/stdio.h>
+#include <sys/xattr.h>
 #endif
 
 #ifndef O_NOFOLLOW
@@ -85,6 +136,7 @@ struct archive_entry;
 
 struct archive *archive_read_new(void);
 int archive_read_support_format_zip_seekable(struct archive *);
+int archive_read_set_options(struct archive *, const char *);
 int archive_read_open_fd(struct archive *, int, size_t);
 int archive_read_next_header(struct archive *, struct archive_entry **);
 ssize_t archive_read_data(struct archive *, void *, size_t);
@@ -96,6 +148,7 @@ const char *archive_error_string(struct archive *);
 const char *archive_entry_pathname(struct archive_entry *);
 const char *archive_entry_pathname_utf8(struct archive_entry *);
 const char *archive_entry_hardlink(struct archive_entry *);
+const char *archive_entry_symlink(struct archive_entry *);
 mode_t archive_entry_filetype(struct archive_entry *);
 mode_t archive_entry_perm(struct archive_entry *);
 int archive_entry_perm_is_set(struct archive_entry *);
@@ -116,6 +169,10 @@ inline constexpr uint64_t kDefaultMaxFileBytes = 1ull << 30;        // 1 GiB
 inline constexpr uint64_t kDefaultMaxTotalBytes = 4ull << 30;       // 4 GiB
 inline constexpr uint64_t kDefaultMaxCompressionRatio = 1000;
 inline constexpr uint64_t kDefaultMaxDirectoryMetadataBytes = 16ull << 20;
+inline constexpr uint64_t kDefaultMaxCentralDirectoryMetadataBytes = 64ull << 20;
+inline constexpr size_t kQuarantineXattrMaxBytes = 4096;
+inline constexpr uint64_t kFreeSpaceBaseSlackBytes = 1ull << 20;
+inline constexpr uint64_t kFreeSpacePerEntrySlackBytes = 512;
 inline constexpr size_t kCopyBufferBytes = 128 * 1024;
 
 enum class CollisionPolicy {
@@ -123,6 +180,8 @@ enum class CollisionPolicy {
     make_unique,  // Try "name", then "name 2", "name 3", ... race-safely.
     overwrite     // Atomically exchange with an existing leaf, then recursively delete the old object.
 };
+
+using ExtractProgressCallback = std::function<void(uint64_t completed_bytes, uint64_t total_bytes)>;
 
 // Zero for any numeric limit disables that particular limit.  Limits are checked
 // against sizes declared in the central directory before extraction and again
@@ -135,6 +194,17 @@ struct ExtractOptions {
     uint64_t max_total_bytes = kDefaultMaxTotalBytes;
     uint64_t max_compression_ratio = kDefaultMaxCompressionRatio;
     uint64_t max_directory_metadata_bytes = kDefaultMaxDirectoryMetadataBytes;
+    // Bounds the in-memory canonical names and fixed per-entry records retained
+    // for deterministic preflight.  Zero disables this particular limit.
+    uint64_t max_central_directory_metadata_bytes = kDefaultMaxCentralDirectoryMetadataBytes;
+    // macOS only: copy only com.apple.quarantine, capped at kQuarantineXattrMaxBytes.
+    bool propagate_quarantine_xattr = true;
+    // Fail before extraction when statvfs space accounting cannot prove that the
+    // declared output bytes plus conservative slack currently fit on the output volume.
+    bool free_space_preflight = true;
+    // Exact cumulative uncompressed bytes written or validated as symlink payloads.
+    // The total is the central-directory declared file-byte total.
+    ExtractProgressCallback progress;
 };
 
 struct ExtractResult {
@@ -149,8 +219,66 @@ struct ExtractResult {
     uint64_t uncompressed_bytes = 0;
 };
 
+// Name-decoding provenance exposed by list_zip.  The values are stable API.
+enum class ZipNameEncoding {
+    utf8_flag,       // General-purpose bit 11; raw name was strict UTF-8.
+    unicode_extra,   // Valid Info-ZIP 0x7075 Unicode path replacement.
+    utf8_heuristic,  // No flag/replacement, but raw bytes were valid UTF-8.
+    cp437            // Legacy non-UTF-8 bytes decoded as CP437.
+};
+
+// Strict metadata for one archive member.  `path` is the decoded canonical
+// archive-relative path (directories have no trailing slash), not the output path
+// after single-root stripping.  Entries are reported in central-directory order.
+// This API intentionally rejects archives outside the extractor's supported
+// subset instead of acting as a forensic parser for malformed or unsupported ZIPs.
+struct ZipEntryMetadata {
+    std::string path;
+    bool directory = false;
+    bool symlink = false;
+    uint64_t uncompressed_size = 0;
+    uint64_t compressed_size = 0;
+    uint32_t crc32 = 0;
+    uint16_t compression_method = 0;  // 0 stored or 8 deflate in accepted archives.
+    uint16_t flags = 0;
+    uint16_t dos_time = 0;
+    uint16_t dos_date = 0;
+    uint8_t creator_system = 0;
+    uint32_t external_attributes = 0;
+    ZipNameEncoding name_encoding = ZipNameEncoding::cp437;
+};
+
+struct ZipListResult {
+    bool ok = false;
+    std::string error;
+    std::vector<ZipEntryMetadata> entries;
+    uint64_t entry_count = 0;
+    uint64_t files = 0;
+    uint64_t directories = 0;
+    uint64_t compressed_member_bytes = 0;
+    uint64_t declared_uncompressed_file_bytes = 0;
+    bool strip_single_root = false;
+    std::string single_root;
+};
+
+struct ZipTestResult {
+    bool ok = false;
+    std::string error;
+    uint64_t entries = 0;
+    uint64_t files = 0;
+    uint64_t directories = 0;
+    uint64_t uncompressed_bytes = 0;
+};
+
 inline ExtractResult extract(const std::string &zip_path, const ExtractOptions &options = ExtractOptions());
 inline ExtractResult extract_zip(const std::string &zip_path, const ExtractOptions &options = ExtractOptions());
+// Validate structure/metadata and return strict central-directory metadata without extracting.
+inline ZipListResult list_zip(const std::string &zip_path, const ExtractOptions &options = ExtractOptions());
+// Fully decompress every regular file and independently validate every symlink
+// payload to check sizes, CRCs and safety limits without writing output.
+// Output-dependent checks (destination existence, free space and filesystem case/normalization
+// collisions) are not part of test_zip; logical duplicate/path-conflict preflight is.
+inline ZipTestResult test_zip(const std::string &zip_path, const ExtractOptions &options = ExtractOptions());
 
 namespace detail {
 
@@ -160,13 +288,16 @@ inline constexpr int kArchiveOk = 0;
 inline constexpr int kArchiveEof = 1;
 inline constexpr mode_t kArchiveTypeRegular = 0100000;
 inline constexpr mode_t kArchiveTypeDirectory = 0040000;
+inline constexpr mode_t kArchiveTypeSymlink = 0120000;
+inline constexpr uint64_t kMaxSymlinkTargetBytes = 1024;
 inline constexpr unsigned kMaxUniqueAttempts = 10000;
 inline constexpr unsigned kMaxRemovalDepth = 4096;
 
 inline std::string quote(const std::string &s) {
     static constexpr char hex[] = "0123456789abcdef";
     std::string out("'");
-    for (const unsigned char c : s) {
+    for (const char input : s) {
+        const unsigned char c = (unsigned char)input;
         if (c == '\\' || c == '\'') {
             out.push_back('\\');
             out.push_back((char)c);
@@ -194,6 +325,12 @@ inline std::string errno_text(const std::string &what, int error_number) {
 #else
     return what + ": " + std::strerror(error_number);
 #endif
+}
+
+inline void append_warning(std::string &warning, const std::string &addition) {
+    if (addition.empty()) return;
+    if (!warning.empty()) warning += "; ";
+    warning += addition;
 }
 
 inline bool valid_utf8(const std::string &s) {
@@ -230,6 +367,97 @@ inline bool valid_utf8(const std::string &s) {
         return false;
     }
     return true;
+}
+
+// valid_utf8 must already have accepted the input.  This decoder intentionally
+// recognizes only ASCII control characters and Unicode C1 controls; filenames
+// with other Unicode semantics (including normalization differences) remain
+// valid byte strings and are handled by destination-filesystem collision checks.
+inline bool contains_unicode_control(const std::string &s) {
+    const auto *p = (const uint8_t *)s.data();
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = p[i];
+        uint32_t scalar = 0;
+        if (c < 0x80) {
+            scalar = c;
+            ++i;
+        } else if (c < 0xe0) {
+            scalar = ((uint32_t)(c & 0x1f) << 6) | (uint32_t)(p[i + 1] & 0x3f);
+            i += 2;
+        } else if (c < 0xf0) {
+            scalar = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(p[i + 1] & 0x3f) << 6) |
+                     (uint32_t)(p[i + 2] & 0x3f);
+            i += 3;
+        } else {
+            scalar = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3f) << 12) |
+                     ((uint32_t)(p[i + 2] & 0x3f) << 6) | (uint32_t)(p[i + 3] & 0x3f);
+            i += 4;
+        }
+        if (scalar <= 0x1f || (scalar >= 0x7f && scalar <= 0x9f)) return true;
+    }
+    return false;
+}
+
+inline void append_utf8(std::string &out, uint32_t scalar) {
+    if (scalar < 0x80) {
+        out.push_back((char)scalar);
+    } else if (scalar < 0x800) {
+        out.push_back((char)(0xc0 | (scalar >> 6)));
+        out.push_back((char)(0x80 | (scalar & 0x3f)));
+    } else {
+        out.push_back((char)(0xe0 | (scalar >> 12)));
+        out.push_back((char)(0x80 | ((scalar >> 6) & 0x3f)));
+        out.push_back((char)(0x80 | (scalar & 0x3f)));
+    }
+}
+
+inline constexpr std::array<uint16_t, 128> kCp437High = {
+    0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7,
+    0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5,
+    0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9,
+    0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192,
+    0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba,
+    0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+    0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510,
+    0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f,
+    0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b,
+    0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580,
+    0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4,
+    0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229,
+    0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248,
+    0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0
+};
+
+inline std::string cp437_to_utf8(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (const char input : raw) {
+        const uint8_t c = (uint8_t)input;
+        if (c < 0x80) out.push_back((char)c);
+        else append_utf8(out, kCp437High[c - 0x80]);
+    }
+    return out;
+}
+
+inline uint32_t zip_crc32(const uint8_t *data, size_t size) {
+    static const std::array<uint32_t, 256> table = [] {
+        std::array<uint32_t, 256> result {};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t value = i;
+            for (unsigned bit = 0; bit < 8; ++bit) {
+                value = (value & 1) ? (0xedb88320u ^ (value >> 1)) : (value >> 1);
+            }
+            result[i] = value;
+        }
+        return result;
+    }();
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; ++i) {
+        crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    }
+    return crc ^ 0xffffffffu;
 }
 
 inline bool ascii_alpha(char c) {
@@ -297,6 +525,10 @@ inline bool canonicalize_archive_path(std::string raw, bool directory_entry,
         error = "ZIP entry path is not valid UTF-8: " + quote(raw);
         return false;
     }
+    if (contains_unicode_control(raw)) {
+        error = "ZIP entry path contains a control character: " + quote(raw);
+        return false;
+    }
     if (raw.front() == '/') {
         error = "absolute ZIP entry path rejected: " + quote(raw);
         return false;
@@ -317,6 +549,61 @@ inline bool canonicalize_archive_path(std::string raw, bool directory_entry,
         }
     }
     out.text = std::move(raw);
+    return true;
+}
+
+inline bool valid_contained_symlink_target(const std::string &target,
+                                           const std::vector<std::string> &output_components,
+                                           std::string &error) {
+    const std::string member = join_components(output_components);
+    if (output_components.empty()) {
+        error = "symlink entry cannot occupy the stripped archive root";
+        return false;
+    }
+    if (target.empty()) {
+        error = "ZIP symlink target is empty: " + quote(member);
+        return false;
+    }
+    if (target.size() > kMaxSymlinkTargetBytes) {
+        error = "ZIP symlink target exceeds the safety length limit: " + quote(member);
+        return false;
+    }
+    if (!valid_utf8(target) || contains_unicode_control(target) || target.find('\\') != std::string::npos) {
+        error = "ZIP symlink target is not safe UTF-8: " + quote(member);
+        return false;
+    }
+    if (target.front() == '/') {
+        error = "absolute ZIP symlink target rejected: " + quote(member);
+        return false;
+    }
+
+    size_t depth = output_components.size() - 1;
+    bool have_component = false;
+    for (const std::string &component : split_components(target)) {
+        if (component.empty()) {
+            error = "ZIP symlink target contains an empty component: " + quote(member);
+            return false;
+        }
+        if (component == ".") continue;
+        if (component == "..") {
+            if (depth == 0) {
+                error = "ZIP symlink target escapes the extraction root: " + quote(member);
+                return false;
+            }
+            --depth;
+            continue;
+        }
+        if (component.size() > kMaxLeafBytes || drive_letterish(component)) {
+            error = "ZIP symlink target contains an unsafe component: " + quote(member);
+            return false;
+        }
+        ++depth;
+        have_component = true;
+    }
+    if (!have_component) {
+        error = "ZIP symlink target does not name an object below the extraction root: " + quote(member);
+        return false;
+    }
     return true;
 }
 
@@ -518,6 +805,15 @@ public:
             close();
             return false;
         }
+        // On macOS libarchive otherwise hides __MACOSX AppleDouble/resource-fork
+        // members (and can synthesize directory entries), which would make its
+        // entry sequence differ from the central directory that this reader
+        // validates.  An empty mac-ext value disables that compatibility feature.
+        if (archive_read_set_options(archive_, "mac-ext=") != kArchiveOk) {
+            error = archive_error(archive_, "cannot configure deterministic ZIP metadata handling");
+            close();
+            return false;
+        }
         if (archive_read_open_fd(archive_, fd, kCopyBufferBytes) != kArchiveOk) {
             error = archive_error(archive_, "cannot open ZIP archive");
             close();
@@ -546,55 +842,99 @@ inline mode_t sanitized_permissions(mode_t archive_permissions, bool directory) 
     return permissions;
 }
 
+struct CentralRecord {
+    CanonicalPath path;
+    bool directory = false;
+    bool symlink = false;
+    uint64_t uncompressed_size = 0;
+    uint64_t compressed_size = 0;
+    uint64_t local_header_offset = 0;  // Absolute after any prepended-data correction.
+    uint64_t data_offset = 0;          // Absolute first compressed-payload byte.
+    uint32_t crc32 = 0;
+    uint32_t external_attributes = 0;
+    uint16_t compression_method = 0;
+    uint16_t flags = 0;
+    uint16_t dos_time = 0;
+    uint16_t dos_date = 0;
+    uint8_t creator_system = 0;
+    ZipNameEncoding name_encoding = ZipNameEncoding::cp437;
+};
+
+struct CentralDirectoryScan {
+    uint64_t entry_count = 0;
+    uint64_t compressed_file_bytes = 0;
+    uint64_t metadata_bytes = 0;
+    std::vector<CentralRecord> records;       // Central-directory order.
+    std::vector<size_t> local_order;          // Record indexes in local-header order.
+};
+
+inline bool validate_symlink_payload(int fd, const CentralRecord &record,
+                                     const std::string &expected_target,
+                                     std::string &error);
+
 struct EntryInfo {
     CanonicalPath path;
     bool directory = false;
+    bool symlink = false;
     uint64_t size = 0;
     bool size_set = false;
+    std::string symlink_target;
     mode_t permissions = 0644;
     bool has_mtime = false;
     timespec mtime {};
 };
 
-inline bool inspect_entry(struct archive_entry *entry, EntryInfo &info, std::string &error) {
+inline bool inspect_entry(struct archive_entry *entry, const CentralRecord &central,
+                          EntryInfo &info, std::string &error) {
+    info.path = central.path;
+    info.directory = central.directory;
+
     if (archive_entry_is_encrypted(entry)) {
-        const char *name = archive_entry_pathname(entry);
-        error = std::string("encrypted ZIP entries are not supported") +
-                (name ? ": " + quote(name) : std::string());
+        error = "encrypted ZIP entries are not supported: " + quote(info.path.text);
         return false;
     }
 
     if (archive_entry_hardlink(entry) != nullptr) {
-        const char *name = archive_entry_pathname(entry);
-        error = std::string("hardlink ZIP entries are not supported") +
-                (name ? ": " + quote(name) : std::string());
+        error = "hardlink ZIP entries are not supported: " + quote(info.path.text);
         return false;
     }
 
     const mode_t type = archive_entry_filetype(entry);
+    bool libarchive_directory = false;
+    bool libarchive_symlink = false;
     if (type == kArchiveTypeDirectory) {
-        info.directory = true;
+        libarchive_directory = true;
     } else if (type == kArchiveTypeRegular) {
-        info.directory = false;
+        libarchive_directory = false;
+    } else if (type == kArchiveTypeSymlink) {
+        libarchive_symlink = true;
     } else {
-        const char *name = archive_entry_pathname(entry);
-        error = std::string("unsupported ZIP entry type (only regular files and directories are allowed)") +
-                (name ? ": " + quote(name) : std::string());
+        error = "unsupported ZIP entry type (only regular files, directories, and safe symlinks are allowed): " +
+                quote(info.path.text);
         return false;
     }
-
-    const char *pathname = archive_entry_pathname_utf8(entry);
-    if (!pathname) pathname = archive_entry_pathname(entry);
-    if (!pathname) {
-        error = info.directory ? "ZIP directory entry has no usable UTF-8 pathname"
-                               : "ZIP file entry has no usable UTF-8 pathname";
+    if (libarchive_directory != central.directory || libarchive_symlink != central.symlink) {
+        error = "ZIP central directory entry type does not match libarchive decoding: " + quote(info.path.text);
         return false;
     }
-    if (!canonicalize_archive_path(pathname, info.directory, info.path, error)) return false;
+    info.symlink = central.symlink;
 
     info.size = 0;
     info.size_set = archive_entry_size_is_set(entry) != 0;
-    if (!info.directory) {
+    if (info.symlink) {
+        const char *target = archive_entry_symlink(entry);
+        if (target == nullptr) {
+            error = "ZIP symlink entry has no decoded target: " + quote(info.path.text);
+            return false;
+        }
+        info.symlink_target = target;
+        info.size = central.uncompressed_size;
+        info.size_set = true;
+        if (info.symlink_target.size() != central.uncompressed_size) {
+            error = "ZIP symlink target length does not match central directory: " + quote(info.path.text);
+            return false;
+        }
+    } else if (!info.directory) {
         if (!info.size_set) {
             error = "ZIP file entry has no declared uncompressed size: " + quote(info.path.text);
             return false;
@@ -605,6 +945,11 @@ inline bool inspect_entry(struct archive_entry *entry, EntryInfo &info, std::str
             return false;
         }
         info.size = (uint64_t)signed_size;
+        if (info.size != central.uncompressed_size) {
+            error = "ZIP central directory uncompressed size does not match libarchive decoding: " +
+                    quote(info.path.text);
+            return false;
+        }
     }
 
     const mode_t archive_permissions = archive_entry_perm_is_set(entry) != 0 ? archive_entry_perm(entry) : 0;
@@ -645,8 +990,8 @@ struct ScanPlan {
     uint64_t declared_file_bytes = 0;
 };
 
-inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_file_bytes,
-                     ScanPlan &plan, std::string &error) {
+inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t compressed_member_bytes,
+                     const CentralDirectoryScan &central, ScanPlan &plan, std::string &error) {
     ArchiveReader reader;
     if (!reader.open(fd, error)) return false;
 
@@ -654,6 +999,7 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_fil
     bool multiple_roots = false;
     bool root_is_file = false;
     std::string first_root;
+    size_t local_order_position = 0;
 
     struct archive_entry *entry = nullptr;
     while (true) {
@@ -668,8 +1014,13 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_fil
             return false;
         }
 
+        if (local_order_position >= central.local_order.size()) {
+            error = "libarchive decoded more ZIP entries than the central directory contains";
+            return false;
+        }
+        const CentralRecord &record = central.records[central.local_order[local_order_position++]];
         EntryInfo info;
-        if (!inspect_entry(entry, info, error)) return false;
+        if (!inspect_entry(entry, record, info, error)) return false;
         ++plan.entries;
         if (info.directory) {
             ++plan.directories;
@@ -677,6 +1028,10 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_fil
             ++plan.files;
             if (options.max_file_bytes != 0 && info.size > options.max_file_bytes) {
                 error = "ZIP entry exceeds configured single-file byte limit: " + quote(info.path.text);
+                return false;
+            }
+            if (info.symlink && info.size > kMaxSymlinkTargetBytes) {
+                error = "ZIP symlink target exceeds the safety length limit: " + quote(info.path.text);
                 return false;
             }
             if (!add_checked(plan.declared_file_bytes, info.size)) {
@@ -687,7 +1042,7 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_fil
                 error = "ZIP declared uncompressed size exceeds configured total byte limit";
                 return false;
             }
-            if (ratio_exceeded(plan.declared_file_bytes, archive_file_bytes, options.max_compression_ratio)) {
+            if (ratio_exceeded(plan.declared_file_bytes, compressed_member_bytes, options.max_compression_ratio)) {
                 error = "ZIP archive-wide expansion ratio exceeds configured safety limit";
                 return false;
             }
@@ -706,6 +1061,10 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t archive_fil
             error = archive_error(reader.get(), "cannot skip ZIP entry data during scan");
             return false;
         }
+    }
+    if (local_order_position != central.local_order.size()) {
+        error = "libarchive decoded fewer ZIP entries than the central directory contains";
+        return false;
     }
     if (archive_read_has_encrypted_entries(reader.get()) > 0) {
         error = "encrypted ZIP entries are not supported";
@@ -835,6 +1194,67 @@ inline bool leaf_exists(int parentfd, const std::string &leaf, bool &exists, std
     return false;
 }
 
+inline bool multiply_checked(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool free_space_preflight(int parentfd, const ScanPlan &plan, const CentralDirectoryScan &central,
+                                 const ExtractOptions &options, std::string &error) {
+    if (!options.free_space_preflight) return true;
+    struct statvfs volume {};
+    if (::fstatvfs(parentfd, &volume) != 0) {
+        error = errno_text("cannot inspect free space on ZIP output volume", errno);
+        return false;
+    }
+    const uint64_t block_bytes = volume.f_frsize != 0 ? (uint64_t)volume.f_frsize : (uint64_t)volume.f_bsize;
+    if (block_bytes == 0) {
+        error = "ZIP output volume reports an invalid filesystem block size";
+        return false;
+    }
+
+    uint64_t available = std::numeric_limits<uint64_t>::max();
+    if ((uint64_t)volume.f_bavail <= std::numeric_limits<uint64_t>::max() / block_bytes) {
+        available = (uint64_t)volume.f_bavail * block_bytes;
+    }
+
+    // Start with data bytes rounded up to destination filesystem blocks for each
+    // file, then add a conservative metadata allowance.  Empty files consume no
+    // data blocks on common copy-on-write filesystems; metadata slack accounts
+    // for them and for implicit directories.  Explicit directories and the root
+    // are charged one block each.
+    uint64_t required = 0;
+    uint64_t amount = 0;
+    for (const CentralRecord &record : central.records) {
+        if (record.directory) {
+            if (!add_checked(required, block_bytes)) {
+                error = "ZIP free-space preflight requirement overflows accounting";
+                return false;
+            }
+            continue;
+        }
+        if (record.uncompressed_size == 0) continue;
+        const uint64_t blocks = (record.uncompressed_size - 1) / block_bytes + 1;
+        if (!multiply_checked(blocks, block_bytes, amount) || !add_checked(required, amount)) {
+            error = "ZIP free-space preflight requirement overflows accounting";
+            return false;
+        }
+    }
+    if (!add_checked(required, kFreeSpaceBaseSlackBytes) ||
+        !multiply_checked(plan.entries, kFreeSpacePerEntrySlackBytes, amount) ||
+        !add_checked(required, amount) || !add_checked(required, block_bytes)) {
+        error = "ZIP free-space preflight requirement overflows accounting";
+        return false;
+    }
+    if (required > available) {
+        error = "insufficient free space on ZIP output volume: need at least " + std::to_string(required) +
+                " bytes (declared output plus slack), have " + std::to_string(available) + " bytes";
+        return false;
+    }
+    return true;
+}
+
 inline bool create_staging(int parentfd, StagingDir &staging, std::string &error) {
 #if defined(__APPLE__)
     char pattern[] = ".pipr-unzip-XXXXXX";
@@ -853,8 +1273,73 @@ inline bool create_staging(int parentfd, StagingDir &staging, std::string &error
 #endif
 }
 
+struct QuarantinePropagation {
+    bool present = false;
+    std::vector<uint8_t> bytes;
+    std::string warning;
+    bool apply_warning_reported = false;
+};
+
+inline QuarantinePropagation read_quarantine_xattr(int fd, bool enabled) {
+    QuarantinePropagation state;
+#if defined(__APPLE__)
+    if (!enabled) return state;
+    static constexpr char kName[] = "com.apple.quarantine";
+    errno = 0;
+    const ssize_t size = ::fgetxattr(fd, kName, nullptr, 0, 0, 0);
+    if (size < 0) {
+        const int read_error = errno;
+        if (read_error != ENOATTR && read_error != ENOTSUP) {
+            state.warning = errno_text("cannot read input ZIP quarantine xattr; it will not be propagated", read_error);
+        }
+        return state;
+    }
+    if ((uint64_t)size > (uint64_t)kQuarantineXattrMaxBytes) {
+        state.warning = "input ZIP quarantine xattr exceeds " + std::to_string(kQuarantineXattrMaxBytes) +
+                        " bytes and will not be propagated";
+        return state;
+    }
+    state.bytes.resize((size_t)size);
+    uint8_t empty_storage = 0;
+    void *value_buffer = state.bytes.empty() ? (void *)&empty_storage : (void *)state.bytes.data();
+    errno = 0;
+    const ssize_t copied = ::fgetxattr(fd, kName, value_buffer, state.bytes.size(), 0, 0);
+    if (copied < 0) {
+        state.bytes.clear();
+        state.warning = errno_text("cannot read input ZIP quarantine xattr; it will not be propagated", errno);
+        return state;
+    }
+    state.bytes.resize((size_t)copied);
+    state.present = true;
+#else
+    (void)fd;
+    (void)enabled;
+#endif
+    return state;
+}
+
+inline void apply_quarantine_xattr(int fd, QuarantinePropagation &state, std::string &warning) {
+#if defined(__APPLE__)
+    if (!state.present) return;
+    static constexpr char kName[] = "com.apple.quarantine";
+    const uint8_t empty_storage = 0;
+    const void *value_buffer = state.bytes.empty() ? (const void *)&empty_storage : (const void *)state.bytes.data();
+    if (::fsetxattr(fd, kName, value_buffer, state.bytes.size(), 0, 0) != 0 &&
+        !state.apply_warning_reported) {
+        state.apply_warning_reported = true;
+        append_warning(warning, errno_text("could not propagate the input ZIP quarantine xattr to every extracted object", errno));
+    }
+#else
+    (void)fd;
+    (void)state;
+    (void)warning;
+#endif
+}
+
 inline bool open_or_create_directories(int rootfd, const std::vector<std::string> &components,
-                                       UniqueFd &out, std::string &error) {
+                                       UniqueFd &out, std::string &error,
+                                       QuarantinePropagation *quarantine = nullptr,
+                                       std::string *warning = nullptr) {
     out = duplicate_fd(rootfd);
     if (!out) {
         error = errno_text("cannot duplicate extraction root descriptor", errno);
@@ -871,6 +1356,9 @@ inline bool open_or_create_directories(int rootfd, const std::vector<std::string
                 return false;
             }
             next = ::openat(out.get(), component.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next >= 0 && quarantine != nullptr && warning != nullptr) {
+                apply_quarantine_xattr(next, *quarantine, *warning);
+            }
         }
         if (next < 0) {
             error = errno_text("cannot open safe extraction directory component " + quote(walked), errno);
@@ -898,6 +1386,66 @@ inline bool open_existing_directories(int rootfd, const std::vector<std::string>
             return false;
         }
         out.reset(next);
+    }
+    return true;
+}
+
+inline bool output_components_for_record(const CentralRecord &record, const ScanPlan &plan,
+                                         std::vector<std::string> &components, std::string &error) {
+    components = record.path.components;
+    if (plan.strip_single_root) {
+        if (components.empty() || components.front() != plan.single_root) {
+            error = "ZIP archive changed its top-level structure between scan and extraction";
+            return false;
+        }
+        components.erase(components.begin());
+    }
+    return true;
+}
+
+// Create every output directory and an empty object for every regular file before
+// decompression starts.  Besides making later writes straightforward, this is a
+// real filesystem collision oracle on macOS: case-insensitive and Unicode
+// normalization-insensitive volumes reject a second colliding file leaf even
+// when the exact UTF-8 bytes differ.  Logical byte-exact duplicates and
+// file/directory prefix conflicts have already been rejected independently, so
+// EEXIST here means a destination-filesystem spelling collision (or a filesystem
+// error sufficiently unusual that refusing is the safe answer).
+inline bool materialize_entry_tree(const CentralDirectoryScan &central, const ScanPlan &plan,
+                                   int rootfd, QuarantinePropagation &quarantine,
+                                   std::string &warning, std::string &error) {
+    for (const CentralRecord &record : central.records) {
+        std::vector<std::string> components;
+        if (!output_components_for_record(record, plan, components, error)) return false;
+        if (components.empty()) continue;
+        if (record.directory) {
+            UniqueFd directory;
+            if (!open_or_create_directories(rootfd, components, directory, error, &quarantine, &warning)) return false;
+            continue;
+        }
+
+        std::vector<std::string> parent_components(components.begin(), components.end() - 1);
+        UniqueFd parent;
+        if (!open_or_create_directories(rootfd, parent_components, parent, error, &quarantine, &warning)) return false;
+        const std::string &leaf = components.back();
+        UniqueFd output(::openat(parent.get(), leaf.c_str(),
+                                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!output) {
+            const int open_error = errno;
+            if (open_error == EEXIST || open_error == EISDIR || open_error == ENOTDIR) {
+                error = "ZIP entry path collides with another entry on the output filesystem: " +
+                        quote(record.path.text);
+            } else {
+                error = errno_text("cannot pre-create extracted file " + quote(record.path.text), open_error);
+            }
+            return false;
+        }
+        apply_quarantine_xattr(output.get(), quarantine, warning);
+        const int output_fd = output.release();
+        if (::close(output_fd) != 0) {
+            error = errno_text("cannot finish pre-created extracted file " + quote(record.path.text), errno);
+            return false;
+        }
     }
     return true;
 }
@@ -948,9 +1496,13 @@ struct ExtractStats {
     RootMetadata root_metadata;
 };
 
+inline void note_extract_progress(const ExtractOptions &options, uint64_t completed, uint64_t total) {
+    if (options.progress) options.progress(completed, total);
+}
+
 inline bool write_file_entry(struct archive *archive, int fd, const EntryInfo &info,
                              const ExtractOptions &options, uint64_t archive_file_bytes,
-                             ExtractStats &stats, std::string &error) {
+                             uint64_t progress_total, ExtractStats &stats, std::string &error) {
     std::array<uint8_t, kCopyBufferBytes> buffer {};
     uint64_t entry_bytes = 0;
     while (true) {
@@ -983,6 +1535,7 @@ inline bool write_file_entry(struct archive *archive, int fd, const EntryInfo &i
             return false;
         }
         if (!write_all(fd, buffer.data(), (size_t)count, info.path.text, error)) return false;
+        note_extract_progress(options, stats.uncompressed_bytes, progress_total);
     }
     if (info.size_set && entry_bytes != info.size) {
         error = "ZIP entry uncompressed size does not match central directory: " + quote(info.path.text);
@@ -1003,11 +1556,12 @@ inline bool write_file_entry(struct archive *archive, int fd, const EntryInfo &i
 }
 
 inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &options,
-                            uint64_t archive_file_bytes, int rootfd, ExtractStats &stats,
-                            std::string &error) {
+                            uint64_t archive_file_bytes, const CentralDirectoryScan &central,
+                            int rootfd, ExtractStats &stats, std::string &error) {
     ArchiveReader reader;
     if (!reader.open(fd, error)) return false;
 
+    size_t local_order_position = 0;
     struct archive_entry *entry = nullptr;
     while (true) {
         const int status = archive_read_next_header(reader.get(), &entry);
@@ -1021,17 +1575,16 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
             return false;
         }
 
-        EntryInfo info;
-        if (!inspect_entry(entry, info, error)) return false;
-        ++stats.entries;
-        std::vector<std::string> components = info.path.components;
-        if (plan.strip_single_root) {
-            if (components.empty() || components.front() != plan.single_root) {
-                error = "ZIP archive changed its top-level structure between scan and extraction";
-                return false;
-            }
-            components.erase(components.begin());
+        if (local_order_position >= central.local_order.size()) {
+            error = "libarchive decoded more ZIP entries than the central directory contains during extraction";
+            return false;
         }
+        const CentralRecord &record = central.records[central.local_order[local_order_position++]];
+        EntryInfo info;
+        if (!inspect_entry(entry, record, info, error)) return false;
+        ++stats.entries;
+        std::vector<std::string> components;
+        if (!output_components_for_record(record, plan, components, error)) return false;
 
         if (components.empty()) {
             if (!info.directory) {
@@ -1066,19 +1619,69 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
             UniqueFd parent;
             if (!open_or_create_directories(rootfd, parent_components, parent, error)) return false;
             const std::string &leaf = components.back();
-            UniqueFd output(::openat(parent.get(), leaf.c_str(),
-                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-            if (!output) {
-                error = errno_text("cannot safely create extracted file " + quote(info.path.text), errno);
-                return false;
-            }
-            if (!write_file_entry(reader.get(), output.get(), info, options, archive_file_bytes, stats, error)) {
-                return false;
-            }
-            const int output_fd = output.release();
-            if (::close(output_fd) != 0) {
-                error = errno_text("cannot finish extracted file " + quote(info.path.text), errno);
-                return false;
+            if (info.symlink) {
+                const std::string &target = info.symlink_target;
+                if (!valid_contained_symlink_target(target, components, error)) return false;
+                if (!validate_symlink_payload(fd, record, target, error)) return false;
+                if (!add_checked(stats.uncompressed_bytes, (uint64_t)target.size())) {
+                    error = "ZIP total uncompressed byte accounting overflow";
+                    return false;
+                }
+                if (options.max_total_bytes != 0 && stats.uncompressed_bytes > options.max_total_bytes) {
+                    error = "ZIP output exceeds configured total uncompressed byte limit";
+                    return false;
+                }
+                if (ratio_exceeded(stats.uncompressed_bytes, archive_file_bytes, options.max_compression_ratio)) {
+                    error = "ZIP archive-wide expansion ratio exceeds configured safety limit while extracting";
+                    return false;
+                }
+                note_extract_progress(options, stats.uncompressed_bytes, plan.declared_file_bytes);
+                if (::unlinkat(parent.get(), leaf.c_str(), 0) != 0) {
+                    error = errno_text("cannot replace pre-created symlink placeholder " + quote(info.path.text), errno);
+                    return false;
+                }
+                if (::symlinkat(target.c_str(), parent.get(), leaf.c_str()) != 0) {
+                    error = errno_text("cannot create extracted symlink " + quote(info.path.text), errno);
+                    return false;
+                }
+                struct stat link_stat {};
+                if (::fstatat(parent.get(), leaf.c_str(), &link_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+                    !S_ISLNK(link_stat.st_mode)) {
+                    error = "extracted symlink changed unexpectedly after creation: " + quote(info.path.text);
+                    return false;
+                }
+                std::array<char, kMaxSymlinkTargetBytes + 1> verify_buffer{};
+                const ssize_t verify_size = ::readlinkat(parent.get(), leaf.c_str(), verify_buffer.data(),
+                                                         verify_buffer.size() - 1);
+                if (verify_size < 0 || target.compare(0, std::string::npos, verify_buffer.data(), (size_t)verify_size) != 0) {
+                    error = "extracted symlink target verification failed: " + quote(info.path.text);
+                    return false;
+                }
+            } else {
+                UniqueFd output(::openat(parent.get(), leaf.c_str(),
+                                         O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC));
+                if (!output) {
+                    error = errno_text("cannot open pre-created extracted file " + quote(info.path.text), errno);
+                    return false;
+                }
+                struct stat output_stat {};
+                if (::fstat(output.get(), &output_stat) != 0) {
+                    error = errno_text("cannot inspect pre-created extracted file " + quote(info.path.text), errno);
+                    return false;
+                }
+                if (!S_ISREG(output_stat.st_mode) || output_stat.st_size != 0 || output_stat.st_nlink != 1) {
+                    error = "pre-created extracted file changed unexpectedly before writing: " + quote(info.path.text);
+                    return false;
+                }
+                if (!write_file_entry(reader.get(), output.get(), info, options, archive_file_bytes,
+                                      plan.declared_file_bytes, stats, error)) {
+                    return false;
+                }
+                const int output_fd = output.release();
+                if (::close(output_fd) != 0) {
+                    error = errno_text("cannot finish extracted file " + quote(info.path.text), errno);
+                    return false;
+                }
             }
             ++stats.files;
         }
@@ -1087,6 +1690,10 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
             error = archive_error(reader.get(), "cannot finish ZIP entry data");
             return false;
         }
+    }
+    if (local_order_position != central.local_order.size()) {
+        error = "libarchive decoded fewer ZIP entries than the central directory contains during extraction";
+        return false;
     }
     if (archive_read_has_encrypted_entries(reader.get()) > 0) {
         error = "encrypted ZIP entries are not supported";
@@ -1242,19 +1849,119 @@ inline bool read_exact_at(int fd, uint8_t *out, size_t size, uint64_t offset) {
     return true;
 }
 
-struct CentralNameScan {
-    uint64_t entries = 0;
-    uint64_t compressed_file_bytes = 0;
-};
+inline bool decode_zip_filename(const std::string &raw_name, bool utf8_flag,
+                                bool unicode_name_present, const std::string &unicode_name,
+                                std::string &decoded, ZipNameEncoding &encoding,
+                                std::string &error) {
+    if (utf8_flag) {
+        if (!valid_utf8(raw_name)) {
+            error = "ZIP UTF-8-flagged entry path is not valid UTF-8: " + quote(raw_name);
+            return false;
+        }
+        decoded = raw_name;
+        encoding = ZipNameEncoding::utf8_flag;
+        return true;
+    }
+    if (unicode_name_present) {
+        if (!valid_utf8(unicode_name)) {
+            error = "ZIP Unicode path extra field is not valid UTF-8 for raw name " + quote(raw_name);
+            return false;
+        }
+        decoded = unicode_name;
+        encoding = ZipNameEncoding::unicode_extra;
+        return true;
+    }
+    if (valid_utf8(raw_name)) {
+        decoded = raw_name;
+        encoding = ZipNameEncoding::utf8_heuristic;
+        return true;
+    }
+    decoded = cp437_to_utf8(raw_name);
+    encoding = ZipNameEncoding::cp437;
+    return true;
+}
 
-// libarchive exposes pathnames as NUL-terminated strings and therefore cannot
-// represent (or let us validate) an embedded NUL in a ZIP filename.  Walk the
-// central directory filename fields directly, in bounded-size reads, solely to
-// reject such names and NULs in Info-ZIP Unicode path extra fields.  libarchive
-// remains responsible for all structural ZIP decoding; a mismatch is treated as
-// unsafe and rejected.
-inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_entries,
-                                       CentralNameScan &scan, std::string &error) {
+inline bool infer_central_entry_type(uint8_t creator_system, uint32_t external_attributes,
+                                     const std::string &decoded_name, bool &directory,
+                                     bool &symlink, std::string &error) {
+    directory = false;
+    symlink = false;
+    const bool unix_like_creator = creator_system == 3 || creator_system == 16 || creator_system == 19;
+    if (unix_like_creator) {
+        const mode_t unix_mode = (mode_t)(external_attributes >> 16);
+        const mode_t unix_type = unix_mode & 0170000;
+        if (unix_type != 0) {
+            if (unix_type != kArchiveTypeRegular && unix_type != kArchiveTypeDirectory &&
+                unix_type != kArchiveTypeSymlink) {
+                error = "unsupported ZIP entry type in Unix external attributes: " + quote(decoded_name);
+                return false;
+            }
+            directory = unix_type == kArchiveTypeDirectory;
+            symlink = unix_type == kArchiveTypeSymlink;
+        }
+    }
+    if (!directory && !symlink && creator_system == 0 && (external_attributes & 0x10) != 0) directory = true;
+    // A trailing slash is authoritative even when creator attributes are wrong
+    // or absent; libarchive applies the same ZIP interoperability rule.
+    if (!symlink && !directory && !decoded_name.empty() && decoded_name.back() == '/') directory = true;
+    return true;
+}
+
+inline bool components_prefix(const std::vector<std::string> &ancestor,
+                              const std::vector<std::string> &descendant) {
+    return ancestor.size() < descendant.size() &&
+           std::equal(ancestor.begin(), ancestor.end(), descendant.begin());
+}
+
+inline bool preflight_path_collisions(const std::vector<CentralRecord> &records, std::string &error) {
+    std::vector<size_t> order(records.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return std::lexicographical_compare(records[a].path.components.begin(), records[a].path.components.end(),
+                                            records[b].path.components.begin(), records[b].path.components.end());
+    });
+
+    struct OpenAncestor {
+        const CentralRecord *record = nullptr;
+    };
+    std::vector<OpenAncestor> ancestors;
+    const CentralRecord *previous = nullptr;
+    for (const size_t index : order) {
+        const CentralRecord &current = records[index];
+        if (previous != nullptr && previous->path.components == current.path.components) {
+            error = "ZIP archive contains duplicate entry paths: " + quote(current.path.text);
+            return false;
+        }
+        while (!ancestors.empty()) {
+            const std::vector<std::string> &top = ancestors.back().record->path.components;
+            if (components_prefix(top, current.path.components)) break;
+            ancestors.pop_back();
+        }
+        if (!ancestors.empty() && !ancestors.back().record->directory) {
+            error = "ZIP file entry " + quote(ancestors.back().record->path.text) +
+                    " conflicts with nested entry " + quote(current.path.text);
+            return false;
+        }
+        ancestors.push_back(OpenAncestor{&current});
+        previous = &current;
+    }
+    return true;
+}
+
+// libarchive exposes pathnames as NUL-terminated strings and historically uses
+// local-header names plus locale-dependent charset conversion in seekable ZIPs.
+// Parse the central directory directly instead: it is the authoritative ZIP
+// metadata, gives access to raw filename bytes/flags/extra fields, permits a
+// deterministic decoding policy, and lets compression/encryption/type/path
+// problems be rejected before any output object is created.  libarchive remains
+// responsible for container iteration and data decompression; local headers are
+// checked for exact agreement with central metadata to remove that ambiguity.
+inline bool scan_central_directory(int fd, uint64_t file_size, const ExtractOptions &options,
+                                   CentralDirectoryScan &scan, std::string &error) {
+    if (file_size > (uint64_t)std::numeric_limits<off_t>::max()) {
+        error = "ZIP input is too large for positioned reads";
+        return false;
+    }
     if (file_size < 22) {
         error = "not a ZIP archive: missing end-of-central-directory record";
         return false;
@@ -1348,7 +2055,7 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
         nominal_central_offset = load_u64le(zip64.data() + 48);
         central_end = zip64_offset;
     }
-    if (max_entries != 0 && entries > max_entries) {
+    if (options.max_entries != 0 && entries > options.max_entries) {
         error = "ZIP central directory entry count exceeds configured safety limit";
         return false;
     }
@@ -1360,10 +2067,8 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
     if (have_zip64 && nominal_central_offset != central_start) {
         // The current libarchive ZIP64 reader starts at the nominal offset and
         // then scans forward, unlike its non-ZIP64 reader which uses the
-        // contiguous end-relative location.  Accepting a mismatch could make the
-        // bytes checked here differ from the entries libarchive decodes.  Correct
-        // ZIP64 files (including correctly rewritten prepended/SFX files) agree
-        // here; ambiguous ones are rejected conservatively.
+        // contiguous end-relative location.  Correct ZIP64 files agree here;
+        // ambiguous ones are rejected conservatively.
         error = "ZIP64 central directory offset is ambiguous or non-contiguous";
         return false;
     }
@@ -1371,8 +2076,20 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
         error = "ZIP central directory is truncated or has an impossible entry count";
         return false;
     }
+    if (central_start > (uint64_t)std::numeric_limits<int64_t>::max() ||
+        nominal_central_offset > (uint64_t)std::numeric_limits<int64_t>::max()) {
+        error = "ZIP central directory offset is outside the supported range";
+        return false;
+    }
+    // Non-ZIP64 self-extracting archives commonly have all member offsets shifted
+    // by the prepended stub.  Mirror libarchive's correction (actual contiguous
+    // central start minus nominal central start) so local ordering and validation
+    // match what libarchive will decode.  ZIP64 is required to agree exactly above.
+    const int64_t prepended_correction = have_zip64 ? 0 :
+        (int64_t)central_start - (int64_t)nominal_central_offset;
 
     std::array<uint8_t, 46> fixed {};
+    std::array<uint8_t, 30> local_fixed {};
     std::vector<uint8_t> variable(65535);
     uint64_t entry_pos = central_start;
     for (uint64_t index = 0; index < entries; ++index) {
@@ -1383,12 +2100,38 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
         }
         if (!read_exact_at(fd, fixed.data(), fixed.size(), entry_pos) ||
             !(fixed[0] == 'P' && fixed[1] == 'K' && fixed[2] == 1 && fixed[3] == 2)) {
-            error = "ZIP central directory entry has an invalid signature or is encrypted";
+            error = "ZIP central directory entry has an invalid signature";
             return false;
         }
+
+        CentralRecord record;
+        record.creator_system = fixed[5];
+        record.flags = load_u16le(fixed.data() + 8);
+        record.compression_method = load_u16le(fixed.data() + 10);
+        record.dos_time = load_u16le(fixed.data() + 12);
+        record.dos_date = load_u16le(fixed.data() + 14);
+        record.crc32 = load_u32le(fixed.data() + 16);
+        const uint32_t compressed32 = load_u32le(fixed.data() + 20);
+        const uint32_t uncompressed32 = load_u32le(fixed.data() + 24);
         const uint16_t name_size = load_u16le(fixed.data() + 28);
         const uint16_t extra_size = load_u16le(fixed.data() + 30);
         const uint16_t comment_size = load_u16le(fixed.data() + 32);
+        const uint16_t disk_start16 = load_u16le(fixed.data() + 34);
+        record.external_attributes = load_u32le(fixed.data() + 38);
+        const uint32_t local_header32 = load_u32le(fixed.data() + 42);
+
+        if ((record.flags & ((uint16_t)1 << 0)) != 0 ||
+            (record.flags & ((uint16_t)1 << 6)) != 0 ||
+            (record.flags & ((uint16_t)1 << 13)) != 0 || record.compression_method == 99) {
+            error = "encrypted ZIP entries are not supported";
+            return false;
+        }
+        if (record.compression_method != 0 && record.compression_method != 8) {
+            error = "unsupported ZIP compression method " + std::to_string(record.compression_method) +
+                    " (only stored and deflate are allowed)";
+            return false;
+        }
+
         const uint64_t record_size = 46ull + name_size + extra_size + comment_size;
         if (record_size > central_size - consumed) {
             error = "ZIP central directory entry extends beyond the central directory";
@@ -1408,31 +2151,21 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
             error = "ZIP entry path contains a NUL byte";
             return false;
         }
+        const std::string raw_name((const char *)variable.data(), name_size);
+        const uint32_t raw_name_crc = zip_crc32(variable.data(), name_size);
 
-        // libarchive deliberately normalizes some FIFO modes to regular files to
-        // work around old Info-ZIP pipe bugs.  That is not acceptable here: inspect
-        // the Unix external attributes in the central directory and reject every
-        // explicit non-file/non-directory type before extraction begins.
-        if (fixed[5] == 3 || fixed[5] == 16 || fixed[5] == 19) {
-            // Unix-like creator systems whose upper external-attribute word uses
-            // POSIX mode bits (3=Unix, 16=BeOS, 19=macOS X).
-            const uint32_t external_attributes = load_u32le(fixed.data() + 38);
-            const mode_t unix_mode = (mode_t)(external_attributes >> 16);
-            const mode_t unix_type = unix_mode & 0170000;
-            if (unix_type != 0 && unix_type != kArchiveTypeRegular && unix_type != kArchiveTypeDirectory) {
-                error = "unsupported ZIP entry type in Unix external attributes: " +
-                        quote(std::string((const char *)variable.data(), name_size));
-                return false;
-            }
-        }
-
-        const uint32_t compressed32 = load_u32le(fixed.data() + 20);
-        const uint32_t uncompressed32 = load_u32le(fixed.data() + 24);
-        const uint32_t local_header32 = load_u32le(fixed.data() + 42);
-        const uint16_t disk_start16 = load_u16le(fixed.data() + 34);
         uint64_t compressed_size = compressed32;
+        uint64_t uncompressed_size = uncompressed32;
+        uint64_t local_header_offset = local_header32;
+        uint32_t disk_start = disk_start16;
         bool compressed_size_set = compressed32 != 0xffffffffu;
+        bool uncompressed_size_set = uncompressed32 != 0xffffffffu;
+        bool local_header_offset_set = local_header32 != 0xffffffffu;
+        bool disk_start_set = disk_start16 != 0xffffu;
         bool zip64_extra_seen = false;
+        bool unicode_field_seen = false;
+        bool unicode_name_present = false;
+        std::string unicode_name;
 
         const uint64_t extra_offset = name_offset + name_size;
         if (extra_size != 0) {
@@ -1459,14 +2192,16 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
                     const size_t zip64_end = extra_pos + payload_size;
                     // The field order is fixed, and each field is present only
                     // when its central-directory placeholder is all ones.
-                    if (uncompressed32 == 0xffffffffu) {
+                    if (!uncompressed_size_set) {
                         if ((size_t)(zip64_end - zip64_pos) < 8) {
                             error = "ZIP64 uncompressed-size field is truncated";
                             return false;
                         }
+                        uncompressed_size = load_u64le(variable.data() + zip64_pos);
+                        uncompressed_size_set = true;
                         zip64_pos += 8;
                     }
-                    if (compressed32 == 0xffffffffu) {
+                    if (!compressed_size_set) {
                         if ((size_t)(zip64_end - zip64_pos) < 8) {
                             error = "ZIP64 compressed-size field is truncated";
                             return false;
@@ -1475,27 +2210,53 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
                         compressed_size_set = true;
                         zip64_pos += 8;
                     }
-                    if (local_header32 == 0xffffffffu) {
+                    if (!local_header_offset_set) {
                         if ((size_t)(zip64_end - zip64_pos) < 8) {
                             error = "ZIP64 local-header-offset field is truncated";
                             return false;
                         }
+                        local_header_offset = load_u64le(variable.data() + zip64_pos);
+                        local_header_offset_set = true;
                         zip64_pos += 8;
                     }
-                    if (disk_start16 == 0xffffu) {
+                    if (!disk_start_set) {
                         if ((size_t)(zip64_end - zip64_pos) < 4) {
                             error = "ZIP64 disk-number field is truncated";
                             return false;
                         }
+                        disk_start = load_u32le(variable.data() + zip64_pos);
+                        disk_start_set = true;
                         zip64_pos += 4;
                     }
                 }
                 // Info-ZIP Unicode Path (0x7075): one-byte version, four-byte
                 // filename CRC, then the replacement UTF-8 pathname bytes.
-                if (tag == 0x7075 && payload_size >= 5 &&
-                    std::memchr(variable.data() + extra_pos + 5, 0, payload_size - 5) != nullptr) {
-                    error = "ZIP Unicode path extra field contains a NUL byte";
-                    return false;
+                if (tag == 0x7075) {
+                    if (unicode_field_seen) {
+                        error = "ZIP entry has duplicate Unicode path extra fields";
+                        return false;
+                    }
+                    unicode_field_seen = true;
+                    if (payload_size < 5) {
+                        error = "ZIP Unicode path extra field is truncated";
+                        return false;
+                    }
+                    const uint8_t version = variable[extra_pos];
+                    const uint32_t filename_crc = load_u32le(variable.data() + extra_pos + 1);
+                    // A CRC mismatch means the replacement belongs to an older
+                    // raw name and is defined to be stale; ignore it exactly as
+                    // other unknown/unsupported versions are ignored.  Only an
+                    // authoritative replacement is validated for embedded NULs;
+                    // ignored payload bytes have no meaning to the extractor.
+                    if (version == 1 && filename_crc == raw_name_crc) {
+                        if (std::memchr(variable.data() + extra_pos + 5, 0, payload_size - 5) != nullptr) {
+                            error = "ZIP Unicode path extra field contains a NUL byte";
+                            return false;
+                        }
+                        unicode_name.assign((const char *)variable.data() + extra_pos + 5,
+                                            (size_t)payload_size - 5);
+                        unicode_name_present = true;
+                    }
                 }
                 extra_pos += payload_size;
             }
@@ -1504,22 +2265,267 @@ inline bool scan_central_names_for_nul(int fd, uint64_t file_size, uint64_t max_
                 return false;
             }
         }
-        if (!compressed_size_set) {
-            error = "ZIP64 compressed size is required but missing";
+        if (!compressed_size_set || !uncompressed_size_set || !local_header_offset_set || !disk_start_set) {
+            error = "ZIP64 entry metadata is required but missing";
+            return false;
+        }
+        if (disk_start != 0) {
+            error = "multi-disk ZIP entries are not supported";
             return false;
         }
         if (compressed_size > file_size) {
             error = "ZIP entry compressed size exceeds the archive file size";
             return false;
         }
+
+        std::string decoded_name;
+        if (!decode_zip_filename(raw_name, (record.flags & ((uint16_t)1 << 11)) != 0,
+                                 unicode_name_present, unicode_name,
+                                 decoded_name, record.name_encoding, error)) {
+            return false;
+        }
+        if (!infer_central_entry_type(record.creator_system, record.external_attributes,
+                                      decoded_name, record.directory, record.symlink, error)) {
+            return false;
+        }
+        if (!canonicalize_archive_path(decoded_name, record.directory, record.path, error)) return false;
+        record.uncompressed_size = uncompressed_size;
+        record.compressed_size = compressed_size;
+
+        // Validate the corresponding local header before trusting libarchive's
+        // data stream ordering.  For normal non-ZIP64 SFX inputs, apply the same
+        // prepended-data correction that libarchive derives from the contiguous
+        // central directory location.
+        if (local_header_offset > (uint64_t)std::numeric_limits<int64_t>::max()) {
+            error = "ZIP local header offset is outside the supported range: " + quote(record.path.text);
+            return false;
+        }
+        uint64_t adjusted_local_offset = 0;
+        if (prepended_correction >= 0) {
+            const uint64_t correction = (uint64_t)prepended_correction;
+            if (local_header_offset > std::numeric_limits<uint64_t>::max() - correction) {
+                error = "ZIP local header offset overflows after prepended-data correction";
+                return false;
+            }
+            adjusted_local_offset = local_header_offset + correction;
+        } else {
+            const uint64_t correction = (uint64_t)(-prepended_correction);
+            if (local_header_offset < correction) {
+                error = "ZIP local header offset becomes negative after prepended-data correction";
+                return false;
+            }
+            adjusted_local_offset = local_header_offset - correction;
+        }
+        if (adjusted_local_offset > file_size || file_size - adjusted_local_offset < local_fixed.size()) {
+            error = "ZIP local header is outside the file: " + quote(record.path.text);
+            return false;
+        }
+        if (!read_exact_at(fd, local_fixed.data(), local_fixed.size(), adjusted_local_offset) ||
+            !(local_fixed[0] == 'P' && local_fixed[1] == 'K' && local_fixed[2] == 3 && local_fixed[3] == 4)) {
+            error = "ZIP local header signature does not match central directory: " + quote(record.path.text);
+            return false;
+        }
+        const uint16_t local_flags = load_u16le(local_fixed.data() + 6);
+        const uint16_t local_method = load_u16le(local_fixed.data() + 8);
+        const uint16_t local_name_size = load_u16le(local_fixed.data() + 26);
+        const uint16_t local_extra_size = load_u16le(local_fixed.data() + 28);
+        const uint64_t local_variable_size = (uint64_t)local_name_size + local_extra_size;
+        if (local_variable_size > file_size - adjusted_local_offset - local_fixed.size()) {
+            error = "ZIP local header filename or extra field extends beyond the file: " + quote(record.path.text);
+            return false;
+        }
+        if (local_flags != record.flags || local_method != record.compression_method) {
+            error = "ZIP local header flags or compression method differ from central directory: " +
+                    quote(record.path.text);
+            return false;
+        }
+        if (local_name_size != name_size ||
+            !read_exact_at(fd, variable.data(), local_name_size, adjusted_local_offset + local_fixed.size()) ||
+            std::memcmp(variable.data(), raw_name.data(), name_size) != 0) {
+            error = "ZIP local header filename differs from central directory: " + quote(record.path.text);
+            return false;
+        }
+        uint64_t data_offset = adjusted_local_offset;
+        if (!add_checked(data_offset, (uint64_t)local_fixed.size()) ||
+            !add_checked(data_offset, local_variable_size)) {
+            error = "ZIP local data offset overflows accounting: " + quote(record.path.text);
+            return false;
+        }
+        if (data_offset > file_size || compressed_size > file_size - data_offset) {
+            error = "ZIP compressed member data extends beyond the file: " + quote(record.path.text);
+            return false;
+        }
+        record.local_header_offset = adjusted_local_offset;
+        record.data_offset = data_offset;
+
+        uint64_t metadata_cost = (uint64_t)sizeof(CentralRecord) + record.path.text.size() + 1;
+        for (const std::string &component : record.path.components) {
+            if (!add_checked(metadata_cost, (uint64_t)sizeof(std::string) + component.size() + 1)) {
+                error = "ZIP central directory metadata accounting overflow";
+                return false;
+            }
+        }
+        if (!add_checked(scan.metadata_bytes, metadata_cost) ||
+            (options.max_central_directory_metadata_bytes != 0 &&
+             scan.metadata_bytes > options.max_central_directory_metadata_bytes)) {
+            error = "ZIP central directory metadata exceeds configured memory safety limit";
+            return false;
+        }
         if (!add_checked(scan.compressed_file_bytes, compressed_size)) {
             error = "ZIP compressed-size accounting overflow";
             return false;
         }
+        scan.records.push_back(std::move(record));
         entry_pos += record_size;
     }
+    if (entry_pos != central_end) {
+        error = "ZIP central directory contains trailing or inconsistent entry metadata";
+        return false;
+    }
+    if (scan.records.size() != entries) {
+        error = "ZIP central directory entry accounting overflow";
+        return false;
+    }
+    if (!preflight_path_collisions(scan.records, error)) return false;
 
-    scan.entries = entries;
+    scan.local_order.resize(scan.records.size());
+    for (size_t i = 0; i < scan.local_order.size(); ++i) scan.local_order[i] = i;
+    std::sort(scan.local_order.begin(), scan.local_order.end(), [&](size_t a, size_t b) {
+        if (scan.records[a].local_header_offset != scan.records[b].local_header_offset) {
+            return scan.records[a].local_header_offset < scan.records[b].local_header_offset;
+        }
+        return a < b;
+    });
+    for (size_t i = 1; i < scan.local_order.size(); ++i) {
+        const uint64_t prior = scan.records[scan.local_order[i - 1]].local_header_offset;
+        const uint64_t current = scan.records[scan.local_order[i]].local_header_offset;
+        if (prior == current) {
+            error = "ZIP central directory contains duplicate local header offsets";
+            return false;
+        }
+    }
+
+    scan.entry_count = entries;
+    return true;
+}
+
+struct InflateGuard {
+    z_stream stream {};
+    bool active = false;
+    InflateGuard() = default;
+    InflateGuard(const InflateGuard &) = delete;
+    InflateGuard &operator=(const InflateGuard &) = delete;
+    ~InflateGuard() {
+        if (active) (void)::inflateEnd(&stream);
+    }
+};
+
+// libarchive decodes symlink targets as metadata and exposes no payload byte
+// stream for them.  In particular archive_read_data_skip() does not perform the
+// CRC check that regular files receive.  Validate the compressed member directly
+// from the offsets already authenticated against the central directory.
+inline bool validate_symlink_payload(int fd, const CentralRecord &record,
+                                     const std::string &expected_target,
+                                     std::string &error) {
+    if (record.uncompressed_size != expected_target.size() ||
+        record.uncompressed_size > kMaxSymlinkTargetBytes) {
+        error = "ZIP symlink target size does not match central directory: " + quote(record.path.text);
+        return false;
+    }
+
+    std::string payload;
+    payload.reserve((size_t)record.uncompressed_size);
+    uLong crc = ::crc32(0L, Z_NULL, 0);
+
+    if (record.compression_method == 0) {
+        if (record.compressed_size != record.uncompressed_size) {
+            error = "ZIP stored symlink compressed size differs from uncompressed size: " + quote(record.path.text);
+            return false;
+        }
+        payload.resize((size_t)record.uncompressed_size);
+        if (!payload.empty() &&
+            !read_exact_at(fd, (uint8_t *)payload.data(), payload.size(), record.data_offset)) {
+            error = "cannot read ZIP stored symlink target: " + quote(record.path.text);
+            return false;
+        }
+        if (!payload.empty()) crc = ::crc32(crc, (const Bytef *)payload.data(), (uInt)payload.size());
+    } else if (record.compression_method == 8) {
+        InflateGuard inflate;
+        if (::inflateInit2(&inflate.stream, -MAX_WBITS) != Z_OK) {
+            error = "cannot initialize zlib inflate for ZIP symlink validation";
+            return false;
+        }
+        inflate.active = true;
+        std::array<uint8_t, 16 * 1024> input {};
+        std::array<uint8_t, 2048> output {};
+        uint64_t remaining = record.compressed_size;
+        uint64_t offset = record.data_offset;
+        uint64_t produced_total = 0;
+        bool stream_end = false;
+        while (!stream_end) {
+            if (remaining == 0) {
+                error = "ZIP deflate symlink target is truncated: " + quote(record.path.text);
+                return false;
+            }
+            const size_t chunk = (size_t)std::min<uint64_t>(remaining, input.size());
+            if (!read_exact_at(fd, input.data(), chunk, offset)) {
+                error = "cannot read ZIP deflate symlink target: " + quote(record.path.text);
+                return false;
+            }
+            remaining -= chunk;
+            offset += chunk;
+            inflate.stream.next_in = input.data();
+            inflate.stream.avail_in = (uInt)chunk;
+            while (inflate.stream.avail_in != 0 && !stream_end) {
+                inflate.stream.next_out = output.data();
+                inflate.stream.avail_out = (uInt)output.size();
+                const uInt input_before = inflate.stream.avail_in;
+                const int zrc = ::inflate(&inflate.stream, Z_NO_FLUSH);
+                const size_t produced = output.size() - inflate.stream.avail_out;
+                if (produced != 0) {
+                    crc = ::crc32(crc, output.data(), (uInt)produced);
+                    if (!add_checked(produced_total, (uint64_t)produced) ||
+                        produced_total > record.uncompressed_size) {
+                        error = "ZIP symlink target size does not match central directory: " + quote(record.path.text);
+                        return false;
+                    }
+                    payload.append((const char *)output.data(), produced);
+                }
+                if (zrc == Z_STREAM_END) {
+                    stream_end = true;
+                    break;
+                }
+                if (zrc != Z_OK) {
+                    error = "ZIP symlink target deflate stream is invalid: " + quote(record.path.text);
+                    return false;
+                }
+                if (produced == 0 && inflate.stream.avail_in == input_before) {
+                    error = "ZIP symlink target deflate stream made no progress: " + quote(record.path.text);
+                    return false;
+                }
+            }
+        }
+        if (inflate.stream.avail_in != 0 || remaining != 0) {
+            error = "ZIP symlink deflate member contains trailing compressed data: " + quote(record.path.text);
+            return false;
+        }
+        if (produced_total != record.uncompressed_size) {
+            error = "ZIP symlink target size does not match central directory: " + quote(record.path.text);
+            return false;
+        }
+    } else {
+        error = "unsupported ZIP symlink compression method: " + quote(record.path.text);
+        return false;
+    }
+
+    if ((uint32_t)crc != record.crc32) {
+        error = "ZIP symlink target CRC does not match central directory: " + quote(record.path.text);
+        return false;
+    }
+    if (payload != expected_target) {
+        error = "ZIP symlink target differs from libarchive decoding: " + quote(record.path.text);
+        return false;
+    }
     return true;
 }
 
@@ -1533,47 +2539,73 @@ inline bool input_changed(const struct stat &before, const struct stat &after) {
     return false;
 }
 
-inline ExtractResult extract_impl(const std::string &zip_path, const ExtractOptions &options) {
-    ExtractResult result;
+inline bool open_zip_input(const std::string &zip_path, UniqueFd &input, struct stat &input_stat,
+                           uint64_t &archive_file_bytes, std::string &error) {
     if (zip_path.empty() || zip_path.find('\0') != std::string::npos) {
-        result.error = "ZIP input path is empty or contains an embedded NUL byte";
-        return result;
+        error = "ZIP input path is empty or contains an embedded NUL byte";
+        return false;
     }
-
-    UniqueFd input(::open(zip_path.c_str(), O_RDONLY | O_CLOEXEC));
+    input = UniqueFd(::open(zip_path.c_str(), O_RDONLY | O_CLOEXEC));
     if (!input) {
-        result.error = errno_text("cannot open ZIP archive " + quote(zip_path), errno);
-        return result;
+        error = errno_text("cannot open ZIP archive " + quote(zip_path), errno);
+        return false;
     }
-    struct stat input_stat {};
     if (::fstat(input.get(), &input_stat) != 0) {
-        result.error = errno_text("cannot inspect ZIP archive " + quote(zip_path), errno);
-        return result;
+        error = errno_text("cannot inspect ZIP archive " + quote(zip_path), errno);
+        return false;
     }
     if (!S_ISREG(input_stat.st_mode)) {
-        result.error = "ZIP input is not a regular file: " + quote(zip_path);
-        return result;
+        error = "ZIP input is not a regular file: " + quote(zip_path);
+        return false;
     }
     if (input_stat.st_size < 0) {
-        result.error = "ZIP input has an invalid negative size: " + quote(zip_path);
-        return result;
+        error = "ZIP input has an invalid negative size: " + quote(zip_path);
+        return false;
     }
-    const uint64_t archive_file_bytes = (uint64_t)input_stat.st_size;
+    archive_file_bytes = (uint64_t)input_stat.st_size;
+    return true;
+}
 
-    CentralNameScan central_names;
-    if (!scan_central_names_for_nul(input.get(), archive_file_bytes, options.max_entries,
-                                    central_names, result.error)) {
-        return result;
-    }
-
+inline bool scan_archive_for_reader(int fd, const ExtractOptions &options, uint64_t archive_file_bytes,
+                                    CentralDirectoryScan &central, ScanPlan &plan, bool &empty_archive,
+                                    std::string &error) {
+    if (!scan_central_directory(fd, archive_file_bytes, options, central, error)) return false;
     // The seekable libarchive reader does not recognize a valid empty EOCD-only
     // archive.  The central scan above is authoritative for that degenerate case;
-    // all non-empty archives still go through full libarchive decoding twice.
-    const bool empty_archive = central_names.entries == 0;
+    // all non-empty archives still go through libarchive header decoding.
+    empty_archive = central.entry_count == 0;
+    if (!empty_archive && !scan_zip(fd, options, central.compressed_file_bytes, central, plan, error)) return false;
+    if (plan.entries != central.entry_count) {
+        error = "ZIP central directory entry count does not match libarchive decoding";
+        return false;
+    }
+    return true;
+}
+
+inline bool input_unchanged_since(int fd, const struct stat &before, std::string &error) {
+    struct stat after {};
+    if (::fstat(fd, &after) != 0) {
+        error = errno_text("cannot re-inspect ZIP input", errno);
+        return false;
+    }
+    if (input_changed(before, after)) {
+        error = "ZIP input file changed while it was being processed";
+        return false;
+    }
+    return true;
+}
+
+inline ExtractResult extract_impl(const std::string &zip_path, const ExtractOptions &options) {
+    ExtractResult result;
+    UniqueFd input;
+    struct stat input_stat {};
+    uint64_t archive_file_bytes = 0;
+    if (!open_zip_input(zip_path, input, input_stat, archive_file_bytes, result.error)) return result;
+
+    CentralDirectoryScan central;
     ScanPlan scan;
-    if (!empty_archive && !scan_zip(input.get(), options, central_names.compressed_file_bytes, scan, result.error)) return result;
-    if (scan.entries != central_names.entries) {
-        result.error = "ZIP central directory entry count does not match libarchive decoding";
+    bool empty_archive = false;
+    if (!scan_archive_for_reader(input.get(), options, archive_file_bytes, central, scan, empty_archive, result.error)) {
         return result;
     }
 
@@ -1599,6 +2631,10 @@ inline ExtractResult extract_impl(const std::string &zip_path, const ExtractOpti
             return result;
         }
     }
+    if (!free_space_preflight(parent.get(), scan, central, options, result.error)) return result;
+
+    QuarantinePropagation quarantine = read_quarantine_xattr(input.get(), options.propagate_quarantine_xattr);
+    append_warning(result.warning, quarantine.warning);
 
     StagingDir staging;
     if (!create_staging(parent.get(), staging, result.error)) return result;
@@ -1607,33 +2643,209 @@ inline ExtractResult extract_impl(const std::string &zip_path, const ExtractOpti
         result.error = errno_text("cannot open ZIP staging directory", errno);
         return result;
     }
+    apply_quarantine_xattr(root.get(), quarantine, result.warning);
+    if (!materialize_entry_tree(central, scan, root.get(), quarantine, result.warning, result.error)) return result;
 
     ExtractStats stats;
-    if (!empty_archive && !extract_entries(input.get(), scan, options, central_names.compressed_file_bytes, root.get(), stats, result.error)) return result;
+    if (!empty_archive && !extract_entries(input.get(), scan, options, central.compressed_file_bytes,
+                                           central, root.get(), stats, result.error)) {
+        return result;
+    }
     if (!apply_directory_metadata(root.get(), stats, result.error)) return result;
     root.reset();
 
-    struct stat final_input_stat {};
-    if (::fstat(input.get(), &final_input_stat) != 0) {
-        result.error = errno_text("cannot re-inspect ZIP input before installation", errno);
-        return result;
-    }
-    if (input_changed(input_stat, final_input_stat)) {
-        result.error = "ZIP input file changed while it was being extracted";
-        return result;
-    }
+    if (!input_unchanged_since(input.get(), input_stat, result.error)) return result;
 
     std::string actual_leaf;
+    std::string publish_warning;
     if (!publish_output(parent.get(), staging, output_plan, options.collision_policy,
-                        actual_leaf, result.output_name_adjusted, result.warning, result.error)) {
+                        actual_leaf, result.output_name_adjusted, publish_warning, result.error)) {
         return result;
     }
+    append_warning(result.warning, publish_warning);
 
     result.output_root = (output_plan.parent / actual_leaf).lexically_normal().string();
     result.entries = stats.entries;
     result.files = stats.files;
     result.directories = stats.directories;
     result.uncompressed_bytes = stats.uncompressed_bytes;
+    result.ok = true;
+    return result;
+}
+
+
+inline bool test_entry_data(int fd, const ScanPlan &plan, const ExtractOptions &options,
+                            uint64_t compressed_member_bytes, const CentralDirectoryScan &central,
+                            ZipTestResult &result, std::string &error) {
+    ArchiveReader reader;
+    if (!reader.open(fd, error)) return false;
+
+    std::array<uint8_t, kCopyBufferBytes> buffer {};
+    size_t local_order_position = 0;
+    struct archive_entry *entry = nullptr;
+    while (true) {
+        const int status = archive_read_next_header(reader.get(), &entry);
+        if (status == kArchiveEof) break;
+        if (status != kArchiveOk) {
+            error = archive_error(reader.get(), "cannot read ZIP entry header during test");
+            return false;
+        }
+        if (options.max_entries != 0 && result.entries >= options.max_entries) {
+            error = "ZIP entry count exceeds configured safety limit during test";
+            return false;
+        }
+        if (local_order_position >= central.local_order.size()) {
+            error = "libarchive decoded more ZIP entries than the central directory contains during test";
+            return false;
+        }
+        const CentralRecord &record = central.records[central.local_order[local_order_position++]];
+        EntryInfo info;
+        if (!inspect_entry(entry, record, info, error)) return false;
+        ++result.entries;
+        if (info.directory) {
+            ++result.directories;
+        } else {
+            uint64_t entry_bytes = 0;
+            if (info.symlink) {
+                std::vector<std::string> components;
+                if (!output_components_for_record(record, plan, components, error)) return false;
+                if (!valid_contained_symlink_target(info.symlink_target, components, error)) return false;
+                if (!validate_symlink_payload(fd, record, info.symlink_target, error)) return false;
+                entry_bytes = (uint64_t)info.symlink_target.size();
+                if (!add_checked(result.uncompressed_bytes, entry_bytes)) {
+                    error = "ZIP total uncompressed byte accounting overflow during test";
+                    return false;
+                }
+                if (options.max_total_bytes != 0 && result.uncompressed_bytes > options.max_total_bytes) {
+                    error = "ZIP output exceeds configured total uncompressed byte limit during test";
+                    return false;
+                }
+                if (ratio_exceeded(result.uncompressed_bytes, compressed_member_bytes, options.max_compression_ratio)) {
+                    error = "ZIP archive-wide expansion ratio exceeds configured safety limit during test";
+                    return false;
+                }
+            } else {
+            while (true) {
+                const ssize_t count = archive_read_data(reader.get(), buffer.data(), buffer.size());
+                if (count < 0) {
+                    error = archive_error(reader.get(), "cannot decompress ZIP entry data during test");
+                    return false;
+                }
+                if (count == 0) break;
+                const uint64_t amount = (uint64_t)count;
+                if (amount > std::numeric_limits<uint64_t>::max() - entry_bytes) {
+                    error = "ZIP entry byte accounting overflow during test: " + quote(info.path.text);
+                    return false;
+                }
+                entry_bytes += amount;
+                if (options.max_file_bytes != 0 && entry_bytes > options.max_file_bytes) {
+                    error = "ZIP entry exceeds configured single-file byte limit during test: " + quote(info.path.text);
+                    return false;
+                }
+                if (!add_checked(result.uncompressed_bytes, amount)) {
+                    error = "ZIP total uncompressed byte accounting overflow during test";
+                    return false;
+                }
+                if (options.max_total_bytes != 0 && result.uncompressed_bytes > options.max_total_bytes) {
+                    error = "ZIP output exceeds configured total uncompressed byte limit during test";
+                    return false;
+                }
+                if (ratio_exceeded(result.uncompressed_bytes, compressed_member_bytes, options.max_compression_ratio)) {
+                    error = "ZIP archive-wide expansion ratio exceeds configured safety limit during test";
+                    return false;
+                }
+            }
+            }
+            if (entry_bytes != info.size) {
+                error = "ZIP entry uncompressed size does not match central directory during test: " + quote(info.path.text);
+                return false;
+            }
+            ++result.files;
+        }
+        if (archive_read_data_skip(reader.get()) != kArchiveOk) {
+            error = archive_error(reader.get(), "cannot finish ZIP entry data during test");
+            return false;
+        }
+    }
+    if (local_order_position != central.local_order.size()) {
+        error = "libarchive decoded fewer ZIP entries than the central directory contains during test";
+        return false;
+    }
+    if (archive_read_has_encrypted_entries(reader.get()) > 0) {
+        error = "encrypted ZIP entries are not supported";
+        return false;
+    }
+    if (result.entries != plan.entries || result.files != plan.files || result.directories != plan.directories ||
+        result.uncompressed_bytes != plan.declared_file_bytes) {
+        error = "ZIP archive changed between scan and test";
+        return false;
+    }
+    return true;
+}
+
+inline ZipListResult list_impl(const std::string &zip_path, const ExtractOptions &options) {
+    ZipListResult result;
+    UniqueFd input;
+    struct stat input_stat {};
+    uint64_t archive_file_bytes = 0;
+    if (!open_zip_input(zip_path, input, input_stat, archive_file_bytes, result.error)) return result;
+
+    CentralDirectoryScan central;
+    ScanPlan scan;
+    bool empty_archive = false;
+    if (!scan_archive_for_reader(input.get(), options, archive_file_bytes, central, scan, empty_archive, result.error)) {
+        return result;
+    }
+    (void)empty_archive;
+    if (!input_unchanged_since(input.get(), input_stat, result.error)) return result;
+
+    result.entries.reserve(central.records.size());
+    for (const CentralRecord &record : central.records) {
+        ZipEntryMetadata metadata;
+        metadata.path = record.path.text;
+        metadata.directory = record.directory;
+        metadata.symlink = record.symlink;
+        metadata.uncompressed_size = record.uncompressed_size;
+        metadata.compressed_size = record.compressed_size;
+        metadata.crc32 = record.crc32;
+        metadata.compression_method = record.compression_method;
+        metadata.flags = record.flags;
+        metadata.dos_time = record.dos_time;
+        metadata.dos_date = record.dos_date;
+        metadata.creator_system = record.creator_system;
+        metadata.external_attributes = record.external_attributes;
+        metadata.name_encoding = record.name_encoding;
+        result.entries.push_back(std::move(metadata));
+    }
+    result.entry_count = central.entry_count;
+    result.files = scan.files;
+    result.directories = scan.directories;
+    result.compressed_member_bytes = central.compressed_file_bytes;
+    result.declared_uncompressed_file_bytes = scan.declared_file_bytes;
+    result.strip_single_root = scan.strip_single_root;
+    result.single_root = scan.single_root;
+    result.ok = true;
+    return result;
+}
+
+inline ZipTestResult test_impl(const std::string &zip_path, const ExtractOptions &options) {
+    ZipTestResult result;
+    UniqueFd input;
+    struct stat input_stat {};
+    uint64_t archive_file_bytes = 0;
+    if (!open_zip_input(zip_path, input, input_stat, archive_file_bytes, result.error)) return result;
+
+    CentralDirectoryScan central;
+    ScanPlan scan;
+    bool empty_archive = false;
+    if (!scan_archive_for_reader(input.get(), options, archive_file_bytes, central, scan, empty_archive, result.error)) {
+        return result;
+    }
+    if (!empty_archive && !test_entry_data(input.get(), scan, options, central.compressed_file_bytes,
+                                           central, result, result.error)) {
+        return result;
+    }
+    if (!input_unchanged_since(input.get(), input_stat, result.error)) return result;
     result.ok = true;
     return result;
 }
@@ -1656,6 +2868,34 @@ inline ExtractResult extract(const std::string &zip_path, const ExtractOptions &
 
 inline ExtractResult extract_zip(const std::string &zip_path, const ExtractOptions &options) {
     return extract(zip_path, options);
+}
+
+inline ZipListResult list_zip(const std::string &zip_path, const ExtractOptions &options) {
+    try {
+        return detail::list_impl(zip_path, options);
+    } catch (const std::exception &exception) {
+        ZipListResult result;
+        result.error = std::string("ZIP metadata scan failed due to an internal exception: ") + exception.what();
+        return result;
+    } catch (...) {
+        ZipListResult result;
+        result.error = "ZIP metadata scan failed due to an unknown internal exception";
+        return result;
+    }
+}
+
+inline ZipTestResult test_zip(const std::string &zip_path, const ExtractOptions &options) {
+    try {
+        return detail::test_impl(zip_path, options);
+    } catch (const std::exception &exception) {
+        ZipTestResult result;
+        result.error = std::string("ZIP integrity test failed due to an internal exception: ") + exception.what();
+        return result;
+    } catch (...) {
+        ZipTestResult result;
+        result.error = "ZIP integrity test failed due to an unknown internal exception";
+        return result;
+    }
 }
 
 }  // namespace pipr_zip

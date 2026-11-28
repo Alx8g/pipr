@@ -14,7 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -1011,14 +1013,14 @@ public:
     }
     ZeroBuf &operator=(const ZeroBuf &o) {
         if (this == &o) return *this;
+        void *next_base = nullptr;
+        T *next = nullptr;
+        if (o.n_ > 0) next = allocate_aligned(o.n_, next_base);
         std::free(base_);
-        base_ = nullptr;
-        ptr_ = nullptr;
+        base_ = next_base;
+        ptr_ = next;
         n_ = o.n_;
-        if (n_ > 0) {
-            ptr_ = allocate_aligned(n_, base_);
-            sparse_copy_from(o);
-        }
+        if (n_ > 0) sparse_copy_from(o);
         return *this;
     }
     ZeroBuf(ZeroBuf &&o) noexcept : ptr_(o.ptr_), base_(o.base_), n_(o.n_) {
@@ -1060,11 +1062,12 @@ private:
         std::memcpy(ptr_, o.ptr_, bytes());
     }
 
-    static T *allocate_aligned(size_t n, void *&base) noexcept {
+    static T *allocate_aligned(size_t n, void *&base) {
         constexpr size_t alignment = alignof(T) < alignof(void *) ? alignof(void *) : alignof(T);
+        if (n > (SIZE_MAX - (alignment - 1)) / sizeof(T)) throw std::bad_alloc();
         const size_t bytes = n * sizeof(T) + alignment - 1;
         base = std::calloc(1, bytes);
-        if (!base) std::abort();
+        if (!base) throw std::bad_alloc();
         const uintptr_t raw = reinterpret_cast<uintptr_t>(base);
         const uintptr_t aligned = (raw + alignment - 1) & ~(uintptr_t)(alignment - 1);
         return reinterpret_cast<T *>(aligned);
@@ -17222,6 +17225,12 @@ static int run_compress(const std::string &inpath, const std::string &outpath,
 
 static constexpr uint64_t CM_MAX_EXPANSION_RATIO = 65536;
 
+static inline uint64_t cm_archive_expansion_budget(size_t csize) noexcept {
+    const uint64_t slack = 1ull << 20;
+    if ((uint64_t)csize > (UINT64_MAX - slack) / CM_MAX_EXPANSION_RATIO) return UINT64_MAX;
+    return std::max<uint64_t>(2ull << 20, (uint64_t)csize * CM_MAX_EXPANSION_RATIO + slack);
+}
+
 static inline bool cm_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
     if (comp_len < RangeDecoder::MIN_STREAM_BYTES) return false;
     const uint64_t scaled = (uint64_t)comp_len * CM_MAX_EXPANSION_RATIO + 65536;
@@ -17240,12 +17249,23 @@ struct DecompressResult {
     double total_seconds = 0.0;
 };
 
-inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int threads) {
+struct ThreadJoiner {
+    std::vector<std::thread> workers;
+    ~ThreadJoiner() {
+        for (auto &th : workers) if (th.joinable()) th.join();
+    }
+    void join_all() {
+        for (auto &th : workers) if (th.joinable()) th.join();
+    }
+};
+
+inline DecompressResult decompress_buffer_inner(const uint8_t *comp, size_t csize, int threads) {
     DecompressResult result;
     if (!comp && csize != 0) {
         result.error = "null compressed buffer";
         return result;
     }
+    if (threads < 1) threads = 1;
     auto t0 = std::chrono::steady_clock::now();
     if (csize < 20 || read_u32(comp) != MAGIC) {
         std::fprintf(stderr, "invalid pipr archive\n");
@@ -17256,12 +17276,22 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     bool use_xfm = (comp[6] & 1u) != 0;
     bool use_nctr = (comp[6] & 2u) != 0;
     const bool cascade_archive = (comp[6] & 128u) != 0;
-    const ModelGeom geom = ModelGeom::from_policy_id((comp[6] >> 4) & 7);
+    const int geom_policy = (comp[6] >> 4) & 7;
     uint8_t rates = comp[7];
     if (ver < 4 || ver > FORMAT_VERSION) {
         std::fprintf(stderr, "unsupported format version %u\n", ver);
         return result;
     }
+    // The shift-derived CM tables are sized only for wire levels 0..3 (the
+    // CMX lane is a separate fixed implementation) and geometry policies 0..6.
+    // Rejecting every other header value here bounds all later model tables to
+    // the implementation's fixed geometry before any predictor is allocated.
+    if ((comp[6] & 4u) != 0 || geom_policy == 7 || (level > 3 && level != CMX_LEVEL)) {
+        result.error = "unsupported archive flags/level";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
+        return result;
+    }
+    const ModelGeom geom = ModelGeom::from_policy_id(geom_policy);
     if ((use_xfm && use_nctr) || (use_nctr && ver != 7 && ver != 8) || (!use_nctr && (ver == 7 || ver == 8))) {
         std::fprintf(stderr, "inconsistent archive transform flags\n");
         return result;
@@ -17273,14 +17303,25 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
 
     size_t off = 8;
     uint64_t raw_size = read_u64(comp + off); off += 8;
+    const uint64_t archive_expansion_budget = cm_archive_expansion_budget(csize);
     if (raw_size > (uint64_t)std::numeric_limits<size_t>::max()) {
         std::fprintf(stderr, "archive output too large\n");
+        return result;
+    }
+    if (raw_size > archive_expansion_budget) {
+        result.error = "implausible archive output expansion";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
         return result;
     }
     NeuralLaneConfig ncfg;
     if ((comp[6] & 8u) != 0) {
         if (!read_neural_config(comp, csize, off, ncfg)) {
             std::fprintf(stderr, "truncated neural archive header\n");
+            return result;
+        }
+        if (ncfg.mode == 0 || (ncfg.mode & ~0x0fu) != 0) {
+            result.error = "unsupported neural archive mode";
+            std::fprintf(stderr, "%s\n", result.error.c_str());
             return result;
         }
         const bool archive_accelerate = (ncfg.reserved & 1) != 0;
@@ -17298,6 +17339,11 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         uint64_t stream_size_v8 = read_u64(comp + off); off += 8;
         uint64_t residual_len_v8 = read_u64(comp + off); off += 8;
         uint32_t nctr_mode_archive = read_u32(comp + off); off += 4;
+        if (stream_size_v8 > archive_expansion_budget) {
+            result.error = "implausible semantic NCTR stream expansion";
+            std::fprintf(stderr, "%s\n", result.error.c_str());
+            return result;
+        }
         if (nctr_mode_archive < 2 || nctr_mode_archive > 5) {
             std::fprintf(stderr, "unsupported semantic NCTR mode %u\n", nctr_mode_archive);
             return result;
@@ -17348,10 +17394,9 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             return result;
         }
     }
-    const uint64_t max_stream_allowed = std::max<uint64_t>(
-        2ull << 20, (uint64_t)csize * CM_MAX_EXPANSION_RATIO + (1ull << 20));
-    if (stream_size > max_stream_allowed) {
-        std::fprintf(stderr, "implausible archive stream expansion\n");
+    if (stream_size > archive_expansion_budget) {
+        result.error = "implausible archive stream expansion";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
         return result;
     }
     if (off + 4 > csize) { std::fprintf(stderr, "truncated block count\n"); return result; }
@@ -17369,6 +17414,9 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         }
         seed_mode = (SeedMode)sm;
     }
+    // Seeded CMX archives are intentionally accepted: the encoder's seeded
+    // parallel lane uses the shared Predictor implementation for those blocks,
+    // and decode mirrors that layout exactly.
 
     const size_t ent_size = (ver == 4) ? 8u : 9u;
     if (off + (size_t)nblocks * ent_size > csize) { std::fprintf(stderr, "truncated block table\n"); return result; }
@@ -17429,6 +17477,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
 
     std::vector<uint8_t> stream_out(stream_size);
     std::atomic<bool> blocks_ok{true};
+    std::atomic<bool> worker_memory_error{false};
     int dec_workers = seed_len > 0
         ? (int)std::min<uint32_t>(threads, nblocks - 1)
         : (int)std::min<uint32_t>(threads, nblocks);
@@ -17535,18 +17584,25 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
             if (lo >= hi || !blocks_ok.load()) return;
             std::atomic<uint32_t> next_blk{lo};
             const int nworkers = (int)std::min<uint32_t>(threads, hi - lo);
-            std::vector<std::thread> workers;
-            workers.reserve(nworkers);
+            ThreadJoiner workers;
+            workers.workers.reserve(nworkers);
             for (int w = 0; w < nworkers; ++w) {
-                workers.emplace_back([&]() {
-                    while (blocks_ok.load()) {
-                        const uint32_t bi = next_blk.fetch_add(1);
-                        if (bi >= hi) break;
-                        decode_one(bi);
+                workers.workers.emplace_back([&]() {
+                    try {
+                        while (blocks_ok.load()) {
+                            const uint32_t bi = next_blk.fetch_add(1);
+                            if (bi >= hi) break;
+                            decode_one(bi);
+                        }
+                    } catch (const std::bad_alloc &) {
+                        worker_memory_error = true;
+                        blocks_ok = false;
+                    } catch (...) {
+                        blocks_ok = false;
                     }
                 });
             }
-            for (auto &th : workers) th.join();
+            workers.join_all();
         };
 
         if (cascade_archive) {
@@ -17569,71 +17625,79 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     } else {
         std::atomic<uint32_t> next_blk{0};
         int nworkers = (int)std::min<uint32_t>(threads, nblocks);
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
+        ThreadJoiner workers;
+        workers.workers.reserve(nworkers);
         for (int w = 0; w < nworkers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    uint32_t bi = next_blk.fetch_add(1);
-                    if (bi >= nblocks) break;
-                    const auto &m = metas[bi];
-                    if (m.method == METHOD_STORE) {
-                        if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
-                            blocks_ok = false;
-                            break;
-                        }
-                        if (m.comp_len > 0) {
-                            std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
-                        }
-                    } else if (m.method == METHOD_RLE) {
-                        if (!rle_decode(comp + m.comp_off, m.comp_len,
-                                        stream_out.data() + m.raw_off, m.raw_len)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_QRECORD) {
-                        if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
-                                                      stream_out.data() + m.raw_off, m.raw_len,
-                                                      level, use_xfm ? &dict : nullptr,
-                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_VARREC) {
-                        if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
-                                                     stream_out.data() + m.raw_off, m.raw_len,
-                                                     level, use_xfm ? &dict : nullptr,
-                                                     use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_RECCM) {
-                        if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
-                                                    stream_out.data() + m.raw_off, m.raw_len)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else if (m.method == METHOD_RASTER2D) {
-                        if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
-                                                              stream_out.data() + m.raw_off, m.raw_len)) {
-                            blocks_ok = false;
-                            break;
-                        }
-                    } else {
-                        if (!decompress_block(comp + m.comp_off, m.comp_len,
-                                              stream_out.data() + m.raw_off, m.raw_len, level,
-                                              use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                            blocks_ok = false;
-                            break;
+            workers.workers.emplace_back([&]() {
+                try {
+                    while (blocks_ok.load()) {
+                        uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= nblocks) break;
+                        const auto &m = metas[bi];
+                        if (m.method == METHOD_STORE) {
+                            if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
+                                blocks_ok = false;
+                                break;
+                            }
+                            if (m.comp_len > 0) {
+                                std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
+                            }
+                        } else if (m.method == METHOD_RLE) {
+                            if (!rle_decode(comp + m.comp_off, m.comp_len,
+                                            stream_out.data() + m.raw_off, m.raw_len)) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        } else if (m.method == METHOD_QRECORD) {
+                            if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
+                                                          stream_out.data() + m.raw_off, m.raw_len,
+                                                          level, use_xfm ? &dict : nullptr,
+                                                          use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        } else if (m.method == METHOD_VARREC) {
+                            if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
+                                                         stream_out.data() + m.raw_off, m.raw_len,
+                                                         level, use_xfm ? &dict : nullptr,
+                                                         use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        } else if (m.method == METHOD_RECCM) {
+                            if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
+                                                        stream_out.data() + m.raw_off, m.raw_len)) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        } else if (m.method == METHOD_RASTER2D) {
+                            if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
+                                                                  stream_out.data() + m.raw_off, m.raw_len)) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        } else {
+                            if (!decompress_block(comp + m.comp_off, m.comp_len,
+                                                  stream_out.data() + m.raw_off, m.raw_len, level,
+                                                  use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                                blocks_ok = false;
+                                break;
+                            }
                         }
                     }
+                } catch (const std::bad_alloc &) {
+                    worker_memory_error = true;
+                    blocks_ok = false;
+                } catch (...) {
+                    blocks_ok = false;
                 }
             });
         }
-        for (auto &th : workers) th.join();
+        workers.join_all();
     }
     if (!blocks_ok) {
-        std::fprintf(stderr, "corrupt compressed payload\n");
+        result.error = worker_memory_error.load() ? "decompression memory limit reached" : "corrupt compressed payload";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
         return result;
     }
 
@@ -17673,13 +17737,40 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     return result;
 }
 
+inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int threads) {
+    try {
+        return decompress_buffer_inner(comp, csize, threads);
+    } catch (const std::bad_alloc &) {
+        DecompressResult result;
+        result.error = "decompression memory limit reached";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
+        return result;
+    } catch (const std::exception &e) {
+        DecompressResult result;
+        result.error = std::string("decompression exception: ") + e.what();
+        std::fprintf(stderr, "%s\n", result.error.c_str());
+        return result;
+    } catch (...) {
+        DecompressResult result;
+        result.error = "unknown decompression exception";
+        std::fprintf(stderr, "%s\n", result.error.c_str());
+        return result;
+    }
+}
+
 #ifndef PIPR_EMBEDDED_LIB
 static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
     std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
     if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
     size_t csize = (size_t)fin.tellg();
     fin.seekg(0);
-    std::vector<uint8_t> comp(csize);
+    std::vector<uint8_t> comp;
+    try {
+        comp.resize(csize);
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "decompression memory limit reached\n");
+        return 1;
+    }
     if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
     fin.close();
 

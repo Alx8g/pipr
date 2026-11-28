@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -935,6 +936,1646 @@ struct StandardRow {
     double compress_seconds = 0.0;
 };
 
+// ===========================================================================
+// PPR2 v3 security-regression fixtures.
+//
+// The builders below reproduce the committed container layouts byte-for-byte
+// without going through the encoder, so hostile or boundary inputs that the
+// encoder would never emit can still be driven end-to-end through the shipped
+// binary.  Correctness of each builder is pinned by positive controls: the
+// real pipr binary must accept the hand-built well-formed archives.
+// ===========================================================================
+
+// Convenience read-or-empty helper for fixture staging.
+static std::vector<uint8_t> read_bytes_ok(const fs::path &path) {
+    std::vector<uint8_t> out;
+    if (!read_bytes(path, out)) out.clear();
+    return out;
+}
+
+// EZ backend stored-block framing for a single block (see exp_lzpfinal.cpp):
+//   'E','Z', version(4), flags(0), uvar raw_size, uvar nblocks(1),
+//   uvar comp_len(raw_size), method STORE(1), then verbatim bytes.
+static std::vector<uint8_t> ez_stored_frame(const std::vector<uint8_t> &raw) {
+    std::vector<uint8_t> ez{'E', 'Z', 4, 0};
+    append_uv64(ez, raw.size());
+    append_uv64(ez, 1);
+    append_uv64(ez, raw.size());
+    ez.push_back(1); // METHOD_STORE
+    ez.insert(ez.end(), raw.begin(), raw.end());
+    return ez;
+}
+
+// Hand-built PPR2 v3 (or caller-chosen version) single-file/solid archive
+// whose backend payload is an EZ stored frame around |raw|.  The filename
+// metadata is written exactly as the encoder writes it and is covered by the
+// header CRC-32.  raw_name is used verbatim so tests can embed hostile bytes.
+static std::vector<uint8_t> wrap_v3_ez_stored(const std::vector<uint8_t> &raw,
+                                              const std::string &raw_name,
+                                              bool solid,
+                                              uint8_t version = 3,
+                                              uint8_t extra_flags = 0) {
+    const std::vector<uint8_t> ez = ez_stored_frame(raw);
+    std::vector<uint8_t> h{'P', 'P', 'R', '2'};
+    h.push_back(version);
+    uint8_t flags = 0x40u | extra_flags; // FLAG_NAME
+    if (solid) flags |= 0x01u;
+    h.push_back(flags);
+    pipr_solid::append_u64(h, raw.size());
+    const auto sha = pipr_solid::Sha256::compute(raw.data(), raw.size());
+    h.insert(h.end(), sha.begin(), sha.end());
+    pipr_solid::append_u32(h, pipr_solid::Crc32::compute(raw.data(), raw.size()));
+    pipr_solid::append_u64(h, raw.size()); // filtered size (no filters)
+    pipr_solid::append_u64(h, 0);          // filter metadata length
+    pipr_solid::append_u64(h, ez.size());  // backend payload length
+    pipr_solid::Crc32 crc;
+    crc.update(h.data(), h.size());
+    const uint8_t nlen = (uint8_t)raw_name.size();
+    crc.update(&nlen, 1);
+    if (!raw_name.empty()) crc.update((const uint8_t *)raw_name.data(), raw_name.size());
+    pipr_solid::append_u32(h, crc.value());
+    h.push_back((uint8_t)raw_name.size());
+    h.insert(h.end(), raw_name.begin(), raw_name.end());
+    h.insert(h.end(), ez.begin(), ez.end());
+    return h;
+}
+
+// Recompute the header CRC-32 of an existing v3 archive in place after the
+// filename region has been mutated.  This reseals the framing so the strict
+// filename validator itself (rather than the CRC layer) is the boundary under
+// test.  Returns false when the archive shape is not a FLAG_NAME v3 container.
+static bool reseal_ppr2_header_crc(std::vector<uint8_t> &b) {
+    if (b.size() < 78 + 1 || (b[5] & 0x40u) == 0) return false;
+    const size_t name_size = b[78];
+    if (b.size() < 78 + 1 + name_size) return false;
+    pipr_solid::Crc32 crc;
+    crc.update(b.data(), 74);
+    crc.update(b.data() + 78, 1 + name_size);
+    store_u32le(b.data() + 74, crc.value());
+    return true;
+}
+
+// Structural pin of the committed v3 single-file layout: every fixed offset
+// is verified against the archive bytes so an accidental layout drift fails
+// loudly even when the archive still decodes.
+static bool v3_layout_matches(const std::vector<uint8_t> &b, const std::string &name,
+                              uint64_t raw_size, uint64_t backend_size) {
+    if (b.size() < 78 + 1 + name.size() + backend_size) return false;
+    if (b[0] != 'P' || b[1] != 'P' || b[2] != 'R' || b[3] != '2') return false;
+    if (b[4] != 3) return false;
+    if (b[5] != 0x40u) return false; // FLAG_NAME, fast backend, nothing else
+    for (int i = 0; i < 8; ++i) {
+        if (b[6 + i] != (uint8_t)(raw_size >> (8 * i))) return false;
+        if (b[50 + i] != (uint8_t)(raw_size >> (8 * i))) return false;
+        if (b[58 + i] != 0) return false;
+        if (b[66 + i] != (uint8_t)(backend_size >> (8 * i))) return false;
+    }
+    pipr_solid::Crc32 crc;
+    crc.update(b.data(), 74);
+    crc.update(b.data() + 78, 1 + name.size());
+    if (pipr_solid::load_u32(b.data() + 74) != crc.value()) return false;
+    if (b[78] != (uint8_t)name.size()) return false;
+    if (!std::equal(name.begin(), name.end(), (const char *)b.data() + 79)) return false;
+    if (b.size() != 78 + 1 + name.size() + backend_size) return false;
+    const size_t payload = 78 + 1 + name.size();
+    return b[payload] == 'E' && b[payload + 1] == 'Z';
+}
+
+// ---------------------------------------------------------------------------
+// Hostile solid (PSLD) stream builder.  Unlike pipr_solid::serialize_manifest
+// this performs no validation at all, so exactly the byte sequences the strict
+// parser must reject can be emitted.
+// ---------------------------------------------------------------------------
+struct HostileSolidEntry {
+    uint8_t type_byte = 1; // file
+    std::string path;
+    uint64_t path_len_override = UINT64_MAX;
+    uint64_t mode = 0644;
+    int64_t mtime_sec = 1700000000;
+    uint64_t nsec = 0;
+    uint64_t size = 0;
+    uint32_t crc32 = 0;
+    bool append_crc = true;
+    bool dedup_tail = false;
+    uint64_t dup_of = 0;
+    std::array<uint8_t, 32> dedup_sha{};
+    bool filter_tail = false;
+    int64_t filter_delta = 0;
+    std::vector<uint8_t> filter_meta;
+};
+
+static std::vector<uint8_t> build_hostile_psld(const std::vector<HostileSolidEntry> &entries,
+                                               const std::vector<uint8_t> &lane_data,
+                                               uint8_t version = 1,
+                                               uint64_t count_override = UINT64_MAX,
+                                               uint64_t data_size_override = UINT64_MAX) {
+    std::vector<uint8_t> m{'P', 'S', 'L', 'D'};
+    m.push_back(version);
+    m.push_back(0);
+    m.push_back(0);
+    m.push_back(0);
+    append_uv64(m, count_override == UINT64_MAX ? (uint64_t)entries.size() : count_override);
+    append_uv64(m, data_size_override == UINT64_MAX ? (uint64_t)lane_data.size() : data_size_override);
+    for (const HostileSolidEntry &e : entries) {
+        m.push_back(e.type_byte);
+        append_uv64(m, e.path_len_override == UINT64_MAX ? (uint64_t)e.path.size() : e.path_len_override);
+        append_uv64(m, e.mode);
+        append_uv64(m, pipr_solid::zigzag_encode(e.mtime_sec));
+        append_uv64(m, e.nsec);
+        append_uv64(m, e.size);
+        if (e.append_crc) append_u32le(m, e.crc32);
+        m.insert(m.end(), e.path.begin(), e.path.end());
+        if (e.dedup_tail) {
+            append_uv64(m, e.dup_of);
+            m.insert(m.end(), e.dedup_sha.begin(), e.dedup_sha.end());
+        }
+        if (e.filter_tail) {
+            append_uv64(m, pipr_solid::zigzag_encode(e.filter_delta));
+            append_uv64(m, e.filter_meta.size());
+            m.insert(m.end(), e.filter_meta.begin(), e.filter_meta.end());
+        }
+    }
+    m.insert(m.end(), lane_data.begin(), lane_data.end());
+    return m;
+}
+
+static HostileSolidEntry solid_file(const std::string &path, uint64_t size, uint32_t crc32) {
+    HostileSolidEntry e;
+    e.type_byte = 1;
+    e.path = path;
+    e.size = size;
+    e.crc32 = crc32;
+    return e;
+}
+
+// ---------------------------------------------------------------------------
+// Custom ZIP builder for hostile fixtures: unlike write_stored_zip it allows
+// deflate methods, lying size fields, extra fields, comments, and EOCD
+// tampering, which are exactly the shapes the importer must reject.
+// ---------------------------------------------------------------------------
+struct HostileZipEntry {
+    std::string name;
+    std::vector<uint8_t> data;          // bytes physically present after the local header
+    uint16_t method = 0;                // 0 stored, 8 deflate
+    uint16_t flags = 0;                 // general-purpose bit flags (bit 11 = UTF-8)
+    uint32_t external_attributes = 0;
+    uint32_t declared_compressed = UINT32_MAX;   // default: physical size
+    uint32_t declared_uncompressed = UINT32_MAX; // default: physical size
+    std::vector<uint8_t> extra;
+    std::vector<uint8_t> comment;
+};
+
+// Maker for ordinary entries: keeps use sites free of -Wmissing-field-initializers
+// noise while the unusual fixtures fill fields in explicitly.
+static HostileZipEntry zent(std::string name, std::vector<uint8_t> data = {},
+                            uint32_t attrs = 0, uint16_t method = 0) {
+    HostileZipEntry e;
+    e.name = std::move(name);
+    e.data = std::move(data);
+    e.external_attributes = attrs;
+    e.method = method;
+    return e;
+}
+
+static std::vector<uint8_t> build_hostile_zip(const std::vector<HostileZipEntry> &entries,
+                                              const std::vector<uint8_t> &eocd_comment = {}) {
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> central;
+    for (const HostileZipEntry &entry : entries) {
+        const uint32_t comp_size = entry.declared_compressed == UINT32_MAX
+            ? (uint32_t)entry.data.size() : entry.declared_compressed;
+        const uint32_t unc_size = entry.declared_uncompressed == UINT32_MAX
+            ? (uint32_t)entry.data.size() : entry.declared_uncompressed;
+        const uint32_t crc32 = pipr_solid::Crc32::compute(entry.data.data(), entry.data.size());
+        const uint32_t local_offset = (uint32_t)out.size();
+        append_u32le(out, 0x04034b50u);
+        append_u16le(out, 20);
+        append_u16le(out, entry.flags);
+        append_u16le(out, entry.method);
+        append_u16le(out, 0);
+        append_u16le(out, 0);
+        append_u32le(out, crc32);
+        append_u32le(out, comp_size);
+        append_u32le(out, unc_size);
+        append_u16le(out, (uint16_t)entry.name.size());
+        append_u16le(out, (uint16_t)entry.extra.size());
+        out.insert(out.end(), entry.name.begin(), entry.name.end());
+        out.insert(out.end(), entry.extra.begin(), entry.extra.end());
+        out.insert(out.end(), entry.data.begin(), entry.data.end());
+
+        append_u32le(central, 0x02014b50u);
+        append_u16le(central, (3u << 8) | 20u); // unix creator, version 20
+        append_u16le(central, 20);
+        append_u16le(central, entry.flags);
+        append_u16le(central, entry.method);
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u32le(central, crc32);
+        append_u32le(central, comp_size);
+        append_u32le(central, unc_size);
+        append_u16le(central, (uint16_t)entry.name.size());
+        append_u16le(central, (uint16_t)entry.extra.size());
+        append_u16le(central, (uint16_t)entry.comment.size());
+        append_u16le(central, 0);
+        append_u16le(central, 0);
+        append_u32le(central, entry.external_attributes);
+        append_u32le(central, local_offset);
+        central.insert(central.end(), entry.name.begin(), entry.name.end());
+        central.insert(central.end(), entry.extra.begin(), entry.extra.end());
+        central.insert(central.end(), entry.comment.begin(), entry.comment.end());
+    }
+    const uint32_t central_offset = (uint32_t)out.size();
+    out.insert(out.end(), central.begin(), central.end());
+    append_u32le(out, 0x06054b50u);
+    append_u16le(out, 0);
+    append_u16le(out, 0);
+    append_u16le(out, (uint16_t)entries.size());
+    append_u16le(out, (uint16_t)entries.size());
+    append_u32le(out, (uint32_t)central.size());
+    append_u32le(out, central_offset);
+    append_u16le(out, (uint16_t)eocd_comment.size());
+    out.insert(out.end(), eocd_comment.begin(), eocd_comment.end());
+    return out;
+}
+
+// Patch a little-endian u16 inside the final (commentless) EOCD record.
+static bool zip_patch_eocd_u16(std::vector<uint8_t> &zip, size_t field_offset, uint16_t v) {
+    if (zip.size() < 22) return false;
+    const size_t eocd = zip.size() - 22;
+    if (!(zip[eocd] == 'P' && zip[eocd + 1] == 'K' && zip[eocd + 2] == 5 && zip[eocd + 3] == 6)) return false;
+    zip[eocd + field_offset] = (uint8_t)v;
+    zip[eocd + field_offset + 1] = (uint8_t)(v >> 8);
+    return true;
+}
+
+static bool dir_contains_staging_residue(const fs::path &dir) {
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".pipr-unzip-") == 0) return true;
+    }
+    return false;
+}
+
+// Cleanup for trees produced by hostile extraction fixtures: mutated manifests
+// can legitimately apply permission bits such as mode 0000 to directories,
+// which makes recursive traversal impossible until the bits are repaired
+// top-down.  Plain fs::remove_all throws "directory not empty" on such trees.
+static void force_remove_tree(const fs::path &p) {
+    std::error_code ec;
+    if (!fs::exists(p, ec) && !fs::is_symlink(p, ec)) return;
+    run_cmd("chmod -R u+rwX " + shell_quote(p) + " 2>/dev/null");
+    run_cmd("rm -rf " + shell_quote(p));
+}
+
+// Deterministic splitmix64 stream for the mutation fuzzer.  The sequence is a
+// pure function of the iteration index, so runs are bit-reproducible on every
+// machine without any random or time-dependent input.
+static uint64_t fuzz_splitmix64(uint64_t &state) {
+    state += 0x9e3779b97f4a7c15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+// ---------------------------------------------------------------------------
+// Golden byte vectors: exact v3 single-file archives with stored names as
+// committed, generated by the fast backend on this small input set.  They pin
+// both the wire layout (so future decoders keep accepting committed archives)
+// and, through re-encode comparison, bitstream determinism of the encoder.
+// ---------------------------------------------------------------------------
+static const uint8_t kGoldenV3HelloTxt[] = {
+    0x50,0x50,0x52,0x32,0x03,0x40,0x1e,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0xf0,0x56,0x66,0x74,0xd9,0xa0,0x80,0x54,0x16,0xcd,
+    0x83,0xd7,0xc2,0x0b,0x1f,0x4b,0xa8,0x07,0xea,0xc6,0xf3,0xdf,
+    0xb3,0x6b,0xf7,0x8a,0x41,0xf8,0xc0,0x2a,0x38,0x7b,0x68,0x02,
+    0x31,0x66,0x1e,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x14,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x0e,0x03,0x69,0xa0,0x09,0x68,0x65,0x6c,0x6c,0x6f,
+    0x2e,0x74,0x78,0x74,0x45,0x5a,0x04,0x00,0x1e,0x01,0x0c,0x00,
+    0x67,0xfb,0x83,0x54,0xd7,0x35,0x97,0x20,0x6b,0xf6,0x9b,0x00,
+}; // hello.txt.pipr: 108 bytes, payload "hello hello hello hello hello\n"
+
+static const uint8_t kGoldenV3EmptyBin[] = {
+    0x50,0x50,0x52,0x32,0x03,0x40,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,
+    0xf4,0xc8,0x99,0x6f,0xb9,0x24,0x27,0xae,0x41,0xe4,0x64,0x9b,
+    0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x42,0x1b,0x85,0x3b,0x09,0x65,0x6d,0x70,0x74,0x79,
+    0x2e,0x62,0x69,0x6e,0x45,0x5a,0x04,0x00,0x00,0x01,0x00,0x01,
+}; // empty.bin.pipr: 96 bytes, empty payload
+
+static const uint8_t kGoldenV3OneBin[] = {
+    0x50,0x50,0x52,0x32,0x03,0x40,0x01,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x55,0x9a,0xea,0xd0,0x82,0x64,0xd5,0x79,0x5d,0x39,
+    0x09,0x71,0x8c,0xdd,0x05,0xab,0xd4,0x95,0x72,0xe8,0x4f,0xe5,
+    0x55,0x90,0xee,0xf3,0x1a,0x88,0xa0,0x8f,0xdf,0xfd,0x8b,0x9e,
+    0xd9,0xd3,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x09,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0xc6,0x9a,0xd8,0xf9,0x07,0x6f,0x6e,0x65,0x2e,0x62,
+    0x69,0x6e,0x45,0x5a,0x04,0x00,0x01,0x01,0x01,0x01,0x41,
+}; // one.bin.pipr: 95 bytes, payload "A"
+
+static const uint8_t kGoldenV3UnicodeName[] = {
+    0x50,0x50,0x52,0x32,0x03,0x40,0x15,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0xff,0xb8,0x66,0xca,0xa6,0x86,0x60,0xf0,0x8a,0xa4,
+    0x3f,0x61,0x55,0xcc,0xdc,0xaf,0x7d,0xad,0x8a,0x49,0x77,0x13,
+    0xae,0x08,0x5a,0xae,0xad,0x80,0x52,0xf2,0x1b,0x0c,0xf3,0xc6,
+    0xa9,0xdd,0x15,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x1d,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x0e,0x4a,0x48,0x9f,0x11,0x68,0xc3,0xa9,0x6c,0x6c,
+    0x6f,0x20,0x77,0xc3,0xb6,0x72,0x6c,0x64,0x2e,0x74,0x78,0x74,
+    0x45,0x5a,0x04,0x00,0x15,0x01,0x15,0x01,0x75,0x6e,0x69,0x63,
+    0x6f,0x64,0x65,0x20,0x6e,0x61,0x6d,0x65,0x20,0x70,0x61,0x79,
+    0x6c,0x6f,0x61,0x64,0x0a,
+}; // "héllo wörld.txt".pipr: 125 bytes, payload "unicode name payload\n"
+
+static const std::string kGoldenUnicodeNameUtf8 = "h\xc3\xa9llo w\xc3\xb6rld.txt";
+
+// Golden vectors: byte-exact layout, forward decode, and re-encode stability.
+static void run_v3_golden_tests(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_golden";
+    fs::create_directories(dir);
+
+    struct GoldenCase {
+        const uint8_t *bytes;
+        size_t size;
+        std::string input_name;
+        std::string payload;
+        uint64_t backend_size;
+        std::string tag;
+    };
+    const std::vector<uint8_t> hello(kGoldenV3HelloTxt, kGoldenV3HelloTxt + sizeof(kGoldenV3HelloTxt));
+    const std::vector<uint8_t> empty(kGoldenV3EmptyBin, kGoldenV3EmptyBin + sizeof(kGoldenV3EmptyBin));
+    const std::vector<uint8_t> one(kGoldenV3OneBin, kGoldenV3OneBin + sizeof(kGoldenV3OneBin));
+    const std::vector<uint8_t> unicode(kGoldenV3UnicodeName, kGoldenV3UnicodeName + sizeof(kGoldenV3UnicodeName));
+
+    expect(hello.size() == 108 && empty.size() == 96 && one.size() == 95 && unicode.size() == 125,
+           "golden-v3-vector-sizes");
+
+    // Structural layout pins on the committed byte offsets.
+    expect(v3_layout_matches(hello, "hello.txt", 30, 20), "golden-v3-layout-hello");
+    expect(v3_layout_matches(empty, "empty.bin", 0, 8), "golden-v3-layout-empty");
+    expect(v3_layout_matches(one, "one.bin", 1, 9), "golden-v3-layout-one");
+    expect(v3_layout_matches(unicode, kGoldenUnicodeNameUtf8, 21, 29), "golden-v3-layout-unicode-name");
+
+    const std::vector<std::pair<std::string, std::pair<std::vector<uint8_t>, std::string>>> cases = {
+        {"hello", {hello, "hello hello hello hello hello\n"}},
+        {"empty", {empty, ""}},
+        {"one", {one, "A"}},
+        {"unicode", {unicode, "unicode name payload\n"}},
+    };
+    const std::vector<std::string> names = {"hello.txt", "empty.bin", "one.bin", kGoldenUnicodeNameUtf8};
+    size_t index = 0;
+    for (const auto &c : cases) {
+        const std::string &tag = c.first;
+        const std::vector<uint8_t> &bytes = c.second.first;
+        const std::string &payload = c.second.second;
+        const std::string &name = names[index++];
+        const fs::path arc = dir / (tag + ".pipr");
+        expect(write_bytes(arc, bytes), "golden-v3-write-" + tag);
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc == 0 && contains(t.output, "OK (SHA-256 verified)"), "golden-v3-forward-decode-" + tag);
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        expect(info.rc == 0 && contains(info.output, "container_version=3") &&
+               contains(info.output, "name=" + name) &&
+               contains(info.output, "raw_size=" + std::to_string(payload.size())) &&
+               contains(info.output, "archive_size=" + std::to_string(bytes.size())) &&
+               contains(info.output, "backend=fast") &&
+               contains(info.output, "solid=no") &&
+               contains(info.output, "filters=no"),
+               "golden-v3-info-fields-" + tag);
+        // Default decode of a renamed copy must restore the embedded stored name.
+        const fs::path work = dir / (tag + "_work");
+        fs::create_directories(work);
+        const fs::path renamed = work / "renamed-archive.pipr";
+        std::error_code copy_ec;
+        fs::copy_file(arc, renamed, fs::copy_options::overwrite_existing, copy_ec);
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(renamed));
+        const std::vector<uint8_t> expected(payload.begin(), payload.end());
+        std::vector<uint8_t> got;
+        expect(!copy_ec && d.rc == 0 && read_bytes(work / name, got) && got == expected,
+               "golden-v3-default-decode-restores-name-" + tag);
+    }
+
+    // Re-encoding the same leaf-named inputs in fast mode reproduces the exact
+    // committed bytes.  This is the bitstream-stability half of the golden pin.
+    struct ReencodeCase {
+        std::string filename;
+        std::string content;
+        const std::vector<uint8_t> *golden;
+        std::string tag;
+    };
+    const std::vector<ReencodeCase> reencodes = {
+        {"hello.txt", "hello hello hello hello hello\n", &hello, "hello"},
+        {"empty.bin", "", &empty, "empty"},
+        {"one.bin", "A", &one, "one"},
+        {kGoldenUnicodeNameUtf8, "unicode name payload\n", &unicode, "unicode"},
+    };
+    for (const ReencodeCase &rc : reencodes) {
+        const fs::path work = dir / ("reencode_" + rc.tag);
+        fs::create_directories(work);
+        const fs::path input = work / rc.filename;
+        const fs::path arc = work / "out.pipr";
+        expect(write_bytes(input, std::vector<uint8_t>(rc.content.begin(), rc.content.end())),
+               "golden-v3-reencode-input-" + rc.tag);
+        CmdResult c = run_pipr(pipr, "c -q -f --mode fast --threads 1 " + shell_quote(input) + " " + shell_quote(arc));
+        std::vector<uint8_t> produced;
+        expect(c.rc == 0 && read_bytes(arc, produced) && produced == *rc.golden,
+               "golden-v3-reencode-bitexact-" + rc.tag);
+        CmdResult c8 = run_pipr(pipr, "c -q -f --mode fast --threads 8 -o " + shell_quote(work / "out8.pipr") + " " + shell_quote(input));
+        std::vector<uint8_t> produced8;
+        expect(c8.rc == 0 && read_bytes(work / "out8.pipr", produced8) && produced8 == *rc.golden,
+               "golden-v3-threadcount-stable-" + rc.tag);
+    }
+}
+
+// Filename-region corruption negatives and boundary positives.  Unresealed
+// mutations must die at the header CRC-32; resealed hostile names must die at
+// the strict validator; nothing may produce output or crash either way.
+static void run_v3_filename_security(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_filename";
+    fs::create_directories(dir);
+    const std::vector<uint8_t> golden(kGoldenV3HelloTxt, kGoldenV3HelloTxt + sizeof(kGoldenV3HelloTxt));
+    const std::vector<uint8_t> raw_payload{'p', 'a', 'y', 'l', 'o', 'a', 'd', '\n'};
+
+    auto write_case = [&](const std::string &tag, const std::vector<uint8_t> &bytes) {
+        const fs::path p = dir / (tag + ".pipr");
+        write_bytes(p, bytes);
+        return p;
+    };
+    auto expect_rejected = [&](const std::string &tag, const fs::path &arc, const std::string &msg) {
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc != 0 && t.rc < 128 && contains(t.output, msg), "v3name-reject-" + tag);
+        const fs::path outdir = dir / (tag + "_out");
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(arc) + " " + shell_quote(outdir));
+        expect(d.rc != 0 && d.rc < 128 && !fs::exists(outdir), "v3name-reject-decode-" + tag);
+    };
+
+    // 1. Unresealed corruption inside the filename bytes and the length byte
+    //    must be caught by the header CRC-32 that covers the filename region.
+    {
+        std::vector<uint8_t> b = golden;
+        b[80] ^= 0x01u; // first filename byte
+        const fs::path arc = write_case("flip-namebyte", b);
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc != 0 && contains(t.output, "header CRC-32"), "v3name-crc-covers-name-bytes");
+    }
+    {
+        std::vector<uint8_t> b = golden;
+        b[78] ^= 0x08u; // filename length byte itself
+        const fs::path arc = write_case("flip-namelen", b);
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc != 0 && contains(t.output, "header CRC-32"), "v3name-crc-covers-name-length");
+    }
+
+    // 2. Resealed hostile names: the strict validator is the only boundary.
+    const std::vector<std::pair<std::string, std::string>> hostile_names = {
+        {"slash", "a/b.txt"},
+        {"dotdot", ".."},
+        {"dot", "."},
+        {"utf8-lone-continuation", std::string("a\x80""b", 4)},
+        {"utf8-overlong-slash", std::string("a\xc0\xaf", 3)},
+        {"utf8-truncated-multibyte", std::string("a\xc3", 2)},
+        {"utf8-surrogate", std::string("\xed\xa0\x80", 3)},
+        {"utf8-out-of-range", std::string("\xf4\x90\x80\x80", 4)},
+        {"utf8-bad-byte", std::string("a\xff""b", 3)},
+    };
+    for (const auto &[tag, hostile] : hostile_names) {
+        const fs::path arc = write_case("hostile-" + tag, wrap_v3_ez_stored(raw_payload, hostile, false));
+        expect_rejected(tag, arc, "unsafe or invalid PPR2 filename metadata");
+    }
+    {
+        const std::string nul_name("a\0b", 3);
+        const fs::path arc = write_case("hostile-nul", wrap_v3_ez_stored(raw_payload, nul_name, false));
+        expect_rejected("nul", arc, "unsafe or invalid PPR2 filename metadata");
+    }
+    {
+        // Empty filename metadata: length byte zero.
+        const fs::path arc = write_case("hostile-empty", wrap_v3_ez_stored(raw_payload, "", false));
+        expect_rejected("empty", arc, "empty PPR2 filename metadata");
+    }
+    {
+        // Length byte claims more name bytes than the archive holds: the name
+        // region would run past the end of the file.
+        std::vector<uint8_t> b = golden;
+        b.resize(82); // keep only 3 of the 9 name bytes
+        b[78] = 9;
+        const fs::path arc = write_case("hostile-truncated-region", b);
+        expect_rejected("truncated-region", arc, "truncated PPR2 filename metadata");
+    }
+    {
+        // FLAG_NAME is only legal in container version 3.
+        const fs::path arc2 = write_case("hostile-name-in-v2", wrap_v3_ez_stored(raw_payload, "n.txt", false, 2));
+        expect_rejected("name-in-v2", arc2, "unsupported PPR2 flag bits");
+        const fs::path arc1 = write_case("hostile-name-in-v1", wrap_v3_ez_stored(raw_payload, "n.txt", false, 1));
+        expect_rejected("name-in-v1", arc1, "unsupported PPR2 flag bits");
+    }
+    {
+        // Unknown container versions and reserved flag bits.
+        std::vector<uint8_t> b = wrap_v3_ez_stored(raw_payload, "n.txt", false);
+        b[4] = 4;
+        reseal_ppr2_header_crc(b);
+        const fs::path arc = write_case("hostile-version4", b);
+        expect_rejected("version4", arc, "unsupported PPR2 container version");
+        std::vector<uint8_t> b0 = wrap_v3_ez_stored(raw_payload, "n.txt", false);
+        b0[4] = 0;
+        reseal_ppr2_header_crc(b0);
+        const fs::path arc0 = write_case("hostile-version0", b0);
+        expect_rejected("version0", arc0, "unsupported PPR2 container version");
+        std::vector<uint8_t> bf = wrap_v3_ez_stored(raw_payload, "n.txt", false);
+        bf[5] |= 0x80u;
+        reseal_ppr2_header_crc(bf);
+        const fs::path arcf = write_case("hostile-flag-bit7", bf);
+        expect_rejected("flag-bit7", arcf, "unsupported PPR2 flag bits");
+    }
+
+    // 3. Boundary positives: 255-byte names are the committed maximum and a
+    //    resealed benign rename must decode with the new default output name.
+    {
+        const std::string long_name(255, 'x');
+        const fs::path arc = write_case("positive-255", wrap_v3_ez_stored(raw_payload, long_name, false));
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc == 0, "v3name-positive-255-byte-name");
+        std::vector<uint8_t> b = wrap_v3_ez_stored(raw_payload, "renamed-ok.txt", false);
+        expect(reseal_ppr2_header_crc(b), "v3name-reseal-helper-works");
+        const fs::path work = dir / "resealed_work";
+        fs::create_directories(work);
+        const fs::path renamed = work / "anything.pipr";
+        write_bytes(renamed, b);
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(renamed));
+        std::vector<uint8_t> restored;
+        expect(d.rc == 0 && read_bytes(work / "renamed-ok.txt", restored) && restored == raw_payload,
+               "v3name-positive-resealed-rename-decodes");
+    }
+}
+
+// Solid manifest (PSLD) hostile fixtures, driven both in-process through
+// pipr_solid::parse_manifest/extract_stream and end-to-end through the shipped
+// binary by wrapping the stream in a valid v3 EZ-stored solid container.  The
+// end-to-end path is the important one: it proves the strict manifest layer is
+// reached even when every outer integrity check passes.
+static void run_solid_manifest_security(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_manifest";
+    fs::create_directories(dir);
+    const uint32_t crc_x = pipr_solid::Crc32::compute((const uint8_t *)"x", 1);
+    const uint32_t crc_y = pipr_solid::Crc32::compute((const uint8_t *)"y", 1);
+
+    struct ManifestCase {
+        std::string tag;
+        std::vector<uint8_t> stream;
+        std::string expect_error;
+    };
+    std::vector<ManifestCase> cases;
+
+    // Positive control: a well-formed two-file v1 stream must parse, verify,
+    // and extract both in-process and through the CLI.
+    const std::vector<uint8_t> positive_stream = build_hostile_psld(
+        {solid_file("a", 1, crc_x), solid_file("sub/b", 1, crc_y)},
+        {'x', 'y'}, 1);
+
+    // Entry-count abuse: counts beyond the hard cap and counts impossible for
+    // the physical stream size are both rejected before entry parsing.
+    cases.push_back({"count-huge-cap",
+        build_hostile_psld({}, {}, 1, 2000000, 0), "corrupt solid entry count"});
+    cases.push_back({"count-vs-stream-size",
+        build_hostile_psld({}, {}, 1, 5, 0), "corrupt solid entry count"});
+
+    // Amplification: one filtered entry declares a 17 MiB+1 original but only
+    // a single stored byte, so the output/input ratio exceeds the safety limit
+    // in a fixture of only a few dozen bytes.
+    {
+        HostileSolidEntry e;
+        e.type_byte = 1 | 0x40; // file with per-file filter record
+        e.path = "f";
+        e.size = 17 * 1024 * 1024 + 1;
+        e.crc32 = 0;
+        e.filter_tail = true;
+        e.filter_delta = 1 - (int64_t)e.size; // stored_size = 1
+        e.filter_meta = {'M'};
+        cases.push_back({"amplification-ratio",
+            build_hostile_psld({e}, {'q'}, 2), "amplification"});
+    }
+
+    // Prefix conflict: a file path that is also a prefix of a descendant path.
+    cases.push_back({"prefix-conflict-file-file",
+        build_hostile_psld({solid_file("a", 1, crc_x), solid_file("a/b", 1, crc_y)}, {'x', 'y'}, 1),
+        "conflicts with descendant"});
+    // Same conflict reached through a deeper descendant.
+    cases.push_back({"prefix-conflict-deep",
+        build_hostile_psld({solid_file("a", 1, crc_x), solid_file("a/b/c", 1, crc_y)}, {'x', 'y'}, 1),
+        "conflicts with descendant"});
+
+    // Duplicate paths, including exact duplicates and a file/dir pair.
+    cases.push_back({"duplicate-file-path",
+        build_hostile_psld({solid_file("a", 1, crc_x), solid_file("a", 1, crc_x)}, {'x', 'y'}, 1),
+        "duplicate path"});
+    {
+        HostileSolidEntry d;
+        d.type_byte = 2; // directory
+        d.path = "a";
+        d.size = 0;
+        d.crc32 = 0;
+        cases.push_back({"duplicate-file-dir-path",
+            build_hostile_psld({solid_file("a", 1, crc_x), d}, {'x'}, 1),
+            "duplicate path"});
+    }
+
+    // Lane/data accounting mismatches.
+    cases.push_back({"data-size-overdeclared",
+        build_hostile_psld({solid_file("a", 1, crc_x), solid_file("b", 1, crc_y)}, {'x', 'y', 'z'}, 1, UINT64_MAX, 3),
+        "data-size mismatch"});
+    cases.push_back({"payload-trailing-garbage",
+        build_hostile_psld({solid_file("a", 1, crc_x)}, {'x', 'X'}, 1, UINT64_MAX, 1),
+        "payload size mismatch"});
+    cases.push_back({"payload-truncated",
+        build_hostile_psld({solid_file("a", 2, crc_x)}, {'x'}, 1, UINT64_MAX, 2),
+        "payload size mismatch"});
+
+    // Field validation inside entries.
+    {
+        HostileSolidEntry e = solid_file("a", 1, crc_x);
+        e.mode = 01000; // setuid bit is outside the 0777 permission mask
+        cases.push_back({"mode-bits-too-wide", build_hostile_psld({e}, {'x'}, 1), "corrupt solid manifest entry"});
+    }
+    {
+        HostileSolidEntry e = solid_file("a", 1, crc_x);
+        e.nsec = 1000000000; // nanoseconds must be < 1e9
+        cases.push_back({"nsec-overflow", build_hostile_psld({e}, {'x'}, 1), "corrupt solid manifest entry"});
+    }
+    {
+        HostileSolidEntry e = solid_file("a", 1, crc_x);
+        e.path_len_override = 0;
+        cases.push_back({"zero-path-length", build_hostile_psld({e}, {'x'}, 1), "corrupt solid manifest entry"});
+    }
+    {
+        HostileSolidEntry e = solid_file("a", 1, crc_x);
+        e.type_byte = 3; // not a defined base type
+        cases.push_back({"invalid-entry-type", build_hostile_psld({e}, {'x'}, 1), "invalid solid entry type"});
+    }
+    {
+        HostileSolidEntry e = solid_file("a", 1, crc_x);
+        e.type_byte = 1 | 0x08; // undefined entry flag bit inside 0x3c mask
+        cases.push_back({"undefined-entry-flag", build_hostile_psld({e}, {'x'}, 1), "invalid solid entry type"});
+    }
+    {
+        HostileSolidEntry d;
+        d.type_byte = 2;
+        d.path = "dir";
+        d.size = 1;      // directories carry no size
+        d.crc32 = crc_x; // and no CRC
+        cases.push_back({"directory-with-file-metadata", build_hostile_psld({d}, {'x'}, 1),
+            "directory entry carries file data metadata"});
+    }
+    {
+        // Truncated stream: entry record cut off mid-path.
+        std::vector<uint8_t> truncated = build_hostile_psld({solid_file("abcdef", 1, crc_x)}, {'x'}, 1);
+        truncated.resize(truncated.size() - 3);
+        cases.push_back({"truncated-mid-entry", truncated, ""}); // any parse failure is acceptable
+    }
+
+    // Dedup abuse (v2 streams): self reference, chain through another dedup
+    // entry, below the 64-byte minimum, size/CRC mismatch, forward reference.
+    const std::vector<uint8_t> big = deterministic_bytes(100, 4242);
+    const uint32_t crc_big = pipr_solid::Crc32::compute(big.data(), big.size());
+    const auto sha_big = pipr_solid::Sha256::compute(big.data(), big.size());
+    auto dedup_entry = [&](const std::string &path, uint64_t dup_of, uint32_t crc) {
+        HostileSolidEntry e = solid_file(path, 100, crc);
+        e.type_byte = 1 | 0x04; // ENTRY_FLAG_DEDUP
+        e.dedup_tail = true;
+        e.dup_of = dup_of;
+        e.dedup_sha = sha_big;
+        return e;
+    };
+    cases.push_back({"dedup-self-reference",
+        build_hostile_psld({solid_file("a", 100, crc_big), dedup_entry("b", 1, crc_big)}, big, 2),
+        "not a prior manifest entry"});
+    {
+        HostileSolidEntry chain = dedup_entry("c", 1, crc_big);
+        cases.push_back({"dedup-chain-through-dedup",
+            build_hostile_psld({solid_file("a", 100, crc_big), dedup_entry("b", 0, crc_big), chain}, big, 2),
+            "not a canonical file"});
+    }
+    cases.push_back({"dedup-forward-reference",
+        build_hostile_psld({dedup_entry("b", 1, crc_big), solid_file("a", 100, crc_big)}, big, 2),
+        "not a prior manifest entry"});
+    {
+        HostileSolidEntry small = solid_file("s", 100, crc_big);
+        small.size = 32; // dedup entries must reference >= 64-byte payloads
+        small.type_byte = 1 | 0x04;
+        small.dedup_tail = true;
+        small.dup_of = 0;
+        small.dedup_sha = sha_big;
+        HostileSolidEntry canon = solid_file("a", 32, pipr_solid::Crc32::compute(big.data(), 32));
+        std::vector<uint8_t> lane(big.begin(), big.begin() + 32);
+        cases.push_back({"dedup-below-64-minimum",
+            build_hostile_psld({canon, small}, lane, 2), "below 64-byte minimum"});
+    }
+    cases.push_back({"dedup-crc-mismatch",
+        build_hostile_psld({solid_file("a", 100, crc_big), dedup_entry("b", 0, crc_big ^ 1)}, big, 2),
+        "size/CRC mismatch"});
+    {
+        // Dedup in a v1 stream is not legal at all.
+        cases.push_back({"dedup-in-v1",
+            build_hostile_psld({solid_file("a", 100, crc_big), dedup_entry("b", 0, crc_big)}, big, 1),
+            "v1"});
+    }
+
+    // Positive control first: in-process parse, verify, extract.
+    {
+        pipr_solid::ParseResult parsed = pipr_solid::parse_manifest(positive_stream.data(), positive_stream.size());
+        expect(parsed.ok, "manifest-positive-parse-inprocess");
+        std::string verify_error;
+        expect(parsed.ok && pipr_solid::verify_file_crcs(positive_stream.data(), positive_stream.size(), parsed, verify_error),
+               "manifest-positive-crc-verify-inprocess");
+        const fs::path outdir = dir / "positive_inprocess";
+        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(positive_stream.data(), positive_stream.size(), outdir);
+        std::vector<uint8_t> got_a, got_b;
+        expect(ex.ok && read_bytes(outdir / "a", got_a) && got_a == std::vector<uint8_t>{'x'} &&
+               read_bytes(outdir / "sub/b", got_b) && got_b == std::vector<uint8_t>{'y'},
+               "manifest-positive-extract-inprocess");
+    }
+
+    // In-process: every hostile fixture must fail parse, and none may write.
+    for (const ManifestCase &mc : cases) {
+        pipr_solid::ParseResult parsed = pipr_solid::parse_manifest(mc.stream.data(), mc.stream.size());
+        expect(!parsed.ok && (mc.expect_error.empty() || contains(parsed.error, mc.expect_error)),
+               "manifest-reject-inprocess-" + mc.tag);
+        const fs::path outdir = dir / ("inproc_" + mc.tag);
+        pipr_solid::ExtractResult ex = pipr_solid::extract_stream(mc.stream.data(), mc.stream.size(), outdir);
+        expect(!ex.ok, "manifest-reject-extract-inprocess-" + mc.tag);
+    }
+
+    // End-to-end through the shipped binary: wrap each stream in a valid v3
+    // solid container so all outer checksums pass, then `pipr t` must fail at
+    // the strict manifest layer and `pipr d` must refuse extraction.
+    auto wrap_solid = [&](const std::vector<uint8_t> &stream) {
+        return wrap_v3_ez_stored(stream, "mtree", true);
+    };
+    {
+        const fs::path arc = dir / "positive.pipr";
+        write_bytes(arc, wrap_solid(positive_stream));
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc == 0 && contains(t.output, "per-file CRC-32 verified"), "manifest-positive-cli-test");
+        const fs::path outdir = dir / "positive_out";
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(arc) + " " + shell_quote(outdir));
+        std::vector<uint8_t> got_a, got_b;
+        expect(d.rc == 0 && read_bytes(outdir / "a", got_a) && got_a == std::vector<uint8_t>{'x'} &&
+               read_bytes(outdir / "sub/b", got_b) && got_b == std::vector<uint8_t>{'y'},
+               "manifest-positive-cli-extract");
+    }
+    // Legitimate dedup is a positive control too: fan-out must round-trip.
+    {
+        HostileSolidEntry canon = solid_file("canon.bin", 100, crc_big);
+        HostileSolidEntry dup = dedup_entry("copy.bin", 0, crc_big);
+        const std::vector<uint8_t> legit = build_hostile_psld({canon, dup}, big, 2);
+        const fs::path arc = dir / "dedup-legit.pipr";
+        write_bytes(arc, wrap_solid(legit));
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        const fs::path outdir = dir / "dedup_legit_out";
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(arc) + " " + shell_quote(outdir));
+        std::vector<uint8_t> got;
+        expect(t.rc == 0 && d.rc == 0 && read_bytes(outdir / "copy.bin", got) && got == big,
+               "manifest-positive-dedup-roundtrip");
+    }
+    for (const ManifestCase &mc : cases) {
+        const fs::path arc = dir / ("cli_" + mc.tag + ".pipr");
+        write_bytes(arc, wrap_solid(mc.stream));
+        CmdResult t = run_pipr(pipr, "t " + shell_quote(arc));
+        expect(t.rc != 0 && t.rc < 128 &&
+               (mc.expect_error.empty() || contains(t.output, mc.expect_error) ||
+                contains(t.output, "solid")),
+               "manifest-reject-cli-" + mc.tag);
+        const fs::path outdir = dir / ("cli_out_" + mc.tag);
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(arc) + " " + shell_quote(outdir));
+        expect(d.rc != 0 && d.rc < 128, "manifest-reject-cli-decode-" + mc.tag);
+    }
+}
+
+// Extraction hardening: duplicate input roots, output self-collision, and the
+// filesystem-level refuse-to-overwrite/symlink/non-directory defenses.
+static void run_extraction_hardening_security(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_extract";
+    fs::create_directories(dir);
+    const uint32_t crc_x = pipr_solid::Crc32::compute((const uint8_t *)"x", 1);
+
+    // -- Duplicate roots: two inputs whose leaf names collide must fail pack.
+    {
+        fs::create_directories(dir / "duproot" / "one" / "same");
+        fs::create_directories(dir / "duproot" / "two" / "same");
+        write_text(dir / "duproot" / "one" / "same" / "f.txt", "one\n");
+        write_text(dir / "duproot" / "two" / "same" / "f.txt", "two\n");
+        CmdResult c = run_pipr(pipr, "c --mode fast -f -o " + shell_quote(dir / "duproot.pipr") + " " +
+                               shell_quote(dir / "duproot" / "one" / "same") + " " +
+                               shell_quote(dir / "duproot" / "two" / "same"));
+        expect(c.rc != 0 && contains(c.output, "multiple inputs produce the same archive path"),
+               "extract-duplicate-roots-rejected");
+        // File + directory with the same leaf name collide identically.
+        write_text(dir / "duproot" / "one" / "leaf", "file\n");
+        fs::create_directories(dir / "duproot" / "two" / "leaf");
+        CmdResult c2 = run_pipr(pipr, "c --mode fast -f -o " + shell_quote(dir / "duproot2.pipr") + " " +
+                                shell_quote(dir / "duproot" / "one" / "leaf") + " " +
+                                shell_quote(dir / "duproot" / "two" / "leaf"));
+        expect(c2.rc != 0 && contains(c2.output, "multiple inputs produce the same archive path"),
+               "extract-duplicate-roots-file-dir-rejected");
+        // In-process pin of the same pack-level rejection.
+        pipr_solid::PackResult pr = pipr_solid::pack_inputs(
+            {dir / "duproot" / "one" / "same", dir / "duproot" / "two" / "same"});
+        expect(!pr.ok && contains(pr.error, "multiple inputs produce the same archive path"),
+               "extract-duplicate-roots-inprocess");
+        // Positive control: distinct leaf names pack fine.
+        CmdResult cok = run_pipr(pipr, "c --mode fast -f -o " + shell_quote(dir / "dupok.pipr") + " " +
+                                 shell_quote(dir / "duproot" / "one" / "same") + " " +
+                                 shell_quote(dir / "duproot" / "two" / "leaf"));
+        expect(cok.rc == 0, "extract-distinct-roots-positive");
+    }
+
+    // -- Self-collision: a single-file archive whose embedded stored name is
+    //    exactly the archive's own filename must never overwrite itself, with
+    //    or without -f.
+    {
+        const fs::path sc = dir / "selfcoll";
+        fs::create_directories(sc);
+        write_text(sc / "self.pipr", "payload that must not clobber the archive\n");
+        CmdResult c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(sc / "staged.pipr") + " " + shell_quote(sc / "self.pipr"));
+        expect(c.rc == 0, "selfcoll-archive-created");
+        // Rename the archive over the input file: now self.pipr IS the archive
+        // and its embedded stored name is also "self.pipr".
+        std::vector<uint8_t> archive_bytes;
+        expect(read_bytes(sc / "staged.pipr", archive_bytes), "selfcoll-archive-read");
+        write_bytes(sc / "self.pipr", archive_bytes);
+        fs::remove(sc / "staged.pipr");
+        CmdResult d = run_pipr(pipr, "d " + shell_quote(sc / "self.pipr"));
+        expect(d.rc != 0 && contains(d.output, "refusing to overwrite the input archive"),
+               "selfcoll-single-default-refused");
+        CmdResult df = run_pipr(pipr, "d -f " + shell_quote(sc / "self.pipr"));
+        expect(df.rc != 0 && contains(df.output, "refusing to overwrite the input archive"),
+               "selfcoll-single-force-refused");
+        std::vector<uint8_t> after;
+        expect(read_bytes(sc / "self.pipr", after) && after == archive_bytes,
+               "selfcoll-archive-bytes-untouched");
+        // Positive control: the same archive bytes under a non-colliding
+        // archive filename decode fine and restore the stored name.
+        const fs::path sc2 = dir / "selfcoll_ok";
+        fs::create_directories(sc2);
+        write_bytes(sc2 / "renamed.pipr", archive_bytes);
+        CmdResult dok = run_pipr(pipr, "d -q " + shell_quote(sc2 / "renamed.pipr"));
+        std::string restored;
+        expect(dok.rc == 0 && read_text_file(sc2 / "self.pipr", restored) &&
+               restored == "payload that must not clobber the archive\n",
+               "selfcoll-positive-decodes");
+    }
+
+    // -- Destination-level defenses (in-process): a symlinked destination is
+    //    never followed and a non-directory destination is never written into.
+    {
+        const std::vector<uint8_t> stream = build_hostile_psld({solid_file("f", 1, crc_x)}, {'x'}, 1);
+        const fs::path base = dir / "dstdefense";
+        fs::create_directories(base / "real");
+        ::symlink((base / "real").c_str(), (base / "linkdest").c_str());
+        pipr_solid::ExtractResult ex1 = pipr_solid::extract_stream(stream.data(), stream.size(), base / "linkdest");
+        expect(!ex1.ok && contains(ex1.error, "destination is a symlink") && !fs::exists(base / "real" / "f"),
+               "extract-destination-symlink-refused");
+        write_text(base / "filedest", "not a directory");
+        pipr_solid::ExtractResult ex2 = pipr_solid::extract_stream(stream.data(), stream.size(), base / "filedest");
+        std::string kept;
+        expect(!ex2.ok && contains(ex2.error, "destination is not a directory") &&
+               read_text_file(base / "filedest", kept) && kept == "not a directory",
+               "extract-destination-non-directory-refused");
+    }
+
+    // -- Solid self-collision: a solid archive whose embedded root name equals
+    //    the archive filename is uniqueified rather than merged or refused,
+    //    and -f still refuses outright.
+    {
+        const fs::path sc = dir / "solidself";
+        fs::create_directories(sc / "tree.pipr");
+        write_text(sc / "tree.pipr" / "inside.txt", "solid self collision\n");
+        CmdResult c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(sc / "staged.pipr") + " " + shell_quote(sc / "tree.pipr"));
+        expect(c.rc == 0, "solidself-archive-created");
+        std::error_code ec;
+        fs::remove_all(sc / "tree.pipr", ec);
+        fs::copy_file(sc / "staged.pipr", sc / "tree.pipr", fs::copy_options::overwrite_existing, ec);
+        fs::remove(sc / "staged.pipr");
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(sc / "tree.pipr"));
+        expect(!ec && d.rc == 0 && fs::exists(sc / "tree 2.pipr" / "inside.txt") &&
+               fs::is_regular_file(sc / "tree.pipr"),
+               "solidself-default-uniqueified");
+        CmdResult df = run_pipr(pipr, "d -f " + shell_quote(sc / "tree.pipr"));
+        expect(df.rc != 0 && contains(df.output, "refusing to overwrite the input archive"),
+               "solidself-force-refused");
+    }
+
+    // -- Filesystem-level extraction defenses driven through hand-built solid
+    //    archives: pre-existing files are never overwritten, symlinks in the
+    //    way are never followed, non-directories block descent.
+    const std::vector<uint8_t> one_file_stream = build_hostile_psld({solid_file("f", 1, crc_x)}, {'x'}, 1);
+    const std::vector<uint8_t> one_file_archive = wrap_v3_ez_stored(one_file_stream, "one", true);
+    write_bytes(dir / "one.pipr", one_file_archive);
+    {
+        const fs::path outdir = dir / "xh_overwrite" / "out";
+        fs::create_directories(outdir);
+        write_text(outdir / "f", "precious");
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "one.pipr") + " " + shell_quote(outdir));
+        std::string kept;
+        expect(d.rc != 0 && contains(d.output, "refusing to overwrite existing path") &&
+               read_text_file(outdir / "f", kept) && kept == "precious",
+               "extract-never-overwrites-existing-file");
+    }
+    {
+        const fs::path outdir = dir / "xh_symlink" / "out";
+        fs::create_directories(outdir);
+        ::symlink("/tmp", (outdir / "f").c_str());
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "one.pipr") + " " + shell_quote(outdir));
+        struct stat st {};
+        expect(d.rc != 0 && contains(d.output, "symlink") &&
+               ::lstat((outdir / "f").c_str(), &st) == 0 && S_ISLNK(st.st_mode) &&
+               !fs::exists("/tmp/f"),
+               "extract-never-follows-symlink-in-path");
+    }
+    {
+        // A symlinked PARENT component must also be rejected even though the
+        // leaf itself does not exist yet.
+        const fs::path base = dir / "xh_parentlink";
+        fs::create_directories(base / "real");
+        fs::create_directories(base / "out");
+        ::symlink((base / "real").c_str(), (base / "out" / "sub").c_str());
+        const std::vector<uint8_t> stream = build_hostile_psld({solid_file("sub/f", 1, crc_x)}, {'x'}, 1);
+        write_bytes(dir / "sublink.pipr", wrap_v3_ez_stored(stream, "subarc", true));
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "sublink.pipr") + " " + shell_quote(base / "out"));
+        expect(d.rc != 0 && contains(d.output, "symlink") && !fs::exists(base / "real" / "f"),
+               "extract-never-follows-symlink-parent");
+    }
+    {
+        const fs::path outdir = dir / "xh_nondir" / "out";
+        fs::create_directories(outdir);
+        write_text(outdir / "a", "blocker");
+        const std::vector<uint8_t> stream = build_hostile_psld({solid_file("a/b", 1, crc_x)}, {'x'}, 1);
+        write_bytes(dir / "nested.pipr", wrap_v3_ez_stored(stream, "nested", true));
+        CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "nested.pipr") + " " + shell_quote(outdir));
+        expect(d.rc != 0 && contains(d.output, "non-directory blocks"),
+               "extract-non-directory-blocks-descent");
+    }
+    {
+        // Default solid decode never merges into an existing directory.
+        const fs::path work = dir / "xh_nomerge";
+        fs::create_directories(work / "src");
+        write_text(work / "src" / "f.txt", "content\n");
+        CmdResult c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(work / "staged.pipr") + " " + shell_quote(work / "src"));
+        expect(c.rc == 0, "nomerge-archive-created");
+        fs::create_directories(work / "src 2");
+        // Decode beside a pre-existing directory carrying the stored root name.
+        const fs::path play = dir / "xh_nomerge_play";
+        fs::create_directories(play / "src");
+        write_text(play / "src" / "keep.txt", "keep");
+        std::error_code copy_ec;
+        fs::copy_file(work / "staged.pipr", play / "renamed.pipr", fs::copy_options::overwrite_existing, copy_ec);
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(play / "renamed.pipr"));
+        std::string kept;
+        expect(d.rc == 0 && fs::exists(play / "src 2" / "f.txt") &&
+               read_text_file(play / "src" / "keep.txt", kept) && kept == "keep",
+               "extract-default-solid-never-merges");
+    }
+}
+
+// Unicode/control filename escaping.  Stored names round-trip byte-exactly,
+// but every terminal-facing rendering of them must escape control characters
+// and Unicode bidi/isolate controls so a hostile archive cannot inject
+// terminal control sequences through `info` output.
+static void run_filename_escaping_security(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_escaping";
+    fs::create_directories(dir);
+    static constexpr char hexd[] = "0123456789abcdef";
+
+    // Representative control bytes across the whole C0 range plus DEL.
+    for (uint8_t c : {0x01, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1b, 0x1f, 0x7f}) {
+        std::string leaf = "a";
+        leaf.push_back((char)c);
+        leaf += "b.txt";
+        const fs::path input = dir / leaf;
+        if (!write_text(input, "escape fixture")) {
+            expect(false, "escape-fixture-unwritable");
+            continue;
+        }
+        const fs::path arc = dir / ("esc_" + std::to_string(c) + ".pipr");
+        CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        std::string want = "name=a\\x";
+        want.push_back(hexd[c >> 4]);
+        want.push_back(hexd[c & 15]);
+        want += "b.txt";
+        // The escaped rendering must be present and the unescaped rendering of
+        // the name (raw control byte in position) must never appear.
+        std::string unescaped = "name=a";
+        unescaped.push_back((char)c);
+        unescaped += "b.txt";
+        const bool raw_absent = !contains(info.output, unescaped);
+        const bool pass = cc.rc == 0 && info.rc == 0 && contains(info.output, want) && raw_absent;
+        expect(pass, "escape-control-byte-0x" + std::to_string(c) + (pass ? "" : (":" + info.output)));
+        // The `l` listing is a second terminal-facing display path for the
+        // same stored name and must escape identically.
+        CmdResult l = run_pipr(pipr, "l " + shell_quote(arc));
+        expect(cc.rc == 0 && l.rc == 0 && contains(l.output, want) && !contains(l.output, unescaped),
+               "escape-control-byte-listing-0x" + std::to_string(c));
+        // Round-trip: decoding must reproduce the byte-exact leaf name.
+        const fs::path work = dir / ("esc_rt_" + std::to_string(c));
+        fs::create_directories(work);
+        write_bytes(work / "renamed.pipr", read_bytes_ok(arc));
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(work / "renamed.pipr"));
+        expect(cc.rc == 0 && d.rc == 0 && compare_files(input, work / leaf),
+               "escape-control-roundtrip-0x" + std::to_string(c));
+        fs::remove(input);
+    }
+
+    // Bidi direction overrides and isolates are escaped as \uXXXX lowercase.
+    const std::vector<std::pair<std::string, std::string>> bidi_cases = {
+        {"\xe2\x80\xaa", "\\u202a"}, {"\xe2\x80\xab", "\\u202b"}, {"\xe2\x80\xac", "\\u202c"},
+        {"\xe2\x80\xad", "\\u202d"}, {"\xe2\x80\xae", "\\u202e"},
+        {"\xe2\x81\xa6", "\\u2066"}, {"\xe2\x81\xa7", "\\u2067"},
+        {"\xe2\x81\xa8", "\\u2068"}, {"\xe2\x81\xa9", "\\u2069"},
+    };
+    size_t bidi_index = 0;
+    for (const auto &[cp, want] : bidi_cases) {
+        const std::string leaf = "pre" + cp + "post.txt";
+        const fs::path input = dir / leaf;
+        write_text(input, "bidi fixture");
+        const fs::path arc = dir / ("bidi_" + std::to_string(bidi_index++) + ".pipr");
+        CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        const bool raw_absent = info.output.find(cp) == std::string::npos;
+        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=pre" + want + "post.txt") && raw_absent,
+               "escape-bidi-" + want);
+        fs::remove(input);
+    }
+
+    // Backslash and double-quote are backslash-escaped; ordinary printable
+    // UTF-8 (including non-ASCII letters and CJK) passes through unescaped.
+    {
+        const std::string leaf = "a\"b\\c.txt";
+        const fs::path input = dir / leaf;
+        write_text(input, "quote fixture");
+        const fs::path arc = dir / "quote.pipr";
+        CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=a\\\"b\\\\c.txt"),
+               "escape-backslash-quote");
+    }
+    {
+        const std::string leaf = "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x98\x80.txt";
+        const fs::path input = dir / leaf;
+        write_text(input, "unicode fixture");
+        const fs::path arc = dir / "unicode.pipr";
+        CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
+        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
+        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=" + leaf),
+               "escape-printable-utf8-passthrough");
+        // And the stored name survives the full container round-trip.
+        const fs::path work = dir / "unicode_rt";
+        fs::create_directories(work);
+        write_bytes(work / "renamed.pipr", read_bytes_ok(arc));
+        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(work / "renamed.pipr"));
+        expect(d.rc == 0 && compare_files(input, work / leaf),
+               "escape-unicode-roundtrip-byte-exact");
+    }
+}
+
+// Hostile ZIP importer fixtures beyond the existing traversal/symlink/truncation
+// coverage: path canonicalization, type confusion, duplicate/colliding entries,
+// resource limits, central-directory inconsistencies, permission sanitization,
+// and the transactional staging cleanup invariant.
+static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root) {
+    const fs::path dir = root / "sec_zip";
+    fs::create_directories(dir);
+
+    auto run_zip_case = [&](const std::string &tag, std::vector<uint8_t> bytes,
+                            const std::string &expect_msg, bool check_msg = true) {
+        const fs::path zpath = dir / (tag + ".zip");
+        write_bytes(zpath, bytes);
+        const fs::path outdir = dir / (tag + "_out");
+        CmdResult r = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        const bool msg_ok = !check_msg || contains(r.output, expect_msg);
+        expect(r.rc != 0 && r.rc < 128 && msg_ok && !fs::exists(outdir),
+               "zip-reject-" + tag + (msg_ok ? "" : (":unexpected-message:" + r.output)));
+        // Transactional staging invariant: no .pipr-unzip-* residue may be
+        // left beside the archive whether extraction failed early or late.
+        expect(!dir_contains_staging_residue(dir), "zip-no-staging-residue-" + tag);
+    };
+
+    // Positive control: nested two-file archive with an explicit directory
+    // entry round-trips byte-exactly.
+    {
+        std::vector<uint8_t> z = build_hostile_zip({
+            zent("root/", {}, (0o040755u << 16)),
+            zent("root/a.txt", {'a', 'l', 'p', 'h', 'a', '\n'}, (0o100644u << 16)),
+            zent("root/sub/b.txt", {'b', 'e', 't', 'a', '\n'}, (0o100644u << 16)),
+        });
+        const fs::path zpath = dir / "positive.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "positive_out";
+        CmdResult r = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        std::vector<uint8_t> a, b;
+        expect(r.rc == 0 && read_bytes(outdir / "a.txt", a) && a == std::vector<uint8_t>{'a','l','p','h','a','\n'} &&
+               read_bytes(outdir / "sub/b.txt", b) && b == std::vector<uint8_t>{'b','e','t','a','\n'},
+               "zip-positive-roundtrip");
+    }
+
+    // Symlink targets are metadata to libarchive, so pipr validates their
+    // compressed payload independently.  Flip one physical target byte while
+    // leaving the central-directory CRC intact.
+    {
+        const std::vector<uint8_t> target{'z', 'z', 'z', 'z', 'z', 'z', 'z', 'z'};
+        std::vector<uint8_t> z = build_hostile_zip({
+            zent("root/file.txt", {'x'}, (0o100644u << 16)),
+            zent("root/link", target, (0120777u << 16)),
+        });
+        const auto at = std::search(z.begin(), z.end(), target.begin(), target.end());
+        expect(at != z.end(), "zip-corrupt-symlink-fixture-target-found");
+        if (at != z.end()) *at ^= 1;
+        const fs::path zpath = dir / "corrupt-symlink.zip";
+        write_bytes(zpath, z);
+        CmdResult ex = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(dir / "corrupt_link_out"));
+        CmdResult tst = run_pipr(pipr, "t -q " + shell_quote(zpath));
+        expect(ex.rc != 0 && contains(ex.output, "symlink target CRC") &&
+                   !fs::exists(dir / "corrupt_link_out") && tst.rc != 0 &&
+                   contains(tst.output, "symlink target CRC"),
+               "zip-corrupt-symlink-target-crc-rejected");
+    }
+
+    // Path canonicalization negatives.
+    run_zip_case("absolute", build_hostile_zip({zent("/etc/evil.txt", {'x'})}), "absolute ZIP entry path");
+    run_zip_case("drive-letter-slash", build_hostile_zip({zent("C:/evil.txt", {'x'})}), "drive-letter-like");
+    run_zip_case("drive-letter-noslash", build_hostile_zip({zent("C:evil.txt", {'x'})}), "drive-letter-like");
+    run_zip_case("dot-component", build_hostile_zip({zent("a/./b.txt", {'x'})}), "empty, dot, or dotdot");
+    run_zip_case("empty-component", build_hostile_zip({zent("a//b.txt", {'x'})}), "empty, dot, or dotdot");
+    run_zip_case("dotdot-deep", build_hostile_zip({zent("a/b/../../../evil.txt", {'x'})}), "empty, dot, or dotdot");
+    {
+        // Invalid UTF-8 in a name carrying the general-purpose UTF-8 flag is
+        // a hard reject: the flag is a strictness promise.
+        HostileZipEntry e = zent(std::string("a\xe9""b.txt", 7), {'x'});
+        e.flags = 0x0800;
+        run_zip_case("invalid-utf8", build_hostile_zip({e}), "UTF-8-flagged entry path is not valid UTF-8");
+    }
+    {
+        // Same bytes without the flag are legacy data, not an attack: the
+        // importer deterministically transcodes CP437 (0xe9 -> U+0398) and the
+        // extraction succeeds.  This pins the documented interoperability
+        // behavior so it cannot silently change.
+        HostileZipEntry e = zent(std::string("a\xe9""b.txt", 7), {'x'});
+        const std::vector<uint8_t> z = build_hostile_zip({e});
+        const fs::path zpath = dir / "cp437.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "cp437_out";
+        CmdResult r = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        const std::string transcoded = "a\xce\x98""b.txt";
+        expect(r.rc == 0 && fs::exists(outdir / transcoded),
+               "zip-positive-cp437-legacy-transcoding");
+    }
+    run_zip_case("nul-in-name", build_hostile_zip({zent(std::string("a\0b.txt", 7), {'x'})}), "NUL");
+
+    // In-archive collisions and type confusion.
+    run_zip_case("duplicate-entry", build_hostile_zip({
+        zent("root/a.txt", {'o'}), zent("root/a.txt", {'t'})}), "", false);
+    run_zip_case("file-blocks-descendant", build_hostile_zip({
+        zent("root/a", {'x'}), zent("root/a/b.txt", {'y'})}), "", false);
+    run_zip_case("fifo-type", build_hostile_zip({
+        zent("root/pipe", {}, (0o010644u << 16))}), "unsupported ZIP entry type");
+    run_zip_case("device-type", build_hostile_zip({
+        zent("root/dev", {}, (0o060600u << 16))}), "unsupported ZIP entry type");
+
+    // Resource-limit negatives: the declared sizes in the central directory
+    // alone must be enough to reject before a single payload byte is read.
+    // (HostileZipEntry field order is compressed size first, then uncompressed.)
+    {
+        HostileZipEntry bomb = zent("root/bomb", {'t','i','n','y'});
+        bomb.declared_compressed = 4;
+        bomb.declared_uncompressed = 2u * 1024u * 1024u;
+        run_zip_case("ratio-bomb", build_hostile_zip({bomb}), "expansion ratio");
+    }
+    {
+        HostileZipEntry liar = zent("root/big", {'t','i','n','y'});
+        liar.declared_compressed = 4;
+        liar.declared_uncompressed = 0; // physical bytes disagree with the central directory
+        run_zip_case("size-mismatch-lying-central", build_hostile_zip({liar}), "", false);
+    }
+    {
+        // 2 GiB declared uncompressed size exceeds the per-file limit.
+        HostileZipEntry e;
+        e.name = "root/big";
+        e.data = {'t'};
+        e.declared_uncompressed = 2u * 1024u * 1024u * 1024u;
+        e.declared_compressed = 1;
+        run_zip_case("oversize-declared", build_hostile_zip({e}), "single-file byte limit");
+    }
+
+    // Central-directory structural negatives.
+    {
+        std::vector<uint8_t> z = build_hostile_zip({zent("root/a.txt", {'x'})},
+            {'x','x','P','K',5,6,'y','y','y','y','y','y','y','y','y','y','y','y','y','y','y','y','y','y'});
+        run_zip_case("eocd-ambiguous-comment", z, "ambiguous ZIP end-of-central-directory");
+    }
+    {
+        std::vector<uint8_t> z = build_hostile_zip({zent("root/a.txt", {'x'})});
+        expect(zip_patch_eocd_u16(z, 4, 1), "zip-eocd-patch-helper");
+        run_zip_case("multidisk", z, "multi-disk");
+    }
+    {
+        std::vector<uint8_t> z = build_hostile_zip({zent("root/a.txt", {'x'})});
+        zip_patch_eocd_u16(z, 8, 5); // this-disk count inconsistent with total
+        run_zip_case("inconsistent-count", z, "multi-disk or inconsistent-count");
+    }
+    {
+        std::vector<uint8_t> z = build_hostile_zip({zent("root/a.txt", {'x'})});
+        zip_patch_eocd_u16(z, 8, 200);
+        zip_patch_eocd_u16(z, 10, 200); // impossible count for the central size
+        run_zip_case("impossible-count", z, "impossible entry count");
+    }
+
+    // An authoritative Unicode-path extra field carrying a NUL byte is rejected.
+    // The correct raw-name CRC makes the replacement authoritative; a mismatched
+    // CRC would merely mark it stale, in which case the bytes are ignored.
+    {
+        HostileZipEntry e;
+        e.name = "root/a.txt";
+        e.data = {'x'};
+        e.extra = {0x75, 0x70, 0x08, 0x00, 0x01};
+        const uint32_t name_crc = pipr_solid::Crc32::compute((const uint8_t *)e.name.data(), e.name.size());
+        append_u32le(e.extra, name_crc);
+        e.extra.insert(e.extra.end(), {'a', 0, 'b'});
+        run_zip_case("unicode-extra-nul", build_hostile_zip({e}), "NUL");
+    }
+
+    // Permission sanitization positive: setuid/setgid/sticky and group/other
+    // write bits are stripped, never restored.
+    {
+        HostileZipEntry e;
+        e.name = "root/suid";
+        e.data = {'x'};
+        e.external_attributes = (0o104777u << 16);
+        std::vector<uint8_t> z = build_hostile_zip({e});
+        const fs::path zpath = dir / "setuid.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "setuid_out";
+        CmdResult r = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        struct stat st {};
+        const bool stat_ok = ::stat((outdir / "suid").c_str(), &st) == 0;
+        expect(r.rc == 0 && stat_ok && (st.st_mode & 07777) == 0755,
+               "zip-permission-sanitization-strips-dangerous-bits");
+    }
+
+    // Failure atomicity: a duplicate-entry failure deep into extraction leaves
+    // no output leaf at all (staging is transactional, never partial).
+    {
+        std::vector<uint8_t> z = build_hostile_zip({
+            zent("root/first.txt", {'1'}),
+            zent("root/second.txt", {'2'}),
+            zent("root/first.txt", {'3'}),
+        });
+        const fs::path zpath = dir / "atomicfail.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "atomicfail_out";
+        CmdResult r = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        expect(r.rc != 0 && !fs::exists(outdir) && !dir_contains_staging_residue(dir),
+               "zip-failure-atomicity-no-partial-output");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadline-enforcing subprocess runner for the fuzz harness.  The popen-based
+// run_pipr cannot interrupt a hang, and "never hangs" is a hard invariant of
+// the mutation loop, so hostile inputs are decoded under a fork/exec child
+// that is SIGKILLed (process group included) once the deadline passes.
+// ---------------------------------------------------------------------------
+struct DeadlinedResult {
+    int rc = -1;
+    bool timed_out = false;
+    double seconds = 0;
+};
+
+static DeadlinedResult run_pipr_deadline(const fs::path &pipr, const std::string &args, double timeout_seconds) {
+    DeadlinedResult r;
+    const std::string cmd = shell_quote(pipr) + " " + args + " >/dev/null 2>&1";
+    const auto start = std::chrono::steady_clock::now();
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        ::execl("/bin/sh", "sh", "-c", cmd.c_str(), (char *)nullptr);
+        ::_exit(127);
+    }
+    if (pid < 0) {
+        r.rc = -1;
+        return r;
+    }
+    int status = 0;
+    for (;;) {
+        pid_t w = ::waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (elapsed > timeout_seconds) {
+            ::kill(-pid, SIGKILL); // process group first (setsid in child)
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+            r.timed_out = true;
+            r.rc = -1;
+            r.seconds = elapsed;
+            return r;
+        }
+        ::usleep(2000);
+    }
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (WIFEXITED(status)) r.rc = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) r.rc = 128 + WTERMSIG(status);
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic mutation/invariant fuzz harness.
+//
+// The mutation stream is a pure function of the iteration index (splitmix64
+// seeded from a fixed constant): no random device, no time dependence, no
+// network, bit-identical case generation on every machine.  Default iteration
+// counts are sized for a few seconds inside the normal suite; PIPR_FUZZ_ITERS
+// scales the CLI mutation loop multiplicatively for deep overnight runs.
+//
+// Invariants enforced for every mutant:
+//   * the pipr binary never dies by signal (rc < 128) and never hangs;
+//   * decode results are deterministic across a repeated invocation;
+//   * extraction never escapes the per-case directory (one level up is the
+//     case dir itself, two levels up is the empty fuzz root, three levels up
+//     is the invariant test root);
+//   * ZIP symlinks may exist only when their targets remain inside extraction;
+//   * in-process: parse_manifest is deterministic and extract_stream obeys
+//     the same containment rules.
+// ---------------------------------------------------------------------------
+static size_t count_tree_entries(const fs::path &dir, bool &symlink_found) {
+    symlink_found = false;
+    std::error_code ec;
+    size_t count = 0;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        ++count;
+        if (it->is_symlink()) symlink_found = true;
+    }
+    return count;
+}
+
+static bool path_within_directory(const fs::path &root, const fs::path &path) {
+    std::error_code ec;
+    const fs::path absolute_root = fs::absolute(root, ec).lexically_normal();
+    if (ec) return false;
+    ec.clear();
+    const fs::path absolute_path = fs::absolute(path, ec).lexically_normal();
+    if (ec) return false;
+    auto r = absolute_root.begin();
+    auto p = absolute_path.begin();
+    for (; r != absolute_root.end(); ++r, ++p) {
+        if (p == absolute_path.end() || *p != *r) return false;
+    }
+    return true;
+}
+
+static bool tree_symlinks_contained(const fs::path &dir) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_symlink()) continue;
+        std::error_code link_ec;
+        const fs::path target = fs::read_symlink(it->path(), link_ec);
+        if (link_ec || target.empty() || target.is_absolute()) return false;
+        const std::string text = target.generic_string();
+        if (text.find('\\') != std::string::npos) return false;
+        const fs::path resolved = (it->path().parent_path() / target).lexically_normal();
+        if (!path_within_directory(dir, resolved)) return false;
+    }
+    return !ec;
+}
+
+static std::vector<std::string> depth1_names(const fs::path &dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        names.push_back(it->path().filename().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+static std::vector<uint8_t> fuzz_mutate(const std::vector<uint8_t> &base, uint64_t iteration) {
+    uint64_t state = 0x517cc1b727220a95ull + iteration * 0x2545f4914f6cdd1dull;
+    std::vector<uint8_t> out = base;
+    const unsigned ops = 1 + (unsigned)(fuzz_splitmix64(state) % 3);
+    for (unsigned op = 0; op < ops; ++op) {
+        if (out.empty()) break;
+        const uint64_t r = fuzz_splitmix64(state);
+        const unsigned kind = (unsigned)(r % 10);
+        // 70% of byte mutations land in the first 96 bytes: the container and
+        // manifest header regions are the security-critical attack surface.
+        const bool header_region = (r % 10) < 7 || out.size() <= 96;
+        const size_t span = header_region ? std::min<size_t>(96, out.size()) : out.size();
+        const size_t pos = (size_t)(fuzz_splitmix64(state) % span);
+        const uint8_t v = (uint8_t)fuzz_splitmix64(state);
+        switch (kind) {
+            case 0:
+            case 1:
+            case 2: // flip a random bit
+                out[pos] ^= (uint8_t)(1u << (v & 7));
+                break;
+            case 3: // zero a byte
+                out[pos] = 0;
+                break;
+            case 4: // 0xff
+                out[pos] = 0xff;
+                break;
+            case 5: // random byte value
+                out[pos] = v;
+                break;
+            case 6: // truncate (keep at least 4 bytes)
+                if (out.size() > 4) out.resize(4 + (size_t)(fuzz_splitmix64(state) % (out.size() - 4)));
+                break;
+            case 7: // zero a span of up to 8 bytes
+                for (size_t i = 0; i < 8 && pos + i < out.size(); ++i) out[pos + i] = 0;
+                break;
+            case 8: // duplicate a byte (insertion shifts the tail)
+                out.insert(out.begin() + (ptrdiff_t)pos, out[pos]);
+                break;
+            default: // swap two bytes
+                out[pos] = out[out.size() - 1 - pos % out.size()];
+                break;
+        }
+    }
+    return out;
+}
+
+static void run_mutation_fuzz(const fs::path &pipr, const fs::path &root) {
+    uint64_t cli_iterations = 96;
+    if (const char *env = std::getenv("PIPR_FUZZ_ITERS")) {
+        const long long parsed = std::strtoll(env, nullptr, 10);
+        if (parsed > 0) cli_iterations = (uint64_t)parsed;
+    }
+    const uint64_t inprocess_iterations = cli_iterations * 4;
+
+    const fs::path dir = root / "sec_fuzz";
+    fs::create_directories(dir);
+
+    // Corpus 1: committed golden v3 single-file fast archive.
+    const std::vector<uint8_t> corpus_single(kGoldenV3HelloTxt, kGoldenV3HelloTxt + sizeof(kGoldenV3HelloTxt));
+    // Corpus 2: hand-built v3 solid archive (EZ stored) with nested entries.
+    const uint32_t crc_x = pipr_solid::Crc32::compute((const uint8_t *)"x", 1);
+    const uint32_t crc_y = pipr_solid::Crc32::compute((const uint8_t *)"y", 1);
+    HostileSolidEntry dir_entry;
+    dir_entry.type_byte = 2;
+    dir_entry.path = "sub";
+    dir_entry.size = 0;
+    dir_entry.crc32 = 0;
+    const std::vector<uint8_t> solid_stream = build_hostile_psld(
+        {dir_entry, solid_file("a", 1, crc_x), solid_file("sub/b", 1, crc_y)}, {'x', 'y'}, 1);
+    const std::vector<uint8_t> corpus_solid = wrap_v3_ez_stored(solid_stream, "mtree", true);
+    // Corpus 3: a valid stored ZIP with nested entries.
+    const std::vector<uint8_t> corpus_zip = build_hostile_zip({
+        zent("root/", {}, (0o040755u << 16)),
+        zent("root/a.txt", {'z', 'i', 'p', '\n'}, (0o100644u << 16)),
+        zent("root/sub/b.txt", {'e', 'n', 'd', '\n'}, (0o100644u << 16)),
+    });
+
+    // In-process PSLD mutation fuzz first (no subprocess cost): parse must be
+    // deterministic and extraction must never escape the scratch destination.
+    {
+        const fs::path scratch = dir / "inproc_scratch";
+        uint64_t parsed_ok = 0, extracted_ok = 0;
+        bool invariant_failed = false;
+        std::string failure_detail;
+        for (uint64_t i = 0; i < inprocess_iterations && !invariant_failed; ++i) {
+            std::vector<uint8_t> mutant = fuzz_mutate(solid_stream, i);
+            pipr_solid::ParseResult p1 = pipr_solid::parse_manifest(mutant.data(), mutant.size());
+            pipr_solid::ParseResult p2 = pipr_solid::parse_manifest(mutant.data(), mutant.size());
+            if (p1.ok != p2.ok || (!p1.ok && p1.error != p2.error)) {
+                invariant_failed = true;
+                failure_detail = "nondeterministic parse at iteration " + std::to_string(i);
+                break;
+            }
+            if (!p1.ok) continue;
+            ++parsed_ok;
+            force_remove_tree(scratch);
+            pipr_solid::ExtractResult ex = pipr_solid::extract_stream(mutant.data(), mutant.size(), scratch / "dest");
+            if (ex.ok) ++extracted_ok;
+            bool symlink_found = false;
+            (void)count_tree_entries(scratch, symlink_found);
+            if (symlink_found) {
+                invariant_failed = true;
+                failure_detail = "symlink created by extraction at iteration " + std::to_string(i);
+                break;
+            }
+            // Containment: the scratch directory may only contain "dest".
+            for (const std::string &n : depth1_names(scratch)) {
+                if (n != "dest") {
+                    invariant_failed = true;
+                    failure_detail = "extraction escaped destination at iteration " + std::to_string(i) + ": " + n;
+                    break;
+                }
+            }
+            force_remove_tree(scratch);
+        }
+        expect(!invariant_failed, "fuzz-inprocess-manifest-invariants" + (invariant_failed ? (":" + failure_detail) : ""));
+        std::printf("INFO fuzz inprocess iterations=%llu parse_ok=%llu extract_ok=%llu\n",
+                    (unsigned long long)(invariant_failed ? 0 : inprocess_iterations),
+                    (unsigned long long)parsed_ok, (unsigned long long)extracted_ok);
+    }
+
+    // CLI-level mutation fuzz over the three corpora.  Snapshot the test root
+    // at depth 1 so three-level escapes are caught after the loop.
+    const std::vector<std::string> testroot_before = depth1_names(root);
+    {
+        const fs::path fuzz_root = dir / "cli";
+        fs::create_directories(fuzz_root);
+        uint64_t accepted = 0;
+        bool invariant_failed = false;
+        std::string failure_detail;
+        for (uint64_t i = 0; i < cli_iterations && !invariant_failed; ++i) {
+            const std::vector<uint8_t> &corpus =
+                (i % 3 == 0) ? corpus_single : (i % 3 == 1) ? corpus_solid : corpus_zip;
+            const bool zipish = (i % 3 == 2);
+            std::vector<uint8_t> mutant = fuzz_mutate(corpus, 1000000 + i);
+            const fs::path case_dir = fuzz_root / ("case_" + std::to_string(i));
+            fs::create_directories(case_dir);
+            const fs::path arc = case_dir / (zipish ? "mutant.zip" : "mutant.pipr");
+            write_bytes(arc, mutant);
+            const fs::path out = case_dir / "out";
+            DeadlinedResult d = run_pipr_deadline(pipr, "d -q -f " + shell_quote(arc) + " " + shell_quote(out), 10.0);
+            if (d.timed_out) {
+                invariant_failed = true;
+                failure_detail = "decode hang (10s deadline) at iteration " + std::to_string(i);
+                break;
+            }
+            if (d.rc >= 128 || d.rc < 0) {
+                invariant_failed = true;
+                failure_detail = "signal death rc=" + std::to_string(d.rc) + " at iteration " + std::to_string(i);
+                break;
+            }
+            if (d.rc == 0) ++accepted;
+            // Determinism spot-check on every eighth iteration.
+            if (i % 8 == 0) {
+                DeadlinedResult d2 = run_pipr_deadline(pipr, "d -q -f " + shell_quote(arc) + " " + shell_quote(case_dir / "out2"), 10.0);
+                if (d2.timed_out || (d2.rc == 0) != (d.rc == 0)) {
+                    invariant_failed = true;
+                    failure_detail = "nondeterministic decode at iteration " + std::to_string(i);
+                    break;
+                }
+            }
+            // Containment: the case dir may only hold the mutant and output.
+            for (const std::string &n : depth1_names(case_dir)) {
+                if (n != arc.filename().string() && n != "out" && n != "out2") {
+                    invariant_failed = true;
+                    failure_detail = "extraction escaped into case dir at iteration " + std::to_string(i) + ": " + n;
+                    break;
+                }
+            }
+            if (invariant_failed) break;
+            // The fuzz root may only hold case_* directories.
+            for (const std::string &n : depth1_names(fuzz_root)) {
+                if (n.rfind("case_", 0) != 0) {
+                    invariant_failed = true;
+                    failure_detail = "extraction escaped into fuzz root at iteration " + std::to_string(i) + ": " + n;
+                    break;
+                }
+            }
+            if (invariant_failed) break;
+            if (fs::exists(case_dir) && !tree_symlinks_contained(case_dir)) {
+                invariant_failed = true;
+                failure_detail = "escaping symlink object in output at iteration " + std::to_string(i);
+                break;
+            }
+        }
+        expect(!invariant_failed, "fuzz-cli-container-invariants" + (invariant_failed ? (":" + failure_detail) : ""));
+        std::printf("INFO fuzz cli iterations=%llu accepted=%llu\n",
+                    (unsigned long long)cli_iterations, (unsigned long long)accepted);
+    }
+    // Three-level containment: the test root's depth-1 listing is snapshotted
+    // before the fuzz loop, so anything new at that level afterwards is an
+    // escape out of the fuzz tree.
+    {
+        const std::vector<std::string> after = depth1_names(root);
+        bool escaped = false;
+        for (const std::string &n : after) {
+            if (!std::binary_search(testroot_before.begin(), testroot_before.end(), n)) escaped = true;
+        }
+        expect(!escaped, "fuzz-no-testroot-escape");
+    }
+}
+
+// Entry point for the persistent v3/extraction security regression coverage.
+static void run_security_regression_suites(const fs::path &pipr, const fs::path &root) {
+    run_v3_golden_tests(pipr, root);
+    run_v3_filename_security(pipr, root);
+    run_solid_manifest_security(pipr, root);
+    run_extraction_hardening_security(pipr, root);
+    run_filename_escaping_security(pipr, root);
+    run_zip_hostile_security(pipr, root);
+    run_mutation_fuzz(pipr, root);
+}
+
+
+
+
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         std::fprintf(stderr, "usage: %s <pipr-binary> <repo-root> <inputs-dir> <test-root>\n", argv[0]);
@@ -950,6 +2591,9 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "refusing to clean existing test root outside /tmp/pipr2/pipr_v2_test: %s\n", root.c_str());
         return 2;
     }
+    // Hostile fixture trees can carry permission bits that defeat plain
+    // recursive removal, so startup cleanup repairs modes first.
+    force_remove_tree(root);
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
     if (ec) {
@@ -975,6 +2619,19 @@ int main(int argc, char **argv) {
         expect(!pipr_solid::validate_relative_path("/etc/passwd", err), "path-reject-absolute");
         expect(!pipr_solid::validate_relative_path("a//b", err), "path-reject-empty-component");
         expect(!pipr_solid::validate_relative_path(std::string("a\0b", 3), err), "path-reject-nul");
+    }
+
+    // Targeted-run fast path: PIPR_TEST_ONLY=security runs only the v3
+    // container/extraction security regression suites (plus the unit tests
+    // above) so hardening iterations do not pay for the benchmark suite.
+    // Unset or empty means the full suite.
+    if (const char *only = std::getenv("PIPR_TEST_ONLY")) {
+        if (std::string(only) == "security") {
+            std::printf("INFO PIPR_TEST_ONLY=security: running security regression suites only\n");
+            run_security_regression_suites(pipr, root);
+            std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root.c_str());
+            return g_fail == 0 ? 0 : 1;
+        }
     }
 
     // Small-file modes, including empty and one-byte edge cases.
@@ -1452,8 +3109,58 @@ int main(int argc, char **argv) {
         expect(write_stored_zip(symlink_zip, {{"link", {'/', 't', 'm', 'p'}, 0120777u << 16}}),
                "zip-symlink-fixture-created");
         CmdResult zlink = run_pipr(pipr, "d -q " + shell_quote(symlink_zip) + " " + shell_quote(root / "zip_link_dst"));
-        expect(zlink.rc != 0 && contains(zlink.output, "unsupported ZIP entry type"),
-               "zip-import-rejects-symlink");
+        expect(zlink.rc != 0 && contains(zlink.output, "absolute ZIP symlink target rejected") &&
+                   !fs::exists(root / "zip_link_dst"),
+               "zip-import-rejects-absolute-symlink");
+
+        const fs::path good_links_zip = root / "zip-good-links.zip";
+        expect(write_stored_zip(good_links_zip, {
+                   {"root/file.txt", {'x'}, 0100644u << 16},
+                   {"root/link", {'f', 'i', 'l', 'e', '.', 't', 'x', 't'}, 0120777u << 16},
+                   {"root/sub/linkup", {'.', '.', '/', 'f', 'i', 'l', 'e', '.', 't', 'x', 't'}, 0120777u << 16},
+               }), "zip-good-links-fixture-created");
+        const fs::path links_dst = root / "zip_links_dst";
+        CmdResult zgood = run_pipr(pipr, "d -q " + shell_quote(good_links_zip) + " " + shell_quote(links_dst));
+        std::error_code link_ec;
+        expect(zgood.rc == 0 && fs::is_symlink(links_dst / "link", link_ec) &&
+                   fs::read_symlink(links_dst / "link", link_ec) == fs::path("file.txt") &&
+                   fs::is_symlink(links_dst / "sub/linkup", link_ec) &&
+                   fs::read_symlink(links_dst / "sub/linkup", link_ec) == fs::path("../file.txt"),
+               "zip-import-preserves-contained-symlinks");
+
+        // Extension-driven ZIP creation: Unicode names and contained symlinks
+        // must survive an independent unzip validation plus pipr list/test/extract.
+        const fs::path zmake_src = root / "zip_make_src" / "zmake";
+        fs::create_directories(zmake_src / "sub");
+        write_text(zmake_src / "file.txt", "created zip alpha\n");
+        write_text(zmake_src / "sub" / "nested.txt", "created zip beta\n");
+        const std::string unicode_leaf = "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c.txt";
+        write_text(zmake_src / unicode_leaf, "unicode zip\n");
+        std::error_code sym_ec;
+        fs::create_symlink("file.txt", zmake_src / "link", sym_ec);
+        const bool link_one_ok = !sym_ec;
+        sym_ec.clear();
+        fs::create_symlink("../file.txt", zmake_src / "sub" / "linkup", sym_ec);
+        const bool link_two_ok = !sym_ec;
+        const fs::path created_zip = root / "pipr-created.zip";
+        CmdResult zcreate = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(created_zip) + " " + shell_quote(zmake_src));
+        CmdResult zunzip = run_cmd("unzip -t " + shell_quote(created_zip));
+        CmdResult ztest = run_pipr(pipr, "t -q " + shell_quote(created_zip));
+        CmdResult zlist = run_pipr(pipr, "l " + shell_quote(created_zip));
+        const fs::path created_dst = root / "zip_created_dst";
+        CmdResult zcreated_extract = run_pipr(pipr, "d -q " + shell_quote(created_zip) + " " + shell_quote(created_dst));
+        std::error_code created_link_ec;
+        expect(link_one_ok && link_two_ok && zcreate.rc == 0 && zunzip.rc == 0 && ztest.rc == 0 &&
+                   zlist.rc == 0 && contains(zlist.output, "link") && contains(zlist.output, unicode_leaf) &&
+                   zcreated_extract.rc == 0 &&
+                   compare_files(zmake_src / "file.txt", created_dst / "file.txt") &&
+                   compare_files(zmake_src / "sub" / "nested.txt", created_dst / "sub" / "nested.txt") &&
+                   compare_files(zmake_src / unicode_leaf, created_dst / unicode_leaf) &&
+                   fs::is_symlink(created_dst / "link", created_link_ec) &&
+                   fs::read_symlink(created_dst / "link", created_link_ec) == fs::path("file.txt") &&
+                   fs::is_symlink(created_dst / "sub/linkup", created_link_ec) &&
+                   fs::read_symlink(created_dst / "sub/linkup", created_link_ec) == fs::path("../file.txt"),
+               "zip-create-list-test-extract-unicode-symlink-roundtrip");
 
         std::vector<uint8_t> truncated_zip;
         expect(read_bytes(zip_arc, truncated_zip) && truncated_zip.size() > 16, "zip-truncate-fixture-read");
@@ -1805,6 +3512,10 @@ int main(int argc, char **argv) {
         pipr_solid::ExtractResult ex = pipr_solid::extract_stream(stream.data(), stream.size(), root / "directout");
         expect(!ex.ok && contains(ex.error, "path traversal"), "direct-manifest-rejects-traversal");
     }
+
+    // Persistent v3 filename-container and extraction-hardening regression
+    // coverage (golden vectors, hostile manifests, hostile ZIPs, fuzz).
+    run_security_regression_suites(pipr, root);
 
     // Real-world solid repository-source benchmark versus tar+zstd/xz/zip.
     const fs::path repo_src = root / "repo_src";

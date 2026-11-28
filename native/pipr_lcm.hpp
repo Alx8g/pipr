@@ -49,6 +49,8 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -362,6 +364,7 @@ struct Table {
         // calloc keeps lazily zeroed pages, but glibc only guarantees 16-byte
         // alignment and Bucket is alignas(32) (vector loads), so align by hand.
         raw = std::calloc(((size_t)1 << bits) * sizeof(Bucket) + 64, 1);
+        if (!raw) throw std::bad_alloc();
         b = (Bucket *)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
         shift = 32 - bits;
     }
@@ -397,7 +400,11 @@ struct Shared {
         for (int m = 0; m < NM; ++m) t[m].init(std::min(bits, tab_cap(m)));
         for (int m = 0; m < NM; ++m) nshift[m] = -(int32_t)t[m].shift;
         midx = (uint32_t *)std::calloc((size_t)1 << mbits, sizeof(uint32_t));
-        if (LCM_MM2) midx2 = (uint32_t *)std::calloc((size_t)1 << mbits, sizeof(uint32_t));
+        if (!midx) throw std::bad_alloc();
+        if (LCM_MM2) {
+            midx2 = (uint32_t *)std::calloc((size_t)1 << mbits, sizeof(uint32_t));
+            if (!midx2) throw std::bad_alloc();
+        }
         mmask = (1u << mbits) - 1;
     }
     ~Shared() { std::free(midx); std::free(midx2); }
@@ -671,6 +678,7 @@ struct Brk {
 // kept; collisions simply become hash collisions in the downstream context.
 // Append-only uint32 buffer for the per-step APM records: push is one compare
 // and one store (std::vector::push_back set up its slow path on every call).
+inline thread_local bool u32buf_alloc_failed = false;
 struct U32Buf {
     uint32_t *d = nullptr;
     uint32_t n = 0, cap = 0;
@@ -681,12 +689,15 @@ struct U32Buf {
     inline void clear() { n = 0; }
     inline void push_back(uint32_t v) {
         if (__builtin_expect(n == cap, 0)) grow();
+        if (__builtin_expect(u32buf_alloc_failed, 0)) return;  // caller aborts at the next lockstep barrier
         d[n++] = v;
     }
     __attribute__((noinline)) void grow() {
-        cap = cap ? cap * 2 : 256;
-        d = (uint32_t *)std::realloc(d, (size_t)cap * sizeof(uint32_t));
-        if (!d) std::abort();
+        const uint32_t nc = cap ? cap * 2 : 256;
+        void *nd = std::realloc(d, (size_t)nc * sizeof(uint32_t));
+        if (!nd) { u32buf_alloc_failed = true; return; }
+        d = (uint32_t *)nd;
+        cap = nc;
     }
     const uint32_t *begin() const { return d; }
     const uint32_t *end() const { return d + n; }
@@ -774,6 +785,7 @@ struct Lane {
         while (cap < (uint32_t)S * (uint32_t)LCM_OV_MUL * (uint32_t)NM && cap < (1u << 18)) cap <<= 1;
         okey.assign(cap, OKey{0, 0});
         obk = (Bucket *)std::aligned_alloc(32, (size_t)cap * sizeof(Bucket));
+        if (!obk) throw std::bad_alloc();
         omask = cap - 1;
         olimit = cap - cap / 4;
     }
@@ -1800,53 +1812,61 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
     std::atomic<int> next_task{task0};
     Barrier bar;
     bar.n = (uint32_t)T;
+    std::atomic<int> alloc_bad{0};
     auto worker = [&](int t) {
 #if defined(__APPLE__) && !defined(LCM_NO_QOS)
         // Lanes run in lockstep, so one lane on an E-core or preempted stalls all.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-        // thread t owns lanes t, t+T, t+2T, ...; it codes them interleaved byte
-        // by byte (lanes are independent within a step).
-        for (int li = t; li < L; li += T) {
-            auto ln = std::make_unique<Lane>();
-            ln->buf = buf;
-            ln->sh = &sh;
-#if LCM_OVERLAY && LCM_DIRECT1
-            ln->shw = &sh;
-            ln->direct = direct;
-#endif
-            ln->frontier = frontier.data();
-            ln->seglen = seglen;
-            ln->nlanes = (uint32_t)L;
-            if (wlenpack) {
-                for (int c = 0; c < 256; ++c) ln->wlen[c] = (uint8_t)((wlenpack[c >> 2] >> ((c & 3) * 2)) & 3);
-            }
-            ln->start = (uint32_t)std::min<uint64_t>(n, (uint64_t)li * seglen);
-            ln->end = (uint32_t)std::min<uint64_t>(n, (uint64_t)(li + 1) * seglen);
-            if (!ln->direct) ln->rec.resize((size_t)S);
-#if LCM_SMSYNC
-            ln->srec.reserve((size_t)S * 24 + 24);
-#endif
-#if LCM_OVERLAY
-            ln->ov_init(S);
-#endif
-            ln->priv_init(ln->end - ln->start);
-            {
-                int lb = 12;
-                while (lb < 22 && ((uint64_t)1 << lb) < (uint64_t)(ln->end - ln->start)) ++lb;
-                ln->lidx.assign((size_t)1 << lb, 0u);
-                ln->lmask = (1u << lb) - 1;
-            }
-            if (ln->start < ln->end) ln->begin(); else ln->pos = ln->start;
-            lp[li] = ln.get();
-            lanes[li] = std::move(ln);
-        }
-        bar.wait();
+        u32buf_alloc_failed = false;
         std::vector<Lane *> mine;
         std::vector<Coder *> mcd;
-        for (int li = t; li < L; li += T) { mine.push_back(lp[li]); mcd.push_back(&coders[li]); }
+        std::vector<uint32_t> stops;
+        try {
+            // thread t owns lanes t, t+T, t+2T, ...; it codes them interleaved byte
+            // by byte (lanes are independent within a step).
+            for (int li = t; li < L; li += T) {
+                auto ln = std::make_unique<Lane>();
+                ln->buf = buf;
+                ln->sh = &sh;
+#if LCM_OVERLAY && LCM_DIRECT1
+                ln->shw = &sh;
+                ln->direct = direct;
+#endif
+                ln->frontier = frontier.data();
+                ln->seglen = seglen;
+                ln->nlanes = (uint32_t)L;
+                if (wlenpack) {
+                    for (int c = 0; c < 256; ++c) ln->wlen[c] = (uint8_t)((wlenpack[c >> 2] >> ((c & 3) * 2)) & 3);
+                }
+                ln->start = (uint32_t)std::min<uint64_t>(n, (uint64_t)li * seglen);
+                ln->end = (uint32_t)std::min<uint64_t>(n, (uint64_t)(li + 1) * seglen);
+                if (!ln->direct) ln->rec.resize((size_t)S);
+#if LCM_SMSYNC
+                ln->srec.reserve((size_t)S * 24 + 24);
+#endif
+#if LCM_OVERLAY
+                ln->ov_init(S);
+#endif
+                ln->priv_init(ln->end - ln->start);
+                {
+                    int lb = 12;
+                    while (lb < 22 && ((uint64_t)1 << lb) < (uint64_t)(ln->end - ln->start)) ++lb;
+                    ln->lidx.assign((size_t)1 << lb, 0u);
+                    ln->lmask = (1u << lb) - 1;
+                }
+                if (ln->start < ln->end) ln->begin(); else ln->pos = ln->start;
+                lp[li] = ln.get();
+                lanes[li] = std::move(ln);
+            }
+            for (int li = t; li < L; li += T) { mine.push_back(lp[li]); mcd.push_back(&coders[li]); }
+            stops.resize(mine.size());
+        } catch (...) {
+            alloc_bad.store(1, std::memory_order_release);
+        }
+        bar.wait();
+        if (alloc_bad.load(std::memory_order_acquire)) return;
         const size_t K = mine.size();
-        std::vector<uint32_t> stops(K);
         uint32_t ncommit = 0;
         for (;;) {
             for (size_t q = 0; q < K; ++q) {
@@ -1885,7 +1905,9 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
                     }
                 }
             }
+            if (u32buf_alloc_failed) alloc_bad.store(1, std::memory_order_release);
             bar.wait();
+            if (alloc_bad.load(std::memory_order_acquire)) return;
             // commit phase: nobody reads shared state or frontiers here
             for (size_t q = 0; q < K; ++q) frontier[t + (int)q * T] = mine[q]->pos;
             for (int k; (k = next_task.fetch_add(1, std::memory_order_relaxed)) < ntasks;) {
@@ -1924,6 +1946,7 @@ static void run_lanes(uint8_t *buf, uint64_t n, int L, int S, int tbits,
         worker(0);
         for (auto &x : th) x.join();
     }
+    if (alloc_bad.load(std::memory_order_acquire)) throw std::bad_alloc();
 }
 
 static inline void put_u64(std::vector<uint8_t> &o, uint64_t v) { for (int i = 0; i < 8; ++i) o.push_back((uint8_t)(v >> (8 * i))); }
@@ -2478,6 +2501,24 @@ inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &
     return out;
 }
 
+// Decoder resource policy.  Constant-data LCM streams measure below about
+// 1500:1; 4096:1 leaves compatibility headroom while coupling the attacker-
+// declared model input size to bytes actually supplied.  The structurally
+// inherited absolute bound is the format's existing uint32-position range.
+#ifndef LCM_DECODE_EXPANSION
+#define LCM_DECODE_EXPANSION 4096u
+#endif
+#ifndef LCM_DECODE_OUTPUT_FLOOR
+#define LCM_DECODE_OUTPUT_FLOOR (1ull << 20)
+#endif
+
+inline bool lcm_output_plausible(uint64_t n, size_t compressed_len) {
+    const uint64_t scaled = compressed_len > std::numeric_limits<uint64_t>::max() / LCM_DECODE_EXPANSION
+        ? std::numeric_limits<uint64_t>::max() : (uint64_t)compressed_len * LCM_DECODE_EXPANSION;
+    return n <= std::max<uint64_t>(LCM_DECODE_OUTPUT_FLOOR, scaled) &&
+           n <= (uint64_t)std::numeric_limits<size_t>::max();
+}
+
 inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, std::string &err, int threads = 0) {
     if (len < 25 || std::memcmp(in, "LCM1", 4) != 0 || in[4] != kVersion) { err = "not an LCM1 v7 stream"; return false; }
     const uint64_t want_hash = get_u64(in + len - 8);
@@ -2507,7 +2548,21 @@ inline bool decompress(const uint8_t *in, size_t len, std::vector<uint8_t> &out,
         if (integrity_hash(out.data(), out.size()) != want_hash) { err = "LCM1 integrity hash mismatch"; out.clear(); return false; }
         return true;
     }
-    if (L > 64 || S < 1 || tb < 16 || tb > LCM_TB_MAX || n > 0xffffffffull - 1) { err = "bad LCM1 header"; return false; }
+    if (L > 64 || S < 1 || tb < 16 || tb > LCM_TB_MAX || n > 0xffffffffull - 1 ||
+        !lcm_output_plausible(n, len)) { err = "bad LCM1 header"; return false; }
+    // Encoder-derived structural bounds: small inputs never use more than one
+    // lane per 16 KiB, and table bits are selected from the modelled size.
+    // WRT can reduce text by at most 41:1 for encoder-written <=40-byte tokens,
+    // so six bits of slack preserves that valid worst case while still denying
+    // tiny streams immediate access to the largest tables.
+    const uint64_t lane_floor = std::max<uint64_t>(1, n / 16384);
+    const int natural_tb = table_bits_for(n);
+    const int tb_slack = use_wrt ? 6 : 1;
+    const uint64_t big_table_floor = use_wrt ? ((64ull << 20) / 41) : (60ull << 20);
+    if ((uint64_t)L > lane_floor || tb > natural_tb + tb_slack || (tb >= 23 && n < big_table_floor)) {
+        err = "implausible LCM1 lane/table parameters";
+        return false;
+    }
     if (data_end < off + 8ull * L) { err = "truncated LCM1 header"; return false; }
     std::vector<Decoder> dec(L);
     size_t stream_off = off + 8ull * L;

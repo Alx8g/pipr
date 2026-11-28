@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -75,29 +76,22 @@ class ZeroBuf {
 public:
     ZeroBuf() = default;
     explicit ZeroBuf(size_t n) : n_(n) {
-        if (n) {
-            ptr_ = static_cast<T *>(std::calloc(n, sizeof(T)));
-            if (!ptr_) std::abort();
-        }
+        if (n) ptr_ = allocate(n);
     }
     ~ZeroBuf() { std::free(ptr_); }
     ZeroBuf(const ZeroBuf &o) : n_(o.n_) {
         if (n_) {
-            ptr_ = static_cast<T *>(std::calloc(n_, sizeof(T)));
-            if (!ptr_) std::abort();
+            ptr_ = allocate(n_);
             sparse_copy_from(o);
         }
     }
     ZeroBuf &operator=(const ZeroBuf &o) {
         if (this == &o) return *this;
+        T *next = o.n_ ? allocate(o.n_) : nullptr;
         std::free(ptr_);
-        ptr_ = nullptr;
+        ptr_ = next;
         n_ = o.n_;
-        if (n_) {
-            ptr_ = static_cast<T *>(std::calloc(n_, sizeof(T)));
-            if (!ptr_) std::abort();
-            sparse_copy_from(o);
-        }
+        if (n_) sparse_copy_from(o);
         return *this;
     }
     ZeroBuf(ZeroBuf &&o) noexcept : ptr_(o.ptr_), n_(o.n_) { o.ptr_ = nullptr; o.n_ = 0; }
@@ -114,6 +108,12 @@ public:
     inline const T *data() const noexcept { return ptr_; }
     inline size_t size() const noexcept { return n_; }
 private:
+    static T *allocate(size_t n) {
+        T *p = static_cast<T *>(std::calloc(n, sizeof(T)));
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+
     void sparse_copy_from(const ZeroBuf &o) noexcept {
         if (n_) std::memcpy(ptr_, o.ptr_, n_ * sizeof(T));
     }
@@ -6806,9 +6806,20 @@ struct DecompressResult {
     double seconds = 0.0;
 };
 
+struct ThreadJoiner {
+    std::vector<std::thread> workers;
+    ~ThreadJoiner() {
+        for (auto &th : workers) if (th.joinable()) th.join();
+    }
+    void join_all() {
+        for (auto &th : workers) if (th.joinable()) th.join();
+    }
+};
+
 static bool decompress_memory_impl_inner(const std::vector<uint8_t> &comp, int threads,
                                         DecompressResult &result, bool verbose) {
     size_t csize = comp.size();
+    if (threads < 1) threads = 1;
 
     auto t0 = std::chrono::steady_clock::now();
     if (csize < 8 || read_u32(comp.data()) != MAGIC) {
@@ -6998,6 +7009,7 @@ static bool decompress_memory_impl_inner(const std::vector<uint8_t> &comp, int t
 
     std::vector<uint8_t> stream_out(stream_size);
     std::atomic<bool> decode_fail{false};
+    std::atomic<bool> worker_memory_error{false};
     int nworkers = 1;
     if (seed_len > 0) {
         if (metas[0].method != METHOD_CM) {
@@ -7016,51 +7028,68 @@ static bool decompress_memory_impl_inner(const std::vector<uint8_t> &comp, int t
 
         std::atomic<uint32_t> next_blk{1};
         nworkers = (int)std::min<uint32_t>(threads, nblocks - 1);
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
+        ThreadJoiner workers;
+        workers.workers.reserve(nworkers);
         for (int w = 0; w < nworkers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    uint32_t bi = next_blk.fetch_add(1);
-                    if (bi >= nblocks) break;
-                    const auto &m = metas[bi];
-                    bool ok = true;
-                    if (m.method == METHOD_CM) {
-                        ok = decompress_block_seeded(stream_out.data(), seed_len,
-                                                     comp.data() + m.comp_off, m.comp_len,
-                                                     stream_out.data() + m.raw_off, m.raw_len,
-                                                     *seed_pred);
-                    } else {
-                        ok = decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
-                                               stream_out.data() + m.raw_off, m.raw_len, level,
-                                               use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
-                                               lr_shift, apm_rate);
+            workers.workers.emplace_back([&]() {
+                try {
+                    while (!decode_fail.load()) {
+                        uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= nblocks) break;
+                        const auto &m = metas[bi];
+                        bool ok = true;
+                        if (m.method == METHOD_CM) {
+                            ok = decompress_block_seeded(stream_out.data(), seed_len,
+                                                         comp.data() + m.comp_off, m.comp_len,
+                                                         stream_out.data() + m.raw_off, m.raw_len,
+                                                         *seed_pred);
+                        } else {
+                            ok = decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
+                                                   stream_out.data() + m.raw_off, m.raw_len, level,
+                                                   use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
+                                                   lr_shift, apm_rate);
+                        }
+                        if (!ok) decode_fail.store(true);
                     }
-                    if (!ok) decode_fail.store(true);
+                } catch (const std::bad_alloc &) {
+                    worker_memory_error = true;
+                    decode_fail = true;
+                } catch (...) {
+                    decode_fail = true;
                 }
             });
         }
-        for (auto &th : workers) th.join();
+        workers.join_all();
     } else {
         std::atomic<uint32_t> next_blk{0};
         nworkers = (int)std::min<uint32_t>(threads, nblocks);
-        std::vector<std::thread> workers;
-        workers.reserve(nworkers);
+        ThreadJoiner workers;
+        workers.workers.reserve(nworkers);
         for (int w = 0; w < nworkers; ++w) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    uint32_t bi = next_blk.fetch_add(1);
-                    if (bi >= nblocks) break;
-                    const auto &m = metas[bi];
-                    if (!decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
-                                     stream_out.data() + m.raw_off, m.raw_len, level,
-                                     use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate)) decode_fail.store(true);
+            workers.workers.emplace_back([&]() {
+                try {
+                    while (!decode_fail.load()) {
+                        uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= nblocks) break;
+                        const auto &m = metas[bi];
+                        if (!decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
+                                         stream_out.data() + m.raw_off, m.raw_len, level,
+                                         use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate)) decode_fail.store(true);
+                    }
+                } catch (const std::bad_alloc &) {
+                    worker_memory_error = true;
+                    decode_fail = true;
+                } catch (...) {
+                    decode_fail = true;
                 }
             });
         }
-        for (auto &th : workers) th.join();
+        workers.join_all();
     }
-    if (decode_fail.load()) { std::fprintf(stderr,"block decode failed\n"); return false; }
+    if (decode_fail.load()) {
+        std::fprintf(stderr, worker_memory_error.load() ? "decompression memory limit reached\n" : "block decode failed\n");
+        return false;
+    }
 
     std::vector<uint8_t> final_out;
     if (use_xfm) {
@@ -7110,8 +7139,13 @@ inline bool compress_memory(const uint8_t *in, size_t in_len, int threads,
 
 inline bool decompress_memory(const uint8_t *in, size_t in_len, int threads,
                               DecompressResult &out) {
-    std::vector<uint8_t> comp(in, in + in_len);
-    return decompress_memory_impl(comp, threads, out, false);
+    try {
+        std::vector<uint8_t> comp(in, in + in_len);
+        return decompress_memory_impl(comp, threads, out, false);
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "decompression memory limit reached\n");
+        return false;
+    }
 }
 
 #ifndef PIPR_EMBEDDED_LIB

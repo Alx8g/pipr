@@ -64,14 +64,14 @@ TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_
 all: pipr
 
 pipr: $(PIPR_DEPS)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive -lz
 	strip $@
 
 $(BUILD_DIR):
 	mkdir -p $@
 
 $(BUILD_DIR)/pipr: $(PIPR_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive
+	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) -larchive -lz
 	strip $@
 
 $(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)

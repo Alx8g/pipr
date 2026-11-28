@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -309,8 +310,14 @@ struct Manifest {
     uint64_t bypass_size = 0;
 };
 
+// Exact cumulative byte progress.  During packing the counts are original
+// input file bytes read; during extraction they are file bytes written.  A
+// total of UINT64_MAX means the total could not be represented honestly.
+using ProgressCallback = std::function<void(uint64_t doneBytes, uint64_t totalBytes)>;
+
 struct PackOptions {
     bool per_file_filters = false;
+    ProgressCallback progress;
 };
 
 struct PackResult {
@@ -856,7 +863,9 @@ inline bool scan_recursive(const fs::path &absolute, const std::string &relative
     return true;
 }
 
-inline bool write_all_fd(int fd, const uint8_t *data, size_t len) noexcept {
+inline bool write_all_fd(int fd, const uint8_t *data, size_t len,
+                         const std::function<void(uint64_t)> &progress = nullptr) {
+    uint64_t done = 0;
     while (len > 0) {
         const ssize_t n = ::write(fd, data, len);
         if (n < 0) {
@@ -866,6 +875,8 @@ inline bool write_all_fd(int fd, const uint8_t *data, size_t len) noexcept {
         if (n == 0) return false;
         data += (size_t)n;
         len -= (size_t)n;
+        done += (uint64_t)n;
+        if (progress) progress(done);
     }
     return true;
 }
@@ -1052,6 +1063,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     bool need_v2 = false;
     size_t filtered_count = 0;
     uint64_t total_stored = 0;
+    uint64_t pack_read_done = 0;
     size_t dedup_count = 0;
     std::unordered_map<detail::DedupKey, std::vector<size_t>, detail::DedupKeyHash> dedup_candidates;
     for (size_t file_index = 0; file_index < files.size(); ++file_index) {
@@ -1077,6 +1089,8 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
             const uint8_t *bytes = (const uint8_t *)buf.data();
             original.insert(original.end(), bytes, bytes + got);
             read_total += (uint64_t)got;
+            pack_read_done += (uint64_t)got;
+            if (options.progress) options.progress(pack_read_done, total_original);
         }
         if (!in.eof() && in.fail()) {
             result.error = "cannot read input file " + se.absolute.string();
@@ -1306,13 +1320,24 @@ inline bool verify_file_crcs(const uint8_t *stream, size_t size, const ParseResu
     return true;
 }
 
-inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs::path &destination) {
+inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs::path &destination,
+                                    const ProgressCallback &progress = ProgressCallback()) {
     ExtractResult result;
     ParseResult parsed = parse_manifest(stream, size);
     if (!parsed.ok) {
         result.error = parsed.error;
         return result;
     }
+    uint64_t total_file_bytes = 0;
+    bool total_file_bytes_overflow = false;
+    for (const Entry &e : parsed.manifest.entries) {
+        if (e.type != EntryType::File) continue;
+        if (UINT64_MAX - total_file_bytes < e.size) total_file_bytes_overflow = true;
+        else total_file_bytes += e.size;
+    }
+    const uint64_t progress_total = total_file_bytes_overflow ? UINT64_MAX : total_file_bytes;
+    uint64_t output_done = 0;
+    bool output_done_overflow = false;
     std::string crc_error;
     if (!verify_file_crcs(stream, size, parsed, crc_error)) {
         result.error = crc_error;
@@ -1385,12 +1410,25 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
             ::close(fd);
             return result;
         }
-        if (!detail::write_all_fd(fd, original.data(), original.size())) {
+        std::function<void(uint64_t)> file_progress;
+        if (progress) {
+            file_progress = [&](uint64_t file_done) {
+                if (output_done_overflow) return;
+                if (UINT64_MAX - output_done < file_done) {
+                    output_done_overflow = true;
+                    return;
+                }
+                progress(output_done + file_done, progress_total);
+            };
+        }
+        if (!detail::write_all_fd(fd, original.data(), original.size(), file_progress)) {
             const int saved = errno;
             ::close(fd);
             result.error = "cannot write file " + target.string() + ": " + std::strerror(saved);
             return result;
         }
+        if (UINT64_MAX - output_done < e.size) output_done_overflow = true;
+        else output_done += e.size;
         if (!detail::set_file_metadata_fd(fd, e.mode, e.mtime_sec, e.mtime_nsec)) {
             const int saved = errno;
             ::close(fd);
