@@ -7028,63 +7028,69 @@ static bool decompress_memory_impl_inner(const std::vector<uint8_t> &comp, int t
 
         std::atomic<uint32_t> next_blk{1};
         nworkers = (int)std::min<uint32_t>(threads, nblocks - 1);
-        ThreadJoiner workers;
-        workers.workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) {
-            workers.workers.emplace_back([&]() {
-                try {
-                    while (!decode_fail.load()) {
-                        uint32_t bi = next_blk.fetch_add(1);
-                        if (bi >= nblocks) break;
-                        const auto &m = metas[bi];
-                        bool ok = true;
-                        if (m.method == METHOD_CM) {
-                            ok = decompress_block_seeded(stream_out.data(), seed_len,
-                                                         comp.data() + m.comp_off, m.comp_len,
-                                                         stream_out.data() + m.raw_off, m.raw_len,
-                                                         *seed_pred);
-                        } else {
-                            ok = decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
-                                                   stream_out.data() + m.raw_off, m.raw_len, level,
-                                                   use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
-                                                   lr_shift, apm_rate);
-                        }
-                        if (!ok) decode_fail.store(true);
+        auto decode_worker = [&]() {
+            try {
+                while (!decode_fail.load()) {
+                    uint32_t bi = next_blk.fetch_add(1);
+                    if (bi >= nblocks) break;
+                    const auto &m = metas[bi];
+                    bool ok = true;
+                    if (m.method == METHOD_CM) {
+                        ok = decompress_block_seeded(stream_out.data(), seed_len,
+                                                     comp.data() + m.comp_off, m.comp_len,
+                                                     stream_out.data() + m.raw_off, m.raw_len,
+                                                     *seed_pred);
+                    } else {
+                        ok = decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
+                                               stream_out.data() + m.raw_off, m.raw_len, level,
+                                               use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0,
+                                               lr_shift, apm_rate);
                     }
-                } catch (const std::bad_alloc &) {
-                    worker_memory_error = true;
-                    decode_fail = true;
-                } catch (...) {
-                    decode_fail = true;
+                    if (!ok) decode_fail.store(true);
                 }
-            });
+            } catch (const std::bad_alloc &) {
+                worker_memory_error = true;
+                decode_fail = true;
+            } catch (...) {
+                decode_fail = true;
+            }
+        };
+        if (nworkers == 1) {
+            decode_worker();
+        } else {
+            ThreadJoiner workers;
+            workers.workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) workers.workers.emplace_back(decode_worker);
+            workers.join_all();
         }
-        workers.join_all();
     } else {
         std::atomic<uint32_t> next_blk{0};
         nworkers = (int)std::min<uint32_t>(threads, nblocks);
-        ThreadJoiner workers;
-        workers.workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) {
-            workers.workers.emplace_back([&]() {
-                try {
-                    while (!decode_fail.load()) {
-                        uint32_t bi = next_blk.fetch_add(1);
-                        if (bi >= nblocks) break;
-                        const auto &m = metas[bi];
-                        if (!decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
-                                         stream_out.data() + m.raw_off, m.raw_len, level,
-                                         use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate)) decode_fail.store(true);
-                    }
-                } catch (const std::bad_alloc &) {
-                    worker_memory_error = true;
-                    decode_fail = true;
-                } catch (...) {
-                    decode_fail = true;
+        auto decode_worker = [&]() {
+            try {
+                while (!decode_fail.load()) {
+                    uint32_t bi = next_blk.fetch_add(1);
+                    if (bi >= nblocks) break;
+                    const auto &m = metas[bi];
+                    if (!decode_block_auto(m.method, comp.data() + m.comp_off, m.comp_len,
+                                           stream_out.data() + m.raw_off, m.raw_len, level,
+                                           use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate)) decode_fail.store(true);
                 }
-            });
+            } catch (const std::bad_alloc &) {
+                worker_memory_error = true;
+                decode_fail = true;
+            } catch (...) {
+                decode_fail = true;
+            }
+        };
+        if (nworkers == 1) {
+            decode_worker();
+        } else {
+            ThreadJoiner workers;
+            workers.workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) workers.workers.emplace_back(decode_worker);
+            workers.join_all();
         }
-        workers.join_all();
     }
     if (decode_fail.load()) {
         std::fprintf(stderr, worker_memory_error.load() ? "decompression memory limit reached\n" : "block decode failed\n");

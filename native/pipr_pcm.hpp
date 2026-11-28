@@ -1139,6 +1139,10 @@ struct Layout {
 // leaving joinable threads (whose destruction would terminate the process).
 template <class F>
 inline void run_lanes(int lanes, F &&fn) {
+#if defined(PIPR_WASM_SINGLE_THREAD)
+    for (int i = 0; i < lanes; ++i) fn(i);
+    return;
+#else
     std::vector<std::thread> th;
     try {
         for (int i = 1; i < lanes; ++i) th.emplace_back([&fn, i] { fn(i); });
@@ -1153,6 +1157,7 @@ inline void run_lanes(int lanes, F &&fn) {
         throw;
     }
     for (auto &t : th) t.join();
+#endif
 }
 
 // Decoder resource policy.  The arithmetic format has no information-theoretic
@@ -1457,6 +1462,12 @@ inline void decode_lane_set(const U8 *src, const Layout &L, const Params &prm,
         ms[0] = std::make_unique<Model>(bufs[0].data(), prm);
         if (H) decode_span(*ms[0], src + off[0], (size_t)len[0], H);
         std::memcpy(out.data(), bufs[0].data(), H);
+#if defined(PIPR_WASM_SINGLE_THREAD)
+        for (int i = 1; i < lanes; ++i) {
+            std::memcpy(bufs[i].data(), bufs[0].data(), H);
+            ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
+        }
+#endif
         std::atomic<int> cloned{0};
         std::atomic<int> bad{0};
         run_lanes(lanes, [&](int i) {
@@ -1464,14 +1475,18 @@ inline void decode_lane_set(const U8 *src, const Layout &L, const Params &prm,
             try {
                 if (bad.load(std::memory_order_acquire)) return;
                 if (i > 0) {
+#if !defined(PIPR_WASM_SINGLE_THREAD)
                     std::memcpy(bufs[i].data(), bufs[0].data(), H);
                     ms[i] = std::make_unique<Model>(*ms[0], bufs[i].data());
+#endif
                     cloned.fetch_add(1, std::memory_order_release);
                     counted = true;
                 } else {
+#if !defined(PIPR_WASM_SINGLE_THREAD)
                     while (cloned.load(std::memory_order_acquire) < lanes - 1 &&
                            !bad.load(std::memory_order_acquire)) std::this_thread::yield();
                     if (bad.load(std::memory_order_acquire)) return;
+#endif
                 }
                 if (bad.load(std::memory_order_acquire)) return;
                 size_t a = (size_t)L.lane_begin(i), b = (size_t)L.lane_end(i);

@@ -1375,26 +1375,39 @@ inline void train_update(int16_t *weights, uint32_t *power, uint32_t *inv_cache,
 #endif
     }
 #else
-    for (int i = 0; i < NMODELS; ++i) {
-        int32_t t = inputs[i];
-        uint32_t inv;
-        if (refresh) {
-            if (t != 0 || power[i] != 0) {
-                int64_t inc = int64_t(t) * t;
-#if FUS_PRECOND_ADAGRAD
-                power[i] = uint32_t(std::min<int64_t>(int64_t(power[i]) + inc, UINT32_MAX));
-#else
-                int64_t correction = (33 * (inc - int64_t(power[i])) + 16384) >> 15;
-                power[i] = uint32_t(int64_t(power[i]) + correction);
-#endif
-            }
-            inv = inverse_denominator(power[i]);
-            inv_cache[i] = inv;
-        } else {
-            if (t == 0) continue;
-            inv = inv_cache[i];
+    for (int base = 0; base < NMODELS; base += 8) {
+        bool has_input = false;
+        bool live_power = false;
+        for (int j = 0; j < 8; ++j) {
+            has_input = has_input || inputs[base + j] != 0;
+            live_power = live_power || power[base + j] > 496;
         }
-        if (t != 0) train_scalar(weights[i], normalized_input(t, inv), err);
+        if (refresh) {
+            if (!has_input && !live_power) continue;
+            for (int j = 0; j < 8; ++j) {
+                const int i = base + j;
+                const int32_t t = inputs[i];
+                const uint32_t tsq = (uint32_t)((int64_t)t * (int64_t)t);
+#if FUS_PRECOND_ADAGRAD
+                const uint64_t sum = (uint64_t)power[i] + tsq;
+                power[i] = (uint32_t)std::min<uint64_t>(sum, UINT32_MAX);
+#else
+                const uint32_t diff = tsq - power[i];
+                const uint32_t inc = diff * 33u + 16384u;
+                const int32_t correction = (int32_t)inc >> 15;
+                power[i] = power[i] + (uint32_t)correction;
+#endif
+                inv_cache[i] = inverse_denominator(power[i]);
+            }
+            if (!has_input) continue;
+        } else if (!has_input) {
+            continue;
+        }
+        for (int j = 0; j < 8; ++j) {
+            const int i = base + j;
+            const int32_t t = inputs[i];
+            if (t != 0) train_scalar(weights[i], normalized_input(t, inv_cache[i]), err);
+        }
     }
 #endif
 }
@@ -1762,6 +1775,27 @@ static inline int16x8_t neon_logit8(uint16x8_t a1, uint16x8_t a0) noexcept {
 
 #endif
 
+static inline float neon_ln256_scalar(uint32_t x) noexcept {
+    const float fx = (float)x;
+    uint32_t bits;
+    std::memcpy(&bits, &fx, 4);
+    const float fe = (float)((int32_t)(bits >> 23) - 127);
+    const uint32_t mantissa_bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float fm;
+    std::memcpy(&fm, &mantissa_bits, 4);
+    float p = std::fmaf(fm, 0.16404256f, -1.09886529f);
+    p = std::fmaf(fm, p, 3.14829793f);
+    p = std::fmaf(fm, p, -2.21347520f);
+    volatile float sum = fe + p;
+    return sum * 177.445678f;
+}
+
+static inline int16_t neon_logit_scalar(uint16_t a1, uint16_t a0) noexcept {
+    volatile float d = neon_ln256_scalar(a1) - neon_ln256_scalar(a0);
+    const long r = std::lrintf(d);
+    return (int16_t)std::clamp<long>(r, -2048, 2047);
+}
+
 struct alignas(32) Top3Bucket4 {
     uint8_t tags[4];
     uint8_t esc[4];
@@ -1887,8 +1921,8 @@ public:
             uint32_t m0 = (sb0_[m] >> 7), m1 = (sb1_[m] >> 7), m2 = (sb2_[m] >> 7);
             uint32_t w1 = (m0 ? sc0_[m] : 0) + (m1 ? sc1_[m] : 0) + (m2 ? sc2_[m] : 0) + sev_[m];
             uint32_t w0 = (m0 ? 0 : sc0_[m]) + (m1 ? 0 : sc1_[m]) + (m2 ? 0 : sc2_[m]) + sev_[m];
-            int d = (int)G_TAB.log256[std::min<uint32_t>(w1, 1023)] - (int)G_TAB.log256[std::min<uint32_t>(w0, 1023)];
-            out[m] = (int16_t)std::clamp(d, -2048, 2047);
+            out[m] = neon_logit_scalar((uint16_t)std::min<uint32_t>(w1, 65535),
+                                       (uint16_t)std::min<uint32_t>(w0, 65535));
         }
     }
 #endif
@@ -2094,8 +2128,8 @@ public:
             uint32_t m0 = (sb0_[m] >> 7), m1 = (sb1_[m] >> 7), m2 = (sb2_[m] >> 7);
             uint32_t w1 = (m0 ? sc0_[m] : 0) + (m1 ? sc1_[m] : 0) + (m2 ? sc2_[m] : 0) + sev_[m];
             uint32_t w0 = (m0 ? 0 : sc0_[m]) + (m1 ? 0 : sc1_[m]) + (m2 ? 0 : sc2_[m]) + sev_[m];
-            int d = (int)G_TAB.log256[std::min<uint32_t>(w1, 1023)] - (int)G_TAB.log256[std::min<uint32_t>(w0, 1023)];
-            out[m] = (int16_t)std::clamp(d, -2048, 2047);
+            out[m] = neon_logit_scalar((uint16_t)std::min<uint32_t>(w1, 65535),
+                                       (uint16_t)std::min<uint32_t>(w0, 65535));
         }
     }
 #endif
@@ -13881,7 +13915,8 @@ static bool decompress_block(const uint8_t *in, size_t in_len, uint8_t *out, uin
                              const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
     if ((!in && in_len) || (!out && raw_len) || in_len < RangeDecoder::MIN_STREAM_BYTES) return false;
     if (level == CMX_LEVEL) return cmx::decode(in, in_len, out, raw_len, dict, cm_bits);
-    Predictor pred(out, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
+    auto pred_owner = std::make_unique<Predictor>(out, level, dict, cm_bits, lr_shift, apm_rate, geom, ncfg);
+    Predictor &pred = *pred_owner;
     RangeDecoder dec(in, in_len);
     for (uint32_t pos = 0; pos < raw_len; ++pos) {
         if (dec.eof_error()) return false;
@@ -14173,7 +14208,8 @@ static bool decompress_block_seeded_global(const uint8_t *in, size_t in_len,
     uint8_t *work = work_owner.get();
     std::memcpy(work, stream, warm_end);
 
-    Predictor pred(seed_pred);
+    auto pred_owner = std::make_unique<Predictor>(seed_pred);
+    Predictor &pred = *pred_owner;
     pred.rebind_seeded_buffer(work, mode == SeedMode::Full);
     if (warm_end > warm_begin) pred.warm_byte_indexes(warm_begin, warm_end);
 
@@ -14265,7 +14301,8 @@ static bool decompress_block_seeded(const uint8_t *seed, uint32_t seed_len,
     uint8_t *work = work_owner.get();
     std::memcpy(work, seed, seed_len);
 
-    Predictor pred(seed_pred);
+    auto pred_owner = std::make_unique<Predictor>(seed_pred);
+    Predictor &pred = *pred_owner;
     pred.rebind_seeded_buffer(work, mode == SeedMode::Full);
 
     RangeDecoder dec(in, in_len);
@@ -17584,24 +17621,27 @@ inline DecompressResult decompress_buffer_inner(const uint8_t *comp, size_t csiz
             if (lo >= hi || !blocks_ok.load()) return;
             std::atomic<uint32_t> next_blk{lo};
             const int nworkers = (int)std::min<uint32_t>(threads, hi - lo);
+            auto decode_worker = [&]() {
+                try {
+                    while (blocks_ok.load()) {
+                        const uint32_t bi = next_blk.fetch_add(1);
+                        if (bi >= hi) break;
+                        decode_one(bi);
+                    }
+                } catch (const std::bad_alloc &) {
+                    worker_memory_error = true;
+                    blocks_ok = false;
+                } catch (...) {
+                    blocks_ok = false;
+                }
+            };
+            if (nworkers == 1) {
+                decode_worker();
+                return;
+            }
             ThreadJoiner workers;
             workers.workers.reserve(nworkers);
-            for (int w = 0; w < nworkers; ++w) {
-                workers.workers.emplace_back([&]() {
-                    try {
-                        while (blocks_ok.load()) {
-                            const uint32_t bi = next_blk.fetch_add(1);
-                            if (bi >= hi) break;
-                            decode_one(bi);
-                        }
-                    } catch (const std::bad_alloc &) {
-                        worker_memory_error = true;
-                        blocks_ok = false;
-                    } catch (...) {
-                        blocks_ok = false;
-                    }
-                });
-            }
+            for (int w = 0; w < nworkers; ++w) workers.workers.emplace_back(decode_worker);
             workers.join_all();
         };
 
@@ -17625,75 +17665,78 @@ inline DecompressResult decompress_buffer_inner(const uint8_t *comp, size_t csiz
     } else {
         std::atomic<uint32_t> next_blk{0};
         int nworkers = (int)std::min<uint32_t>(threads, nblocks);
-        ThreadJoiner workers;
-        workers.workers.reserve(nworkers);
-        for (int w = 0; w < nworkers; ++w) {
-            workers.workers.emplace_back([&]() {
-                try {
-                    while (blocks_ok.load()) {
-                        uint32_t bi = next_blk.fetch_add(1);
-                        if (bi >= nblocks) break;
-                        const auto &m = metas[bi];
-                        if (m.method == METHOD_STORE) {
-                            if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
-                                blocks_ok = false;
-                                break;
-                            }
-                            if (m.comp_len > 0) {
-                                std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
-                            }
-                        } else if (m.method == METHOD_RLE) {
-                            if (!rle_decode(comp + m.comp_off, m.comp_len,
-                                            stream_out.data() + m.raw_off, m.raw_len)) {
-                                blocks_ok = false;
-                                break;
-                            }
-                        } else if (m.method == METHOD_QRECORD) {
-                            if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
-                                                          stream_out.data() + m.raw_off, m.raw_len,
-                                                          level, use_xfm ? &dict : nullptr,
-                                                          use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                                blocks_ok = false;
-                                break;
-                            }
-                        } else if (m.method == METHOD_VARREC) {
-                            if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
-                                                         stream_out.data() + m.raw_off, m.raw_len,
-                                                         level, use_xfm ? &dict : nullptr,
-                                                         use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                                blocks_ok = false;
-                                break;
-                            }
-                        } else if (m.method == METHOD_RECCM) {
-                            if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
-                                                        stream_out.data() + m.raw_off, m.raw_len)) {
-                                blocks_ok = false;
-                                break;
-                            }
-                        } else if (m.method == METHOD_RASTER2D) {
-                            if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
-                                                                  stream_out.data() + m.raw_off, m.raw_len)) {
-                                blocks_ok = false;
-                                break;
-                            }
-                        } else {
-                            if (!decompress_block(comp + m.comp_off, m.comp_len,
-                                                  stream_out.data() + m.raw_off, m.raw_len, level,
-                                                  use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
-                                blocks_ok = false;
-                                break;
-                            }
+        auto decode_worker = [&]() {
+            try {
+                while (blocks_ok.load()) {
+                    uint32_t bi = next_blk.fetch_add(1);
+                    if (bi >= nblocks) break;
+                    const auto &m = metas[bi];
+                    if (m.method == METHOD_STORE) {
+                        if ((uint64_t)m.comp_len != (uint64_t)m.raw_len) {
+                            blocks_ok = false;
+                            break;
+                        }
+                        if (m.comp_len > 0) {
+                            std::memcpy(stream_out.data() + m.raw_off, comp + m.comp_off, m.comp_len);
+                        }
+                    } else if (m.method == METHOD_RLE) {
+                        if (!rle_decode(comp + m.comp_off, m.comp_len,
+                                        stream_out.data() + m.raw_off, m.raw_len)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_QRECORD) {
+                        if (!decompress_qrecord_block(comp + m.comp_off, m.comp_len,
+                                                      stream_out.data() + m.raw_off, m.raw_len,
+                                                      level, use_xfm ? &dict : nullptr,
+                                                      use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_VARREC) {
+                        if (!decompress_varrec_block(comp + m.comp_off, m.comp_len,
+                                                     stream_out.data() + m.raw_off, m.raw_len,
+                                                     level, use_xfm ? &dict : nullptr,
+                                                     use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_RECCM) {
+                        if (!decompress_reccm_block(comp + m.comp_off, m.comp_len,
+                                                    stream_out.data() + m.raw_off, m.raw_len)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else if (m.method == METHOD_RASTER2D) {
+                        if (!pipr_raster2d::decompress_raster(comp + m.comp_off, m.comp_len,
+                                                              stream_out.data() + m.raw_off, m.raw_len)) {
+                            blocks_ok = false;
+                            break;
+                        }
+                    } else {
+                        if (!decompress_block(comp + m.comp_off, m.comp_len,
+                                              stream_out.data() + m.raw_off, m.raw_len, level,
+                                              use_xfm ? &dict : nullptr, use_xfm ? cm_bits : 0, lr_shift, apm_rate, geom, ncfg)) {
+                            blocks_ok = false;
+                            break;
                         }
                     }
-                } catch (const std::bad_alloc &) {
-                    worker_memory_error = true;
-                    blocks_ok = false;
-                } catch (...) {
-                    blocks_ok = false;
                 }
-            });
+            } catch (const std::bad_alloc &) {
+                worker_memory_error = true;
+                blocks_ok = false;
+            } catch (...) {
+                blocks_ok = false;
+            }
+        };
+        if (nworkers == 1) {
+            decode_worker();
+        } else {
+            ThreadJoiner workers;
+            workers.workers.reserve(nworkers);
+            for (int w = 0; w < nworkers; ++w) workers.workers.emplace_back(decode_worker);
+            workers.join_all();
         }
-        workers.join_all();
     }
     if (!blocks_ok) {
         result.error = worker_memory_error.load() ? "decompression memory limit reached" : "corrupt compressed payload";

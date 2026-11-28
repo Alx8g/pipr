@@ -1363,7 +1363,7 @@ inline bool decompress(const uint8_t *a, size_t an, int threads, std::vector<uin
         std::vector<std::vector<uint8_t>> tb((size_t)NB);
         std::atomic<int> bad{0};
         const int inner = std::max(1, threads / (int)NB);
-        run_parallel((int)NB, (int)NB, [&](int b) {
+        run_parallel((int)NB, threads, [&](int b) {
             try {
                 const int s0 = (int)((int64_t)L * b / (int64_t)NB), s1 = (int)((int64_t)L * (b + 1) / (int64_t)NB);
                 uint64_t want = 0;
