@@ -1117,7 +1117,7 @@ inline InputProfile profile_input(const std::vector<uint8_t> &raw) {
 
 inline const char *auto_route_debug_name(Mode mode) noexcept { return mode_name(mode); }
 
-inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw) {
+inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw, bool solid = false) {
     if (requested != Mode::Auto && requested != Mode::Smallest) return requested;
     if (raw.empty()) return Mode::Fast;
     const InputProfile p = profile_input(raw);
@@ -1143,12 +1143,20 @@ inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw) {
     if (compressible && raw.size() <= 8u * MiB) {
         if (raw.size() >= 512u * 1024u) {
             std::vector<uint8_t> probe = distributed_probe(raw, 32u * 1024u);
+            pipr_lzp::CompressResult fast_probe = pipr_lzp::compress_buffer(probe.data(), probe.size(), 1, 0);
             pipr_fastcm::CompressResult turbo_probe;
             const bool turbo_ok = pipr_fastcm::compress_memory(probe.data(), probe.size(), 1, turbo_probe);
-            if (turbo_ok) {
-                const double fast_size = p.probe_ratio * (double)probe.size();
+            if (fast_probe.ok && turbo_ok) {
+                // Automatic is time-aware: Turbo must win by a real margin, not
+                // merely tie the fast engine.  Solid streams get a slightly
+                // lower threshold because cross-file context often continues
+                // paying off beyond the distributed probe.
+                const double required_savings = solid ? 0.02 : 0.03;
+                const double fast_size = (double)fast_probe.archive.size();
                 const double turbo_size = (double)turbo_probe.data.size();
-                if ((fast_size - turbo_size) < fast_size * 0.01) return Mode::Fast;
+                if (turbo_size > fast_size * (1.0 - required_savings)) return Mode::Fast;
+            } else if (p.probe_ratio > 0.86) {
+                return Mode::Fast;
             }
         }
         return Mode::Turbo;
@@ -2332,7 +2340,7 @@ inline int cmd_compress(int argc, char **argv) {
     }
 
     const Mode requested_mode = opt.mode;
-    const Mode effective_mode = resolve_user_mode(requested_mode, raw);
+    const Mode effective_mode = resolve_user_mode(requested_mode, raw, solid);
     if (!opt.quiet && requested_mode != effective_mode)
         std::fprintf(stderr, "pipr: %s selected %s backend\n", mode_name(requested_mode), auto_route_debug_name(effective_mode));
     int threads = opt.threads ? opt.threads : auto_threads(raw.size(), solid, effective_mode);
