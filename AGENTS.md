@@ -16,3 +16,6 @@
 - Product decision: integrate metadata-only Quick Look previews.
 - Product decision: do not add archive preview or selective extraction to the main app; keep extraction simple.
 - Product decision: encrypted pipr archives are a core feature. Prefer encrypted filenames and metadata where practical.
+- Product decision: no paid Apple Developer account is currently available. Near term prototypes must not depend on Developer ID signing or notarization.
+- Product decision: skip the recipient website for now.
+- Product decision: prototype native sharing, recipient note copying, and an extraction focused interface.

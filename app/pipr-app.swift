@@ -712,6 +712,7 @@ struct ContentView: View {
     @State private var queued: [PiprWorkRequest] = []
     @State private var lastInputURLs: [URL] = []
     @State private var lastOperation: PiprIntegrationOperation?
+    @State private var noteCopied = false
     @State private var chromeVisible = false
     @State private var chromeHot = false
 
@@ -730,6 +731,10 @@ struct ContentView: View {
         state == .working || (hasFinishedResult && !canConvertFinishedResult)
     }
 
+    private var extractionInterface: Bool {
+        lastOperation == .extract && state != .idle
+    }
+
     private var stateAnimation: Animation {
         reduceMotion ? .easeInOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.86)
     }
@@ -746,6 +751,25 @@ struct ContentView: View {
     private func savings(_ input: UInt64, _ output: UInt64) -> String {
         guard input > 0, output < input else { return "" }
         return " · −" + String(Int((Double(input - output) / Double(input) * 100).rounded())) + "%"
+    }
+
+    private func share(_ url: URL) {
+        guard let window = hostWindow(), let view = window.contentView else { return }
+        let mouse = NSEvent.mouseLocation
+        let windowPoint = window.convertFromScreen(NSRect(origin: mouse, size: .zero)).origin
+        let viewPoint = view.convert(windowPoint, from: nil)
+        let anchor = NSRect(x: viewPoint.x - 1, y: viewPoint.y - 1, width: 2, height: 2)
+        NSSharingServicePicker(items: [url]).show(relativeTo: anchor, of: view, preferredEdge: .minY)
+    }
+
+    private func copyRecipientNote() {
+        let note = "This is a pipr archive. If it does not open, tell me and I will send a ZIP copy instead."
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(note, forType: .string)
+        withAnimation(.easeInOut(duration: 0.14)) { noteCopied = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+            withAnimation(.easeInOut(duration: 0.14)) { noteCopied = false }
+        }
     }
 
     private func cancelWork() {
@@ -921,12 +945,35 @@ struct ContentView: View {
                                 Text(bytes(inputBytes)); Image(systemName: "arrow.right"); Text(bytes(outputBytes)).fontWeight(.semibold)
                             }
                             .font(.title3)
-                            Button(action: { NSWorkspace.shared.activateFileViewerSelecting([outputURL]) }) {
-                                Text(outputURL.lastPathComponent + savings(inputBytes, outputBytes))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 290)
+                            HStack(spacing: 10) {
+                                Button(action: { NSWorkspace.shared.activateFileViewerSelecting([outputURL]) }) {
+                                    Text(outputURL.lastPathComponent + savings(inputBytes, outputBytes))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 220)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Show output in Finder")
+
+                                Button(action: { share(outputURL) }) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Share output")
+
+                                if lastOperation == .compress && outputURL.pathExtension.lowercased() == "pipr" {
+                                    Button(action: copyRecipientNote) {
+                                        Image(systemName: noteCopied ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(noteCopied ? .green : .secondary)
+                                            .frame(width: 16, height: 16)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .animation(.easeInOut(duration: 0.14), value: noteCopied)
+                                    .accessibilityLabel(noteCopied ? "Recipient note copied" : "Copy recipient note")
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Show output in Finder")
                         }
                         .draggable(outputURL)
                         .transition(stateTransition)
@@ -959,10 +1006,10 @@ struct ContentView: View {
                         .accessibilityLabel(encrypt ? "Encryption on" : "Encryption off")
                     }
                 }
-                .opacity(controlsUnavailable ? 0.45 : 1)
-                .allowsHitTesting(!controlsUnavailable)
-                .disabled(controlsUnavailable)
-                .animation(.easeInOut(duration: 0.18), value: controlsUnavailable)
+                .opacity(extractionInterface ? 0 : (controlsUnavailable ? 0.45 : 1))
+                .allowsHitTesting(!extractionInterface && !controlsUnavailable)
+                .disabled(extractionInterface || controlsUnavailable)
+                .animation(.easeInOut(duration: 0.18), value: controlsUnavailable || extractionInterface)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(28)
