@@ -1,7 +1,16 @@
 __pycache__/
 *.pyc
-native/exp_fusion
+.DS_Store
 
 # Local build products
 build/
 /pipr
+/pipr.exe
+native/pipr
+native/exp_fusion
+native/exp_lzp_ppm
+native/exp_metal_nn
+
+# Generated WebAssembly decoder
+web/pipr_decoder.js
+web/pipr_decoder.wasm

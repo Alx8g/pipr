@@ -147,7 +147,7 @@ TEST_AESGCM_DEPS := native/test_aesgcm.cpp native/pipr_aesgcm.hpp
 TOOL_BINS := $(PIPR_BUILD_BIN) $(BUILD_DIR)/exp_lzpfinal $(BUILD_DIR)/exp_fastcm $(BUILD_DIR)/exp_fusion
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
 
-.PHONY: all tools test test-aesgcm asan app dmg clean pipr-portable
+.PHONY: all tools test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
 .DELETE_ON_ERROR:
 
 all: pipr
@@ -229,7 +229,17 @@ dmg: app
 	ln -s /Applications build/dmgroot/Applications
 	diskutil image create from --format ULMO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
 
-test: pipr $(TEST_BINS)
+test-inputs:
+	python3 bench/create_test_inputs.py "$(INPUTS_DIR)"
+
+web:
+	./web/build-wasm.sh
+
+test-web: pipr web
+	node web/test_wasm.mjs
+	node web/test_web.mjs
+
+test: pipr $(TEST_BINS) test-inputs
 	$(BUILD_DIR)/test_filters
 	$(BUILD_DIR)/nctr_test
 	$(BUILD_DIR)/test_pipr_v2 $(PIPR_CLI) . $(INPUTS_DIR) $(TEST_ROOT)
@@ -275,4 +285,4 @@ clean:
 		exit 2; \
 	fi
 	rm -rf "$(BUILD_DIR)"
-	rm -f pipr pipr.exe
+	rm -f pipr pipr.exe web/pipr_decoder.js web/pipr_decoder.wasm

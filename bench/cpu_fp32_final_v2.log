@@ -1,7 +1,0 @@
-running config a on cpu (fp32)
-  median 0.3843 s/step, 21,317 tokens/s
-running config b on cpu (fp32)
-  median 1.0380 s/step, 7,892 tokens/s
-running config c on cpu (fp32)
-  median 3.4396 s/step, 2,382 tokens/s
-wrote /tmp/nzip/bench/cpu_fp32_final_v2.json

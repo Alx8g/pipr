@@ -3,7 +3,7 @@ name: Deploy web extractor
 on:
   push:
     branches:
-      - v2-native
+      - main
   workflow_dispatch:
 
 permissions:
@@ -33,10 +33,15 @@ jobs:
           source "$HOME/emsdk/emsdk_env.sh"
           bash web/build-wasm.sh
 
+      - name: Prepare Pages artifact
+        run: |
+          mkdir -p pages
+          cp web/index.html web/app.js web/style.css web/sw.js web/worker.js web/zip_writer.js web/pipr_decoder.js web/pipr_decoder.wasm pages/
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: web
+          path: pages
 
   deploy:
     needs: build

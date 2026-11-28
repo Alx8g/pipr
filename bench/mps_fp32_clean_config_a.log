@@ -1,3 +1,0 @@
-running config a on mps (fp32)
-  median 0.2056 s/step, 39,852 tokens/s (synchronized-wall; wall average 41,200 tokens/s)
-wrote /tmp/nzip/bench/mps_fp32_clean_config_a.json

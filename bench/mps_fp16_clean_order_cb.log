@@ -1,5 +1,0 @@
-running config c on mps (fp16)
-  median 0.8515 s/step, 9,621 tokens/s (synchronized-wall; wall average 9,487 tokens/s)
-running config b on mps (fp16)
-  median 0.5043 s/step, 16,243 tokens/s (synchronized-wall; wall average 16,290 tokens/s)
-wrote /tmp/nzip/bench/mps_fp16_clean_order_cb.json

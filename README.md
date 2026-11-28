@@ -4,15 +4,9 @@ pipr is a fast, MIT licensed lossless archiver. It creates compact `.pipr` archi
 
 ## Install
 
-### Homebrew
-
-```sh
-brew install alexafoot911-web/tap/pipr
-```
-
 ### GitHub Releases
 
-Open <https://github.com/alexafoot911-web/pipr/releases>. Download `pipr-macos-arm64` or `pipr-mvp.dmg` for macOS on Apple silicon. Download `pipr-linux-x86_64` for Linux on `x86_64`. Confirm each asset against `SHA256SUMS.txt` before use. Make a downloaded command line binary executable, for example with `chmod +x pipr-linux-x86_64`.
+Prebuilt binaries are published at <https://github.com/alexafoot911-web/pipr/releases> when a release is cut. Use `pipr-macos-arm64` or `pipr-mvp.dmg` for macOS on Apple silicon. Use `pipr-linux-x86_64` for Linux on `x86_64`. Confirm each asset against `SHA256SUMS.txt` before use. Make a downloaded command line binary executable, for example with `chmod +x pipr-linux-x86_64`.
 
 A native Windows build is not part of the current release pipeline. Windows recipients can use the browser extractor.
 
@@ -27,7 +21,7 @@ sudo apt-get install libarchive-dev zlib1g-dev
 Clone and build the command line tool:
 
 ```sh
-git clone --branch v2-native https://github.com/alexafoot911-web/pipr.git
+git clone https://github.com/alexafoot911-web/pipr.git
 cd pipr
 make
 ```
@@ -45,6 +39,34 @@ make dmg
 ```
 
 Important outputs are `./pipr`, `build/pipr.app`, and `build/pipr-mvp.dmg`.
+
+Run the native integration suite:
+
+```sh
+make test
+```
+
+The test target creates deterministic local inputs under `/tmp/pipr2/inputs` unless they already exist. Set `INPUTS_DIR` to use a different location. Run the encryption interoperability tests with:
+
+```sh
+make test-aesgcm
+```
+
+Build and test the browser decoder:
+
+```sh
+make test-web
+```
+
+The web tests require Node and Emscripten. `web/pipr_decoder.js` and `web/pipr_decoder.wasm` are generated build products and are not committed.
+
+## Repository layout
+
+- `native/`: command line archiver, compression engines, format code, and native tests
+- `app/`: macOS app, Finder Services, and Quick Look integration
+- `web/`: local browser extractor and WebAssembly decoder source
+- `bench/`: reproducible benchmark and integration input scripts
+- `docs/`: charts and design notes
 
 ## Benchmarks
 

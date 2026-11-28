@@ -1,9 +1,0 @@
-running config a on cpu (fp32)
-  median 0.3839 s/step, 21,339 tokens/s
-running config b on cpu (fp32)
-  median 1.0104 s/step, 8,107 tokens/s
-running config c on cpu (fp32)
-  median 3.9892 s/step, 2,054 tokens/s
-python(76924) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
-python(76926) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
-wrote /tmp/nzip/bench/cpu_fp32_final.json

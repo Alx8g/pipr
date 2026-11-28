@@ -1,3 +1,0 @@
-running config b on cpu (fp32)
-  median 1.0465 s/step, 7,828 tokens/s (synchronized-wall; wall average 6,576 tokens/s)
-wrote /tmp/nzip/bench/cpu_fp32_clean_b_repeat.json
