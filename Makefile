@@ -124,7 +124,6 @@ PORTABLE_CXXFLAGS := $(filter-out $(ARCH_FLAGS) $(ACCEL_DEFS) -DPIPR_USE_PORTABL
 PORTABLE_LDFLAGS := $(filter-out $(ACCEL_LDFLAGS),$(LDFLAGS))
 CRYPTOKIT_CXXFLAGS := $(filter-out -DPIPR_USE_PORTABLE_CRYPTO=1,$(PORTABLE_CXXFLAGS))
 PIPR_ROOT_BIN := pipr$(EXEEXT)
-PIPR_BUILD_BIN := $(BUILD_DIR)/pipr$(EXEEXT)
 PIPR_CLI := ./pipr$(EXEEXT)
 PORTABLE_BIN := $(BUILD_DIR)/pipr-portable$(EXEEXT)
 TEST_AESGCM_BIN := $(BUILD_DIR)/test_aesgcm$(EXEEXT)
@@ -136,18 +135,101 @@ else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
 PLATFORM_LIBS += -lbcrypt
 endif
 
-NATIVE_HEADERS := $(wildcard native/*.hpp)
-PIPR_DEPS := native/pipr_v2.cpp native/exp_fusion.cpp native/exp_lzpfinal.cpp native/exp_fastcm.cpp $(NATIVE_HEADERS)
-TOOL_DEPS := $(NATIVE_HEADERS)
-TEST_PIPR_DEPS := native/test_pipr_v2.cpp native/pipr_solid.hpp
-TEST_FILTER_DEPS := native/test_filters.cpp $(NATIVE_HEADERS)
-NCTR_TEST_DEPS := native/nctr_test.cpp native/nctr_codec.hpp native/nctr_deflate.hpp
+# Compiler verified transitive dependencies for the shipping binaries and
+# tests. PIPR_DEPS is the union of the CryptoKit and portable cryptography
+# variants so either build rebuilds when a shared codec header changes.
+PIPR_DEPS := \
+	native/pipr_v2.cpp \
+	native/exp_fusion.cpp \
+	native/exp_lzpfinal.cpp \
+	native/exp_fastcm.cpp \
+	native/nctr_codec.hpp \
+	native/nctr_deflate.hpp \
+	native/pipr_aesgcm.hpp \
+	native/pipr_bwt.hpp \
+	native/pipr_cmx.hpp \
+	native/pipr_crypt.hpp \
+	native/pipr_filters.hpp \
+	native/pipr_gif.hpp \
+	native/pipr_hutter.hpp \
+	native/pipr_hutter_wrt.hpp \
+	native/pipr_idximg.hpp \
+	native/pipr_jpeg.hpp \
+	native/pipr_lcm.hpp \
+	native/pipr_libsais.hpp \
+	native/pipr_neural.hpp \
+	native/pipr_omp.hpp \
+	native/pipr_pcm.hpp \
+	native/pipr_pdf_flate.hpp \
+	native/pipr_portability.hpp \
+	native/pipr_qrecord.hpp \
+	native/pipr_raster2d.hpp \
+	native/pipr_reccm.hpp \
+	native/pipr_scrypt.hpp \
+	native/pipr_solid.hpp \
+	native/pipr_tcm.hpp \
+	native/pipr_varrec.hpp \
+	native/pipr_wrt.hpp \
+	native/pipr_zip.hpp \
+	native/pipr_zip_write.hpp \
+	native/pipr_zipfix.hpp \
+	native/ppmd_trie.hpp
+
+WASM_DEPS := \
+	native/pipr_wasm.cpp \
+	native/exp_fusion.cpp \
+	native/exp_lzpfinal.cpp \
+	native/exp_fastcm.cpp \
+	native/nctr_codec.hpp \
+	native/nctr_deflate.hpp \
+	native/pipr_bwt.hpp \
+	native/pipr_cmx.hpp \
+	native/pipr_filters.hpp \
+	native/pipr_gif.hpp \
+	native/pipr_hutter.hpp \
+	native/pipr_hutter_wrt.hpp \
+	native/pipr_idximg.hpp \
+	native/pipr_jpeg.hpp \
+	native/pipr_lcm.hpp \
+	native/pipr_libsais.hpp \
+	native/pipr_neural.hpp \
+	native/pipr_omp.hpp \
+	native/pipr_pcm.hpp \
+	native/pipr_pdf_flate.hpp \
+	native/pipr_portability.hpp \
+	native/pipr_qrecord.hpp \
+	native/pipr_raster2d.hpp \
+	native/pipr_reccm.hpp \
+	native/pipr_scrypt.hpp \
+	native/pipr_solid.hpp \
+	native/pipr_tcm.hpp \
+	native/pipr_varrec.hpp \
+	native/pipr_wrt.hpp \
+	native/pipr_zipfix.hpp \
+	native/ppmd_trie.hpp
+
+TEST_PIPR_DEPS := \
+	native/test_pipr_v2.cpp \
+	native/pipr_solid.hpp \
+	native/pipr_filters.hpp \
+	native/pipr_jpeg.hpp \
+	native/pipr_pdf_flate.hpp \
+	native/nctr_codec.hpp \
+	native/pipr_gif.hpp \
+	native/pipr_portability.hpp
+TEST_FILTER_DEPS := \
+	native/test_filters.cpp \
+	native/pipr_filters.hpp \
+	native/pipr_jpeg.hpp \
+	native/pipr_pdf_flate.hpp \
+	native/nctr_codec.hpp \
+	native/pipr_gif.hpp
+NCTR_TEST_DEPS := native/nctr_test.cpp native/nctr_codec.hpp
 TEST_AESGCM_DEPS := native/test_aesgcm.cpp native/pipr_aesgcm.hpp
 
-TOOL_BINS := $(PIPR_BUILD_BIN) $(BUILD_DIR)/exp_lzpfinal $(BUILD_DIR)/exp_fastcm $(BUILD_DIR)/exp_fusion
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
 
-.PHONY: all tools test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
+.PHONY: all test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
 .DELETE_ON_ERROR:
 
 all: pipr
@@ -171,17 +253,8 @@ endif
 $(BUILD_DIR):
 	mkdir -p $@
 
-ifeq ($(PORTABLE),1)
-$(PIPR_BUILD_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
-	$(STRIP) $@
-else
-$(PIPR_BUILD_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
-	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
-	$(STRIP) $@
-endif
-
+# The explicit portable artifact is always built without CPU or Accelerate
+# flags, independent of the default binary configuration.
 $(PORTABLE_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(PORTABLE_CXXFLAGS) native/pipr_v2.cpp -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
 	$(STRIP) $@
@@ -195,17 +268,7 @@ $(BUILD_DIR)/pipr-cryptokit: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BU
 	$(STRIP) $@
 endif
 
-$(BUILD_DIR)/exp_lzpfinal: native/exp_lzpfinal.cpp $(TOOL_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/exp_lzpfinal.cpp -o $@ $(LDFLAGS)
-
-$(BUILD_DIR)/exp_fastcm: native/exp_fastcm.cpp $(TOOL_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/exp_fastcm.cpp -o $@ $(LDFLAGS)
-
-$(BUILD_DIR)/exp_fusion: native/exp_fusion.cpp $(TOOL_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/exp_fusion.cpp -o $@ $(LDFLAGS)
-
-tools: $(TOOL_BINS)
-
+# Native test binaries.
 $(BUILD_DIR)/test_filters: $(TEST_FILTER_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/test_filters.cpp -o $@ $(LDFLAGS)
 
@@ -218,6 +281,7 @@ $(BUILD_DIR)/test_pipr_v2: $(TEST_PIPR_DEPS) | $(BUILD_DIR)
 $(TEST_AESGCM_BIN): $(TEST_AESGCM_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/test_aesgcm.cpp -o $@
 
+# macOS app bundle and distributable disk image.
 app: pipr
 	./app/build-app.sh
 
@@ -232,13 +296,15 @@ dmg: app
 test-inputs:
 	python3 bench/create_test_inputs.py "$(INPUTS_DIR)"
 
-web:
+# Browser decoder build and Node based verification.
+web: web/build-wasm.sh $(WASM_DEPS)
 	./web/build-wasm.sh
 
 test-web: pipr web
 	node web/test_wasm.mjs
 	node web/test_web.mjs
 
+# Native unit, security, integration, and round trip verification.
 test: pipr $(TEST_BINS) test-inputs
 	$(BUILD_DIR)/test_filters
 	$(BUILD_DIR)/nctr_test
