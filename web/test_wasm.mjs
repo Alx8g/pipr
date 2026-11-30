@@ -432,6 +432,16 @@ async function testBrowserCreatedArchives(mod) {
   expectNativeTree(largeArchivePath, largeRoot, 'browser-created-large-encrypted', largePassword);
   note('large encrypted browser created archive stays in low memory');
 
+  const alternating = Buffer.alloc(1500000);
+  for (let i = 0; i < alternating.length; i += 1) alternating[i] = i & 1;
+  const alternatingCreated = await createInBrowser(mod, [
+    { name: 'alternating.bin', data: alternating, lastModified: 1700000000000 },
+  ]);
+  await expectSingle(mod, alternatingCreated.archive, alternating, 'alternating.bin', 'browser created alternating');
+  const alternatingArchivePath = path.join(tmp, 'browser-created-alternating.pipr');
+  fs.writeFileSync(alternatingArchivePath, alternatingCreated.archive);
+  expectNativeFile(alternatingArchivePath, alternating, 'browser-created-alternating');
+
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');
