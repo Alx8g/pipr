@@ -6,7 +6,7 @@ pipr is a fast lossless archiver that creates compact `.pipr` archives, optional
 
 ### Browser extractor
 
-Open the [browser extractor](https://alx8g.github.io/pipr/) and drop in a `.pipr` archive. Extraction runs locally in the browser; nothing is uploaded.
+Open the [browser extractor](https://alx8g.github.io/pipr/) and drop in a `.pipr` archive. Extraction runs locally in the browser; nothing is uploaded. To run your own copy, see the [self hosting guide](docs/self-hosting.md).
 
 ### Download release binaries
 
@@ -154,6 +154,7 @@ The script rebuilds the deterministic input in a temporary directory, runs three
 * `app/`: macOS app, Finder Services, and Quick Look integration
 * `web/`: browser extractor and WebAssembly decoder source
 * `bench/`: benchmark and integration input scripts
+* `docs/`: public format specifications, compatibility policy, threat model, and self hosting guide
 
 Useful checks:
 
@@ -170,6 +171,15 @@ make test-web
 Encrypted archives use the PPRX container. Passwords are stretched with scrypt (`N = 2^17`, `r = 8`, `p = 1`, about 128 MiB), and the complete inner PPR2 archive is encrypted with AES 256 GCM. Filenames, sizes, timestamps, and other metadata are hidden without the password; total ciphertext length remains visible.
 
 The 48 byte PPRX header is authenticated as associated data, so tampering with the container parameters, ciphertext, or authentication tag is detected. The password is never stored. Unencrypted PPR2 archives carry SHA256 and CRC32 integrity checks.
+
+Public format references and security notes live in the documentation:
+
+* [PPR2 archive container](docs/formats/PPR2.md)
+* [PSLD solid payload](docs/formats/PSLD.md)
+* [PPRX encrypted container](docs/formats/PPRX.md)
+* [Compatibility and freeze policy](docs/compatibility.md)
+* [Threat model and known limitations](docs/threat-model.md)
+* [Security policy](SECURITY.md)
 
 ## License
 
