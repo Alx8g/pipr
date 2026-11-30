@@ -21,6 +21,11 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -37,6 +42,13 @@ jobs:
             *) echo "release tag must start with v and include a version: $tag" >&2; exit 1 ;;
           esac
           git check-ref-format "refs/tags/$tag"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            tag_commit=$(git rev-parse "$tag^{commit}")
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "release tag already points at $tag_commit, not the checked out commit $GITHUB_SHA" >&2
+              exit 1
+            fi
+          fi
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           printf 'version=%s\n' "${tag#v}" >> "$GITHUB_OUTPUT"
 
