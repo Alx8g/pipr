@@ -29,6 +29,15 @@ function writeFileRel(root, rel, data) {
   fs.writeFileSync(file, data);
 }
 
+function pinTreeTimes(root, time = new Date('2024-01-02T03:04:05.006Z')) {
+  fs.utimesSync(root, time, time);
+  for (const name of fs.readdirSync(root)) {
+    const full = path.join(root, name);
+    if (fs.statSync(full).isDirectory()) pinTreeTimes(full, time);
+    else fs.utimesSync(full, time, time);
+  }
+}
+
 function runPipr(args, input) {
   return execFileSync(pipr, args, {
     input,
@@ -249,6 +258,7 @@ async function main() {
   fs.copyFileSync(path.join(repo, 'README.md'), path.join(rasterFolder, 'a.md'));
   fs.copyFileSync(path.join(repo, 'Makefile'), path.join(rasterFolder, 'sub/Makefile'));
   fs.writeFileSync(path.join(rasterFolder, 'sub/x.txt'), Buffer.alloc(10000, 'x'));
+  pinTreeTimes(rasterFolder);
   const rasterArchive = path.join(tmp, 'auto-raster.pipr');
   compress(rasterFolder, rasterArchive, 'auto');
   const rasterResult = await expectSolid(mod, fs.readFileSync(rasterArchive), rasterFolder, 'auto raster regression');
