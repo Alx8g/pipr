@@ -9,6 +9,7 @@ const emptyState = document.getElementById('emptyState');
 const archiveList = document.getElementById('archiveList');
 const addMore = document.getElementById('addMore');
 const addButton = document.getElementById('addButton');
+const chooseButton = document.getElementById('chooseButton');
 
 const items = new Map();
 const pending = [];
@@ -179,10 +180,12 @@ function updateCreatorProgress(item) {
   if (creator.total > 0) {
     const percent = Math.min(100, Math.max(0, (creator.done / creator.total) * 100));
     line.classList.add('determinate');
-    fill.style.width = `${percent}%`;
+    fill.style.setProperty('--progress', `${percent}%`);
+    line.setAttribute('aria-valuenow', String(Math.round(percent)));
   } else {
     line.classList.remove('determinate');
-    fill.style.width = '';
+    fill.style.removeProperty('--progress');
+    line.removeAttribute('aria-valuenow');
   }
 }
 
@@ -568,9 +571,27 @@ function requestZip(item) {
 }
 
 function progressElement() {
-  const line = element('div', 'progress-line');
+  const line = element('div', 'progress-ring');
+  line.setAttribute('role', 'progressbar');
+  line.setAttribute('aria-label', 'Working');
   line.append(element('span'));
   return line;
+}
+
+function stateSymbol(status) {
+  if (['scanning', 'queued', 'working'].includes(status)) return progressElement();
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 64 64');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  const shapes = {
+    done: 'M12 33l13 13 28-30',
+    password: 'M21 29v-9a11 11 0 0 1 22 0v9M18 29h28a3 3 0 0 1 3 3v23H15V32a3 3 0 0 1 3-3Zm14 11v6',
+    error: 'M32 10v29m0 12v1',
+  };
+  path.setAttribute('d', shapes[status] || shapes.error);
+  svg.append(path);
+  return svg;
 }
 
 function populateFileRows(item, list) {
@@ -653,9 +674,7 @@ function renderDoneBody(item, body) {
 
 function renderBody(item, body) {
   body.replaceChildren();
-  if (item.status === 'scanning' || item.status === 'queued' || item.status === 'working') {
-    body.append(progressElement());
-  } else if (item.status === 'error') {
+  if (item.status === 'error') {
     body.append(element('p', 'error-text', item.error || 'The archive could not be opened.'));
   } else if (item.status === 'done') {
     renderDoneBody(item, body);
@@ -666,6 +685,11 @@ function updateItem(item) {
   const view = item.view;
   if (!view) return;
   view.root.dataset.status = item.status;
+  if (view.symbol.dataset.status !== item.status) {
+    view.symbol.dataset.status = item.status;
+    view.symbol.replaceChildren(stateSymbol(item.status));
+  }
+  view.root.setAttribute('aria-busy', String(['scanning', 'queued', 'working'].includes(item.status)));
   view.name.textContent = item.file.name;
   view.status.textContent = statusText(item);
   view.passwordForm.hidden = item.status !== 'password';
@@ -695,14 +719,15 @@ function updateItem(item) {
 
 function createView(item) {
   const root = element('article', 'archive');
+  root.setAttribute('aria-label', item.file.name);
+  const symbol = element('div', 'state-symbol');
   const top = element('div', 'archive-top');
   const heading = element('div');
   const name = element('h2', 'archive-name', item.file.name);
   const status = element('p', 'archive-status');
+  status.setAttribute('role', 'status');
   heading.append(name, status);
-  const pill = element('span', 'status-pill');
-  pill.setAttribute('aria-hidden', 'true');
-  top.append(heading, pill);
+  top.append(heading);
 
   const passwordForm = element('form', 'password-form');
   passwordForm.hidden = true;
@@ -727,9 +752,10 @@ function createView(item) {
   });
 
   const passwordError = element('p', 'field-error');
+  passwordError.setAttribute('role', 'alert');
   const body = element('div', 'archive-body');
-  root.append(top, passwordForm, passwordError, body);
-  item.view = { root, name, status, passwordForm, passwordInput, passwordError, body };
+  root.append(symbol, top, passwordForm, passwordError, body);
+  item.view = { root, symbol, name, status, passwordForm, passwordInput, passwordError, body };
   passwordInput.addEventListener('input', () => {
     if (!item.passwordError) return;
     item.passwordError = '';
@@ -937,6 +963,8 @@ if (worker) {
 function openFilePicker() {
   fileInput.click();
 }
+
+chooseButton.addEventListener('click', openFilePicker);
 
 fileInput.addEventListener('change', () => {
   addFiles(fileInput.files);
