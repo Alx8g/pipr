@@ -199,7 +199,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 }
 @media (max-height: 450px) {
   body { padding-block: 16px; }
-  .drop-zone { min-height: 240px; max-height: calc(100svh - 66px); }
+  .drop-zone { min-height: min(232px, calc(100svh - 68px)); max-height: calc(100svh - 68px); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
