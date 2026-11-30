@@ -2150,6 +2150,27 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
                "zip-positive-roundtrip");
     }
 
+    // A UTF-8 directory marked only by a trailing slash remains valid in the C
+    // locale even when libarchive reports its pathname conversion warning.
+    {
+        const std::string unicode_dir = "root/\xc3\xbc/";
+        HostileZipEntry directory = zent(unicode_dir, {});
+        directory.flags = 1u << 11;
+        HostileZipEntry file = zent(unicode_dir + "file.txt", {'x'});
+        file.flags = 1u << 11;
+        std::vector<uint8_t> z = build_hostile_zip({directory, file});
+        const fs::path zpath = dir / "unicode-dir-locale.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "unicode_dir_locale_out";
+        const std::string base = "LC_ALL=C " + pipr_cmd(pipr) + " ";
+        CmdResult tst = run_cmd(base + "t -q " + shell_quote(zpath));
+        CmdResult ex = run_cmd(base + "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        std::vector<uint8_t> payload;
+        expect(tst.rc == 0 && ex.rc == 0 &&
+               read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'},
+               "zip-unicode-directory-c-locale");
+    }
+
     // Symlink targets are metadata to libarchive, so pipr validates their
     // compressed payload independently.  Flip one physical target byte while
     // leaving the central-directory CRC intact.

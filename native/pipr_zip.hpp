@@ -849,8 +849,10 @@ private:
 // ZIP name even though the entry metadata and payload remain usable.  Accept
 // that specific warning; all other warnings and failures remain fatal.
 inline bool read_next_header(ArchiveReader &reader, struct archive_entry *&entry,
-                             bool &eof, std::string &error, const char *fallback) {
+                             bool &eof, std::string &error, const char *fallback,
+                             bool *pathname_conversion_warning = nullptr) {
     eof = false;
+    if (pathname_conversion_warning != nullptr) *pathname_conversion_warning = false;
     const int status = archive_read_next_header(reader.get(), &entry);
     if (status == kArchiveEof) {
         eof = true;
@@ -862,6 +864,7 @@ inline bool read_next_header(ArchiveReader &reader, struct archive_entry *&entry
         if (message != nullptr &&
             std::strncmp(message, "Pathname cannot be converted from ", 34) == 0 &&
             std::strstr(message, " to current locale.") != nullptr) {
+            if (pathname_conversion_warning != nullptr) *pathname_conversion_warning = true;
             return true;
         }
     }
@@ -919,7 +922,8 @@ struct EntryInfo {
 };
 
 inline bool inspect_entry(struct archive_entry *entry, const CentralRecord &central,
-                          EntryInfo &info, std::string &error) {
+                          EntryInfo &info, std::string &error,
+                          bool pathname_conversion_warning = false) {
     info.path = central.path;
     info.directory = central.directory;
 
@@ -947,7 +951,10 @@ inline bool inspect_entry(struct archive_entry *entry, const CentralRecord &cent
                 quote(info.path.text);
         return false;
     }
-    if (libarchive_directory != central.directory || libarchive_symlink != central.symlink) {
+    const bool directory_mismatch = libarchive_directory != central.directory;
+    const bool warning_induced_directory_type =
+        pathname_conversion_warning && central.directory && type == kArchiveTypeRegular;
+    if ((directory_mismatch && !warning_induced_directory_type) || libarchive_symlink != central.symlink) {
         error = "ZIP central directory entry type does not match libarchive decoding: " + quote(info.path.text);
         return false;
     }
@@ -1038,7 +1045,8 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t compressed_
     struct archive_entry *entry = nullptr;
     while (true) {
         bool header_eof = false;
-        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header")) return false;
+        bool pathname_warning = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header", &pathname_warning)) return false;
         if (header_eof) break;
         if (options.max_entries != 0 && plan.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit";
@@ -1051,7 +1059,7 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t compressed_
         }
         const CentralRecord &record = central.records[central.local_order[local_order_position++]];
         EntryInfo info;
-        if (!inspect_entry(entry, record, info, error)) return false;
+        if (!inspect_entry(entry, record, info, error, pathname_warning)) return false;
         ++plan.entries;
         if (info.directory) {
             ++plan.directories;
@@ -1643,7 +1651,8 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
     struct archive_entry *entry = nullptr;
     while (true) {
         bool header_eof = false;
-        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during extraction")) return false;
+        bool pathname_warning = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during extraction", &pathname_warning)) return false;
         if (header_eof) break;
         if (options.max_entries != 0 && stats.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit during extraction";
@@ -1656,7 +1665,7 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
         }
         const CentralRecord &record = central.records[central.local_order[local_order_position++]];
         EntryInfo info;
-        if (!inspect_entry(entry, record, info, error)) return false;
+        if (!inspect_entry(entry, record, info, error, pathname_warning)) return false;
         ++stats.entries;
         std::vector<std::string> components;
         if (!output_components_for_record(record, plan, components, error)) return false;
@@ -2782,7 +2791,8 @@ inline bool test_entry_data(int fd, const ScanPlan &plan, const ExtractOptions &
     struct archive_entry *entry = nullptr;
     while (true) {
         bool header_eof = false;
-        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during test")) return false;
+        bool pathname_warning = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during test", &pathname_warning)) return false;
         if (header_eof) break;
         if (options.max_entries != 0 && result.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit during test";
@@ -2794,7 +2804,7 @@ inline bool test_entry_data(int fd, const ScanPlan &plan, const ExtractOptions &
         }
         const CentralRecord &record = central.records[central.local_order[local_order_position++]];
         EntryInfo info;
-        if (!inspect_entry(entry, record, info, error)) return false;
+        if (!inspect_entry(entry, record, info, error, pathname_warning)) return false;
         ++result.entries;
         if (info.directory) {
             ++result.directories;
