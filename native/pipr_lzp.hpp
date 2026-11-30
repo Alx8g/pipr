@@ -8019,10 +8019,18 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, threads), &err, raw_len);
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1) {
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
+    if (low_memory) {
+        std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
+        if (rle_size < (size_t)len && rle_size <= lz.size()) {
+            return EncodedBlock{METHOD_RLE, rle_encode(in, len)};
+        }
+        if (!lz.empty() && lz.size() < (size_t)len) return EncodedBlock{METHOD_LZ, std::move(lz)};
+        return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
+    }
     uint32_t zstart = 0, zend = 0;
     bool has_zip = len >= 65536 && find_zip_extent(in, len, zstart, zend);
     if (!has_zip && len >= 32) {
@@ -8318,7 +8326,7 @@ struct CompressResult {
 };
 
 inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
-                                      int threads, uint64_t block_size = 0) {
+                                      int threads, uint64_t block_size = 0, bool low_memory = false) {
     CompressResult result;
     if (!input_data && input_size != 0) {
         result.error = "null input buffer";
@@ -8495,7 +8503,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi]);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory);
             }
         };
         if (nworkers == 1) {

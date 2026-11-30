@@ -545,7 +545,9 @@ int pipr_wasm_compress_fast(const uint8_t *data, int len) {
         return 0;
     }
     try {
-        pipr_lzp::CompressResult compressed = pipr_lzp::compress_buffer(data, (size_t)len, 1, 0);
+        // Browser workers must stay within linear memory while compression, encryption,
+        // and archive buffers coexist; native fast mode may use larger model arenas.
+        pipr_lzp::CompressResult compressed = pipr_lzp::compress_buffer(data, (size_t)len, 1, 0, true);
         if (!compressed.ok) {
             set_error(compressed.error.empty() ? "fast backend compression failed" : compressed.error);
             return 0;

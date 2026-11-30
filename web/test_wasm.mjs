@@ -391,6 +391,47 @@ async function testBrowserCreatedArchives(mod) {
   fs.writeFileSync(encryptedArchivePath, encryptedCreated.archive);
   expectNativeTree(encryptedArchivePath, inputRoot, 'browser-created-encrypted', encryptedPassword);
 
+  const largeTargetBytes = 1592864;
+  const largeFirst = Buffer.alloc(Math.floor(largeTargetBytes / 2));
+  const largeSecond = Buffer.alloc(largeTargetBytes - largeFirst.length);
+  for (let i = 0; i < largeFirst.length; i += 1) largeFirst[i] = 97 + ((i + Math.floor(i / 53)) % 26);
+  for (let i = 0; i < largeSecond.length; i += 1) largeSecond[i] = 65 + ((i * 3 + Math.floor(i / 29)) % 26);
+  assert.equal(largeFirst.length + largeSecond.length, largeTargetBytes, 'large regression input size mismatch');
+  const largeRoot = path.join(tmp, 'browser-large-input');
+  const largeFiles = [
+    ['large-reply/first.txt', largeFirst],
+    ['large-reply/second.txt', largeSecond],
+  ];
+  for (const [rel, bytes] of largeFiles) writeFileRel(largeRoot, rel, bytes);
+  const largeMod = await createPiprDecoder();
+  let compressionHeapBytes = 0;
+  const largePassword = 'large browser reply password';
+  const largeCreated = await createPiprArchive(largeFiles.map(([rel, bytes], index) => ({
+    path: rel,
+    data: bytes,
+    lastModified: 1700000000000 + index * 1000,
+  })), {
+    password: largePassword,
+    compressFast: async (bytes) => {
+      const compressed = await compressFastBytes(largeMod, bytes);
+      compressionHeapBytes = Math.max(compressionHeapBytes, largeMod.HEAPU8.byteLength);
+      return compressed;
+    },
+    deriveKey: (passwordValue, salt) => deriveKey(largeMod, passwordValue, {
+      salt,
+      logN: 17,
+      r: 8,
+      p: 1,
+    }),
+  });
+  assert.ok(compressionHeapBytes <= 40 * 1024 * 1024, `browser compression heap grew to ${compressionHeapBytes}`);
+  const decryptedLarge = await decryptPprx(largeMod, Buffer.from(largeCreated.archive), largePassword);
+  await expectSolid(mod, decryptedLarge, largeRoot, 'browser created large encrypted multi file');
+  const largeArchivePath = path.join(tmp, 'browser-created-large-encrypted.pipr');
+  fs.writeFileSync(largeArchivePath, largeCreated.archive);
+  expectNativeTree(largeArchivePath, largeRoot, 'browser-created-large-encrypted', largePassword);
+  note('large encrypted browser created archive stays in low memory');
+
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');
