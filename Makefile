@@ -13,6 +13,17 @@ INPUTS_DIR ?= /tmp/pipr2/inputs
 TEST_ROOT ?= /tmp/pipr2/pipr_v2_test_make
 ACCEL ?= 1
 PORTABLE ?= 0
+STATIC_ZIP ?= 0
+
+PIPR_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')
+ifeq ($(strip $(PIPR_VERSION)),)
+PIPR_VERSION := 0.1.0
+endif
+PIPR_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+ifeq ($(strip $(PIPR_COMMIT)),)
+PIPR_COMMIT := unknown
+endif
+VERSION_DEFS := -DPIPR_VERSION=\"$(PIPR_VERSION)\" -DPIPR_COMMIT=\"$(PIPR_COMMIT)\"
 
 UNAME_S := $(shell uname -s 2>/dev/null)
 UNAME_M := $(shell uname -m 2>/dev/null)
@@ -87,6 +98,9 @@ endif
 
 ZIP_DEFS :=
 ZIP_LIBS := -larchive -lz
+ifeq ($(STATIC_ZIP),1)
+ZIP_LIBS := -Wl,-Bstatic -larchive -lz -llzma -lbz2 -lzstd -lnettle -Wl,-Bdynamic
+endif
 ifeq ($(NO_ZIP),1)
 ZIP_DEFS := -DPIPR_NO_ZIP=1
 ZIP_LIBS :=
@@ -101,7 +115,7 @@ LTO_FLAG :=
 endif
 
 CXXFLAGS ?= -Os $(LTO_FLAG) -fno-rtti -std=c++20 -pthread -Wall -Wextra
-CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS) $(CRYPTO_DEFS) $(ZIP_DEFS)
+CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS) $(CRYPTO_DEFS) $(ZIP_DEFS) $(VERSION_DEFS)
 ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) $(ZIP_DEFS) -fsanitize=address,undefined
 LDFLAGS ?=
 LDFLAGS += $(ACCEL_LDFLAGS)
@@ -127,6 +141,7 @@ PIPR_ROOT_BIN := pipr$(EXEEXT)
 PIPR_CLI := ./pipr$(EXEEXT)
 PORTABLE_BIN := $(BUILD_DIR)/pipr-portable$(EXEEXT)
 TEST_AESGCM_BIN := $(BUILD_DIR)/test_aesgcm$(EXEEXT)
+VERSION_STAMP := $(BUILD_DIR)/pipr_version.stamp
 
 PLATFORM_LIBS :=
 ifeq ($(OS),Windows_NT)
@@ -240,11 +255,11 @@ pipr: $(PIPR_ROOT_BIN)
 endif
 
 ifeq ($(PORTABLE),1)
-$(PIPR_ROOT_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
+$(PIPR_ROOT_BIN): $(PIPR_DEPS) $(VERSION_STAMP) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
 	$(STRIP) $@
 else
-$(PIPR_ROOT_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+$(PIPR_ROOT_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
 	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
 	$(STRIP) $@
@@ -253,16 +268,23 @@ endif
 $(BUILD_DIR):
 	mkdir -p $@
 
+.PHONY: FORCE
+FORCE:
+
+$(VERSION_STAMP): FORCE | $(BUILD_DIR)
+	@printf '%s\n%s\n' '$(PIPR_VERSION)' '$(PIPR_COMMIT)' > $@.tmp
+	@if test -r $@ && cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
 # The explicit portable artifact is always built without CPU or Accelerate
 # flags, independent of the default binary configuration.
-$(PORTABLE_BIN): $(PIPR_DEPS) | $(BUILD_DIR)
+$(PORTABLE_BIN): $(PIPR_DEPS) $(VERSION_STAMP) | $(BUILD_DIR)
 	$(CXX) $(PORTABLE_CXXFLAGS) native/pipr_v2.cpp -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
 	$(STRIP) $@
 
 pipr-portable: $(PORTABLE_BIN)
 
 ifeq ($(UNAME_S),Darwin)
-$(BUILD_DIR)/pipr-cryptokit: $(PIPR_DEPS) native/pipr_crypto_bridge.swift | $(BUILD_DIR)
+$(BUILD_DIR)/pipr-cryptokit: $(PIPR_DEPS) native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge_test.o
 	$(CXX) $(CRYPTOKIT_CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge_test.o -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
 	$(STRIP) $@
@@ -286,12 +308,12 @@ app: pipr
 	./app/build-app.sh
 
 dmg: app
-	rm -f build/pipr-mvp.dmg
+	rm -f build/pipr-macos-arm64.dmg
 	rm -rf build/dmgroot
 	mkdir -p build/dmgroot
 	cp -R build/pipr.app build/dmgroot/pipr.app
 	ln -s /Applications build/dmgroot/Applications
-	diskutil image create from --format ULMO --volumeName pipr build/dmgroot build/pipr-mvp.dmg
+	diskutil image create from --format ULMO --volumeName pipr build/dmgroot build/pipr-macos-arm64.dmg
 
 test-inputs:
 	python3 bench/create_test_inputs.py "$(INPUTS_DIR)"

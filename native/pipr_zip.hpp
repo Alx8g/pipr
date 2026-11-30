@@ -48,13 +48,14 @@
 //     stream, pipr independently inflates/reads symlink members and validates
 //     their exact bytes and central-directory CRC before creating them.
 //   * Extraction happens in a random mode-0700 sibling staging directory.  The
-//     output leaf is installed with RENAME_EXCL/RENAME_SWAP on macOS only after the archive
+//     output leaf is installed atomically with RENAME_EXCL/RENAME_SWAP on macOS
+//     or renameat2 RENAME_NOREPLACE/RENAME_EXCHANGE on Linux only after the archive
 //     reaches EOF and every byte passes the configured limits.  Staging is removed
 //     on failure.  Entries are written through openat/mkdirat with O_NOFOLLOW.
-//     renameatx_np is a macOS-specific operation and is not implemented by every
-//     destination filesystem (notably some FAT/exFAT-style volumes); on such a
-//     volume extraction can complete in staging but final installation fails
-//     cleanly rather than falling back to a non-atomic copy.
+//     Atomic replacement is not implemented by every destination filesystem
+//     (notably some FAT/exFAT-style volumes); on such a volume extraction can
+//     complete in staging but final installation fails cleanly rather than
+//     falling back to a non-atomic copy.
 //   * Permission restoration keeps only owner/group/other rwx bits, strips all
 //     setuid/setgid/sticky bits, and strips group/other write bits.  ZIP uid/gid,
 //     ACLs, arbitrary xattrs and file flags are never restored.
@@ -115,6 +116,11 @@
 #if defined(__APPLE__)
 #include <sys/stdio.h>
 #include <sys/xattr.h>
+#endif
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
 #endif
 
 #ifndef O_NOFOLLOW
@@ -285,6 +291,7 @@ namespace fs = std::filesystem;
 
 inline constexpr int kArchiveOk = 0;
 inline constexpr int kArchiveEof = 1;
+inline constexpr int kArchiveWarn = -20;
 inline constexpr mode_t kArchiveTypeRegular = 0100000;
 inline constexpr mode_t kArchiveTypeDirectory = 0040000;
 inline constexpr mode_t kArchiveTypeSymlink = 0120000;
@@ -701,7 +708,8 @@ inline bool remove_directory_contents(int dirfd, unsigned depth, std::string &er
             return false;
         }
         if (S_ISDIR(st.st_mode)) {
-            (void)::fchmodat(dirfd, name.c_str(), (st.st_mode & 0777) | 0700, AT_SYMLINK_NOFOLLOW);
+            const int chmod_result = ::fchmodat(dirfd, name.c_str(), (st.st_mode & 0777) | 0700, AT_SYMLINK_NOFOLLOW);
+            (void)chmod_result;
             UniqueFd child(::openat(dirfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
             if (!child) {
                 error = errno_text("cannot open directory " + quote(name) + " during cleanup", errno);
@@ -738,7 +746,8 @@ inline bool remove_tree_at(int parentfd, const std::string &leaf, std::string &e
         return true;
     }
 
-    (void)::fchmodat(parentfd, leaf.c_str(), (st.st_mode & 0777) | 0700, AT_SYMLINK_NOFOLLOW);
+    const int chmod_result = ::fchmodat(parentfd, leaf.c_str(), (st.st_mode & 0777) | 0700, AT_SYMLINK_NOFOLLOW);
+    (void)chmod_result;
     UniqueFd dir(::openat(parentfd, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!dir) {
         error = errno_text("cannot open cleanup directory " + quote(leaf), errno);
@@ -833,6 +842,32 @@ public:
 private:
     struct archive *archive_ = nullptr;
 };
+
+// pipr parses ZIP names directly from the central directory, so libarchive's
+// locale-dependent pathname conversion is only an implementation side effect.
+// In a non-UTF-8 C locale libarchive returns ARCHIVE_WARN for a valid UTF-8
+// ZIP name even though the entry metadata and payload remain usable.  Accept
+// that specific warning; all other warnings and failures remain fatal.
+inline bool read_next_header(ArchiveReader &reader, struct archive_entry *&entry,
+                             bool &eof, std::string &error, const char *fallback) {
+    eof = false;
+    const int status = archive_read_next_header(reader.get(), &entry);
+    if (status == kArchiveEof) {
+        eof = true;
+        return true;
+    }
+    if (status == kArchiveOk) return true;
+    if (status == kArchiveWarn) {
+        const char *message = archive_error_string(reader.get());
+        if (message != nullptr &&
+            std::strncmp(message, "Pathname cannot be converted from ", 34) == 0 &&
+            std::strstr(message, " to current locale.") != nullptr) {
+            return true;
+        }
+    }
+    error = archive_error(reader.get(), fallback);
+    return false;
+}
 
 inline mode_t sanitized_permissions(mode_t archive_permissions, bool directory) {
     mode_t permissions = archive_permissions & 0777;
@@ -1002,12 +1037,9 @@ inline bool scan_zip(int fd, const ExtractOptions &options, uint64_t compressed_
 
     struct archive_entry *entry = nullptr;
     while (true) {
-        const int status = archive_read_next_header(reader.get(), &entry);
-        if (status == kArchiveEof) break;
-        if (status != kArchiveOk) {
-            error = archive_error(reader.get(), "cannot read ZIP entry header");
-            return false;
-        }
+        bool header_eof = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header")) return false;
+        if (header_eof) break;
         if (options.max_entries != 0 && plan.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit";
             return false;
@@ -1254,6 +1286,31 @@ inline bool free_space_preflight(int parentfd, const ScanPlan &plan, const Centr
     return true;
 }
 
+inline bool staging_random_bytes(uint8_t *out, size_t size) {
+    size_t done = 0;
+#if defined(__linux__)
+    while (done < size) {
+        const ssize_t count = ::getrandom(out + done, size - done, 0);
+        if (count > 0) {
+            done += (size_t)count;
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (done == size) return true;
+#endif
+    UniqueFd random_fd(::open("/dev/urandom", O_RDONLY | O_CLOEXEC));
+    if (!random_fd) return false;
+    while (done < size) {
+        const ssize_t count = ::read(random_fd.get(), out + done, size - done);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        done += (size_t)count;
+    }
+    return true;
+}
+
 inline bool create_staging(int parentfd, StagingDir &staging, std::string &error) {
 #if defined(__APPLE__)
     char pattern[] = ".pipr-unzip-XXXXXX";
@@ -1266,8 +1323,30 @@ inline bool create_staging(int parentfd, StagingDir &staging, std::string &error
     staging.active = true;
     return true;
 #else
-    (void)parentfd;
-    error = "pipr_zip staging creation currently requires macOS mkdtempat_np";
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        std::array<uint8_t, 16> random{};
+        if (!staging_random_bytes(random.data(), random.size())) {
+            error = "cannot generate a random ZIP staging directory name";
+            return false;
+        }
+        std::string candidate = ".pipr-unzip-";
+        for (uint8_t byte : random) {
+            candidate.push_back(hex[byte >> 4]);
+            candidate.push_back(hex[byte & 15]);
+        }
+        if (::mkdirat(parentfd, candidate.c_str(), 0700) == 0) {
+            staging.parent_fd = parentfd;
+            staging.leaf = candidate;
+            staging.active = true;
+            return true;
+        }
+        if (errno != EEXIST) {
+            error = errno_text("cannot create ZIP staging directory", errno);
+            return false;
+        }
+    }
+    error = "cannot create an unused ZIP staging directory name";
     return false;
 #endif
 }
@@ -1563,12 +1642,9 @@ inline bool extract_entries(int fd, const ScanPlan &plan, const ExtractOptions &
     size_t local_order_position = 0;
     struct archive_entry *entry = nullptr;
     while (true) {
-        const int status = archive_read_next_header(reader.get(), &entry);
-        if (status == kArchiveEof) break;
-        if (status != kArchiveOk) {
-            error = archive_error(reader.get(), "cannot read ZIP entry header during extraction");
-            return false;
-        }
+        bool header_eof = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during extraction")) return false;
+        if (header_eof) break;
         if (options.max_entries != 0 && stats.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit during extraction";
             return false;
@@ -1756,10 +1832,32 @@ inline std::string unique_candidate(const std::string &base, unsigned index) {
     return base.substr(0, keep) + suffix;
 }
 
+inline int atomic_rename_exclusive(int parentfd, const char *from, const char *to) {
+#if defined(__APPLE__)
+    return ::renameatx_np(parentfd, from, parentfd, to, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return (int)::syscall(SYS_renameat2, parentfd, from, parentfd, to, RENAME_NOREPLACE);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+inline int atomic_rename_exchange(int parentfd, const char *from, const char *to) {
+#if defined(__APPLE__)
+    return ::renameatx_np(parentfd, from, parentfd, to, RENAME_SWAP);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return (int)::syscall(SYS_renameat2, parentfd, from, parentfd, to, RENAME_EXCHANGE);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 inline bool publish_output(int parentfd, StagingDir &staging, const OutputPlan &plan,
                            CollisionPolicy collision_policy, std::string &actual_leaf,
                            bool &adjusted, std::string &warning, std::string &error) {
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(__linux__)
     (void)parentfd;
     (void)staging;
     (void)plan;
@@ -1767,7 +1865,7 @@ inline bool publish_output(int parentfd, StagingDir &staging, const OutputPlan &
     (void)actual_leaf;
     (void)adjusted;
     (void)warning;
-    error = "pipr_zip atomic output installation currently requires macOS renameatx_np";
+    error = "pipr_zip atomic output installation requires macOS renameatx_np or Linux renameat2";
     return false;
 #else
     for (unsigned attempt = 0; attempt < kMaxUniqueAttempts; ++attempt) {
@@ -1776,7 +1874,7 @@ inline bool publish_output(int parentfd, StagingDir &staging, const OutputPlan &
             error = "cannot construct a filesystem-safe unique output name";
             return false;
         }
-        if (::renameatx_np(parentfd, staging.leaf.c_str(), parentfd, candidate.c_str(), RENAME_EXCL) == 0) {
+        if (atomic_rename_exclusive(parentfd, staging.leaf.c_str(), candidate.c_str()) == 0) {
             actual_leaf = candidate;
             adjusted = candidate != plan.desired_leaf;
             staging.release();
@@ -1796,8 +1894,8 @@ inline bool publish_output(int parentfd, StagingDir &staging, const OutputPlan &
         // overwrite: exchange the fully written staging tree with the old leaf in
         // one atomic rename operation, then securely delete the old object which is
         // now at the random staging name.  A race that removes the destination is
-        // harmless; retrying will take the RENAME_EXCL path above.
-        if (::renameatx_np(parentfd, staging.leaf.c_str(), parentfd, candidate.c_str(), RENAME_SWAP) == 0) {
+        // harmless; retrying will take the atomic no-replace path above.
+        if (atomic_rename_exchange(parentfd, staging.leaf.c_str(), candidate.c_str()) == 0) {
             actual_leaf = candidate;
             adjusted = candidate != plan.desired_leaf;
             std::string cleanup_error;
@@ -2683,12 +2781,9 @@ inline bool test_entry_data(int fd, const ScanPlan &plan, const ExtractOptions &
     size_t local_order_position = 0;
     struct archive_entry *entry = nullptr;
     while (true) {
-        const int status = archive_read_next_header(reader.get(), &entry);
-        if (status == kArchiveEof) break;
-        if (status != kArchiveOk) {
-            error = archive_error(reader.get(), "cannot read ZIP entry header during test");
-            return false;
-        }
+        bool header_eof = false;
+        if (!read_next_header(reader, entry, header_eof, error, "cannot read ZIP entry header during test")) return false;
+        if (header_eof) break;
         if (options.max_entries != 0 && result.entries >= options.max_entries) {
             error = "ZIP entry count exceeds configured safety limit during test";
             return false;

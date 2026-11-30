@@ -2136,9 +2136,9 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     // entry round-trips byte-exactly.
     {
         std::vector<uint8_t> z = build_hostile_zip({
-            zent("root/", {}, (0o040755u << 16)),
-            zent("root/a.txt", {'a', 'l', 'p', 'h', 'a', '\n'}, (0o100644u << 16)),
-            zent("root/sub/b.txt", {'b', 'e', 't', 'a', '\n'}, (0o100644u << 16)),
+            zent("root/", {}, (040755u << 16)),
+            zent("root/a.txt", {'a', 'l', 'p', 'h', 'a', '\n'}, (0100644u << 16)),
+            zent("root/sub/b.txt", {'b', 'e', 't', 'a', '\n'}, (0100644u << 16)),
         });
         const fs::path zpath = dir / "positive.zip";
         write_bytes(zpath, z);
@@ -2156,7 +2156,7 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     {
         const std::vector<uint8_t> target{'z', 'z', 'z', 'z', 'z', 'z', 'z', 'z'};
         std::vector<uint8_t> z = build_hostile_zip({
-            zent("root/file.txt", {'x'}, (0o100644u << 16)),
+            zent("root/file.txt", {'x'}, (0100644u << 16)),
             zent("root/link", target, (0120777u << 16)),
         });
         const auto at = std::search(z.begin(), z.end(), target.begin(), target.end());
@@ -2209,9 +2209,9 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     run_zip_case("file-blocks-descendant", build_hostile_zip({
         zent("root/a", {'x'}), zent("root/a/b.txt", {'y'})}), "", false);
     run_zip_case("fifo-type", build_hostile_zip({
-        zent("root/pipe", {}, (0o010644u << 16))}), "unsupported ZIP entry type");
+        zent("root/pipe", {}, (010644u << 16))}), "unsupported ZIP entry type");
     run_zip_case("device-type", build_hostile_zip({
-        zent("root/dev", {}, (0o060600u << 16))}), "unsupported ZIP entry type");
+        zent("root/dev", {}, (060600u << 16))}), "unsupported ZIP entry type");
 
     // Resource-limit negatives: the declared sizes in the central directory
     // alone must be enough to reject before a single payload byte is read.
@@ -2281,7 +2281,7 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         HostileZipEntry e;
         e.name = "root/suid";
         e.data = {'x'};
-        e.external_attributes = (0o104777u << 16);
+        e.external_attributes = (0104777u << 16);
         std::vector<uint8_t> z = build_hostile_zip({e});
         const fs::path zpath = dir / "setuid.zip";
         write_bytes(zpath, z);
@@ -2500,9 +2500,9 @@ static void run_mutation_fuzz(const fs::path &pipr, const fs::path &root) {
     const std::vector<uint8_t> corpus_solid = wrap_v3_ez_stored(solid_stream, "mtree", true);
     // Corpus 3: a valid stored ZIP with nested entries.
     const std::vector<uint8_t> corpus_zip = build_hostile_zip({
-        zent("root/", {}, (0o040755u << 16)),
-        zent("root/a.txt", {'z', 'i', 'p', '\n'}, (0o100644u << 16)),
-        zent("root/sub/b.txt", {'e', 'n', 'd', '\n'}, (0o100644u << 16)),
+        zent("root/", {}, (040755u << 16)),
+        zent("root/a.txt", {'z', 'i', 'p', '\n'}, (0100644u << 16)),
+        zent("root/sub/b.txt", {'e', 'n', 'd', '\n'}, (0100644u << 16)),
     });
 
     // In-process PSLD mutation fuzz first (no subprocess cost): parse must be
@@ -2689,6 +2689,16 @@ int main(int argc, char **argv) {
         expect(!pipr_solid::validate_relative_path("/etc/passwd", err), "path-reject-absolute");
         expect(!pipr_solid::validate_relative_path("a//b", err), "path-reject-empty-component");
         expect(!pipr_solid::validate_relative_path(std::string("a\0b", 3), err), "path-reject-nul");
+    }
+
+    {
+        CmdResult version = run_pipr(pipr, "--version");
+        expect(version.rc == 0 && contains(version.output, "pipr ") &&
+                   contains(version.output, "commit: ") &&
+                   contains(version.output, "PPR2 1,2,3") &&
+                   contains(version.output, "PSLD 1,2") &&
+                   contains(version.output, "PPRX 1"),
+               "cli-version-reports-identity-and-formats");
     }
 
     // Targeted-run fast path: PIPR_TEST_ONLY=security runs only the v3

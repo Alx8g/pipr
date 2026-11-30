@@ -26,8 +26,8 @@ jobs:
           - os: macos-latest
             label: macOS integration
             kind: macos
-          - os: ubuntu-latest
-            label: Linux portable
+          - os: ubuntu-22.04
+            label: Linux integration
             kind: linux
     steps:
       - name: Check out repository
@@ -37,7 +37,7 @@ jobs:
         if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip zstd xz-utils
 
       - name: Install macOS test tools
         if: matrix.kind == 'macos'
@@ -49,8 +49,8 @@ jobs:
         if: matrix.kind == 'macos'
         run: make test
 
-      - name: Build and test Linux portable binary
+      - name: Run Linux integration suite
         if: matrix.kind == 'linux'
         run: |
-          make PORTABLE=1 pipr
+          make PORTABLE=1 test
           make PORTABLE=1 test-aesgcm

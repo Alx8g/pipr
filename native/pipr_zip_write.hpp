@@ -50,21 +50,21 @@
 //     output is first written to a random mode-0600 temporary file in the
 //     destination directory, flushed and closed, then installed with one rename
 //     operation.  When overwrite_output is false installation uses RENAME_EXCL
-//     on macOS and never replaces an existing object.  When true, rename
-//     atomically replaces an existing regular file or symlink.  Directories and
-//     special existing outputs are refused.  Partial output is unlinked on error.
+//     on macOS or renameat2 RENAME_NOREPLACE on Linux and never replaces an
+//     existing object.  When true, rename atomically replaces an existing
+//     regular file or symlink.  Directories and special existing outputs are
+//     refused.  Partial output is unlinked on error.
 //   * If the output path is inside any input directory, or an existing output
 //     object is the same inode as an input root, creation is refused.  The test
 //     uses directory device/inode identity rather than only textual path prefix
 //     comparison, so symlinked or differently capitalized spellings on the same
 //     object do not bypass it.
 //
-// macOS is the intended deployment target.  Temporary-file creation currently
-// requires mkstempsat_np and race-safe no-overwrite installation requires
-// renameatx_np/RENAME_EXCL; overwrite installation itself uses ordinary POSIX
-// renameat.  Other POSIX systems can compile most of this header but temporary
-// creation returns a clear unsupported-platform error at runtime.  Compilation
-// requires C++20 and linking the final program with -lz.
+// macOS and Linux are the supported deployment targets for race-safe output
+// installation.  Overwrite installation itself uses ordinary POSIX renameat.
+// Other POSIX systems can compile most of this header but temporary creation or
+// no-overwrite installation returns a clear unsupported-platform error at
+// runtime.  Compilation requires C++20 and linking the final program with -lz.
 #pragma once
 
 #include <algorithm>
@@ -96,6 +96,11 @@
 
 #if defined(__APPLE__)
 #include <sys/stdio.h>
+#endif
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
 #endif
 
 #ifndef O_NOFOLLOW
@@ -1604,6 +1609,31 @@ struct TempOutput {
     void release() noexcept { active = false; }
 };
 
+inline bool temp_random_bytes(uint8_t *out, size_t size) {
+    size_t done = 0;
+#if defined(__linux__)
+    while (done < size) {
+        const ssize_t count = ::getrandom(out + done, size - done, 0);
+        if (count > 0) {
+            done += (size_t)count;
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (done == size) return true;
+#endif
+    UniqueFd random_fd(::open("/dev/urandom", O_RDONLY | O_CLOEXEC));
+    if (!random_fd) return false;
+    while (done < size) {
+        const ssize_t count = ::read(random_fd.get(), out + done, size - done);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        done += (size_t)count;
+    }
+    return true;
+}
+
 inline bool create_temp_output(int parentfd, TempOutput &temp, UniqueFd &fd, std::string &error) {
 #if defined(__APPLE__)
     char pattern[] = ".pipr-zipwrite-XXXXXX.tmp";
@@ -1619,11 +1649,46 @@ inline bool create_temp_output(int parentfd, TempOutput &temp, UniqueFd &fd, std
     temp.active = true;
     return true;
 #else
-    (void)parentfd;
-    (void)temp;
-    (void)fd;
-    error = "pipr_zip_write temporary output creation currently requires macOS mkstempsat_np";
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        std::array<uint8_t, 16> random{};
+        if (!temp_random_bytes(random.data(), random.size())) {
+            error = "cannot generate a random temporary ZIP output name";
+            return false;
+        }
+        std::string candidate = ".pipr-zipwrite-";
+        for (uint8_t byte : random) {
+            candidate.push_back(hex[byte >> 4]);
+            candidate.push_back(hex[byte & 15]);
+        }
+        candidate += ".tmp";
+        const int created = ::openat(parentfd, candidate.c_str(),
+                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (created >= 0) {
+            fd.reset(created);
+            temp.parent_fd = parentfd;
+            temp.leaf = candidate;
+            temp.active = true;
+            return true;
+        }
+        if (errno != EEXIST) {
+            error = errno_text("cannot create temporary ZIP output", errno);
+            return false;
+        }
+    }
+    error = "cannot create an unused temporary ZIP output name";
     return false;
+#endif
+}
+
+inline int rename_no_replace(int parentfd, const char *from, const char *to) {
+#if defined(__APPLE__)
+    return ::renameatx_np(parentfd, from, parentfd, to, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return (int)::syscall(SYS_renameat2, parentfd, from, parentfd, to, RENAME_NOREPLACE);
+#else
+    errno = ENOSYS;
+    return -1;
 #endif
 }
 
@@ -1632,12 +1697,12 @@ inline bool install_temp_output(int parentfd,
                                 const std::string &destination_leaf,
                                 bool overwrite_output,
                                 std::string &error) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     int rc = 0;
     if (overwrite_output) {
         rc = ::renameat(parentfd, temp.leaf.c_str(), parentfd, destination_leaf.c_str());
     } else {
-        rc = ::renameatx_np(parentfd, temp.leaf.c_str(), parentfd, destination_leaf.c_str(), RENAME_EXCL);
+        rc = rename_no_replace(parentfd, temp.leaf.c_str(), destination_leaf.c_str());
     }
     if (rc != 0) {
         if (!overwrite_output && errno == EEXIST) {
@@ -1651,7 +1716,7 @@ inline bool install_temp_output(int parentfd,
     return true;
 #else
     if (!overwrite_output) {
-        error = "pipr_zip_write no-overwrite installation currently requires macOS renameatx_np";
+        error = "pipr_zip_write no-overwrite installation requires macOS renameatx_np or Linux renameat2";
         return false;
     }
     if (::renameat(parentfd, temp.leaf.c_str(), parentfd, destination_leaf.c_str()) != 0) {
