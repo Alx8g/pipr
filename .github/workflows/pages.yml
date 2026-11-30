@@ -44,6 +44,7 @@ jobs:
           source "$HOME/emsdk/emsdk_env.sh"
           node web/test_wasm.mjs
           node web/test_web.mjs
+          node web/debug_raster_fuzz.mjs 400
 
       - name: Prepare Pages artifact
         if: github.event_name != 'pull_request'
