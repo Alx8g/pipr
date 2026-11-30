@@ -1,4 +1,4 @@
-const cacheName = 'pipr-extractor-v3';
+const cacheName = 'pipr-extractor-v4';
 const coreAssets = [
   './',
   './index.html',
