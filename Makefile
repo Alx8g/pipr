@@ -156,6 +156,7 @@ DEPFLAGS = -MMD -MP
 
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
 
+.DEFAULT_GOAL := all
 -include $(wildcard $(BUILD_DIR)/*.d)
 
 .PHONY: all test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
