@@ -408,6 +408,21 @@ async function processDecode(message) {
   }
 }
 
+export function createResultMeta(created, archiveSize) {
+  return {
+    solid: created.solid,
+    encrypted: created.encrypted,
+    rawSize: created.rawSize,
+    inputSize: created.inputSize,
+    plainSize: created.plainSize,
+    archiveSize,
+    fileCount: created.fileCount,
+    directoryCount: created.directoryCount,
+    inputName: created.inputName,
+    suggestedName: created.suggestedName,
+  };
+}
+
 async function processCreate(message) {
   const jobId = message.jobId;
   const report = (update) => post({
@@ -441,17 +456,7 @@ async function processCreate(message) {
         type: 'createResult',
         jobId,
         archive: archiveBuffer,
-        meta: {
-          solid: created.solid,
-          encrypted: created.encrypted,
-          rawSize: created.rawSize,
-          plainSize: created.plainSize,
-          archiveSize: archiveBytes.byteLength,
-          fileCount: created.fileCount,
-          directoryCount: created.directoryCount,
-          inputName: created.inputName,
-          suggestedName: created.suggestedName,
-        },
+        meta: createResultMeta(created, archiveBytes.byteLength),
       },
       [archiveBuffer],
     );
