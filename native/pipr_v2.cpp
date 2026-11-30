@@ -1913,7 +1913,7 @@ inline void print_decode_summary(const DecodedArchive &dec, uint64_t archive_siz
 }
 
 struct CliOptions {
-    Mode mode = Mode::Auto;
+    Mode mode = Mode::Fast;
     int threads = 0;
     bool no_filter = false;
     bool force = false;
@@ -1942,8 +1942,8 @@ inline void usage(const char *argv0) {
         "  %s t [options] <archive.pipr>\n"
         "\n"
         "Compression modes:\n"
-        "  -1, --mode fast       fast engine: minimum latency\n"
-        "      --mode auto        automatic expert routing (default)\n"
+        "  -1, --mode fast       fast engine: minimum latency (default)\n"
+        "      --mode auto        automatic expert routing\n"
         "      --mode smallest    maximum practical compression\n"
         "  -2, --mode balanced   NCTR-X + deep context-mixing engine\n"
         "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"

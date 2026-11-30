@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -316,6 +317,8 @@ inline DecodedPayload decode_backend(Backend backend, const uint8_t *data, size_
             out.bytes = std::move(r.data);
         }
         out.ok = true;
+    } catch (const std::bad_alloc &) {
+        out.error = "archive requires more memory than this browser decoder can safely use";
     } catch (const std::exception &e) {
         out.error = std::string("backend decompression exception: ") + e.what();
     } catch (...) {
@@ -584,6 +587,10 @@ int pipr_wasm_decode(const uint8_t *data, int len) {
         g_result = std::move(decoded);
         g_meta = std::move(meta);
         return 1;
+    } catch (const std::bad_alloc &) {
+        clear_result_storage();
+        set_error("archive requires more memory than this browser decoder can safely use");
+        return 0;
     } catch (const std::exception &e) {
         clear_result_storage();
         set_error(std::string("archive decoding exception: ") + e.what());

@@ -219,6 +219,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -1968,7 +1969,8 @@ inline bool compress_raster_multi(const uint8_t *in, uint32_t len, const Detecti
 
     const int maxcat = detail::maxcat_for_range(maxval);
     for (uint32_t ch = 0; ch < channels; ++ch) {
-        detail::RasterModel model(det.width, pixels, maxval);
+        auto model_owner = std::make_unique<detail::RasterModel>(det.width, pixels, maxval);
+        detail::RasterModel &model = *model_owner;
         detail::ResidualCoder coder(maxcat);
         const int *plane = planes.data() + (size_t)ch * pixels;
         int xpos = 0;
@@ -2021,7 +2023,8 @@ inline bool decompress_raster_multi(const uint8_t *in, size_t in_len, size_t &po
     std::vector<int> planes((size_t)channels * pixels, 0);
     const int maxcat = detail::maxcat_for_range(maxval);
     for (uint32_t ch = 0; ch < channels; ++ch) {
-        detail::RasterModel model(width, pixels, maxval);
+        auto model_owner = std::make_unique<detail::RasterModel>(width, pixels, maxval);
+        detail::RasterModel &model = *model_owner;
         detail::ResidualCoder coder(maxcat);
         int *plane = planes.data() + (size_t)ch * pixels;
         int xpos = 0;
@@ -2110,7 +2113,8 @@ inline bool compress_raster(const uint8_t *in, uint32_t len, const Detection &de
     detail::ByteTreeCoder bytes;
     for (uint32_t i = 0; i < det.base; ++i) bytes.encode(enc, in[i]);
 
-    detail::RasterModel model(det.width, pixels, maxval);
+    auto model_owner = std::make_unique<detail::RasterModel>(det.width, pixels, maxval);
+    detail::RasterModel &model = *model_owner;
     detail::ResidualCoder coder(det.bpp == 2 ? 15 : 7);
     auto sample = [&](uint32_t i) -> int {
         size_t off = (size_t)det.base + (size_t)i * det.bpp;
@@ -2169,7 +2173,8 @@ inline bool decompress_raster(const uint8_t *in, size_t in_len, uint8_t *out, ui
     detail::ByteTreeCoder bytes;
     for (uint32_t i = 0; i < base; ++i) out[i] = bytes.decode(dec);
 
-    detail::RasterModel model(width, pixels, maxval);
+    auto model_owner = std::make_unique<detail::RasterModel>(width, pixels, maxval);
+    detail::RasterModel &model = *model_owner;
     detail::ResidualCoder coder(bpp == 2 ? 15 : 7);
     int xpos = 0;
     int ypos = 0;

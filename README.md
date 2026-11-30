@@ -67,7 +67,7 @@ Compress a file or directory:
 pipr c documents documents.pipr
 ```
 
-Choose a compression mode:
+Compression uses `fast` by default. Choose a compression mode explicitly when needed:
 
 ```sh
 pipr c --mode fast documents fast.pipr
