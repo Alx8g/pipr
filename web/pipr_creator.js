@@ -524,7 +524,7 @@ export function suggestedArchiveName(plan) {
 }
 
 export function recipientNote(encrypted) {
-  let note = 'Open this pipr archive in any browser with zero install (files stay on your device): https://alexafoot911-web.github.io/pipr/';
+  let note = 'Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/';
   if (encrypted) note += ' It is password protected. Use the password I sent separately.';
   return note;
 }

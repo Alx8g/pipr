@@ -343,7 +343,7 @@ async function testBrowserCreatedArchives(mod) {
   fs.writeFileSync(encryptedArchivePath, encryptedCreated.archive);
   expectNativeTree(encryptedArchivePath, inputRoot, 'browser-created-encrypted', encryptedPassword);
 
-  assert.ok(recipientNote(false).includes('https://alexafoot911-web.github.io/pipr/'), 'recipient note missing extractor link');
+  assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');
 }
