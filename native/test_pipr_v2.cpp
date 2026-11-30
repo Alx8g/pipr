@@ -2158,7 +2158,12 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         directory.flags = 1u << 11;
         HostileZipEntry file = zent(unicode_dir + "file.txt", {'x'});
         file.flags = 1u << 11;
-        std::vector<uint8_t> z = build_hostile_zip({directory, file});
+        const std::string private_dir = unicode_dir + "priv\xc3\xa9/";
+        HostileZipEntry private_directory = zent(private_dir, {}, 0700u << 16);
+        private_directory.flags = 1u << 11;
+        HostileZipEntry private_file = zent(private_dir + "secret.txt", {'s'});
+        private_file.flags = 1u << 11;
+        std::vector<uint8_t> z = build_hostile_zip({directory, file, private_directory, private_file});
         const fs::path zpath = dir / "unicode-dir-locale.zip";
         write_bytes(zpath, z);
         const fs::path outdir = dir / "unicode_dir_locale_out";
@@ -2167,10 +2172,13 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         CmdResult ex = run_cmd(base + "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
         std::vector<uint8_t> payload;
         struct stat directory_stat {};
+        struct stat private_stat {};
         const bool stat_ok = ::stat((outdir / "\xc3\xbc").c_str(), &directory_stat) == 0;
+        const bool private_stat_ok = ::stat((outdir / "\xc3\xbc" / "priv\xc3\xa9").c_str(), &private_stat) == 0;
         expect(tst.rc == 0 && ex.rc == 0 &&
                read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'} &&
-               stat_ok && (directory_stat.st_mode & 0777) == 0755,
+               stat_ok && (directory_stat.st_mode & 0777) == 0755 &&
+               private_stat_ok && (private_stat.st_mode & 0777) == 0700,
                "zip-unicode-directory-c-locale");
     }
 
