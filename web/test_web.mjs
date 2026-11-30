@@ -226,4 +226,11 @@ throwsCode(() => validateMetadata({
   assert.equal(formatBytes(1536), '1.5 KB');
 }
 
+{
+  const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  assert.ok(appSource.includes('Your browser calls this upload; nothing leaves your device.'), 'picker copy must explain browser upload wording');
+  const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
+  assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
+}
+
 console.log('web tests passed');

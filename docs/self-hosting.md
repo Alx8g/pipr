@@ -65,7 +65,7 @@ The full native suites are `make test` and `make test-aesgcm`. They verify the n
 
 ## Files to deploy
 
-After building, deploy these nine files together as one immutable set:
+After building, deploy these ten files together as one immutable set:
 
 ```text
 index.html
@@ -74,6 +74,7 @@ style.css
 sw.js
 worker.js
 zip_writer.js
+format.js
 pipr_creator.js
 pipr_decoder.js
 pipr_decoder.wasm
@@ -84,7 +85,7 @@ For example:
 ```sh
 mkdir -p dist/pipr
 cp web/index.html web/app.js web/style.css web/sw.js web/worker.js \
-  web/zip_writer.js web/pipr_creator.js web/pipr_decoder.js \
+  web/zip_writer.js web/format.js web/pipr_creator.js web/pipr_decoder.js \
   web/pipr_decoder.wasm dist/pipr/
 ```
 
