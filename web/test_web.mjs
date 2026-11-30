@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
-import { decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
+import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
 import { CREATE_MEMORY_CAP_BYTES, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 
 const encoder = new TextEncoder();
@@ -195,6 +195,23 @@ throwsCode(() => validateMetadata({
   assert.ok(swSource.includes("'./pipr_creator.js'"), 'service worker must cache pipr_creator.js');
   const pagesWorkflow = fs.readFileSync(new URL('../.github/workflows/pages.yml', import.meta.url), 'utf8');
   assert.ok(pagesWorkflow.includes('web/pipr_creator.js'), 'Pages artifact must include pipr_creator.js');
+}
+
+{
+  const meta = createResultMeta({
+    solid: true,
+    encrypted: false,
+    rawSize: 219,
+    inputSize: 52,
+    plainSize: 100,
+    fileCount: 2,
+    directoryCount: 1,
+    inputName: '',
+    suggestedName: 'folder.pipr',
+  }, 90);
+  assert.equal(meta.inputSize, 52);
+  assert.equal(meta.rawSize, 219);
+  assert.equal(meta.archiveSize, 90);
 }
 
 console.log('web tests passed');
