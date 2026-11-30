@@ -1,7 +1,6 @@
-# pipr v2 turnkey build and verification Makefile.
-# No third-party runtime installation is required.  Builds use a C++20 compiler,
-# POSIX shell, pthreads, the system archiver CLIs used as test baselines, and
-# macOS system libraries (Accelerate and libarchive) for the shipping product.
+# pipr build and verification Makefile.
+# Native builds use a C++20 compiler, POSIX shell, pthreads, zlib, and
+# libarchive unless NO_ZIP=1. macOS product builds also use Xcode system libraries.
 
 ifeq ($(origin CXX),default)
 CXX := c++
@@ -150,99 +149,14 @@ else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
 PLATFORM_LIBS += -lbcrypt
 endif
 
-# Compiler verified transitive dependencies for the shipping binaries and
-# tests. PIPR_DEPS is the union of the CryptoKit and portable cryptography
-# variants so either build rebuilds when a shared codec header changes.
-PIPR_DEPS := \
-	native/pipr_v2.cpp \
-	native/exp_fusion.cpp \
-	native/exp_lzpfinal.cpp \
-	native/exp_fastcm.cpp \
-	native/nctr_codec.hpp \
-	native/nctr_deflate.hpp \
-	native/pipr_aesgcm.hpp \
-	native/pipr_bwt.hpp \
-	native/pipr_cmx.hpp \
-	native/pipr_crypt.hpp \
-	native/pipr_filters.hpp \
-	native/pipr_gif.hpp \
-	native/pipr_hutter.hpp \
-	native/pipr_hutter_wrt.hpp \
-	native/pipr_idximg.hpp \
-	native/pipr_jpeg.hpp \
-	native/pipr_lcm.hpp \
-	native/pipr_libsais.hpp \
-	native/pipr_neural.hpp \
-	native/pipr_omp.hpp \
-	native/pipr_pcm.hpp \
-	native/pipr_pdf_flate.hpp \
-	native/pipr_portability.hpp \
-	native/pipr_qrecord.hpp \
-	native/pipr_raster2d.hpp \
-	native/pipr_reccm.hpp \
-	native/pipr_scrypt.hpp \
-	native/pipr_solid.hpp \
-	native/pipr_tcm.hpp \
-	native/pipr_varrec.hpp \
-	native/pipr_wrt.hpp \
-	native/pipr_zip.hpp \
-	native/pipr_zip_write.hpp \
-	native/pipr_zipfix.hpp \
-	native/ppmd_trie.hpp
-
-WASM_DEPS := \
-	native/pipr_wasm.cpp \
-	native/exp_fusion.cpp \
-	native/exp_lzpfinal.cpp \
-	native/exp_fastcm.cpp \
-	native/nctr_codec.hpp \
-	native/nctr_deflate.hpp \
-	native/pipr_bwt.hpp \
-	native/pipr_cmx.hpp \
-	native/pipr_filters.hpp \
-	native/pipr_gif.hpp \
-	native/pipr_hutter.hpp \
-	native/pipr_hutter_wrt.hpp \
-	native/pipr_idximg.hpp \
-	native/pipr_jpeg.hpp \
-	native/pipr_lcm.hpp \
-	native/pipr_libsais.hpp \
-	native/pipr_neural.hpp \
-	native/pipr_omp.hpp \
-	native/pipr_pcm.hpp \
-	native/pipr_pdf_flate.hpp \
-	native/pipr_portability.hpp \
-	native/pipr_qrecord.hpp \
-	native/pipr_raster2d.hpp \
-	native/pipr_reccm.hpp \
-	native/pipr_scrypt.hpp \
-	native/pipr_solid.hpp \
-	native/pipr_tcm.hpp \
-	native/pipr_varrec.hpp \
-	native/pipr_wrt.hpp \
-	native/pipr_zipfix.hpp \
-	native/ppmd_trie.hpp
-
-TEST_PIPR_DEPS := \
-	native/test_pipr_v2.cpp \
-	native/pipr_solid.hpp \
-	native/pipr_filters.hpp \
-	native/pipr_jpeg.hpp \
-	native/pipr_pdf_flate.hpp \
-	native/nctr_codec.hpp \
-	native/pipr_gif.hpp \
-	native/pipr_portability.hpp
-TEST_FILTER_DEPS := \
-	native/test_filters.cpp \
-	native/pipr_filters.hpp \
-	native/pipr_jpeg.hpp \
-	native/pipr_pdf_flate.hpp \
-	native/nctr_codec.hpp \
-	native/pipr_gif.hpp
-NCTR_TEST_DEPS := native/nctr_test.cpp native/nctr_codec.hpp
-TEST_AESGCM_DEPS := native/test_aesgcm.cpp native/pipr_aesgcm.hpp
+# Native C++ sources are compiled and linked in one step. Compiler generated
+# dependency files keep header and codec includes accurate without a second
+# manually maintained manifest.
+DEPFLAGS = -MMD -MP
 
 TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
+
+-include $(wildcard $(BUILD_DIR)/*.d)
 
 .PHONY: all test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
 .DELETE_ON_ERROR:
@@ -255,13 +169,13 @@ pipr: $(PIPR_ROOT_BIN)
 endif
 
 ifeq ($(PORTABLE),1)
-$(PIPR_ROOT_BIN): $(PIPR_DEPS) $(VERSION_STAMP) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
+$(PIPR_ROOT_BIN): native/pipr_v2.cpp $(VERSION_STAMP) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/pipr.d native/pipr_v2.cpp -o $@ $(LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
 	$(STRIP) $@
 else
-$(PIPR_ROOT_BIN): $(PIPR_DEPS) native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
+$(PIPR_ROOT_BIN): native/pipr_v2.cpp native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge.o
-	$(CXX) $(CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/pipr.d native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge.o -o $@ $(LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
 	$(STRIP) $@
 endif
 
@@ -277,31 +191,31 @@ $(VERSION_STAMP): FORCE | $(BUILD_DIR)
 
 # The explicit portable artifact is always built without CPU or Accelerate
 # flags, independent of the default binary configuration.
-$(PORTABLE_BIN): $(PIPR_DEPS) $(VERSION_STAMP) | $(BUILD_DIR)
-	$(CXX) $(PORTABLE_CXXFLAGS) native/pipr_v2.cpp -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
+$(PORTABLE_BIN): native/pipr_v2.cpp $(VERSION_STAMP) | $(BUILD_DIR)
+	$(CXX) $(PORTABLE_CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/pipr-portable.d native/pipr_v2.cpp -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(PLATFORM_LIBS)
 	$(STRIP) $@
 
 pipr-portable: $(PORTABLE_BIN)
 
 ifeq ($(UNAME_S),Darwin)
-$(BUILD_DIR)/pipr-cryptokit: $(PIPR_DEPS) native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
+$(BUILD_DIR)/pipr-cryptokit: native/pipr_v2.cpp native/pipr_crypto_bridge.swift $(VERSION_STAMP) | $(BUILD_DIR)
 	$(SWIFTC) -Osize -whole-module-optimization -parse-as-library -target $(SWIFT_TARGET) -sdk "$(SWIFT_SDK)" -emit-object native/pipr_crypto_bridge.swift -o $(BUILD_DIR)/pipr_crypto_bridge_test.o
-	$(CXX) $(CRYPTOKIT_CXXFLAGS) native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge_test.o -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
+	$(CXX) $(CRYPTOKIT_CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/pipr-cryptokit.d native/pipr_v2.cpp $(BUILD_DIR)/pipr_crypto_bridge_test.o -o $@ $(PORTABLE_LDFLAGS) $(ZIP_LIBS) $(SWIFT_BRIDGE_LDFLAGS)
 	$(STRIP) $@
 endif
 
 # Native test binaries.
-$(BUILD_DIR)/test_filters: $(TEST_FILTER_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/test_filters.cpp -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_filters: native/test_filters.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_filters.d native/test_filters.cpp -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/nctr_test: $(NCTR_TEST_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/nctr_test.cpp -o $@ $(LDFLAGS)
+$(BUILD_DIR)/nctr_test: native/nctr_test.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/nctr_test.d native/nctr_test.cpp -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_pipr_v2: $(TEST_PIPR_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/test_pipr_v2.cpp -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_pipr_v2: native/test_pipr_v2.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_pipr_v2.d native/test_pipr_v2.cpp -o $@ $(LDFLAGS)
 
-$(TEST_AESGCM_BIN): $(TEST_AESGCM_DEPS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) native/test_aesgcm.cpp -o $@
+$(TEST_AESGCM_BIN): native/test_aesgcm.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_aesgcm.d native/test_aesgcm.cpp -o $@
 
 # macOS app bundle and distributable disk image.
 app: pipr
@@ -319,7 +233,7 @@ test-inputs:
 	python3 bench/create_test_inputs.py "$(INPUTS_DIR)"
 
 # Browser decoder build and Node based verification.
-web: web/build-wasm.sh $(WASM_DEPS)
+web: web/build-wasm.sh native/pipr_wasm.cpp
 	./web/build-wasm.sh
 
 test-web: pipr web
@@ -360,8 +274,8 @@ test-aesgcm: $(TEST_AESGCM_BIN) $(PORTABLE_BIN)
 	@echo "test-aesgcm: CryptoKit interoperability is unavailable on non-Darwin hosts"
 endif
 
-$(BUILD_DIR)/test_filters_asan: $(TEST_FILTER_DEPS) | $(BUILD_DIR)
-	$(CXX) $(ASAN_CXXFLAGS) native/test_filters.cpp -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_filters_asan: native/test_filters.cpp | $(BUILD_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_filters_asan.d native/test_filters.cpp -o $@ $(LDFLAGS)
 
 asan: $(BUILD_DIR)/test_filters_asan
 	$(BUILD_DIR)/test_filters_asan

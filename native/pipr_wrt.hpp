@@ -817,10 +817,18 @@ inline bool inverse(const uint8_t *in, size_t n, std::vector<uint8_t> &out, int 
     {
         bool seen[256] = {false};
         seen[C.ESC] = true;
-        if (seen[C.CAP]) return false; seen[C.CAP] = true;
-        if (seen[C.UPP]) return false; seen[C.UPP] = true;
-        if (C.space_join) { if (seen[C.NOSP]) return false; seen[C.NOSP] = true; }
-        for (int i = 0; i < C.K; ++i) { if (seen[C.codes[i]]) return false; seen[C.codes[i]] = true; }
+        if (seen[C.CAP]) return false;
+        seen[C.CAP] = true;
+        if (seen[C.UPP]) return false;
+        seen[C.UPP] = true;
+        if (C.space_join) {
+            if (seen[C.NOSP]) return false;
+            seen[C.NOSP] = true;
+        }
+        for (int i = 0; i < C.K; ++i) {
+            if (seen[C.codes[i]]) return false;
+            seen[C.codes[i]] = true;
+        }
     }
     C.build_types();
     uint32_t D = get32(p), CH = get32(p + 4), nch = get32(p + 8);

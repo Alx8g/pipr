@@ -3143,7 +3143,7 @@ private:
 
     const uint8_t *buf_;
     uint8_t *wout_ = nullptr;
-    [[maybe_unused]] uint32_t len_;
+    uint32_t len_;
     Params prm_;
     uint32_t f_;
     uint32_t pos_ = 0;

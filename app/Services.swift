@@ -3,8 +3,8 @@ import UniformTypeIdentifiers
 
 // MARK: - Finder Services provider
 //
-// The selectors below intentionally match the NSMessage strings documented in
-// IntegrationNotes.swift.  Services are submitted asynchronously to the app's
+// The selectors below intentionally match the NSMessage strings declared in
+// the app Info.plist.  Services are submitted asynchronously to the app's
 // normal work pipeline; these methods validate input and return immediately,
 // which avoids blocking the caller in Finder for the duration of compression.
 

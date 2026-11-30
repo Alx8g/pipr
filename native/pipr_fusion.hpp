@@ -1,8 +1,6 @@
-// pipr v2 FUSION — Dynamic Reversible Subword/Token Pre-Transform + CMTurbo-grade Context Mixing
-// Combines Track 2's proven byte-for-byte subword transform front-end with Track 3's
-// adaptive-learning-rate mixers, meta-mixing, adaptive APM, and cache-conscious CM ideas.
-// 100% general-purpose, zero-prior, self-contained, bit-exact symmetric encode/decode.
-// Built for Apple Silicon (ARM64 NEON), portable C++20.
+// Fusion context mixing codec used by pipr balanced and ultra backends.
+// Includes reversible subword transforms, adaptive mixers, neural lanes, and
+// symmetric encoding and decoding for the PIPR payload streams.
 
 #include <algorithm>
 #include <array>
@@ -13,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <new>
@@ -6315,6 +6312,7 @@ public:
     template <int ACTIVE_MODELS>
     inline void update(int bit, const int16_t *inputs, uint32_t nonzero_mask = 0xffffffffu) noexcept {
         static_assert(ACTIVE_MODELS > 0 && ACTIVE_MODELS <= NUM_MODELS && (ACTIVE_MODELS % 8) == 0);
+        (void)nonzero_mask;
 #if FUS_USE_ADAPTIVE_LR
         uint8_t &c = cnt_[cxt_];
         int32_t lr = (G_TAB.mixer_lr[c] * lr_percent_) / 100;
@@ -6425,7 +6423,7 @@ public:
     }
 
 private:
-    [[maybe_unused]] int lr_shift_;
+    int lr_shift_;
     int lr_percent_ = 100;
     bool use_rmsprop_ = true;
     int cxt_ = 0;
@@ -6610,7 +6608,7 @@ public:
     }
 
 private:
-    [[maybe_unused]] int rate_;
+    int rate_;
     int idx_ = 0;
     uint32_t last_a_ = 0;
     uint32_t last_b_ = 0;
@@ -7179,7 +7177,9 @@ struct PpmdBitTree {
 
     inline void add(uint8_t sym, double v) noexcept {
         const uint16_t *path = PPMD_PATHS.p[sym];
+#if defined(__clang__)
 #pragma unroll
+#endif
         for (int j = 0; j < 9; ++j) {
             const unsigned node = path[j];
             if (v != 0.0 && t[node] == 0.0) touched[ntouched++] = (uint16_t)node;
@@ -7442,7 +7442,9 @@ public:
         out.hash = h;
         out.tag = tag;
         out.valid = true;
+#if defined(__clang__)
 #pragma unroll
+#endif
         for (int w = 0; w < FUS_PPMD_WAYS; ++w) {
             if (r[w].tag == tag) {
                 out.row = r + w;
@@ -7453,7 +7455,9 @@ public:
         int first_empty = -1;
         int victim = 0;
         uint32_t weakest = UINT32_MAX;
+#if defined(__clang__)
 #pragma unroll
+#endif
         for (int w = 0; w < FUS_PPMD_WAYS; ++w) {
             if (r[w].tag == 0) {
                 if (first_empty < 0) first_empty = w;
@@ -8253,7 +8257,7 @@ private:
     uint32_t rows2_ = FUS_PPMD_ROWS2;
     uint32_t d2_rows_used_ = 0;
     uint32_t d2_next_victim_ = 0;
-    [[maybe_unused]] uint32_t pue_dense_phase_ = 0;
+    uint32_t pue_dense_phase_ = 0;
 
     alignas(64) DenseRawCount ct1_[256 * 512] = {};
     uint16_t total1_[256] = {};
@@ -8276,7 +8280,7 @@ private:
 #if FUS_PPMD_SECOND
     PpmdWeightAcc acc_hi_;
     PpmdBitTree tree_hi_;
-    [[maybe_unused]] uint64_t unif_excl_hi_[4] = {};
+    uint64_t unif_excl_hi_[4] = {};
 #endif
 #if FUS_PPMD_SEE
     std::vector<uint16_t> see_;
@@ -8284,7 +8288,7 @@ private:
     uint8_t see_sym_[8] = {};
     bool see_valid_[8] = {};
 #endif
-    [[maybe_unused]] uint64_t unif_excl_[4] = {};
+    uint64_t unif_excl_[4] = {};
     double coef2_ = 0.0;
     double coef1_ = 0.0;
     double coef0_ = 0.0;
@@ -13040,8 +13044,8 @@ private:
     uint64_t bh_[12] = {};
     bool ppmd_skip_ = false;
     int conf_bin_ = 0;
-    [[maybe_unused]] int conf_q12_ = 0;
-    [[maybe_unused]] int conf_sym_ = 0;
+    int conf_q12_ = 0;
+    int conf_sym_ = 0;
     inline uint32_t sse_key4_eff() const noexcept {
         return ((FUS_CONF_MODE & 4) != 0) ? (sse_key4_ ^ ((uint32_t)conf_bin_ << 12)) : sse_key4_;
     }
@@ -17214,52 +17218,6 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     return result;
 }
 
-#ifndef PIPR_EMBEDDED_LIB
-static int run_compress(const std::string &inpath, const std::string &outpath,
-                        int threads, int level, uint64_t block_size, uint64_t max_bytes,
-                        const XfmConfig &cfg, int seed_kb, SeedMode seed_mode, int nctr_mode,
-                        const NeuralLaneConfig &ncfg = NeuralLaneConfig()) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    uint64_t fsize = (uint64_t)fin.tellg();
-    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
-    fin.seekg(0);
-    std::vector<uint8_t> data((size_t)fsize);
-    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
-    fin.close();
-
-    CompressResult result = compress_buffer(data.data(), data.size(), threads, level, block_size,
-                                            cfg, seed_kb, seed_mode, nctr_mode, ncfg);
-    if (!result.ok) {
-        std::fprintf(stderr, "compression failed: %s\n", result.error.c_str());
-        return 1;
-    }
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!result.archive.empty()) {
-        fout.write((const char *)result.archive.data(), (std::streamsize)result.archive.size());
-    }
-    fout.close();
-
-    const double shrink = result.stream_size ? (double)result.raw_size / (double)result.stream_size : 1.0;
-    const uint64_t total_comp = result.compressed_size;
-    std::fprintf(stderr,
-        "COMPRESSED raw=%llu xfm=%llu (%.2fx) dict=%zu/%zuB(n1=%zu,n2=%zu,p2=%zu,mods=%d,esc=%d) "
-        "comp=%llu (%.4f bpb, %.2f%%) blocks=%u seed=%uKB mode=%u xfm_t=%.3fs tot_t=%.3fs (%.2f MB/s) [active=%d bits=%u nctr=%d members=%zu]\n",
-        (unsigned long long)result.raw_size, (unsigned long long)result.stream_size, shrink,
-        result.dict_comp_size, result.dict_raw_size, result.dict_n1, result.dict_n2,
-        result.dict_p2, result.dict_mods, (int)result.dict_has_esc,
-        (unsigned long long)total_comp,
-        result.raw_size ? 8.0 * total_comp / result.raw_size : 0.0,
-        result.raw_size ? 100.0 * total_comp / result.raw_size : 0.0,
-        result.blocks, result.seed_len / 1024u, result.seed_mode,
-        result.xfm_seconds, result.total_seconds,
-        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6,
-        (int)result.use_xfm, (unsigned)result.cm_bits, result.nctr_mode, result.nctr_members);
-    return 0;
-}
-#endif // PIPR_EMBEDDED_LIB
-
 static constexpr uint64_t CM_MAX_EXPANSION_RATIO = 65536;
 
 static inline uint64_t cm_archive_expansion_budget(size_t csize) noexcept {
@@ -17800,199 +17758,4 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
         return result;
     }
 }
-
-#ifndef PIPR_EMBEDDED_LIB
-static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    size_t csize = (size_t)fin.tellg();
-    fin.seekg(0);
-    std::vector<uint8_t> comp;
-    try {
-        comp.resize(csize);
-    } catch (const std::bad_alloc &) {
-        std::fprintf(stderr, "decompression memory limit reached\n");
-        return 1;
-    }
-    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
-    fin.close();
-
-    DecompressResult result = decompress_buffer(comp.data(), comp.size(), threads);
-    if (!result.ok) return 1;
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!result.data.empty()) fout.write((const char *)result.data.data(), (std::streamsize)result.data.size());
-    fout.close();
-
-    std::fprintf(stderr,
-        "DECOMPRESSED comp=%zu raw=%llu blocks=%u seed=%uKB mode=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        csize, (unsigned long long)result.raw_size, result.blocks, result.seed_len / 1024u,
-        result.seed_mode, result.workers, result.total_seconds,
-        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
-    return 0;
-}
-#endif // PIPR_EMBEDDED_LIB
-
 } // namespace pipr_fusion
-
-#ifndef PIPR_EMBEDDED_LIB
-static pipr_fusion::CodeOrder parse_order(const std::string &o) {
-    if (o == "freq") return pipr_fusion::CodeOrder::Freq;
-    if (o == "alpha") return pipr_fusion::CodeOrder::Alpha;
-    if (o == "suffix") return pipr_fusion::CodeOrder::Suffix;
-    if (o == "class_freq") return pipr_fusion::CodeOrder::ClassFreq;
-    if (o == "class_alpha") return pipr_fusion::CodeOrder::ClassAlpha;
-    if (o == "len_class_alpha") return pipr_fusion::CodeOrder::LenClassAlpha;
-    if (o == "class_len_alpha") return pipr_fusion::CodeOrder::ClassLenAlpha;
-    if (o == "trans_prev") return pipr_fusion::CodeOrder::TransPrev;
-    if (o == "trans_succ") return pipr_fusion::CodeOrder::TransSucc;
-    if (o == "trans_ctx") return pipr_fusion::CodeOrder::TransCtx;
-    if (o == "trans_chain") return pipr_fusion::CodeOrder::TransChain;
-    std::fprintf(stderr, "unknown order %s\n", o.c_str());
-    std::exit(1);
-}
-
-int main(int argc, char **argv) {
-    if (argc < 4) {
-        std::fprintf(stderr,
-            "Usage: %s c|d <in> <out> [--threads N] [--level 0|1|2|3] [--block-mb M] [--max-bytes B]\n"
-            "          [--seed-kb N] [--seed-mode stats|full] [--nctr-mode 1|2|3]\n"
-            "          [--neural off|mgu|delta|both|deep|ultra|max] [--neural-hidden H] [--neural-hidden2 H]\n"
-            "          [--neural-bptt K] [--neural-surp BITS] [--neural-lr LR] [--neural-head factored|full]\n"
-            "          [--xfm none|subword|subword_dual|subword_fold] [--order1 O] [--order2 O]\n"
-            "          [--max-p2 P] [--max-n2 N] [--min-freq1 F] [--min-freq2 F] [--min-save S]\n"
-            "          [--reclaim 0|1|2] [--brackets 0|1] [--cm-bits M] [--lr-shift L] [--apm-rate R]\n",
-            argv[0]);
-        return 1;
-    }
-    std::string mode = argv[1];
-    std::string inpath = argv[2];
-    std::string outpath = argv[3];
-    int threads = (int)std::thread::hardware_concurrency();
-    if (threads < 1) threads = 1;
-    int level = 0;
-    uint64_t block_size = 0;
-    uint64_t max_bytes = 0;
-    int seed_kb = -1;
-    pipr_fusion::SeedMode seed_mode = pipr_fusion::SeedMode::Full;
-    int nctr_mode = 2;
-    pipr_fusion::XfmConfig cfg;
-    NeuralLaneConfig ncfg;
-
-    for (int i = 4; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (a == "--level" && i + 1 < argc) level = std::atoi(argv[++i]);
-        else if (a == "--block-mb" && i + 1 < argc) block_size = (uint64_t)std::atoll(argv[++i]) * 1024ULL * 1024ULL;
-        else if (a == "--max-bytes" && i + 1 < argc) max_bytes = (uint64_t)std::atoll(argv[++i]);
-        else if (a == "--seed-kb" && i + 1 < argc) seed_kb = std::atoi(argv[++i]);
-        else if (a == "--nctr-mode" && i + 1 < argc) nctr_mode = std::atoi(argv[++i]);
-        else if (a == "--seed-mode" && i + 1 < argc) {
-            std::string sm = argv[++i];
-            if (sm == "stats") seed_mode = pipr_fusion::SeedMode::Stats;
-            else if (sm == "full") seed_mode = pipr_fusion::SeedMode::Full;
-            else { std::fprintf(stderr, "unknown seed mode %s\n", sm.c_str()); return 1; }
-        }
-        else if (a == "--xfm" && i + 1 < argc) {
-            std::string m = argv[++i];
-            if (m == "none") cfg.mode = pipr_fusion::XfmMode::None;
-            else if (m == "subword") cfg.mode = pipr_fusion::XfmMode::Subword;
-            else if (m == "subword_dual") cfg.mode = pipr_fusion::XfmMode::SubwordDual;
-            else if (m == "subword_fold") cfg.mode = pipr_fusion::XfmMode::SubwordFold;
-            else { std::fprintf(stderr, "unknown xfm %s\n", m.c_str()); return 1; }
-        } else if (a == "--order1" && i + 1 < argc) cfg.order1 = parse_order(argv[++i]);
-        else if (a == "--order2" && i + 1 < argc) cfg.order2 = parse_order(argv[++i]);
-        else if (a == "--max-mods" && i + 1 < argc) cfg.max_mods = std::atoi(argv[++i]);
-        else if (a == "--mod-disable" && i + 1 < argc) cfg.mod_disable = std::atoi(argv[++i]);
-        else if (a == "--max-p2" && i + 1 < argc) cfg.max_p2 = std::atoi(argv[++i]);
-        else if (a == "--max-n2" && i + 1 < argc) cfg.max_n2 = std::atoi(argv[++i]);
-        else if (a == "--min-freq1" && i + 1 < argc) cfg.min_freq1 = std::atoi(argv[++i]);
-        else if (a == "--min-freq2" && i + 1 < argc) cfg.min_freq2 = std::atoi(argv[++i]);
-        else if (a == "--min-save" && i + 1 < argc) cfg.min_save_2b = std::atoi(argv[++i]);
-        else if (a == "--cost1-mult" && i + 1 < argc) cfg.cost1_mult = std::atoi(argv[++i]);
-        else if (a == "--cost1-bias" && i + 1 < argc) cfg.cost1_bias = std::atoi(argv[++i]);
-        else if (a == "--cost2-mult" && i + 1 < argc) cfg.cost2_mult = std::atoi(argv[++i]);
-        else if (a == "--reclaim" && i + 1 < argc) cfg.reclaim_mode = std::atoi(argv[++i]);
-        else if (a == "--esc-reclaim" && i + 1 < argc) cfg.esc_reclaim = std::atoi(argv[++i]);
-        else if (a == "--reclaim-max" && i + 1 < argc) cfg.reclaim_max = std::atoi(argv[++i]);
-        else if (a == "--reclaim-cap" && i + 1 < argc) cfg.reclaim_cap = std::atoi(argv[++i]);
-        else if (a == "--brackets" && i + 1 < argc) cfg.merge_brackets = (std::atoi(argv[++i]) != 0);
-        else if (a == "--phrase-mode" && i + 1 < argc) cfg.phrase_mode = std::atoi(argv[++i]);
-        else if (a == "--phrase-min" && i + 1 < argc) cfg.phrase_min = std::atoi(argv[++i]);
-        else if (a == "--phrase-max" && i + 1 < argc) cfg.phrase_max = std::atoi(argv[++i]);
-        else if (a == "--phrase-max1" && i + 1 < argc) cfg.phrase_max1 = std::atoi(argv[++i]);
-        else if (a == "--phrase-len" && i + 1 < argc) cfg.phrase_len = std::atoi(argv[++i]);
-        else if (a == "--phrase-score" && i + 1 < argc) cfg.phrase_score = std::atoi(argv[++i]);
-        else if (a == "--phrase-shape" && i + 1 < argc) cfg.phrase_shape = std::atoi(argv[++i]);
-        else if (a == "--cm-bits" && i + 1 < argc) cfg.cm_bits = (uint16_t)std::atoi(argv[++i]);
-        else if (a == "--lr-shift" && i + 1 < argc) cfg.lr_shift = std::atoi(argv[++i]);
-        else if (a == "--apm-rate" && i + 1 < argc) cfg.apm_rate = std::atoi(argv[++i]);
-        else if (a == "--neural" && i + 1 < argc) {
-            std::string m = argv[++i];
-            auto deep_common = [&]() {
-                ncfg.mode = 12; // deep + ngram embeddings
-                ncfg.hidden = 64; ncfg.hidden2 = 64; ncfg.dim = 16; ncfg.dim2 = 16;
-                ncfg.bptt = 32; ncfg.surp_q4 = 4; ncfg.lr_x1000 = 6; ncfg.flags = 0xc7;
-                ncfg.deep_core = 1 | 2 | (2 << 2); // coupled-cell LSTM, output embeddings, OE LR x2
-                ncfg.deep_head = 1; ncfg.deep_embdim = 16; ncfg.deep_flags = 5;
-                ncfg.deep_lr1 = 92; ncfg.deep_lr2 = 108;
-            };
-            if (m == "off") ncfg.mode = 0;
-            else if (m == "mgu") ncfg.mode = 1;
-            else if (m == "delta") ncfg.mode = 2;
-            else if (m == "both") ncfg.mode = 3;
-            else if (m == "deep") deep_common();
-            else if (m == "ultra") {
-                deep_common();
-                ncfg.hidden2 = 32; ncfg.bptt = 24; ncfg.deep_head = 1;
-            }
-            else if (m == "max") {
-                deep_common();
-                ncfg.hidden = 128; ncfg.hidden2 = 64; ncfg.bptt = 32; ncfg.deep_head = 1;
-                ncfg.deep_embdim = 32;
-            }
-            else { std::fprintf(stderr, "unknown neural mode %s\n", m.c_str()); return 1; }
-        }
-        else if (a == "--neural-hidden" && i + 1 < argc) ncfg.hidden = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-hidden2" && i + 1 < argc) ncfg.hidden2 = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-dim" && i + 1 < argc) ncfg.dim = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-dim2" && i + 1 < argc) ncfg.dim2 = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-bptt" && i + 1 < argc) ncfg.bptt = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-surp" && i + 1 < argc) ncfg.surp_q4 = (uint8_t)std::clamp((int)std::llround(std::atof(argv[++i]) * 4.0), 0, 255);
-        else if (a == "--neural-lr" && i + 1 < argc) ncfg.lr_x1000 = (uint8_t)std::clamp((int)std::llround(std::atof(argv[++i]) * 1000.0), 1, 255);
-        else if (a == "--neural-flags" && i + 1 < argc) ncfg.flags = (uint8_t)std::strtoul(argv[++i], nullptr, 0);
-        else if (a == "--neural-deep-flags" && i + 1 < argc) ncfg.deep_flags = (uint8_t)std::strtoul(argv[++i], nullptr, 0);
-        else if (a == "--neural-embdim" && i + 1 < argc) ncfg.deep_embdim = (uint8_t)std::atoi(argv[++i]);
-        else if (a == "--neural-head" && i + 1 < argc) {
-            std::string hm = argv[++i];
-            if (hm == "factored") ncfg.deep_head = 0;
-            else if (hm == "full") ncfg.deep_head = 1;
-            else { std::fprintf(stderr, "unknown neural head %s\n", hm.c_str()); return 1; }
-        }
-        else if (a == "--neural-core" && i + 1 < argc) {
-            std::string cm = argv[++i];
-            if (cm == "mgu") ncfg.deep_core &= (uint8_t)~1;
-            else if (cm == "lstm") ncfg.deep_core |= 1;
-            else { std::fprintf(stderr, "unknown neural core %s\n", cm.c_str()); return 1; }
-        }
-        else if (a == "--neural-outemb") ncfg.deep_core |= 2;
-        else if (a == "--neural-noaux") ncfg.deep_core |= 16;
-        else if (a == "--neural-oelr" && i + 1 < argc) {
-            int om = std::clamp(std::atoi(argv[++i]), 0, 3);
-            ncfg.deep_core = (uint8_t)((ncfg.deep_core & ~12) | (om << 2));
-        }
-        else if (a == "--neural-lr1" && i + 1 < argc) ncfg.deep_lr1 = (uint8_t)std::clamp(std::atoi(argv[++i]), 1, 255);
-        else if (a == "--neural-lr2" && i + 1 < argc) ncfg.deep_lr2 = (uint8_t)std::clamp(std::atoi(argv[++i]), 1, 255);
-    }
-    if (mode == "c") {
-        if (nctr_mode < 1 || nctr_mode > 5) {
-            std::fprintf(stderr, "unsupported NCTR mode %d (expected 1..5)\n", nctr_mode);
-            return 1;
-        }
-        return pipr_fusion::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg, seed_kb, seed_mode, nctr_mode, ncfg);
-    }
-    if (mode == "d") return pipr_fusion::run_decompress(inpath, outpath, threads);
-    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
-    return 1;
-}
-#endif // PIPR_EMBEDDED_LIB

@@ -1,6 +1,6 @@
-// pipr v2 R&D Track 2 — Dynamic Reversible Subword/Token Pre-Transform + Context Mixing
-// 100% general-purpose, zero-prior, self-contained, bit-exact symmetric encode/decode.
-// Built for Apple Silicon (ARM64 NEON), portable C++20.
+// FastCM codec used by pipr turbo backend.
+// Combines reversible subword transforms with compact context mixing and
+// symmetric encoding and decoding for FastCM payload streams.
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -859,7 +858,9 @@ public:
         Probe out;
         out.tag = tag;
         out.valid = true;
+#if defined(__clang__)
 #pragma unroll
+#endif
         for (int w = 0; w < WAYS; ++w) {
             if (r[w].tag == tag) {
                 out.row = r + w;
@@ -870,7 +871,9 @@ public:
         int first_empty = -1;
         int victim = 0;
         uint32_t weakest = UINT32_MAX;
+#if defined(__clang__)
 #pragma unroll
+#endif
         for (int w = 0; w < WAYS; ++w) {
             if (r[w].tag == 0) {
                 if (first_empty < 0) first_empty = w;
@@ -6584,7 +6587,7 @@ static bool compress_memory_impl(const std::vector<uint8_t> &data,
                                  bool verbose) {
     uint64_t fsize = (uint64_t)data.size();
     if (fsize >= PIPR_FASTCM_MAX_DECODE_BYTES) {
-        std::fprintf(stderr, "input exceeds exp_fastcm decode limit\n");
+        std::fprintf(stderr, "input exceeds FastCM decode limit\n");
         return false;
     }
 
@@ -7153,107 +7156,4 @@ inline bool decompress_memory(const uint8_t *in, size_t in_len, int threads,
         return false;
     }
 }
-
-#ifndef PIPR_EMBEDDED_LIB
-static int run_compress(const std::string &inpath, const std::string &outpath,
-                        int threads, int level, uint64_t block_size, uint64_t max_bytes,
-                        const XfmConfig &cfg) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    uint64_t fsize = (uint64_t)fin.tellg();
-    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
-    fin.seekg(0);
-    std::vector<uint8_t> data(fsize);
-    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
-    fin.close();
-    CompressResult res;
-    if (!compress_memory_impl(data, threads, level, block_size, cfg, res, true)) return 1;
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!res.data.empty()) fout.write((const char *)res.data.data(), (std::streamsize)res.data.size());
-    return fout ? 0 : 1;
-}
-
-static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    size_t csize = (size_t)fin.tellg();
-    fin.seekg(0);
-    std::vector<uint8_t> comp(csize);
-    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
-    fin.close();
-    DecompressResult res;
-    if (!decompress_memory_impl(comp, threads, res, true)) return 1;
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!res.data.empty()) fout.write((const char *)res.data.data(), (std::streamsize)res.data.size());
-    return fout ? 0 : 1;
-}
-#endif // PIPR_EMBEDDED_LIB
-
 } // namespace pipr_fastcm
-
-#ifndef PIPR_EMBEDDED_LIB
-static pipr_fastcm::CodeOrder parse_order(const std::string &o) {
-    if (o == "freq") return pipr_fastcm::CodeOrder::Freq;
-    if (o == "alpha") return pipr_fastcm::CodeOrder::Alpha;
-    if (o == "suffix") return pipr_fastcm::CodeOrder::Suffix;
-    if (o == "class_freq") return pipr_fastcm::CodeOrder::ClassFreq;
-    if (o == "class_alpha") return pipr_fastcm::CodeOrder::ClassAlpha;
-    std::fprintf(stderr, "unknown order %s\n", o.c_str());
-    std::exit(1);
-}
-
-int main(int argc, char **argv) {
-    if (argc < 4) {
-        std::fprintf(stderr,
-            "Usage: %s c|d <in> <out> [--threads N] [--level 0|1|2] [--block-mb M] [--max-bytes B]\n"
-            "          [--xfm none|subword|subword_dual|subword_fold] [--order1 O] [--order2 O]\n"
-            "          [--max-p2 P] [--max-n2 N] [--min-freq1 F] [--min-freq2 F] [--min-save S]\n"
-            "          [--reclaim 0|1|2] [--brackets 0|1] [--cm-bits M] [--lr-shift L] [--apm-rate R]\n",
-            argv[0]);
-        return 1;
-    }
-    std::string mode = argv[1];
-    std::string inpath = argv[2];
-    std::string outpath = argv[3];
-    int threads = (int)std::thread::hardware_concurrency();
-    if (threads < 1) threads = 1;
-    int level = 2 | pipr_fastcm::TWO_SPEED_LEVEL_FLAG;
-    uint64_t block_size = 0;
-    uint64_t max_bytes = 0;
-    pipr_fastcm::XfmConfig cfg;
-
-    for (int i = 4; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (a == "--level" && i + 1 < argc) level = std::atoi(argv[++i]);
-        else if (a == "--block-mb" && i + 1 < argc) block_size = (uint64_t)std::atoll(argv[++i]) * 1024ULL * 1024ULL;
-        else if (a == "--max-bytes" && i + 1 < argc) max_bytes = (uint64_t)std::atoll(argv[++i]);
-        else if (a == "--xfm" && i + 1 < argc) {
-            std::string m = argv[++i];
-            if (m == "none") cfg.mode = pipr_fastcm::XfmMode::None;
-            else if (m == "subword") cfg.mode = pipr_fastcm::XfmMode::Subword;
-            else if (m == "subword_dual") cfg.mode = pipr_fastcm::XfmMode::SubwordDual;
-            else if (m == "subword_fold") cfg.mode = pipr_fastcm::XfmMode::SubwordFold;
-            else { std::fprintf(stderr, "unknown xfm %s\n", m.c_str()); return 1; }
-        } else if (a == "--order1" && i + 1 < argc) cfg.order1 = parse_order(argv[++i]);
-        else if (a == "--order2" && i + 1 < argc) cfg.order2 = parse_order(argv[++i]);
-        else if (a == "--max-mods" && i + 1 < argc) cfg.max_mods = std::atoi(argv[++i]);
-        else if (a == "--max-p2" && i + 1 < argc) cfg.max_p2 = std::atoi(argv[++i]);
-        else if (a == "--max-n2" && i + 1 < argc) cfg.max_n2 = std::atoi(argv[++i]);
-        else if (a == "--min-freq1" && i + 1 < argc) cfg.min_freq1 = std::atoi(argv[++i]);
-        else if (a == "--min-freq2" && i + 1 < argc) cfg.min_freq2 = std::atoi(argv[++i]);
-        else if (a == "--min-save" && i + 1 < argc) cfg.min_save_2b = std::atoi(argv[++i]);
-        else if (a == "--reclaim" && i + 1 < argc) cfg.reclaim_mode = std::atoi(argv[++i]);
-        else if (a == "--brackets" && i + 1 < argc) cfg.merge_brackets = (std::atoi(argv[++i]) != 0);
-        else if (a == "--cm-bits" && i + 1 < argc) cfg.cm_bits = (uint16_t)std::atoi(argv[++i]);
-        else if (a == "--lr-shift" && i + 1 < argc) cfg.lr_shift = std::atoi(argv[++i]);
-        else if (a == "--apm-rate" && i + 1 < argc) cfg.apm_rate = std::atoi(argv[++i]);
-    }
-    if (mode == "c") return pipr_fastcm::run_compress(inpath, outpath, threads, level, block_size, max_bytes, cfg);
-    if (mode == "d") return pipr_fastcm::run_decompress(inpath, outpath, threads);
-    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
-    return 1;
-}
-#endif // PIPR_EMBEDDED_LIB

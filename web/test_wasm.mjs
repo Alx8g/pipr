@@ -11,9 +11,8 @@ import { compressFastBytes } from './worker.js';
 import { createPiprArchive, recipientNote } from './pipr_creator.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const piprCandidates = [path.join(repo, 'pipr'), '/Users/alex/pipr/pipr'];
-const pipr = piprCandidates.find((p) => fs.existsSync(p));
-assert.ok(pipr, 'pipr binary not found');
+const pipr = path.join(repo, 'pipr');
+assert.ok(fs.existsSync(pipr), 'pipr binary not found');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pipr-wasm-test-'));
 const modulePromise = createPiprDecoder();

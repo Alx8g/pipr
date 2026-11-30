@@ -28,7 +28,7 @@ final class PiprAppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Open URLs/files
 
     /// Modern LaunchServices entry point.  Non-file URLs are deliberately
-    /// ignored: no custom URL scheme is registered by this prototype.
+    /// ignored: no custom URL scheme is registered by this app.
     func application(_ application: NSApplication, open urls: [URL]) {
         routeOpenURLs(urls)
     }

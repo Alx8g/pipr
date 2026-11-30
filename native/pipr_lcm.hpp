@@ -1026,6 +1026,7 @@ struct Lane {
         }
         if (mlen && !readable(mptr)) { mlen = 0; fwlen = 0; }
     }
+#if LCM_MM2
     void match2_update(uint8_t c) {
         if (mlen2) {
             if (buf[mptr2] == c) { if (mlen2 < 65535) ++mlen2; ++mptr2; }
@@ -1047,6 +1048,7 @@ struct Lane {
         }
         if (mlen2 && !readable(mptr2)) mlen2 = 0;
     }
+#endif
 
     // Adaptive confirmed-match gate.  The probability is lane-private state,
     // updated only when a match is long enough to be eligible, so encoder and
@@ -1474,7 +1476,9 @@ struct Lane {
             return;
         }
         fetch(nk);
+#if defined(__clang__)
 #pragma clang loop unroll(full)
+#endif
         for (int bp = 0, j = 1; bp < 4; ++bp) {
             j = (j << 1) | code_bit(bp, j);
             if constexpr (!Coder::kKnowsInput) {
@@ -1492,7 +1496,9 @@ struct Lane {
         if constexpr (!Coder::kKnowsInput) make_keys(*sh, pnshift, h, 16u + (c0 & 15), k1);
         fetch(k1);
         // decoder: hashes and keys of both next-byte candidates (made at bit 7)
+#if defined(__clang__)
 #pragma clang loop unroll(full)
+#endif
         for (int bp = 4, j = 1; bp < 8; ++bp) {
             j = (j << 1) | code_bit(bp, j);
             if constexpr (!Coder::kKnowsInput) {

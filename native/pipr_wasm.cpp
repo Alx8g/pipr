@@ -27,10 +27,9 @@
 #include "pipr_wrt.hpp"
 #include "pipr_solid.hpp"
 
-#define PIPR_EMBEDDED_LIB 1
-#include "exp_fusion.cpp"
-#include "exp_lzpfinal.cpp"
-#include "exp_fastcm.cpp"
+#include "pipr_fusion.hpp"
+#include "pipr_lzp.hpp"
+#include "pipr_fastcm.hpp"
 #include "pipr_pcm.hpp"
 #include "pipr_hutter.hpp"
 #include "pipr_lcm.hpp"

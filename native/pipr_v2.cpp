@@ -1,11 +1,9 @@
-// pipr v2 -- unified zero-dependency lossless archiver.
+// pipr v2: unified lossless archiver.
 //
-// One binary wraps the fast NCTR-Deflate/LZP engine (exp_lzpfinal.cpp), the
-// deep NCTR-X/context-mixing engine (exp_fusion.cpp), reversible content
-// filters, and solid multi-file directory archives in the self-describing
-// PPR2 container.  The implementation is deliberately library-first: the two
-// engine sources are included directly with PIPR_EMBEDDED_LIB so future engine
-// improvements are inherited immediately without source duplication.
+// One binary wraps the fast LZP engine, the Fusion context mixing engines,
+// reversible content filters, and solid multi-file directory archives in the
+// self-describing PPR2 container. Codec implementations are included directly
+// so the native CLI and WebAssembly decoder use the same bitstream logic.
 //
 // PPR2 header (all multi-byte integers little-endian):
 //   0   4   magic "PPR2"
@@ -59,10 +57,9 @@
 #endif
 #include "pipr_crypt.hpp"
 
-#define PIPR_EMBEDDED_LIB 1
-#include "exp_fusion.cpp"
-#include "exp_lzpfinal.cpp"
-#include "exp_fastcm.cpp"
+#include "pipr_fusion.hpp"
+#include "pipr_lzp.hpp"
+#include "pipr_fastcm.hpp"
 #include "pipr_pcm.hpp"
 #include "pipr_hutter.hpp"
 #include "pipr_lcm.hpp"
@@ -1960,21 +1957,12 @@ inline void usage(const char *argv0) {
         "\n"
         "Compression modes:\n"
         "  -1, --mode fast       fast engine: minimum latency (default)\n"
-        "      --mode auto        automatic expert routing\n"
+        "      --mode auto        automatic routing\n"
         "      --mode smallest    maximum practical compression\n"
-        "  -2, --mode balanced   NCTR-X + deep context-mixing engine\n"
-        "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"
-        "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
-        "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
-        "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
-        "  -6, --mode hutter     word transform + 8 parallel context-mixing lanes (large text)\n"
-        "      --mode swift      lockstep context mixing: one shared model, 8 parallel lanes\n"
-        "      --mode cmx        compact symmetric CM (balanced pipeline, far fewer instructions)\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
         "      --no-filter       disable reversible executable/media/base64 filters\n"
-        "      --neural          legacy accepted flag (ultra/max enable neural automatically)\n"
         "  -c, --stdout          write archive/output bytes to stdout (same as output '-')\n"
         "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
         "      --unique          choose a non-conflicting default extraction output name\n"
@@ -2007,6 +1995,8 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         }
         return argv[++i];
     };
+    // Research backends remain accepted for regression fixtures and existing
+    // scripts, while the product help advertises only fast, auto, and smallest.
     if (a == "-1" || a == "--fast") opt.mode = Mode::Fast;
     else if (a == "--auto" || a == "--automatic") opt.mode = Mode::Auto;
     else if (a == "--smallest" || a == "--small" || a == "--best") opt.mode = Mode::Smallest;
