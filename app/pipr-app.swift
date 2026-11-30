@@ -770,7 +770,7 @@ struct ContentView: View {
     }
 
     private func copyRecipientNote(_ outputURL: URL) {
-        var note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alexafoot911-web.github.io/pipr/"
+        var note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/"
         if encryptedArchive(outputURL) {
             note += " It is password protected. Use the password I sent separately."
         }
