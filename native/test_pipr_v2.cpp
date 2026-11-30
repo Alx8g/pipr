@@ -1308,8 +1308,11 @@ static void run_encrypted_container_tests(const fs::path &pipr, const fs::path &
     const std::string base = pipr_cmd(pipr);
     const std::string pass = "printf 'correct horse\\n' | ";
     const std::string wrong = "printf 'wrong horse\\n' | ";
-    CmdResult c = run_cmd(pass + base + " c -q --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(archive) + " 2>&1");
+    CmdResult c = run_cmd(pass + base + " c --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(archive) + " 2>&1");
     expect(c.rc == 0, "encrypted-compress" + (c.rc == 0 ? "" : (":" + c.output)));
+    const std::string encrypted_note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/ It is password protected. Use the password I sent separately.";
+    expect(contains(c.output, "recipient note (copy the next line):") && contains(c.output, "\n" + encrypted_note + "\n"),
+           "encrypted-recipient-note-printed");
     std::vector<uint8_t> encrypted;
     expect(read_bytes(archive, encrypted) && encrypted.size() > 64 && std::memcmp(encrypted.data(), "PPRX", 4) == 0,
            "encrypted-container-magic");
@@ -3154,6 +3157,19 @@ int main(int argc, char **argv) {
     expect(bidi_c.rc == 0 && bidi_info.rc == 0 &&
                contains(bidi_info.output, "name=evil\\u202ename.bin"),
            "cli-info-escapes-bidi-controls-in-stored-name");
+
+    const fs::path note_arc = cli / "recipient.pipr";
+    CmdResult note_c = run_cmd_redirected(
+        pipr_cmd(pipr) + " c --mode fast " + shell_quote(pipe_in) + " " + shell_quote(note_arc),
+        fs::path(), cli / "recipient-note.stdout", cli / "recipient-note.stderr");
+    std::string note_err;
+    const std::string recipient_note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/";
+    expect(note_c.rc == 0 && path_size(cli / "recipient-note.stdout") == 0 &&
+               read_text_file(cli / "recipient-note.stderr", note_err) &&
+               contains(note_err, "recipient note (copy the next line):") &&
+               contains(note_err, "\n" + recipient_note + "\n") &&
+               !contains(note_err, "password I sent separately"),
+           "cli-recipient-note-printed");
 
     const fs::path quiet_arc = cli / "quiet.pipr";
     CmdResult quiet_c = run_cmd_redirected(
