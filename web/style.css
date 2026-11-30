@@ -106,7 +106,7 @@ button { touch-action: manipulation; }
 
 .archive-list { display: none; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 .has-files .archive-list { display: block; }
-.archive { padding: 24px 0; border-top: 1px solid var(--line); text-align: center; }
+.archive { position: relative; padding: 24px 0; border-top: 1px solid var(--line); text-align: center; }
 .archive:first-child { padding-top: 0; border-top: 0; }
 .archive-top { margin-top: 8px; }
 .archive-name { margin: 0; overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
