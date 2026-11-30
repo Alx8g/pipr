@@ -994,10 +994,11 @@ inline bool inspect_entry(struct archive_entry *entry, const CentralRecord &cent
         }
     }
 
-    const mode_t central_permissions = (mode_t)(central.external_attributes >> 16) & 0777;
-    const mode_t archive_permissions =
-        warning_induced_directory_type ? central_permissions : archive_entry_perm(entry);
-    info.permissions = sanitized_permissions(archive_permissions, info.directory);
+    const bool unix_like_creator = central.creator_system == 3 || central.creator_system == 16 || central.creator_system == 19;
+    const mode_t central_mode = (mode_t)(central.external_attributes >> 16);
+    const mode_t central_permissions = unix_like_creator ? (central_mode & 0777) : 0;
+    info.permissions = sanitized_permissions(central_permissions, info.directory);
+    if (!unix_like_creator && central_mode == 0 && (central.external_attributes & 0x1) != 0) info.permissions &= ~0222;
 
     info.has_mtime = false;
     if (archive_entry_mtime_is_set(entry) != 0) {
