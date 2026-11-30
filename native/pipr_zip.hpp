@@ -995,9 +995,7 @@ inline bool inspect_entry(struct archive_entry *entry, const CentralRecord &cent
     }
 
     const mode_t central_permissions = (mode_t)(central.external_attributes >> 16) & 0777;
-    const mode_t archive_permissions =
-        warning_induced_directory_type ? central_permissions : archive_entry_perm(entry);
-    info.permissions = sanitized_permissions(archive_permissions, info.directory);
+    info.permissions = sanitized_permissions(central_permissions, info.directory);
 
     info.has_mtime = false;
     if (archive_entry_mtime_is_set(entry) != 0) {
