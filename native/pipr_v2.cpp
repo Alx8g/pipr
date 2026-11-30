@@ -1908,6 +1908,16 @@ inline void print_compress_summary(const CompressStats &st, const std::string &o
     std::fprintf(stderr, "  integrity=SHA-256+CRC-32\n");
 }
 
+inline std::string recipient_note(bool encrypted) {
+    std::string note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/";
+    if (encrypted) note += " It is password protected. Use the password I sent separately.";
+    return note;
+}
+
+inline void print_recipient_note(bool encrypted) {
+    std::fprintf(stderr, "  recipient note (copy the next line):\n%s\n", recipient_note(encrypted).c_str());
+}
+
 inline void print_decode_summary(const DecodedArchive &dec, uint64_t archive_size, const char *verb) {
     const double ratio = dec.info.raw_size ? 100.0 * (double)archive_size / (double)dec.info.raw_size : 0.0;
     const double bpb = dec.info.raw_size ? 8.0 * (double)archive_size / (double)dec.info.raw_size : 0.0;
@@ -2478,7 +2488,10 @@ inline int cmd_compress(int argc, char **argv) {
     report_machine_result(opt.json_output, "compress",
                           output_stdout ? std::vector<std::string>() : std::vector<std::string>{output},
                           input_original_bytes, archive.size(), st.seconds);
-    if (!opt.quiet) print_compress_summary(st, output_stdout ? "<stdout>" : output);
+    if (!opt.quiet) {
+        print_compress_summary(st, output_stdout ? "<stdout>" : output);
+        print_recipient_note(opt.encrypt);
+    }
     return 0;
 }
 
