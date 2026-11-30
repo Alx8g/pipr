@@ -875,10 +875,7 @@ inline bool read_next_header(ArchiveReader &reader, struct archive_entry *&entry
 inline mode_t sanitized_permissions(mode_t archive_permissions, bool directory) {
     mode_t permissions = archive_permissions & 0777;
     permissions &= 0755;  // Never restore group/other write, setuid, setgid, or sticky.
-    if (directory) {
-        permissions |= (permissions & 0444) >> 2;
-        if ((permissions & 0200) != 0) permissions |= 0100;
-    }
+    if (directory && (permissions & 0600) != 0) permissions |= 0100;
     if (permissions == 0) permissions = directory ? 0755 : 0644;
     return permissions;
 }
