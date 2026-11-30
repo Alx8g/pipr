@@ -521,11 +521,18 @@ function startCreate(item) {
   creator.meta = null;
   activeCreate = item;
   updateItem(item);
+  const workerFiles = creator.files.map((file) => ({
+    source: file,
+    path: file.webkitRelativePath || file.name,
+    name: file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+  }));
   try {
     instance.postMessage({
       type: 'createArchive',
       jobId: item.id,
-      files: creator.files,
+      files: workerFiles,
       password,
     });
     creator.password = '';
