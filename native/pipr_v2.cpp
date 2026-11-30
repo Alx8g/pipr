@@ -76,6 +76,14 @@ static constexpr size_t HEADER_SIZE = 78;
 static constexpr uint8_t FORMAT_VERSION = 1;
 static constexpr uint8_t FORMAT_VERSION_LANES = 2;
 static constexpr uint8_t FORMAT_VERSION_NAMES = 3;
+
+#ifndef PIPR_VERSION
+#define PIPR_VERSION "0.1.0"
+#endif
+#ifndef PIPR_COMMIT
+#define PIPR_COMMIT "unknown"
+#endif
+
 static constexpr uint8_t FLAG_SOLID = 1u << 0;
 static constexpr uint8_t FLAG_FILTERS = 1u << 1;
 static constexpr uint8_t FLAG_STORE_LANE = 1u << 4;
@@ -1928,6 +1936,14 @@ struct CliOptions {
     bool help = false;
 };
 
+inline void print_version() {
+    std::printf("pipr %s\n", PIPR_VERSION);
+    std::printf("commit: %s\n", PIPR_COMMIT);
+    std::printf("formats: PPR2 %u,%u,%u; PSLD 1,2; PPRX %u\n",
+                (unsigned)FORMAT_VERSION, (unsigned)FORMAT_VERSION_LANES,
+                (unsigned)FORMAT_VERSION_NAMES, (unsigned)pipr_crypt::kVersion);
+}
+
 inline void usage(const char *argv0) {
     std::printf(
         "pipr -- Pied Piper unified lossless archiver\n"
@@ -1940,6 +1956,7 @@ inline void usage(const char *argv0) {
         "  %s tozip [options] <archive.pipr> [output.zip]\n"
         "  %s l|list|info <archive.pipr>\n"
         "  %s t [options] <archive.pipr>\n"
+        "  %s --version\n"
         "\n"
         "Compression modes:\n"
         "  -1, --mode fast       fast engine: minimum latency (default)\n"
@@ -1976,7 +1993,7 @@ inline void usage(const char *argv0) {
         "auto-selects backend, solid/single extraction, inverse filters, and verifies\n"
         "SHA-256 + CRC-32.  An output name ending in .zip creates a ZIP32 archive;\n"
         "ZIP output uses deflate and maps fast/auto/smallest to speed/size presets.\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
@@ -3086,6 +3103,10 @@ int main(int argc, char **argv) {
         const std::string cmd = argv[1];
         if (cmd == "-h" || cmd == "--help" || cmd == "help") {
             pipr_product::usage(argv[0]);
+            return 0;
+        }
+        if (cmd == "--version" || cmd == "version") {
+            pipr_product::print_version();
             return 0;
         }
         if (cmd == "c") return pipr_product::cmd_compress(argc, argv);

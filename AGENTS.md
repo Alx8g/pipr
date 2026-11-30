@@ -10,7 +10,7 @@
 - Main package build: `make dmg`
 - Native verification: `make test` and `make test-aesgcm`
 - Web verification: `make test-web` when Node and Emscripten are available
-- Important artifacts: `pipr`, `build/pipr.app`, `build/pipr-mvp.dmg`
+- Important artifacts: `pipr`, `build/pipr.app`, `build/pipr-macos-arm64.dmg`
 - Stable test baseline before current prototype work: commit `c5a4bf3`, integration suite `246/246` passing.
 - Product decision: preserve compression speed even when the DMG is slightly above 1 MB. Do not use globally slower size optimization merely to cross that threshold.
 - Product decision: keep progress inside the existing squircle. Do not add menu bar or Dock progress chrome.

@@ -2157,7 +2157,8 @@ static void test_gif_filter() {
         CHECK(pipr_filters::invert(r.data,r.metadata,out)&&out==v,"hostile gif mutation roundtrip");
     }
     std::vector<uint8_t> payload;
-    for(uint64_t x:{1ull,uint64_t(1)<<32,0ull,0ull,1ull,0ull,0ull})pipr_filters::detail::put_uvar(payload,x);
+    const uint64_t gif_bomb_shape[] = {1ull, uint64_t(1) << 32, 0ull, 0ull, 1ull, 0ull, 0ull};
+    for (uint64_t x : gif_bomb_shape) pipr_filters::detail::put_uvar(payload, x);
     const std::vector<uint8_t> meta=pipr_filters::detail::make_envelope(uint64_t(1)<<32,{{pipr_filters::detail::OP_GIF,payload}});
     const auto t0=std::chrono::steady_clock::now();
     const bool ok=pipr_filters::invert(nullptr,0,meta.data(),meta.size(),out);

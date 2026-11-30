@@ -2136,9 +2136,9 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     // entry round-trips byte-exactly.
     {
         std::vector<uint8_t> z = build_hostile_zip({
-            zent("root/", {}, (0o040755u << 16)),
-            zent("root/a.txt", {'a', 'l', 'p', 'h', 'a', '\n'}, (0o100644u << 16)),
-            zent("root/sub/b.txt", {'b', 'e', 't', 'a', '\n'}, (0o100644u << 16)),
+            zent("root/", {}, (040755u << 16)),
+            zent("root/a.txt", {'a', 'l', 'p', 'h', 'a', '\n'}, (0100644u << 16)),
+            zent("root/sub/b.txt", {'b', 'e', 't', 'a', '\n'}, (0100644u << 16)),
         });
         const fs::path zpath = dir / "positive.zip";
         write_bytes(zpath, z);
@@ -2150,13 +2150,67 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
                "zip-positive-roundtrip");
     }
 
+    // A UTF-8 directory marked only by a trailing slash remains valid in the C
+    // locale even when libarchive reports its pathname conversion warning.
+    {
+        const std::string unicode_dir = "root/\xc3\xbc/";
+        HostileZipEntry directory = zent(unicode_dir, {});
+        directory.flags = 1u << 11;
+        HostileZipEntry file = zent(unicode_dir + "file.txt", {'x'});
+        file.flags = 1u << 11;
+        const std::string private_dir = unicode_dir + "priv\xc3\xa9/";
+        HostileZipEntry private_directory = zent(private_dir, {}, 0700u << 16);
+        private_directory.flags = 1u << 11;
+        HostileZipEntry private_file = zent(private_dir + "secret.txt", {'s'});
+        private_file.flags = 1u << 11;
+        const std::string regular_typed_dir = unicode_dir + "regular\xc3\xa9/";
+        HostileZipEntry regular_typed_directory = zent(regular_typed_dir, {}, 0100600u << 16);
+        regular_typed_directory.flags = 1u << 11;
+        HostileZipEntry regular_typed_file = zent(regular_typed_dir + "file.txt", {'r'});
+        regular_typed_file.flags = 1u << 11;
+        std::vector<uint8_t> z = build_hostile_zip({directory, file, private_directory, private_file,
+                                                    regular_typed_directory, regular_typed_file});
+        const fs::path zpath = dir / "unicode-dir-locale.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "unicode_dir_locale_out";
+        const std::string base = "LC_ALL=C " + pipr_cmd(pipr) + " ";
+        CmdResult tst = run_cmd(base + "t -q " + shell_quote(zpath));
+        CmdResult ex = run_cmd(base + "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        std::vector<uint8_t> payload;
+        struct stat directory_stat {};
+        struct stat private_stat {};
+        struct stat regular_typed_stat {};
+        const bool stat_ok = ::stat((outdir / "\xc3\xbc").c_str(), &directory_stat) == 0;
+        const bool private_stat_ok = ::stat((outdir / "\xc3\xbc" / "priv\xc3\xa9").c_str(), &private_stat) == 0;
+        const bool regular_typed_stat_ok = ::stat((outdir / "\xc3\xbc" / "regular\xc3\xa9").c_str(), &regular_typed_stat) == 0;
+        expect(tst.rc == 0 && ex.rc == 0 &&
+               read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'} &&
+               stat_ok && (directory_stat.st_mode & 0777) == 0755 &&
+               private_stat_ok && (private_stat.st_mode & 0777) == 0700 &&
+               regular_typed_stat_ok && (regular_typed_stat.st_mode & 0777) == 0700,
+               "zip-unicode-directory-c-locale");
+    }
+
+    // Extraction refuses a shared output parent whose missing sticky bit would
+    // let another local user move the staging leaf.
+    {
+        const fs::path zpath = dir / "positive.zip";
+        const fs::path shared = dir / "shared_parent";
+        fs::create_directories(shared);
+        ::chmod(shared.c_str(), 0777);
+        CmdResult ex = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(shared / "out"));
+        expect(ex.rc != 0 && contains(ex.output, "without the sticky bit"),
+               "zip-rejects-shared-nonsticky-parent");
+        ::chmod(shared.c_str(), 0755);
+    }
+
     // Symlink targets are metadata to libarchive, so pipr validates their
     // compressed payload independently.  Flip one physical target byte while
     // leaving the central-directory CRC intact.
     {
         const std::vector<uint8_t> target{'z', 'z', 'z', 'z', 'z', 'z', 'z', 'z'};
         std::vector<uint8_t> z = build_hostile_zip({
-            zent("root/file.txt", {'x'}, (0o100644u << 16)),
+            zent("root/file.txt", {'x'}, (0100644u << 16)),
             zent("root/link", target, (0120777u << 16)),
         });
         const auto at = std::search(z.begin(), z.end(), target.begin(), target.end());
@@ -2209,9 +2263,9 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     run_zip_case("file-blocks-descendant", build_hostile_zip({
         zent("root/a", {'x'}), zent("root/a/b.txt", {'y'})}), "", false);
     run_zip_case("fifo-type", build_hostile_zip({
-        zent("root/pipe", {}, (0o010644u << 16))}), "unsupported ZIP entry type");
+        zent("root/pipe", {}, (010644u << 16))}), "unsupported ZIP entry type");
     run_zip_case("device-type", build_hostile_zip({
-        zent("root/dev", {}, (0o060600u << 16))}), "unsupported ZIP entry type");
+        zent("root/dev", {}, (060600u << 16))}), "unsupported ZIP entry type");
 
     // Resource-limit negatives: the declared sizes in the central directory
     // alone must be enough to reject before a single payload byte is read.
@@ -2281,7 +2335,7 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         HostileZipEntry e;
         e.name = "root/suid";
         e.data = {'x'};
-        e.external_attributes = (0o104777u << 16);
+        e.external_attributes = (0104777u << 16);
         std::vector<uint8_t> z = build_hostile_zip({e});
         const fs::path zpath = dir / "setuid.zip";
         write_bytes(zpath, z);
@@ -2500,9 +2554,9 @@ static void run_mutation_fuzz(const fs::path &pipr, const fs::path &root) {
     const std::vector<uint8_t> corpus_solid = wrap_v3_ez_stored(solid_stream, "mtree", true);
     // Corpus 3: a valid stored ZIP with nested entries.
     const std::vector<uint8_t> corpus_zip = build_hostile_zip({
-        zent("root/", {}, (0o040755u << 16)),
-        zent("root/a.txt", {'z', 'i', 'p', '\n'}, (0o100644u << 16)),
-        zent("root/sub/b.txt", {'e', 'n', 'd', '\n'}, (0o100644u << 16)),
+        zent("root/", {}, (040755u << 16)),
+        zent("root/a.txt", {'z', 'i', 'p', '\n'}, (0100644u << 16)),
+        zent("root/sub/b.txt", {'e', 'n', 'd', '\n'}, (0100644u << 16)),
     });
 
     // In-process PSLD mutation fuzz first (no subprocess cost): parse must be
@@ -2689,6 +2743,16 @@ int main(int argc, char **argv) {
         expect(!pipr_solid::validate_relative_path("/etc/passwd", err), "path-reject-absolute");
         expect(!pipr_solid::validate_relative_path("a//b", err), "path-reject-empty-component");
         expect(!pipr_solid::validate_relative_path(std::string("a\0b", 3), err), "path-reject-nul");
+    }
+
+    {
+        CmdResult version = run_pipr(pipr, "--version");
+        expect(version.rc == 0 && contains(version.output, "pipr ") &&
+                   contains(version.output, "commit: ") &&
+                   contains(version.output, "PPR2 1,2,3") &&
+                   contains(version.output, "PSLD 1,2") &&
+                   contains(version.output, "PPRX 1"),
+               "cli-version-reports-identity-and-formats");
     }
 
     // Targeted-run fast path: PIPR_TEST_ONLY=security runs only the v3

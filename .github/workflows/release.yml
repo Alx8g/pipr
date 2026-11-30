@@ -19,7 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -36,12 +42,22 @@ jobs:
             *) echo "release tag must start with v and include a version: $tag" >&2; exit 1 ;;
           esac
           git check-ref-format "refs/tags/$tag"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            tag_commit=$(git rev-parse "$tag^{commit}")
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "release tag already points at $tag_commit, not the checked out commit $GITHUB_SHA" >&2
+              exit 1
+            fi
+          fi
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "${tag#v}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+    env:
+      PIPR_VERSION: ${{ needs.prepare.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,18 +65,20 @@ jobs:
           - os: macos-latest
             platform: macos-arm64
             kind: macos
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             platform: linux-x86_64
             kind: linux
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Linux build dependencies
         if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev liblzma-dev libbz2-dev libzstd-dev nettle-dev
 
       - name: Build macOS arm64 assets
         if: matrix.kind == 'macos'
@@ -72,14 +90,25 @@ jobs:
           ./pipr --help >/dev/null
           mkdir -p dist
           cp pipr dist/pipr-macos-arm64
-          cp build/pipr-mvp.dmg dist/pipr-mvp.dmg
+          cp build/pipr-macos-arm64.dmg dist/pipr-macos-arm64.dmg
 
       - name: Build Linux x86_64 asset
         if: matrix.kind == 'linux'
         run: |
           test "$(uname -m)" = "x86_64"
-          make PORTABLE=1 pipr
-          ./pipr --help >/dev/null
+          make PORTABLE=1 STATIC_ZIP=1 pipr
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp pipr "$smoke_dir/pipr"
+          printf 'Ubuntu 22.04 release smoke test\n' > "$smoke_dir/input.txt"
+          printf 'zip payload\n' > "$smoke_dir/expected-payload.txt"
+          SMOKE_DIR="$smoke_dir" python3 - <<'PY'
+          import os
+          import zipfile
+          with zipfile.ZipFile(os.path.join(os.environ["SMOKE_DIR"], "input.zip"), "w") as archive:
+              archive.writestr("payload.txt", "zip payload\n")
+          PY
+          docker run --rm --user "$(id -u):$(id -g)" -v "$smoke_dir:/work" -w /work ubuntu:22.04 sh -eu -c './pipr --version && ./pipr c -q --mode fast input.txt input.pipr && ./pipr d -q input.pipr output.txt && cmp input.txt output.txt && ./pipr d -q input.zip zipout >/dev/null && cmp expected-payload.txt zipout/payload.txt'
           mkdir -p dist
           cp pipr dist/pipr-linux-x86_64
 
@@ -112,8 +141,8 @@ jobs:
           cd dist
           test -f pipr-macos-arm64
           test -f pipr-linux-x86_64
-          test -f pipr-mvp.dmg
-          sha256sum pipr-macos-arm64 pipr-linux-x86_64 pipr-mvp.dmg > SHA256SUMS.txt
+          test -f pipr-macos-arm64.dmg
+          sha256sum pipr-macos-arm64 pipr-linux-x86_64 pipr-macos-arm64.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -128,5 +157,5 @@ jobs:
           files: |
             dist/pipr-macos-arm64
             dist/pipr-linux-x86_64
-            dist/pipr-mvp.dmg
+            dist/pipr-macos-arm64.dmg
             dist/SHA256SUMS.txt

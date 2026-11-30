@@ -12,7 +12,7 @@ Open the [browser extractor](https://alx8g.github.io/pipr/) and drop in a `.pipr
 
 Get assets from [GitHub Releases](https://github.com/Alx8g/pipr/releases) and verify them against `SHA256SUMS.txt`.
 
-* macOS DMG: `pipr-mvp.dmg`
+* macOS DMG: `pipr-macos-arm64.dmg`
 * macOS arm64: `pipr-macos-arm64`
 * Linux x86_64: `pipr-linux-x86_64`
 
@@ -30,6 +30,12 @@ macOS command line builds require Xcode; app builds also require Pillow. Linux b
 
 ```sh
 sudo apt-get install libarchive-dev zlib1g-dev
+```
+
+The native integration suite also uses the `zip`, `unzip`, `zstd`, and `xz` command line tools:
+
+```sh
+sudo apt-get install zip unzip zstd xz-utils
 ```
 
 Clone:
@@ -57,7 +63,7 @@ Build the macOS app and disk image:
 make dmg
 ```
 
-Build outputs include `./pipr`, `build/pipr.app`, and `build/pipr-mvp.dmg`.
+Build outputs include `./pipr`, `build/pipr.app`, and `build/pipr-macos-arm64.dmg`.
 
 ## Common CLI examples
 
@@ -96,6 +102,7 @@ pipr d documents.pipr extracted
 Verify or inspect:
 
 ```sh
+pipr --version
 pipr t documents.pipr
 pipr l documents.pipr
 ```
@@ -147,7 +154,6 @@ The script rebuilds the deterministic input in a temporary directory, runs three
 * `app/`: macOS app, Finder Services, and Quick Look integration
 * `web/`: browser extractor and WebAssembly decoder source
 * `bench/`: benchmark and integration input scripts
-* `docs/`: charts and design notes
 
 Useful checks:
 
