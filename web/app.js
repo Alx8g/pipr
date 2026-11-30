@@ -235,6 +235,7 @@ function renderCreateIdle(item, panel) {
     chooser.append(chooseFolder);
   }
   panel.append(chooser);
+  panel.append(element('p', 'result-stats', 'Your browser calls this upload; nothing leaves your device.'));
 
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
   const summary = creator.files.length
