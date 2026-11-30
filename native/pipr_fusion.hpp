@@ -227,8 +227,8 @@
 #ifndef FUS_RMSPROP_STRIDE
 #define FUS_RMSPROP_STRIDE 8
 #endif
-// Reference magnitude for normalized inputs.  Rust uses 256 in Q8; larger
-// values preserve more of fusion's historically tuned raw-input step size.
+// Reference magnitude for normalized inputs in Q8.  Larger values scale the
+// normalized input magnitudes upward.
 #ifndef FUS_RMSPROP_REF_Q8
 #define FUS_RMSPROP_REF_Q8 256
 #endif
@@ -630,7 +630,7 @@
 #endif
 // ZIP-awake raw streams are domain bytes rather than general raw streams.  The
 // default remains the canonical raw weight; ablations can select a softer
-// causal blend without affecting plaintext/enwik or U16/XRAY bytes.
+// causal blend for ZIP-like bytes.
 #ifndef FUS_SSE_BLEND_W_ZIP
 #define FUS_SSE_BLEND_W_ZIP 16
 #endif
@@ -3210,7 +3210,7 @@ private:
 #define FUS_W4_REC2D_LOG 15
 #endif
 #ifndef FUS_W4_REC4
-#define FUS_W4_REC4 1  // lane 40 is vertical order-2 record evidence (measured stronger than order-1 indirect)
+#define FUS_W4_REC4 1  // lane 40 is vertical order-2 record evidence
 #endif
 #ifndef FUS_W4_REC4_SHARE
 #define FUS_W4_REC4_SHARE 0  // experiment: use order-1 indirect in lane 40 while records sleep

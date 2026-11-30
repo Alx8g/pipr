@@ -5496,10 +5496,9 @@ static inline int qrecord_bit_node(int bitpos, int prefix) noexcept {
 
 static inline void qrecord_mix_encode(FastRangeEnc &enc, uint16_t &full, uint16_t &cls,
                                       unsigned bit) {
-    // Equal-weighted exact-previous-byte and quantized-previous-byte contexts
-    // gave the best measured sao1m tradeoff (2:3 full:class), with both adap-
-    // tations at shift 4.  The mixture is fixed and deterministic, so decode
-    // needs no side information.
+    // Exact-previous-byte and quantized-previous-byte contexts use a fixed
+    // 2:3 full:class mixture, with both adaptations at shift 4.  The mixture
+    // is deterministic, so decode needs no side information.
     const uint32_t pm = ((uint32_t)full * 2 + (uint32_t)cls * 3) / 5;
     enc.encode_bit_p(pm, bit);
     fast_adapt_bit(full, bit, 4);
@@ -6280,8 +6279,7 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
 
 // Order-0/order-1 mixed adaptive bitwise byte coder.  This is deliberately
 // small and deterministic: each bit tree probability adapts with shift 4 and
-// the two context orders are averaged.  It is much faster than PPMd on small
-// categorical streams while staying within a percent of their compressed cost.
+// the two context orders are averaged.
 static void nctr_abit_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
     constexpr int SHIFT = 4;
     std::vector<uint16_t> p0(256, 2048);
@@ -6467,8 +6465,7 @@ static bool nctr_abit3_decode(const uint8_t *in, size_t in_len, uint8_t *out, si
 // LZ compression of the DEFLATE literal byte stream with entropy-coded
 // residual literals.  The parse catches cross-member repeated text that the
 // literal-only byte stream still contains; the residuals are then bit-coded
-// instead of stored raw.  This is both smaller and several times faster than
-// a whole-stream PPMd pass for this lane.
+// instead of stored raw.
 static std::vector<uint8_t> nctr_lzbit_compress(const std::vector<uint8_t> &raw) {
     if (raw.empty() || raw.size() > 0xffffffffu) return {};
     const uint32_t len = (uint32_t)raw.size();
@@ -7983,8 +7980,8 @@ static inline uint64_t fast_bwt_block_size_cfg() {
     static const uint64_t v = []() -> uint64_t {
         const char *e = std::getenv("PIPR_BWT_BLOCK_MB");
         if (e && *e) return std::clamp<uint64_t>((uint64_t)std::atoll(e) << 20, 1ull << 20, 2000ull << 20);
-        // One BWT block up to 1 GiB (was 64 MiB).  Measured, 8 threads:
-        // enwik9 185,730,506 -> 162,479,312 B (WRT output is one 633 MB block).
+        // One BWT block up to 1 GiB keeps large transformed streams in one
+        // history while leaving memory headroom for parallel workers.
         return 1024ull << 20;
     }();
     return v;

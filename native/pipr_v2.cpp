@@ -1758,15 +1758,11 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         }
     }
 
-    // Learned-dictionary text transform (pipr_wrt.hpp) in front of the fast
-    // backend. It bypasses itself on non-text; when it does transform, it is kept
-    // only if the backend output is smaller than without it.
-    // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
-    // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
+    // Learned-dictionary text transform (pipr_wrt.hpp) in front of large fast
+    // and pcm inputs, where the dictionary cost can be amortized.  It bypasses
+    // itself on non-text; the selection policy below decides whether the
+    // transformed archive needs a full comparison against the unfiltered result.
     stt.mark("enc-filters");
-    // pcm: the transform cuts CM work by the symbol count (enwik8 -39%) and bytes
-    // (enwik8 8 lanes wide 20,684,600 -> 20,341,550), so it is kept without a second raw pass.
-    // On 1 MB files at 8 lanes it loses (enwik1m 250,195 -> 255,675), hence the 16 MB floor.
     const bool wrt_try = (mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) ||
                          (mode == Mode::Pcm && raw.size() >= 16u * 1024u * 1024u);
     if (!split_store_lane && enable_filters && !solid && !use_filters && wrt_try) {
@@ -1822,9 +1818,9 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 return false;
             }
             stt.mark("enc-wrt-backend");
-            // Cheap gate for inputs below the trial size: when the transform removes
-            // more than a quarter of the symbols the input is word-dominated text and
-            // the transformed encode wins (enwik8 -4%); skip the raw comparison encode.
+            // Cheap gate for inputs below the trial size: when the transform
+            // removes more than a quarter of the symbols, treat the input as
+            // word-dominated text and skip the raw comparison encode.
             if (!have_encoded && (mode == Mode::Pcm || wbuf.size() < raw.size() / 4u * 3u)) skip_raw_trial = true;
             if (skip_raw_trial) {
                 engine_input = std::move(wbuf);

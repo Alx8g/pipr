@@ -41,7 +41,7 @@ struct Options {
     int threads = 1;
     int force_k = 0;                  // 0 = auto code alphabet size
     double bypass_ratio = 0.97;       // keep only if out <= ratio * in
-    bool space_join = false;          // implied space before word codes (measured: hurts BWT)
+    bool space_join = false;          // implied space before word codes
     bool transpose = false;           // 2-byte code layout variant
     bool case_xform = true;           // CAP / ALLCAPS flags
     double esc_weight = 1.0;          // weight of escape cost when picking code bytes
@@ -775,9 +775,8 @@ inline void forward(const std::vector<uint8_t> &in, std::vector<uint8_t> &out, c
     forward(in.data(), in.size(), out, opt, st);
 }
 
-// Settings tuned against the pipr backends on enwik8 (bsc -b100e2 and pipr fast):
-// letter words only, code alphabet chosen by estimated byte gain, codes of the
-// 2- and 3-byte groups ordered by word suffix.
+// Backend dictionary settings: letter words only, code alphabet chosen by
+// estimated byte gain, and 2- and 3-byte code groups ordered by word suffix.
 inline Options backend_options(bool cm_backend) {
     Options o;
     o.kinds = 0x2;

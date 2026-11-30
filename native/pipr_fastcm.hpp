@@ -2050,8 +2050,7 @@ private:
     int fast_state_ = -1;
     int fast_cx_ = 0;
     // Flag only after a 48-byte confirmed match, and only while the adaptive
-    // hit rate for that length bucket is at least 62259/65536 (sweep 27 Nov:
-    // enwik1m/lean1m/mozilla1m/numeric_table bytes flat-or-better).
+    // hit rate for that length bucket is at least 62259/65536.
     int fast_min_ = 48;
     uint16_t fast_thr_ = 62259;
     uint8_t fast_exp_ = 0;
@@ -4133,8 +4132,7 @@ static bool lz_reconstruct_tokens(const std::vector<LzToken> &tokens, const uint
 
 // Order-0/order-1 mixed adaptive bitwise byte coder.  This is deliberately
 // small and deterministic: each bit tree probability adapts with shift 4 and
-// the two context orders are averaged.  It is much faster than PPMd on small
-// categorical streams while staying within a percent of their compressed cost.
+// the two context orders are averaged.
 static void nctr_abit_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
     constexpr int SHIFT = 4;
     std::vector<uint16_t> p0(256, 2048);
@@ -4320,8 +4318,7 @@ static bool nctr_sym5_decode(const uint8_t *in, size_t in_len, uint8_t *out, siz
 // LZ compression of the DEFLATE literal byte stream with entropy-coded
 // residual literals.  The parse catches cross-member repeated text that the
 // literal-only byte stream still contains; the residuals are then bit-coded
-// instead of stored raw.  This is both smaller and several times faster than
-// a whole-stream PPMd pass for this lane.
+// instead of stored raw.
 static std::vector<uint8_t> nctr_lzbit_compress(const std::vector<uint8_t> &raw) {
     if (raw.empty() || raw.size() > 0xffffffffu) return {};
     const uint32_t len = (uint32_t)raw.size();

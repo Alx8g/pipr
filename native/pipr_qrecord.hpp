@@ -924,10 +924,10 @@ static std::vector<Candidate> analyze_stride(const uint8_t *in, size_t len, unsi
     };
 
     if (!all.empty()) {
-        // Complete only still-unassigned bytes around the quantized fields.  In
-        // addition to being much faster than scanning every overlapping numeric
-        // interpretation, this avoids weak integer false positives inside an
-        // already validated floating-point field.
+        // Complete only still-unassigned bytes around the quantized fields.
+        // This avoids scanning every overlapping numeric interpretation and
+        // suppresses weak integer false positives inside an already validated
+        // floating-point field.
         for (unsigned col = 0; col + 8 <= stride; ++col) {
             add_series_at_base(col, FieldType::F64LE, true);
             add_series_at_base(col, FieldType::F64BE, true);
