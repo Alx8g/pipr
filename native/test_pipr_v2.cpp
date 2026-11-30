@@ -1119,6 +1119,7 @@ struct HostileZipEntry {
     uint16_t method = 0;                // 0 stored, 8 deflate
     uint16_t flags = 0;                 // general-purpose bit flags (bit 11 = UTF-8)
     uint32_t external_attributes = 0;
+    uint8_t creator_system = 3;
     uint32_t declared_compressed = UINT32_MAX;   // default: physical size
     uint32_t declared_uncompressed = UINT32_MAX; // default: physical size
     std::vector<uint8_t> extra;
@@ -1164,7 +1165,7 @@ static std::vector<uint8_t> build_hostile_zip(const std::vector<HostileZipEntry>
         out.insert(out.end(), entry.data.begin(), entry.data.end());
 
         append_u32le(central, 0x02014b50u);
-        append_u16le(central, (3u << 8) | 20u); // unix creator, version 20
+        append_u16le(central, ((uint16_t)entry.creator_system << 8) | 20u);
         append_u16le(central, 20);
         append_u16le(central, entry.flags);
         append_u16le(central, entry.method);
@@ -2189,6 +2190,21 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
                private_stat_ok && (private_stat.st_mode & 0777) == 0700 &&
                regular_typed_stat_ok && (regular_typed_stat.st_mode & 0777) == 0700,
                "zip-unicode-directory-c-locale");
+    }
+
+    // DOS read-only attributes remain read-only even without Unix mode bits.
+    {
+        HostileZipEntry readonly = zent("readonly.txt", {'r'}, 1);
+        readonly.creator_system = 0;
+        std::vector<uint8_t> z = build_hostile_zip({readonly});
+        const fs::path zpath = dir / "dos-readonly.zip";
+        write_bytes(zpath, z);
+        const fs::path outdir = dir / "dos_readonly_out";
+        CmdResult ex = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
+        struct stat file_stat {};
+        const bool stat_ok = ::stat((outdir / "readonly.txt").c_str(), &file_stat) == 0;
+        expect(ex.rc == 0 && stat_ok && (file_stat.st_mode & 0777) == 0444,
+               "zip-dos-readonly-permissions");
     }
 
     // Extraction refuses a shared output parent whose missing sticky bit would
