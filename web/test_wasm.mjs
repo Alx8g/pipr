@@ -324,6 +324,7 @@ async function testBrowserCreatedArchives(mod) {
   })));
   assert.equal(solidCreated.solid, true, 'browser folder archive should be solid');
   assert.equal(solidCreated.suggestedName, 'browser-folder.pipr', 'browser folder archive name mismatch');
+  assert.equal(solidCreated.inputSize, folderFiles.reduce((sum, [, bytes]) => sum + bytes.length, 0), 'browser folder input size mismatch');
   await expectSolid(mod, solidCreated.archive, inputRoot, 'browser created multi file');
   const solidArchivePath = path.join(tmp, 'browser-created-solid.pipr');
   fs.writeFileSync(solidArchivePath, solidCreated.archive);

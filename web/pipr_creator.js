@@ -563,6 +563,7 @@ export async function createPiprArchive(inputFiles, options = {}) {
     solid: plan.solid,
     encrypted,
     rawSize: packed.stream.length,
+    inputSize: plan.totalBytes,
     plainSize: plainArchive.length,
     fileCount: packed.fileCount,
     directoryCount: packed.directoryCount,

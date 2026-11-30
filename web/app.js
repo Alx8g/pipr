@@ -376,7 +376,7 @@ function renderCreateDone(item, panel) {
   const meta = creator.meta;
   const title = element('div', 'result-title');
   title.append(element('span', 'output-name', createOutputName(creator)));
-  const stats = element('p', 'result-stats', compressionLine(meta.rawSize, meta.archiveSize));
+  const stats = element('p', 'result-stats', compressionLine(meta.inputSize ?? meta.rawSize, meta.archiveSize));
   const actions = element('div', 'result-actions');
   const shareButton = element('button', 'primary-button', 'Share');
   shareButton.type = 'button';
