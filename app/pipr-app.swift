@@ -709,7 +709,7 @@ private struct ProgressRing: View {
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var mode: CompressMode = .auto
+    @State private var mode: CompressMode = .fast
     @AppStorage("archiveFormat") private var format: ArchiveFormat = .pipr
     @State private var encrypt = false
     @State private var state: WorkState = .idle

@@ -124,6 +124,7 @@ async function expectSolid(mod, archive, folder, label) {
   }
   assert.equal(seen.size, expected.size, `${label}: missing file entries`);
   note(`${label} solid archive bit exact (${files.length} files, ${r.meta.backend})`);
+  return r;
 }
 
 function parsePprx(archive) {
@@ -231,6 +232,53 @@ async function main() {
   const solidArchive = path.join(tmp, 'folder.pipr');
   compress(folder, solidArchive, 'fast');
   await expectSolid(mod, fs.readFileSync(solidArchive), folder, 'multi file');
+
+  const defaultFolder = path.join(tmp, 'default-folder');
+  writeFileRel(defaultFolder, 'a.txt', Buffer.from('default archives use fast\n'.repeat(80)));
+  writeFileRel(defaultFolder, 'sub/b.txt', Buffer.from('browser safe output\n'.repeat(70)));
+  const defaultArchive = path.join(tmp, 'default-folder.pipr');
+  runPipr(['c', '-q', '-f', defaultFolder, defaultArchive]);
+  const defaultResult = await expectSolid(mod, fs.readFileSync(defaultArchive), defaultFolder, 'default mode');
+  assert.equal(defaultResult.meta.backend, 'fast', 'default compression must stay on the browser safe fast backend');
+  note('default compression uses browser safe fast backend');
+
+  const rasterFolder = path.join(tmp, 'auto-raster-folder');
+  fs.mkdirSync(path.join(rasterFolder, 'sub'), { recursive: true });
+  fs.copyFileSync(path.join(repo, 'README.md'), path.join(rasterFolder, 'a.md'));
+  fs.copyFileSync(path.join(repo, 'Makefile'), path.join(rasterFolder, 'sub/Makefile'));
+  fs.writeFileSync(path.join(rasterFolder, 'sub/x.txt'), Buffer.alloc(10000, 'x'));
+  const rasterArchive = path.join(tmp, 'auto-raster.pipr');
+  compress(rasterFolder, rasterArchive, 'auto');
+  const rasterResult = await expectSolid(mod, fs.readFileSync(rasterArchive), rasterFolder, 'auto raster regression');
+  assert.equal(rasterResult.meta.backend, 'turbo', 'regression input no longer exercises the turbo raster decoder');
+  note('auto turbo raster solid archive decodes in WASM');
+
+  const swiftInput = path.join(tmp, 'swift-corpus.txt');
+  const swiftSeed = fs.readFileSync(path.join(repo, 'README.md'));
+  const swiftParts = [];
+  for (let i = 0; i < 420; ++i) swiftParts.push(swiftSeed, Buffer.from(`\n// corpus lane ${i}\n`));
+  fs.writeFileSync(swiftInput, Buffer.concat(swiftParts));
+  const swiftArchive = path.join(tmp, 'auto-swift.pipr');
+  compress(swiftInput, swiftArchive, 'auto', ['-T', '1']);
+  const swiftInfo = runPipr(['info', swiftArchive]).toString('utf8');
+  assert.match(swiftInfo, /backend=swift/, 'regression input no longer exercises the swift decoder');
+  const swiftBytes = fs.readFileSync(swiftInput);
+  const swiftArchiveBytes = fs.readFileSync(swiftArchive);
+  const swiftDecode = await decodePlain(mod, swiftArchiveBytes, 'auto swift regression');
+  if (swiftDecode.ok === 1) {
+    assert.ok(swiftDecode.data.equals(swiftBytes), 'auto swift regression decoded bytes differ');
+    note(`auto swift corpus bit exact (${swiftDecode.meta.backend})`);
+  } else {
+    assert.match(swiftDecode.error, /bad_alloc|memory/i, `auto swift regression failed unexpectedly: ${swiftDecode.error}`);
+    note(`auto swift corpus failed cleanly within browser memory (${swiftDecode.error})`);
+  }
+
+  const fastLargeArchive = path.join(tmp, 'fast-large-corpus.pipr');
+  compress(swiftInput, fastLargeArchive, 'fast', ['-T', '1']);
+  const fastLargeDecode = await decodePlain(mod, fs.readFileSync(fastLargeArchive), 'fast large corpus regression');
+  assert.equal(fastLargeDecode.ok, 1, `fast large corpus decode failed: ${fastLargeDecode.error}`);
+  assert.ok(fastLargeDecode.data.equals(swiftBytes), 'fast large corpus decoded bytes differ');
+  note(`fast large corpus bit exact (${fastLargeDecode.meta.backend})`);
 
   const password = 'correct horse battery staple';
   const passwordInput = `${password}\n`;

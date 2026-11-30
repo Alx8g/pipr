@@ -2755,8 +2755,8 @@ int main(int argc, char **argv) {
         CmdResult dc = run_pipr(pipr, "c " + shell_quote(small / "hello.txt") + " " + shell_quote(default_arc));
         CmdResult dd = run_pipr(pipr, "d -q " + shell_quote(default_arc) + " " + shell_quote(default_out));
         expect(dc.rc == 0 && dd.rc == 0 && compare_files(small / "hello.txt", default_out) &&
-                   contains(dc.output, "auto selected"),
-               "default-mode-is-auto");
+                   contains(dc.output, "mode=fast"),
+               "default-mode-is-fast");
     }
 
     // Neural ultra/max product modes: tiny inputs keep these end-to-end tests
