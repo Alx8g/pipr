@@ -131,7 +131,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish release
+    name: Prepare draft release
     needs:
       - prepare
       - build
