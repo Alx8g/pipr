@@ -96,7 +96,7 @@ jobs:
           with zipfile.ZipFile(os.path.join(os.environ["SMOKE_DIR"], "input.zip"), "w") as archive:
               archive.writestr("payload.txt", "zip payload\n")
           PY
-          docker run --rm -v "$smoke_dir:/work" -w /work ubuntu:22.04 sh -eu -c './pipr --version && ./pipr c -q --mode fast input.txt input.pipr && ./pipr d -q input.pipr output.txt && cmp input.txt output.txt && ./pipr d -q input.zip zipout >/dev/null && cmp expected-payload.txt zipout/payload.txt'
+          docker run --rm --user "$(id -u):$(id -g)" -v "$smoke_dir:/work" -w /work ubuntu:22.04 sh -eu -c './pipr --version && ./pipr c -q --mode fast input.txt input.pipr && ./pipr d -q input.pipr output.txt && cmp input.txt output.txt && ./pipr d -q input.zip zipout >/dev/null && cmp expected-payload.txt zipout/payload.txt'
           mkdir -p dist
           cp pipr dist/pipr-linux-x86_64
 
