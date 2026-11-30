@@ -2163,7 +2163,13 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         private_directory.flags = 1u << 11;
         HostileZipEntry private_file = zent(private_dir + "secret.txt", {'s'});
         private_file.flags = 1u << 11;
-        std::vector<uint8_t> z = build_hostile_zip({directory, file, private_directory, private_file});
+        const std::string regular_typed_dir = unicode_dir + "regular\xc3\xa9/";
+        HostileZipEntry regular_typed_directory = zent(regular_typed_dir, {}, 0100600u << 16);
+        regular_typed_directory.flags = 1u << 11;
+        HostileZipEntry regular_typed_file = zent(regular_typed_dir + "file.txt", {'r'});
+        regular_typed_file.flags = 1u << 11;
+        std::vector<uint8_t> z = build_hostile_zip({directory, file, private_directory, private_file,
+                                                    regular_typed_directory, regular_typed_file});
         const fs::path zpath = dir / "unicode-dir-locale.zip";
         write_bytes(zpath, z);
         const fs::path outdir = dir / "unicode_dir_locale_out";
@@ -2173,12 +2179,15 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         std::vector<uint8_t> payload;
         struct stat directory_stat {};
         struct stat private_stat {};
+        struct stat regular_typed_stat {};
         const bool stat_ok = ::stat((outdir / "\xc3\xbc").c_str(), &directory_stat) == 0;
         const bool private_stat_ok = ::stat((outdir / "\xc3\xbc" / "priv\xc3\xa9").c_str(), &private_stat) == 0;
+        const bool regular_typed_stat_ok = ::stat((outdir / "\xc3\xbc" / "regular\xc3\xa9").c_str(), &regular_typed_stat) == 0;
         expect(tst.rc == 0 && ex.rc == 0 &&
                read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'} &&
                stat_ok && (directory_stat.st_mode & 0777) == 0755 &&
-               private_stat_ok && (private_stat.st_mode & 0777) == 0700,
+               private_stat_ok && (private_stat.st_mode & 0777) == 0700 &&
+               regular_typed_stat_ok && (regular_typed_stat.st_mode & 0777) == 0700,
                "zip-unicode-directory-c-locale");
     }
 
