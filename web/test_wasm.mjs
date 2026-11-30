@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import createPiprDecoder from './pipr_decoder.js';
+import { compressFastBytes } from './worker.js';
+import { createPiprArchive, recipientNote } from './pipr_creator.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const piprCandidates = [path.join(repo, 'pipr'), '/Users/alex/pipr/pipr'];
@@ -247,6 +249,105 @@ async function main() {
   const decryptedSolid = await decryptPprx(mod, fs.readFileSync(encryptedSolidArchive), password);
   await expectSolid(mod, decryptedSolid, folder, 'encrypted multi file');
   note('encrypted solid archive scrypt and AES-GCM unwrap');
+
+  await testBrowserCreatedArchives(mod);
+
+
+function collectComparableFiles(root) {
+  return collectFiles(root);
+}
+
+function expectNativeFile(archivePath, original, label, password = '') {
+  const output = path.join(tmp, `${label}-native-output`);
+  const args = ['d', '-q', '-f'];
+  if (password) args.push('--password-stdin');
+  args.push(archivePath, output);
+  runPipr(args, password ? `${password}\n` : undefined);
+  assert.ok(fs.statSync(output).isFile(), `${label}: native output is not a file`);
+  assert.ok(fs.readFileSync(output).equals(original), `${label}: native decoded bytes differ`);
+  note(`${label} browser created single file decoded natively`);
+}
+
+function expectNativeTree(archivePath, sourceRoot, label, password = '') {
+  const output = path.join(tmp, `${label}-native-tree`);
+  const args = ['d', '-q', '-f'];
+  if (password) args.push('--password-stdin');
+  args.push(archivePath, output);
+  runPipr(args, password ? `${password}\n` : undefined);
+  const expected = collectComparableFiles(sourceRoot);
+  const actual = collectComparableFiles(output);
+  assert.equal(actual.size, expected.size, `${label}: native extracted file count mismatch`);
+  for (const [rel, bytes] of expected) {
+    assert.ok(actual.has(rel), `${label}: native extraction missing ${rel}`);
+    assert.ok(actual.get(rel).equals(bytes), `${label}: native extracted bytes differ for ${rel}`);
+  }
+  note(`${label} browser created solid archive decoded natively`);
+}
+
+async function createInBrowser(mod, entries, password = '') {
+  return createPiprArchive(entries, {
+    password,
+    compressFast: (bytes) => compressFastBytes(mod, bytes),
+    deriveKey: (passwordValue, salt) => deriveKey(mod, passwordValue, {
+      salt,
+      logN: 17,
+      r: 8,
+      p: 1,
+    }),
+  });
+}
+
+async function testBrowserCreatedArchives(mod) {
+  const singleText = Buffer.from('browser created archive\n'.repeat(90), 'utf8');
+  const single = await createInBrowser(mod, [
+    { name: 'browser-note.txt', data: singleText, lastModified: 1700000000000 },
+  ]);
+  assert.equal(single.solid, false, 'browser single archive should not be solid');
+  assert.equal(single.encrypted, false, 'browser single archive should be unencrypted');
+  assert.equal(Buffer.from(single.archive.subarray(0, 4)).toString('latin1'), 'PPR2', 'browser single archive magic mismatch');
+  await expectSingle(mod, single.archive, singleText, 'browser-note.txt', 'browser created');
+  const singleArchivePath = path.join(tmp, 'browser-created-single.pipr');
+  fs.writeFileSync(singleArchivePath, single.archive);
+  expectNativeFile(singleArchivePath, singleText, 'browser-created-single');
+
+  const inputRoot = path.join(tmp, 'browser-input');
+  const folderFiles = [
+    ['browser-folder/notes.txt', Buffer.from('alpha browser reply\n'.repeat(80), 'utf8')],
+    ['browser-folder/sub/details.json', Buffer.from('{"answer":42,"repeat":[1,1,1,1]}\n'.repeat(30), 'utf8')],
+    ['browser-folder/sub/copy.txt', Buffer.from('alpha browser reply\n'.repeat(80), 'utf8')],
+  ];
+  for (const [rel, bytes] of folderFiles) writeFileRel(inputRoot, rel, bytes);
+  const solidCreated = await createInBrowser(mod, folderFiles.map(([rel, bytes], index) => ({
+    path: rel,
+    data: bytes,
+    lastModified: 1700000000000 + index * 1000,
+  })));
+  assert.equal(solidCreated.solid, true, 'browser folder archive should be solid');
+  assert.equal(solidCreated.suggestedName, 'browser-folder.pipr', 'browser folder archive name mismatch');
+  assert.equal(solidCreated.inputSize, folderFiles.reduce((sum, [, bytes]) => sum + bytes.length, 0), 'browser folder input size mismatch');
+  await expectSolid(mod, solidCreated.archive, inputRoot, 'browser created multi file');
+  const solidArchivePath = path.join(tmp, 'browser-created-solid.pipr');
+  fs.writeFileSync(solidArchivePath, solidCreated.archive);
+  expectNativeTree(solidArchivePath, inputRoot, 'browser-created-solid');
+
+  const encryptedPassword = 'browser reply password';
+  const encryptedCreated = await createInBrowser(mod, folderFiles.map(([rel, bytes], index) => ({
+    path: rel,
+    data: bytes,
+    lastModified: 1700000000000 + index * 1000,
+  })), encryptedPassword);
+  assert.equal(encryptedCreated.encrypted, true, 'browser encrypted archive flag mismatch');
+  assert.equal(Buffer.from(encryptedCreated.archive.subarray(0, 4)).toString('latin1'), 'PPRX', 'browser encrypted archive magic mismatch');
+  const decryptedBrowserCreated = await decryptPprx(mod, Buffer.from(encryptedCreated.archive), encryptedPassword);
+  await expectSolid(mod, decryptedBrowserCreated, inputRoot, 'browser created encrypted multi file');
+  const encryptedArchivePath = path.join(tmp, 'browser-created-encrypted.pipr');
+  fs.writeFileSync(encryptedArchivePath, encryptedCreated.archive);
+  expectNativeTree(encryptedArchivePath, inputRoot, 'browser-created-encrypted', encryptedPassword);
+
+  assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
+  assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
+  note('browser created archive recipient note');
+}
 
   const corrupted = Buffer.from(fs.readFileSync(fastArchive));
   corrupted[100] ^= 0x40;

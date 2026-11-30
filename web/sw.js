@@ -1,4 +1,4 @@
-const cacheName = 'pipr-extractor-v1';
+const cacheName = 'pipr-extractor-v2';
 const coreAssets = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const coreAssets = [
   './app.js',
   './worker.js',
   './zip_writer.js',
+  './pipr_creator.js',
   './pipr_decoder.js',
   './pipr_decoder.wasm',
 ];

@@ -1,5 +1,9 @@
+import { CREATE_MEMORY_CAP_BYTES, recipientNote } from './pipr_creator.js';
+
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
+const createFileInput = document.getElementById('createFileInput');
+const createFolderInput = document.getElementById('createFolderInput');
 const emptyState = document.getElementById('emptyState');
 const archiveList = document.getElementById('archiveList');
 const addMore = document.getElementById('addMore');
@@ -10,13 +14,19 @@ const pending = [];
 let nextId = 1;
 let workerBusy = false;
 let activeDecode = null;
+let creatorWorker = null;
+let activeCreate = null;
+let createPickerItem = null;
 
-let worker;
-try {
-  worker = new Worker('./worker.js', { type: 'module' });
-} catch {
-  worker = null;
+function createWorkerInstance() {
+  try {
+    return new Worker('./worker.js', { type: 'module' });
+  } catch {
+    return null;
+  }
 }
+
+let worker = createWorkerInstance();
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -63,6 +73,18 @@ function stageLabel(stage) {
     case 'finishing': return 'Finishing';
     case 'building-zip': return 'Building ZIP';
     default: return 'Working';
+  }
+}
+
+function createStageLabel(stage) {
+  switch (stage) {
+    case 'loading-encoder': return 'Loading compressor';
+    case 'reading': return 'Reading files';
+    case 'hashing': return 'Hashing files';
+    case 'compressing': return 'Compressing';
+    case 'encrypting': return 'Encrypting';
+    case 'finishing': return 'Finishing';
+    default: return 'Creating archive';
   }
 }
 
@@ -129,6 +151,414 @@ function downloadEntry(item, entry) {
 function downloadZip(item) {
   if (!item.zipBuffer) return;
   downloadBlob(new Blob([item.zipBuffer], { type: 'application/zip' }), zipName(item));
+}
+
+function newCreatorState() {
+  return {
+    open: false,
+    files: [],
+    encrypt: false,
+    password: '',
+    confirm: '',
+    status: 'idle',
+    stage: '',
+    done: 0,
+    total: 0,
+    error: '',
+    resultBuffer: null,
+    meta: null,
+    shareStatus: '',
+    showNote: false,
+  };
+}
+
+function createFileCountLabel(count) {
+  return count === 1 ? '1 file' : `${count} files`;
+}
+
+function createOutputName(creator) {
+  return safeDownloadName(creator.meta?.suggestedName, 'files.pipr');
+}
+
+function createProgressText(creator) {
+  const label = createStageLabel(creator.stage);
+  if (creator.total > 0 && creator.done >= 0) {
+    const percent = Math.min(100, Math.max(0, (creator.done / creator.total) * 100));
+    return `${label}, ${formatPercent(percent)}%`;
+  }
+  return label;
+}
+
+function updateCreatorProgress(item) {
+  const creator = item.creator;
+  const body = item.view?.body;
+  if (!creator || !body || creator.status !== 'working') return;
+  const line = body.querySelector('.create-progress-line');
+  const fill = line?.querySelector('span');
+  const label = body.querySelector('.create-stage');
+  if (label) label.textContent = createProgressText(creator);
+  if (!line || !fill) return;
+  if (creator.total > 0) {
+    const percent = Math.min(100, Math.max(0, (creator.done / creator.total) * 100));
+    line.classList.add('determinate');
+    fill.style.width = `${percent}%`;
+  } else {
+    line.classList.remove('determinate');
+    fill.style.width = '';
+  }
+}
+
+function openCreatePicker(item, input) {
+  if (!input || item.creator.status === 'working') return;
+  createPickerItem = item;
+  input.click();
+}
+
+function createPasswordRow(item) {
+  const creator = item.creator;
+  const row = element('div', 'create-passwords');
+  const password = element('input', 'password-input');
+  password.type = 'password';
+  password.placeholder = 'Password';
+  password.autocomplete = 'new-password';
+  password.value = creator.password;
+  password.setAttribute('aria-label', 'New archive password');
+  const confirm = element('input', 'password-input');
+  confirm.type = 'password';
+  confirm.placeholder = 'Repeat password';
+  confirm.autocomplete = 'new-password';
+  confirm.value = creator.confirm;
+  confirm.setAttribute('aria-label', 'Repeat new archive password');
+  password.addEventListener('input', () => {
+    creator.password = password.value;
+  });
+  confirm.addEventListener('input', () => {
+    creator.confirm = confirm.value;
+  });
+  row.append(password, confirm);
+  return row;
+}
+
+function renderCreateIdle(item, panel) {
+  const creator = item.creator;
+  const title = element('div', 'result-title');
+  title.append(element('span', 'output-name', 'Send files back'));
+  panel.append(title);
+
+  const chooser = element('div', 'create-choice');
+  const chooseFiles = element('button', 'secondary-button', 'Choose files');
+  chooseFiles.type = 'button';
+  chooseFiles.addEventListener('click', () => openCreatePicker(item, createFileInput));
+  chooser.append(chooseFiles);
+  if (createFolderInput) {
+    const chooseFolder = element('button', 'secondary-button', 'Choose folder');
+    chooseFolder.type = 'button';
+    chooseFolder.addEventListener('click', () => openCreatePicker(item, createFolderInput));
+    chooser.append(chooseFolder);
+  }
+  panel.append(chooser);
+
+  const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
+  const summary = creator.files.length
+    ? `${createFileCountLabel(creator.files.length)}, ${formatBytes(totalBytes)}`
+    : `Fast mode, up to ${formatBytes(CREATE_MEMORY_CAP_BYTES)}`;
+  panel.append(element('p', 'result-stats', summary));
+
+  const encryptLabel = element('label', 'check-row');
+  const encryptInput = element('input');
+  encryptInput.type = 'checkbox';
+  encryptInput.checked = creator.encrypt;
+  encryptInput.addEventListener('change', () => {
+    creator.encrypt = encryptInput.checked;
+    creator.error = '';
+    updateItem(item);
+  });
+  encryptLabel.append(encryptInput, document.createTextNode('Encrypt with a password'));
+  panel.append(encryptLabel);
+  if (creator.encrypt) panel.append(createPasswordRow(item));
+
+  const actions = element('div', 'result-actions');
+  const createButton = element('button', 'primary-button', 'Create pipr');
+  createButton.type = 'button';
+  createButton.addEventListener('click', () => startCreate(item));
+  const closeButton = element('button', 'link-button', 'Close');
+  closeButton.type = 'button';
+  closeButton.addEventListener('click', () => {
+    creator.open = false;
+    creator.error = '';
+    creator.shareStatus = '';
+    updateItem(item);
+  });
+  actions.append(createButton, closeButton);
+  panel.append(actions);
+  if (creator.error) panel.append(element('p', 'error-text', creator.error));
+  if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
+}
+
+function renderCreateWorking(item, panel) {
+  const creator = item.creator;
+  const title = element('div', 'result-title');
+  title.append(element('span', 'output-name', 'Creating pipr'));
+  const line = progressElement();
+  line.classList.add('create-progress-line');
+  const status = element('p', 'result-stats create-stage', createProgressText(creator));
+  const actions = element('div', 'result-actions');
+  const cancel = element('button', 'link-button', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => cancelCreate(item));
+  actions.append(cancel);
+  panel.append(title, line, status, actions);
+}
+
+function createdFile(creator) {
+  return new File([creator.resultBuffer], createOutputName(creator), { type: 'application/octet-stream' });
+}
+
+function downloadCreated(item) {
+  const creator = item.creator;
+  if (!creator.resultBuffer) return;
+  downloadBlob(new Blob([creator.resultBuffer], { type: 'application/octet-stream' }), createOutputName(creator));
+}
+
+async function downloadWithRecipientNote(item, file, note) {
+  const creator = item.creator;
+  downloadBlob(file, file.name);
+  let copied = false;
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      throw new Error('clipboard unavailable');
+    }
+    await navigator.clipboard.writeText(note);
+    copied = true;
+  } catch {
+    copied = false;
+  }
+  creator.shareStatus = copied
+    ? 'Archive downloaded. Recipient note copied.'
+    : 'Archive downloaded. Copy the recipient note below.';
+  creator.showNote = !copied;
+}
+
+async function shareCreated(item) {
+  const creator = item.creator;
+  if (!creator.resultBuffer || !creator.meta) return;
+  const file = createdFile(creator);
+  const note = recipientNote(creator.meta.encrypted);
+  creator.shareStatus = '';
+  creator.showNote = false;
+
+  let shared = false;
+  let cancelled = false;
+  if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function') {
+    const shareData = { files: [file], text: note };
+    try {
+      if (navigator.canShare(shareData)) {
+        await navigator.share(shareData);
+        shared = true;
+      }
+    } catch (error) {
+      cancelled = error && error.name === 'AbortError';
+    }
+  }
+
+  if (shared) {
+    creator.shareStatus = 'Shared with the recipient note.';
+  } else if (cancelled) {
+    creator.shareStatus = 'Sharing cancelled.';
+  } else {
+    await downloadWithRecipientNote(item, file, note);
+  }
+  updateItem(item);
+}
+
+function renderCreateDone(item, panel) {
+  const creator = item.creator;
+  const meta = creator.meta;
+  const title = element('div', 'result-title');
+  title.append(element('span', 'output-name', createOutputName(creator)));
+  const stats = element('p', 'result-stats', compressionLine(meta.inputSize ?? meta.rawSize, meta.archiveSize));
+  const actions = element('div', 'result-actions');
+  const shareButton = element('button', 'primary-button', 'Share');
+  shareButton.type = 'button';
+  shareButton.addEventListener('click', () => shareCreated(item));
+  const downloadButton = element('button', 'secondary-button', 'Download');
+  downloadButton.type = 'button';
+  downloadButton.addEventListener('click', () => downloadCreated(item));
+  actions.append(shareButton, downloadButton);
+  panel.append(title, stats, actions);
+  if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
+  if (creator.showNote) panel.append(element('p', 'recipient-note', recipientNote(meta.encrypted)));
+}
+
+function renderCreateSection(item, body) {
+  const creator = item.creator;
+  const section = element('div', 'send-back');
+  section.append(element('p', 'made-line', 'pipr made this'));
+  if (!creator.open) {
+    const actions = element('div', 'result-actions create-intro-actions');
+    const sendButton = element('button', 'secondary-button', 'Send files back');
+    sendButton.type = 'button';
+    sendButton.addEventListener('click', () => {
+      creator.open = true;
+      updateItem(item);
+    });
+    actions.append(sendButton);
+    section.append(actions);
+  } else {
+    const panel = element('div', 'create-panel');
+    if (creator.status === 'working') renderCreateWorking(item, panel);
+    else if (creator.status === 'done' && creator.resultBuffer && creator.meta) renderCreateDone(item, panel);
+    else renderCreateIdle(item, panel);
+    section.append(panel);
+  }
+  body.append(section);
+}
+
+function ensureCreatorWorker() {
+  if (creatorWorker) return creatorWorker;
+  creatorWorker = createWorkerInstance();
+  if (!creatorWorker) return null;
+  creatorWorker.addEventListener('message', (event) => {
+    const message = event.data;
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'createProgress') {
+      const item = items.get(message.jobId);
+      if (!item || activeCreate !== item) return;
+      item.creator.stage = message.stage;
+      item.creator.done = Number.isFinite(message.done) ? message.done : 0;
+      item.creator.total = Number.isFinite(message.total) ? message.total : 0;
+      updateItem(item);
+    } else if (message.type === 'createResult') {
+      const item = items.get(message.jobId);
+      if (!item || activeCreate !== item) return;
+      activeCreate = null;
+      item.creator.status = 'done';
+      item.creator.stage = '';
+      item.creator.done = 0;
+      item.creator.total = 0;
+      item.creator.error = '';
+      item.creator.resultBuffer = message.archive;
+      item.creator.meta = message.meta;
+      item.creator.files = [];
+      item.creator.password = '';
+      item.creator.confirm = '';
+      updateItem(item);
+    } else if (message.type === 'createError') {
+      const item = items.get(message.jobId);
+      if (!item || activeCreate !== item) return;
+      activeCreate = null;
+      item.creator.status = 'error';
+      item.creator.stage = '';
+      item.creator.done = 0;
+      item.creator.total = 0;
+      item.creator.error = message.message || 'The archive could not be created.';
+      updateItem(item);
+    }
+  });
+  creatorWorker.addEventListener('error', () => {
+    const item = activeCreate;
+    if (creatorWorker) {
+      creatorWorker.terminate();
+      creatorWorker = null;
+    }
+    activeCreate = null;
+    if (item) {
+      item.creator.status = 'error';
+      item.creator.stage = '';
+      item.creator.error = 'The archive creator stopped unexpectedly.';
+      updateItem(item);
+    }
+  });
+  return creatorWorker;
+}
+
+function startCreate(item) {
+  const creator = item.creator;
+  creator.error = '';
+  creator.shareStatus = '';
+  creator.showNote = false;
+  if (!creator.files.length) {
+    creator.error = 'Choose files before creating an archive.';
+    updateItem(item);
+    return;
+  }
+  const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
+  if (totalBytes > CREATE_MEMORY_CAP_BYTES) {
+    creator.error = 'Browser creation is limited to 64 MB of files in this first version.';
+    updateItem(item);
+    return;
+  }
+  if (activeCreate) {
+    creator.error = 'Wait for the current archive creation to finish.';
+    updateItem(item);
+    return;
+  }
+  let password = '';
+  if (creator.encrypt) {
+    if (!creator.password) {
+      creator.error = 'Enter a password or turn encryption off.';
+      updateItem(item);
+      return;
+    }
+    if (creator.password !== creator.confirm) {
+      creator.error = 'The passwords do not match.';
+      updateItem(item);
+      return;
+    }
+    password = creator.password;
+  }
+  const instance = ensureCreatorWorker();
+  if (!instance) {
+    creator.error = 'This browser cannot run the archive creator.';
+    updateItem(item);
+    return;
+  }
+  creator.status = 'working';
+  creator.stage = 'loading-encoder';
+  creator.done = 0;
+  creator.total = 0;
+  creator.resultBuffer = null;
+  creator.meta = null;
+  activeCreate = item;
+  updateItem(item);
+  const workerFiles = creator.files.map((file) => ({
+    source: file,
+    path: file.webkitRelativePath || file.name,
+    name: file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+  }));
+  try {
+    instance.postMessage({
+      type: 'createArchive',
+      jobId: item.id,
+      files: workerFiles,
+      password,
+    });
+    creator.password = '';
+    creator.confirm = '';
+  } catch {
+    activeCreate = null;
+    creator.status = 'error';
+    creator.error = 'The selected files could not be sent to the archive creator.';
+    updateItem(item);
+  }
+}
+
+function cancelCreate(item) {
+  if (activeCreate !== item) return;
+  if (creatorWorker) {
+    creatorWorker.terminate();
+    creatorWorker = null;
+  }
+  activeCreate = null;
+  item.creator.status = 'idle';
+  item.creator.stage = '';
+  item.creator.done = 0;
+  item.creator.total = 0;
+  item.creator.error = '';
+  item.creator.shareStatus = 'Archive creation cancelled.';
+  updateItem(item);
 }
 
 function requestZip(item) {
@@ -233,6 +663,7 @@ function renderDoneBody(item, body) {
   }
   if (item.meta.solid) renderSolidResult(item, body);
   else renderSingleResult(item, body);
+  renderCreateSection(item, body);
 }
 
 function renderBody(item, body) {
@@ -261,11 +692,20 @@ function updateItem(item) {
     item.zipBuffer ? 'zip' : 'no-zip',
     item.error,
     item.zipError,
+    item.creator?.open ? 'create-open' : 'create-closed',
+    item.creator?.status,
+    item.creator?.files.length,
+    item.creator?.encrypt ? 'encrypt' : 'plain',
+    item.creator?.error,
+    item.creator?.shareStatus,
+    item.creator?.resultBuffer ? 'create-result' : 'no-create-result',
+    item.creator?.showNote ? 'show-note' : 'hide-note',
   ].join('|');
   if (key !== item.renderKey) {
     item.renderKey = key;
     renderBody(item, view.body);
   }
+  updateCreatorProgress(item);
 }
 
 function createView(item) {
@@ -409,6 +849,7 @@ function addFiles(fileList) {
       zipBuilding: false,
       zipError: '',
       autoDownloaded: false,
+      creator: newCreatorState(),
       renderKey: '',
       view: null,
     };
@@ -516,6 +957,28 @@ fileInput.addEventListener('change', () => {
   addFiles(fileInput.files);
   fileInput.value = '';
 });
+
+function handleCreateInput(input) {
+  const item = createPickerItem;
+  createPickerItem = null;
+  const files = Array.from(input.files || []);
+  if (item && files.length && item.creator.status !== 'working') {
+    item.creator.files = files;
+    item.creator.status = 'idle';
+    item.creator.error = '';
+    item.creator.shareStatus = '';
+    item.creator.showNote = false;
+    updateItem(item);
+  }
+  input.value = '';
+}
+
+if (createFileInput) {
+  createFileInput.addEventListener('change', () => handleCreateInput(createFileInput));
+}
+if (createFolderInput) {
+  createFolderInput.addEventListener('change', () => handleCreateInput(createFolderInput));
+}
 
 addButton.addEventListener('click', (event) => {
   event.stopPropagation();

@@ -36,7 +36,7 @@ jobs:
       - name: Prepare Pages artifact
         run: |
           mkdir -p pages
-          cp web/index.html web/app.js web/style.css web/sw.js web/worker.js web/zip_writer.js web/pipr_decoder.js web/pipr_decoder.wasm pages/
+          cp web/index.html web/app.js web/style.css web/sw.js web/worker.js web/zip_writer.js web/pipr_creator.js web/pipr_decoder.js web/pipr_decoder.wasm pages/
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
