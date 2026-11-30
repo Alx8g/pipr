@@ -1,16 +1,16 @@
 # pipr
 
-pipr is a fast lossless archiver that creates compact `.pipr` archives, optionally encrypted to hide filenames and metadata. Use the [browser extractor](https://alexafoot911-web.github.io/pipr/) for local extraction with zero install and zero upload, or get binaries from [GitHub Releases](https://github.com/alexafoot911-web/pipr/releases).
+pipr is a fast lossless archiver that creates compact `.pipr` archives, optionally encrypted to hide filenames and metadata. Use the [browser extractor](https://alx8g.github.io/pipr/) for local extraction with zero install and zero upload, or get binaries from [GitHub Releases](https://github.com/Alx8g/pipr/releases).
 
 ## Quick start
 
 ### Browser extractor
 
-Open the [browser extractor](https://alexafoot911-web.github.io/pipr/) and drop in a `.pipr` archive. Extraction runs locally in the browser; nothing is uploaded.
+Open the [browser extractor](https://alx8g.github.io/pipr/) and drop in a `.pipr` archive. Extraction runs locally in the browser; nothing is uploaded.
 
 ### Download release binaries
 
-Get assets from [GitHub Releases](https://github.com/alexafoot911-web/pipr/releases) and verify them against `SHA256SUMS.txt`.
+Get assets from [GitHub Releases](https://github.com/Alx8g/pipr/releases) and verify them against `SHA256SUMS.txt`.
 
 * macOS DMG: `pipr-mvp.dmg`
 * macOS arm64: `pipr-macos-arm64`
@@ -35,7 +35,7 @@ sudo apt-get install libarchive-dev zlib1g-dev
 Clone:
 
 ```sh
-git clone https://github.com/alexafoot911-web/pipr.git
+git clone https://github.com/Alx8g/pipr.git
 cd pipr
 ```
 
