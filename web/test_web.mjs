@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createZip, crc32 } from './zip_writer.js';
 import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
 import { CREATE_MEMORY_CAP_BYTES, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
 
@@ -193,8 +194,10 @@ throwsCode(() => validateMetadata({
 {
   const swSource = fs.readFileSync(new URL('./sw.js', import.meta.url), 'utf8');
   assert.ok(swSource.includes("'./pipr_creator.js'"), 'service worker must cache pipr_creator.js');
+  assert.ok(swSource.includes("'./format.js'"), 'service worker must cache format.js');
   const pagesWorkflow = fs.readFileSync(new URL('../.github/workflows/pages.yml', import.meta.url), 'utf8');
   assert.ok(pagesWorkflow.includes('web/pipr_creator.js'), 'Pages artifact must include pipr_creator.js');
+  assert.ok(pagesWorkflow.includes('web/format.js'), 'Pages artifact must include format.js');
 }
 
 {
@@ -212,6 +215,22 @@ throwsCode(() => validateMetadata({
   assert.equal(meta.inputSize, 52);
   assert.equal(meta.rawSize, 219);
   assert.equal(meta.archiveSize, 90);
+}
+
+{
+  assert.equal(compressionLine(100, 80), '100 B original, 80 B archive, 20% smaller');
+  assert.equal(compressionLine(79, 288), '');
+  assert.equal(compressionLine(100, 100), '');
+  assert.equal(compressionLine(0, 0), '');
+  assert.ok(compressionLine(100000, 99999).endsWith('<0.1% smaller'));
+  assert.equal(formatBytes(1536), '1.5 KB');
+}
+
+{
+  const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  assert.ok(appSource.includes('Your browser calls this upload; nothing leaves your device.'), 'picker copy must explain browser upload wording');
+  const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
+  assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
 }
 
 console.log('web tests passed');

@@ -1,4 +1,5 @@
 import { CREATE_MEMORY_CAP_BYTES, recipientNote } from './pipr_creator.js';
+import { compressionLine, formatBytes, formatPercent } from './format.js';
 
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
@@ -35,32 +36,9 @@ function element(tag, className, text) {
   return node;
 }
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return 'unknown size';
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  const digits = unit === 0 || value >= 10 ? 0 : 1;
-  return `${value.toFixed(digits)} ${units[unit]}`;
-}
-
-function formatPercent(value) {
-  const rounded = value >= 10 ? Math.round(value).toString() : value.toFixed(1);
-  return rounded.endsWith('.0') ? rounded.slice(0, -2) : rounded;
-}
-
-function compressionLine(rawBytes, archiveBytes) {
-  if (rawBytes === 0) return `0 B original, ${formatBytes(archiveBytes)} archive`;
-  const change = ((rawBytes - archiveBytes) / rawBytes) * 100;
-  let description = 'same size';
-  if (change > 0.05) description = `${formatPercent(change)}% smaller`;
-  else if (change < -0.05) description = `${formatPercent(Math.abs(change))}% larger`;
-  return `${formatBytes(rawBytes)} original, ${formatBytes(archiveBytes)} archive, ${description}`;
+function compressionStatsElement(rawBytes, archiveBytes) {
+  const text = compressionLine(rawBytes, archiveBytes);
+  return text ? element('p', 'result-stats', text) : null;
 }
 
 function stageLabel(stage) {
@@ -257,6 +235,7 @@ function renderCreateIdle(item, panel) {
     chooser.append(chooseFolder);
   }
   panel.append(chooser);
+  panel.append(element('p', 'result-stats', 'Your browser calls this upload; nothing leaves your device.'));
 
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
   const summary = creator.files.length
@@ -376,7 +355,7 @@ function renderCreateDone(item, panel) {
   const meta = creator.meta;
   const title = element('div', 'result-title');
   title.append(element('span', 'output-name', createOutputName(creator)));
-  const stats = element('p', 'result-stats', compressionLine(meta.inputSize ?? meta.rawSize, meta.archiveSize));
+  const stats = compressionStatsElement(meta.inputSize ?? meta.rawSize, meta.archiveSize);
   const actions = element('div', 'result-actions');
   const shareButton = element('button', 'primary-button', 'Share');
   shareButton.type = 'button';
@@ -385,7 +364,9 @@ function renderCreateDone(item, panel) {
   downloadButton.type = 'button';
   downloadButton.addEventListener('click', () => downloadCreated(item));
   actions.append(shareButton, downloadButton);
-  panel.append(title, stats, actions);
+  panel.append(title);
+  if (stats) panel.append(stats);
+  panel.append(actions);
   if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
   if (creator.showNote) panel.append(element('p', 'recipient-note', recipientNote(meta.encrypted)));
 }
@@ -617,13 +598,15 @@ function populateFileRows(item, list) {
 function renderSingleResult(item, body) {
   const title = element('div', 'result-title');
   title.append(element('span', 'output-name', outputName(item)));
-  const stats = element('p', 'result-stats', compressionLine(item.meta.rawSize, item.file.size));
+  const stats = compressionStatsElement(item.meta.rawSize, item.file.size);
   const actions = element('div', 'result-actions');
   const button = element('button', 'primary-button', 'Download');
   button.type = 'button';
   button.addEventListener('click', () => downloadSingle(item));
   actions.append(button);
-  body.append(title, stats, actions);
+  body.append(title);
+  if (stats) body.append(stats);
+  body.append(actions);
 }
 
 function renderSolidResult(item, body) {
@@ -633,14 +616,16 @@ function renderSolidResult(item, body) {
   const title = element('div', 'result-title');
   title.append(element('span', 'output-name', `${entries.length} entries`));
   const totals = element('p', 'result-stats', `${fileCount} files, ${formatBytes(totalBytes)} total`);
-  const savings = element('p', 'result-stats', compressionLine(totalBytes, item.file.size));
+  const savings = compressionStatsElement(totalBytes, item.file.size);
   const actions = element('div', 'result-actions');
   const zipButton = element('button', 'primary-button', item.zipBuilding ? 'Building ZIP' : 'Download as ZIP');
   zipButton.type = 'button';
   zipButton.disabled = item.zipBuilding;
   zipButton.addEventListener('click', () => requestZip(item));
   actions.append(zipButton);
-  body.append(title, totals, savings, actions);
+  body.append(title, totals);
+  if (savings) body.append(savings);
+  body.append(actions);
   if (item.zipError) body.append(element('p', 'error-text', item.zipError));
 
   const details = element('details', 'file-details');
