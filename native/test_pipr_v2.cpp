@@ -2166,8 +2166,11 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
         CmdResult tst = run_cmd(base + "t -q " + shell_quote(zpath));
         CmdResult ex = run_cmd(base + "d -q " + shell_quote(zpath) + " " + shell_quote(outdir));
         std::vector<uint8_t> payload;
+        struct stat directory_stat {};
+        const bool stat_ok = ::stat((outdir / "\xc3\xbc").c_str(), &directory_stat) == 0;
         expect(tst.rc == 0 && ex.rc == 0 &&
-               read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'},
+               read_bytes(outdir / "\xc3\xbc" / "file.txt", payload) && payload == std::vector<uint8_t>{'x'} &&
+               stat_ok && (directory_stat.st_mode & 0777) == 0755,
                "zip-unicode-directory-c-locale");
     }
 
