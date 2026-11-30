@@ -1320,6 +1320,17 @@ inline bool staging_random_bytes(uint8_t *out, size_t size) {
 }
 
 inline bool create_staging(int parentfd, StagingDir &staging, std::string &error) {
+    struct stat parent_st {};
+    if (::fstat(parentfd, &parent_st) != 0) {
+        error = errno_text("cannot inspect ZIP output parent directory", errno);
+        return false;
+    }
+    // In a non-sticky shared parent another local user can move the staging
+    // leaf even though the directory itself is private.
+    if ((parent_st.st_mode & (S_IWGRP | S_IWOTH)) != 0 && (parent_st.st_mode & S_ISVTX) == 0) {
+        error = "ZIP output parent is writable by a group or others without the sticky bit";
+        return false;
+    }
 #if defined(__APPLE__)
     char pattern[] = ".pipr-unzip-XXXXXX";
     if (!::mkdtempat_np(parentfd, pattern)) {

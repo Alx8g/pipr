@@ -2171,6 +2171,19 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
                "zip-unicode-directory-c-locale");
     }
 
+    // Extraction refuses a shared output parent whose missing sticky bit would
+    // let another local user move the staging leaf.
+    {
+        const fs::path zpath = dir / "positive.zip";
+        const fs::path shared = dir / "shared_parent";
+        fs::create_directories(shared);
+        ::chmod(shared.c_str(), 0777);
+        CmdResult ex = run_pipr(pipr, "d -q " + shell_quote(zpath) + " " + shell_quote(shared / "out"));
+        expect(ex.rc != 0 && contains(ex.output, "without the sticky bit"),
+               "zip-rejects-shared-nonsticky-parent");
+        ::chmod(shared.c_str(), 0755);
+    }
+
     // Symlink targets are metadata to libarchive, so pipr validates their
     // compressed payload independently.  Flip one physical target byte while
     // leaving the central-directory CRC intact.
