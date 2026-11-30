@@ -189,4 +189,12 @@ throwsCode(() => validateMetadata({
   assert.ok(recipientNote(true).includes('password I sent separately'));
 }
 
+
+{
+  const swSource = fs.readFileSync(new URL('./sw.js', import.meta.url), 'utf8');
+  assert.ok(swSource.includes("'./pipr_creator.js'"), 'service worker must cache pipr_creator.js');
+  const pagesWorkflow = fs.readFileSync(new URL('../.github/workflows/pages.yml', import.meta.url), 'utf8');
+  assert.ok(pagesWorkflow.includes('web/pipr_creator.js'), 'Pages artifact must include pipr_creator.js');
+}
+
 console.log('web tests passed');
