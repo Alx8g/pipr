@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
+import { CREATE_MEMORY_CAP_BYTES, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 
 const encoder = new TextEncoder();
 
@@ -159,5 +160,33 @@ throwsCode(() => validateMetadata({
     { path: 'b.txt', offset: 2, size: 4, isDir: false },
   ],
 }, 6), 'decoder-error');
+
+
+{
+  const one = planCreateFiles([{ name: 'note.txt', size: 4 }]);
+  assert.equal(one.solid, false);
+  assert.equal(one.inputName, 'note.txt');
+  assert.equal(suggestedArchiveName(one), 'note.txt.pipr');
+
+  const many = planCreateFiles([
+    { path: 'folder/b.txt', size: 2 },
+    { path: 'folder/sub/a.txt', size: 3 },
+  ]);
+  assert.equal(many.solid, true);
+  assert.equal(suggestedArchiveName(many), 'folder.pipr');
+  assert.deepEqual(many.files.map((file) => file.archivePath), ['folder/sub/a.txt', 'folder/b.txt']);
+  assert.deepEqual(many.directories.map((entry) => entry.path), ['folder', 'folder/sub']);
+
+  assert.throws(
+    () => planCreateFiles([{ path: '../outside.txt', size: 1 }]),
+    /archived safely/i,
+  );
+  assert.throws(
+    () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
+    /limited to 64 MB/i,
+  );
+  assert.ok(recipientNote(false).includes('zero install'));
+  assert.ok(recipientNote(true).includes('password I sent separately'));
+}
 
 console.log('web tests passed');

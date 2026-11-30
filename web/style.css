@@ -413,6 +413,76 @@ button {
   cursor: default;
 }
 
+.send-back {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.made-line {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.create-intro-actions {
+  margin-top: 8px;
+}
+
+.create-panel {
+  margin-top: 10px;
+}
+
+.create-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.check-row input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.create-passwords {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.recipient-note {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.progress-line.determinate span {
+  width: 0;
+  animation: none;
+  transition: width 160ms ease;
+}
+
+@media (max-width: 380px) {
+  .create-passwords {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

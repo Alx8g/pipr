@@ -1,4 +1,5 @@
 import { createZip } from './zip_writer.js';
+import { createPiprArchive } from './pipr_creator.js';
 
 export const PPRX_HEADER_SIZE = 48;
 export const PPRX_TAG_SIZE = 16;
@@ -105,6 +106,7 @@ async function loadDecoder() {
     '_malloc',
     '_free',
     '_pipr_wasm_scrypt',
+    '_pipr_wasm_compress_fast',
     '_pipr_wasm_decode',
     '_pipr_wasm_result_ptr',
     '_pipr_wasm_result_len',
@@ -343,6 +345,37 @@ export async function decodePlainArchive(module, bytes, jobId, wipeAfterCopy) {
   }
 }
 
+export async function compressFastBytes(module, bytes) {
+  const input = asUint8Array(bytes, 'compression input');
+  let inputPtr = 0;
+  let freeResult = false;
+  try {
+    inputPtr = module._malloc(Math.max(1, input.length));
+    if (!inputPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
+    writeModuleBytes(module, inputPtr, input, 'compression input');
+    const ok = module._pipr_wasm_compress_fast(inputPtr, input.length);
+    if (ok !== 1) {
+      const detail = readCString(module, module._pipr_wasm_last_error_ptr());
+      throw codedError(detail || 'fast compression failed', 'create-failed');
+    }
+    freeResult = true;
+    const resultPtr = Number(module._pipr_wasm_result_ptr());
+    const resultLength = Number(module._pipr_wasm_result_len());
+    const result = copyModuleBytes(module, resultPtr, resultLength, 'compressed result');
+    module._pipr_wasm_free_result();
+    freeResult = false;
+    return result;
+  } finally {
+    if (freeResult) {
+      try {
+        module._pipr_wasm_free_result();
+      } catch {
+      }
+    }
+    if (inputPtr) module._free(inputPtr);
+  }
+}
+
 async function processDecode(message) {
   const jobId = message.jobId;
   try {
@@ -375,6 +408,60 @@ async function processDecode(message) {
   }
 }
 
+async function processCreate(message) {
+  const jobId = message.jobId;
+  const report = (update) => post({
+    type: 'createProgress',
+    jobId,
+    stage: update.stage,
+    done: update.done,
+    total: update.total,
+  });
+  try {
+    if (!Array.isArray(message.files)) throw codedError('worker received no files to archive', 'create-input');
+    report({ stage: 'loading-encoder', done: 0, total: 0 });
+    const module = await getDecoder();
+    const created = await createPiprArchive(message.files, {
+      password: typeof message.password === 'string' ? message.password : '',
+      compressFast: (bytes) => compressFastBytes(module, bytes),
+      deriveKey: (password, salt) => deriveKeyBytes(module, password, {
+        salt,
+        logN: 17,
+        r: 8,
+        p: 1,
+      }),
+      onProgress: report,
+    });
+    const archiveBytes = asUint8Array(created.archive, 'created archive');
+    const archiveBuffer = archiveBytes.byteOffset === 0 && archiveBytes.byteLength === archiveBytes.buffer.byteLength
+      ? archiveBytes.buffer
+      : archiveBytes.slice().buffer;
+    post(
+      {
+        type: 'createResult',
+        jobId,
+        archive: archiveBuffer,
+        meta: {
+          solid: created.solid,
+          encrypted: created.encrypted,
+          rawSize: created.rawSize,
+          plainSize: created.plainSize,
+          archiveSize: archiveBytes.byteLength,
+          fileCount: created.fileCount,
+          directoryCount: created.directoryCount,
+          inputName: created.inputName,
+          suggestedName: created.suggestedName,
+        },
+      },
+      [archiveBuffer],
+    );
+  } catch (error) {
+    const info = errorInfo(error);
+    if (info.code === 'decode-failed') info.code = 'create-failed';
+    post({ type: 'createError', jobId, ...info });
+  }
+}
+
 async function processBuildZip(message) {
   const jobId = message.jobId;
   const resultBuffer = message.resultBuffer;
@@ -400,6 +487,7 @@ async function processBuildZip(message) {
 async function processMessage(message) {
   if (!message || typeof message !== 'object') return;
   if (message.type === 'decode') await processDecode(message);
+  else if (message.type === 'createArchive') await processCreate(message);
   else if (message.type === 'buildZip') await processBuildZip(message);
 }
 

@@ -9,12 +9,28 @@ for (let i = 0; i < 256; i += 1) {
   crcTable[i] = value >>> 0;
 }
 
-export function crc32(data) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i += 1) {
-    crc = crcTable[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+export class Crc32 {
+  constructor() {
+    this.crc = 0xffffffff;
   }
-  return (crc ^ 0xffffffff) >>> 0;
+
+  update(data) {
+    let crc = this.crc;
+    for (let i = 0; i < data.length; i += 1) {
+      crc = crcTable[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+    }
+    this.crc = crc;
+  }
+
+  value() {
+    return (this.crc ^ 0xffffffff) >>> 0;
+  }
+}
+
+export function crc32(data) {
+  const crc = new Crc32();
+  crc.update(data);
+  return crc.value();
 }
 
 function asBytes(data, label) {

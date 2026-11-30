@@ -24,7 +24,7 @@ fi
     -sINITIAL_MEMORY=33554432 \
     -sMAXIMUM_MEMORY=1073741824 \
     -sENVIRONMENT='web,worker,node' \
-    '-sEXPORTED_FUNCTIONS=_malloc,_free,_pipr_wasm_scrypt,_pipr_wasm_decode,_pipr_wasm_result_ptr,_pipr_wasm_result_len,_pipr_wasm_result_meta_ptr,_pipr_wasm_result_meta_len,_pipr_wasm_last_error_ptr,_pipr_wasm_free_result' \
+    '-sEXPORTED_FUNCTIONS=_malloc,_free,_pipr_wasm_scrypt,_pipr_wasm_compress_fast,_pipr_wasm_decode,_pipr_wasm_result_ptr,_pipr_wasm_result_len,_pipr_wasm_result_meta_ptr,_pipr_wasm_result_meta_len,_pipr_wasm_last_error_ptr,_pipr_wasm_free_result' \
     "-sEXPORTED_RUNTIME_METHODS=['HEAPU8']"
 
 js_bytes=$(wc -c < web/pipr_decoder.js | tr -d ' ')

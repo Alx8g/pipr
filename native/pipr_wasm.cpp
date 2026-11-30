@@ -531,6 +531,37 @@ int pipr_wasm_scrypt(const uint8_t *password, int password_len, const uint8_t *s
 }
 
 EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_compress_fast(const uint8_t *data, int len) {
+    clear_result_storage();
+    g_last_error.clear();
+    if (len < 0) {
+        set_error("negative input length");
+        return 0;
+    }
+    if (!data && len != 0) {
+        set_error("null input buffer");
+        return 0;
+    }
+    try {
+        pipr_lzp::CompressResult compressed = pipr_lzp::compress_buffer(data, (size_t)len, 1, 0);
+        if (!compressed.ok) {
+            set_error(compressed.error.empty() ? "fast backend compression failed" : compressed.error);
+            return 0;
+        }
+        g_result = std::move(compressed.archive);
+        return 1;
+    } catch (const std::exception &e) {
+        clear_result_storage();
+        set_error(std::string("fast backend compression exception: ") + e.what());
+        return 0;
+    } catch (...) {
+        clear_result_storage();
+        set_error("unknown fast backend compression exception");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
 int pipr_wasm_decode(const uint8_t *data, int len) {
     clear_result_storage();
     g_last_error.clear();
