@@ -251,7 +251,13 @@ async function main() {
   fs.writeFileSync(path.join(rasterFolder, 'sub/x.txt'), Buffer.alloc(10000, 'x'));
   const rasterArchive = path.join(tmp, 'auto-raster.pipr');
   compress(rasterFolder, rasterArchive, 'auto');
-  const rasterResult = await expectSolid(mod, fs.readFileSync(rasterArchive), rasterFolder, 'auto raster regression');
+  let rasterResult;
+  try {
+    rasterResult = await expectSolid(mod, fs.readFileSync(rasterArchive), rasterFolder, 'auto raster regression');
+  } catch (error) {
+    console.error('auto raster failing archive base64:', fs.readFileSync(rasterArchive).toString('base64'));
+    throw error;
+  }
   assert.equal(rasterResult.meta.backend, 'turbo', 'regression input no longer exercises the turbo raster decoder');
   note('auto turbo raster solid archive decodes in WASM');
 
