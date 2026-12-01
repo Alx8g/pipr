@@ -483,6 +483,30 @@ inline bool windows_trailing_component(const std::string &component) noexcept {
     return !component.empty() && (component.back() == '.' || component.back() == ' ');
 }
 
+inline bool windows_invalid_filename_byte(unsigned char c) noexcept {
+    return c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*';
+}
+
+inline std::string upper_ascii(std::string s) {
+    for (char &c : s) {
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    }
+    return s;
+}
+
+inline bool windows_reserved_component(const std::string &component) noexcept {
+    const size_t dot = component.find('.');
+    const std::string base = upper_ascii(component.substr(0, dot));
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL") return true;
+    if (base.size() == 4 && (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) &&
+        base[3] >= '1' && base[3] <= '9') return true;
+    if ((base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) && base.size() == 5) {
+        const std::string suffix = component.substr(3, dot == std::string::npos ? std::string::npos : dot - 3);
+        if (suffix == "\xc2\xb9" || suffix == "\xc2\xb2" || suffix == "\xc2\xb3") return true;
+    }
+    return false;
+}
+
 inline bool validate_relative_path(const std::string &path, std::string &error) {
     if (path.empty()) {
         error = "empty archive path";
@@ -522,8 +546,12 @@ inline bool validate_relative_path(const std::string &path, std::string &error) 
             error = "trailing dot or space in archive path component rejected: " + path;
             return false;
         }
+        if (windows_reserved_component(comp)) {
+            error = "Windows reserved device name in archive path rejected: " + path;
+            return false;
+        }
         for (const unsigned char c : comp) {
-            if (c == 0 || c < 0x20 || c == 0x7f || c == '\\') {
+            if (c == 0 || c < 0x20 || c == 0x7f || c == '\\' || windows_invalid_filename_byte(c)) {
                 error = "unsafe byte in archive path rejected: " + path;
                 return false;
             }
@@ -808,22 +836,30 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
         return r;
     }
 
-    std::vector<std::string> seen;
-    seen.reserve(r.manifest.entries.size());
-    for (const Entry &e : r.manifest.entries) seen.push_back(e.path);
-    std::sort(seen.begin(), seen.end());
-    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) {
+    std::vector<std::string> exact_seen;
+    exact_seen.reserve(r.manifest.entries.size());
+    for (const Entry &e : r.manifest.entries) exact_seen.push_back(e.path);
+    std::sort(exact_seen.begin(), exact_seen.end());
+    if (std::adjacent_find(exact_seen.begin(), exact_seen.end()) != exact_seen.end()) {
         r.error = "duplicate path in solid manifest";
+        return r;
+    }
+    std::vector<std::string> folded_seen;
+    folded_seen.reserve(r.manifest.entries.size());
+    for (const Entry &e : r.manifest.entries) folded_seen.push_back(upper_ascii(e.path));
+    std::sort(folded_seen.begin(), folded_seen.end());
+    if (std::adjacent_find(folded_seen.begin(), folded_seen.end()) != folded_seen.end()) {
+        r.error = "case-colliding path in solid manifest";
         return r;
     }
     std::unordered_set<std::string> file_paths;
     for (const Entry &e : r.manifest.entries) {
-        if (e.type == EntryType::File) file_paths.insert(e.path);
+        if (e.type == EntryType::File) file_paths.insert(upper_ascii(e.path));
     }
     for (const Entry &e : r.manifest.entries) {
         size_t slash = e.path.find('/');
         while (slash != std::string::npos) {
-            if (file_paths.find(e.path.substr(0, slash)) != file_paths.end()) {
+            if (file_paths.find(upper_ascii(e.path.substr(0, slash))) != file_paths.end()) {
                 r.error = "file path conflicts with descendant path in solid manifest: " + e.path;
                 return r;
             }
@@ -840,19 +876,6 @@ inline ParseResult parse_manifest(const uint8_t *data, size_t size) {
 // Filesystem scanning and solid packing
 // ---------------------------------------------------------------------------
 namespace detail {
-
-#if defined(__APPLE__)
-inline timespec stat_mtime(const struct stat &st) noexcept { return st.st_mtimespec; }
-#elif defined(_WIN32)
-inline timespec stat_mtime(const struct stat &st) noexcept {
-    timespec out{};
-    out.tv_sec = st.st_mtime;
-    out.tv_nsec = 0;
-    return out;
-}
-#else
-inline timespec stat_mtime(const struct stat &st) noexcept { return st.st_mtim; }
-#endif
 
 struct ScanEntry {
     Entry meta;
@@ -876,9 +899,9 @@ struct DedupKeyHash {
     }
 };
 
-inline bool stat_path(const fs::path &path, struct stat &st, std::string &error) {
-    if (pipr_os::lstat_path(path, &st) != 0) {
-        error = "cannot stat " + path.string() + ": " + std::strerror(errno);
+inline bool stat_path(const fs::path &path, pipr_os::FileStat &st, std::string &error) {
+    if (pipr_os::lstat_path(path, st) != 0) {
+        error = "cannot stat " + pipr_os::path_to_utf8(path) + ": " + std::strerror(errno);
         return false;
     }
     return true;
@@ -886,22 +909,20 @@ inline bool stat_path(const fs::path &path, struct stat &st, std::string &error)
 
 inline bool scan_recursive(const fs::path &absolute, const std::string &relative,
                            std::vector<ScanEntry> &out, std::string &error) {
-    struct stat st{};
+    pipr_os::FileStat st{};
     if (!stat_path(absolute, st, error)) return false;
     if (S_ISLNK(st.st_mode)) {
-        error = "symlinks are not supported in solid archives: " + absolute.string();
+        error = "symlinks are not supported in solid archives: " + pipr_os::path_to_utf8(absolute);
         return false;
     }
-    const timespec mt = stat_mtime(st);
-
     if (S_ISDIR(st.st_mode)) {
         if (!relative.empty()) {
             Entry e;
             e.type = EntryType::Directory;
             e.path = relative;
             e.mode = (uint32_t)(st.st_mode & 0777);
-            e.mtime_sec = (int64_t)mt.tv_sec;
-            e.mtime_nsec = (uint32_t)mt.tv_nsec;
+            e.mtime_sec = (int64_t)st.mtime_sec;
+            e.mtime_nsec = (uint32_t)st.mtime_nsec;
             ScanEntry se;
             se.meta = e;
             se.absolute = absolute;
@@ -912,29 +933,29 @@ inline bool scan_recursive(const fs::path &absolute, const std::string &relative
         std::error_code ec;
         fs::directory_iterator it(absolute, fs::directory_options::none, ec);
         if (ec) {
-            error = "cannot enumerate directory " + absolute.string() + ": " + ec.message();
+            error = "cannot enumerate directory " + pipr_os::path_to_utf8(absolute) + ": " + ec.message();
             return false;
         }
         fs::directory_iterator endit;
         for (; !ec && it != endit; it.increment(ec)) children.push_back(it->path());
         if (ec) {
-            error = "cannot enumerate directory " + absolute.string() + ": " + ec.message();
+            error = "cannot enumerate directory " + pipr_os::path_to_utf8(absolute) + ": " + ec.message();
             return false;
         }
         std::sort(children.begin(), children.end(), [](const fs::path &a, const fs::path &b) {
-            return a.filename().string() < b.filename().string();
+            return pipr_os::path_to_utf8(a.filename()) < pipr_os::path_to_utf8(b.filename());
         });
         for (const fs::path &child : children) {
             const std::string child_rel = relative.empty()
-                ? child.filename().string()
-                : relative + "/" + child.filename().string();
+                ? pipr_os::path_to_utf8(child.filename())
+                : relative + "/" + pipr_os::path_to_utf8(child.filename());
             if (!scan_recursive(child, child_rel, out, error)) return false;
         }
         return true;
     }
 
     if (!S_ISREG(st.st_mode)) {
-        error = "unsupported special file in solid archive: " + absolute.string();
+        error = "unsupported special file in solid archive: " + pipr_os::path_to_utf8(absolute);
         return false;
     }
 
@@ -942,8 +963,8 @@ inline bool scan_recursive(const fs::path &absolute, const std::string &relative
     e.type = EntryType::File;
     e.path = relative;
     e.mode = (uint32_t)(st.st_mode & 0777);
-    e.mtime_sec = (int64_t)mt.tv_sec;
-    e.mtime_nsec = (uint32_t)mt.tv_nsec;
+    e.mtime_sec = (int64_t)st.mtime_sec;
+    e.mtime_nsec = (uint32_t)st.mtime_nsec;
     e.size = (uint64_t)st.st_size;
     ScanEntry se;
     se.meta = e;
@@ -956,7 +977,7 @@ inline bool write_all_fd(int fd, const uint8_t *data, size_t len,
                          const std::function<void(uint64_t)> &progress = nullptr) {
     uint64_t done = 0;
     while (len > 0) {
-        const ssize_t n = ::write(fd, data, len);
+        const pipr_os::io_ssize_t n = pipr_os::write_fd(fd, data, len);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -977,31 +998,31 @@ inline bool path_conflict(const fs::path &base, const std::string &relative,
     while (pos <= relative.size()) {
         const size_t slash = relative.find('/', pos);
         const size_t end = slash == std::string::npos ? relative.size() : slash;
-        cur /= relative.substr(pos, end - pos);
-        struct stat st{};
-        if (pipr_os::lstat_path(cur, &st) == 0) {
+        cur /= pipr_os::path_from_utf8(relative.substr(pos, end - pos));
+        pipr_os::FileStat st{};
+        if (pipr_os::lstat_path(cur, st) == 0) {
             const bool final = slash == std::string::npos;
             if (S_ISLNK(st.st_mode)) {
-                error = "refusing to follow symlink while extracting: " + cur.string();
+                error = "refusing to follow symlink while extracting: " + pipr_os::path_to_utf8(cur);
                 return true;
             }
             if (!final && !S_ISDIR(st.st_mode)) {
-                error = "non-directory blocks extraction path: " + cur.string();
+                error = "non-directory blocks extraction path: " + pipr_os::path_to_utf8(cur);
                 return true;
             }
             if (final) {
                 if (type == EntryType::Directory) {
                     if (!S_ISDIR(st.st_mode)) {
-                        error = "non-directory blocks directory extraction: " + cur.string();
+                        error = "non-directory blocks directory extraction: " + pipr_os::path_to_utf8(cur);
                         return true;
                     }
                 } else {
-                    error = "refusing to overwrite existing path: " + cur.string();
+                    error = "refusing to overwrite existing path: " + pipr_os::path_to_utf8(cur);
                     return true;
                 }
             }
         } else if (errno != ENOENT) {
-            error = "cannot inspect extraction path " + cur.string() + ": " + std::strerror(errno);
+            error = "cannot inspect extraction path " + pipr_os::path_to_utf8(cur) + ": " + std::strerror(errno);
             return true;
         }
         if (slash == std::string::npos) break;
@@ -1019,24 +1040,24 @@ inline bool ensure_parent_dirs(const fs::path &base, const std::string &relative
     while (pos < last) {
         const size_t slash = relative.find('/', pos);
         const size_t end = slash == std::string::npos ? last : slash;
-        cur /= relative.substr(pos, end - pos);
-        struct stat st{};
-        if (pipr_os::lstat_path(cur, &st) == 0) {
+        cur /= pipr_os::path_from_utf8(relative.substr(pos, end - pos));
+        pipr_os::FileStat st{};
+        if (pipr_os::lstat_path(cur, st) == 0) {
             if (S_ISLNK(st.st_mode)) {
-                error = "refusing to follow symlink while extracting: " + cur.string();
+                error = "refusing to follow symlink while extracting: " + pipr_os::path_to_utf8(cur);
                 return false;
             }
             if (!S_ISDIR(st.st_mode)) {
-                error = "non-directory blocks extraction path: " + cur.string();
+                error = "non-directory blocks extraction path: " + pipr_os::path_to_utf8(cur);
                 return false;
             }
         } else if (errno == ENOENT) {
             if (pipr_os::mkdir_path(cur, 0755) != 0 && errno != EEXIST) {
-                error = "cannot create directory " + cur.string() + ": " + std::strerror(errno);
+                error = "cannot create directory " + pipr_os::path_to_utf8(cur) + ": " + std::strerror(errno);
                 return false;
             }
         } else {
-            error = "cannot inspect directory " + cur.string() + ": " + std::strerror(errno);
+            error = "cannot inspect directory " + pipr_os::path_to_utf8(cur) + ": " + std::strerror(errno);
             return false;
         }
         if (slash == std::string::npos || slash >= last) break;
@@ -1070,22 +1091,22 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     const bool multiple = inputs.size() > 1;
     for (const fs::path &input0 : inputs) {
         fs::path input = input0.lexically_normal();
-        struct stat st{};
+        pipr_os::FileStat st{};
         std::string error;
         if (!detail::stat_path(input, st, error)) {
             result.error = error;
             return result;
         }
         if (S_ISLNK(st.st_mode)) {
-            result.error = "symlink input is not supported: " + input.string();
+            result.error = "symlink input is not supported: " + pipr_os::path_to_utf8(input);
             return result;
         }
         std::string root_prefix;
         if (multiple || S_ISREG(st.st_mode)) {
-            std::string name = input.filename().string();
-            if (name.empty()) name = input.parent_path().filename().string();
+            std::string name = pipr_os::path_to_utf8(input.filename());
+            if (name.empty()) name = pipr_os::path_to_utf8(input.parent_path().filename());
             if (name.empty() || name == "." || name == "..") {
-                result.error = "cannot derive archive-safe root name for " + input.string();
+                result.error = "cannot derive archive-safe root name for " + pipr_os::path_to_utf8(input);
                 return result;
             }
             root_prefix = name;
@@ -1101,7 +1122,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     for (detail::ScanEntry &se : scanned) {
         std::string path_error;
         if (!validate_relative_path(se.meta.path, path_error)) {
-            result.error = "unsafe input path " + se.absolute.string() + ": " + path_error;
+            result.error = "unsafe input path " + pipr_os::path_to_utf8(se.absolute) + ": " + path_error;
             return result;
         }
         if (se.meta.type == EntryType::Directory) dirs.push_back(std::move(se));
@@ -1142,7 +1163,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
         detail::ScanEntry &se = files[file_index];
         std::ifstream in(se.absolute, std::ios::binary);
         if (!in) {
-            result.error = "cannot open input file " + se.absolute.string();
+            result.error = "cannot open input file " + pipr_os::path_to_utf8(se.absolute);
             return result;
         }
         std::vector<uint8_t> original;
@@ -1165,11 +1186,11 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
             if (options.progress) options.progress(pack_read_done, total_original);
         }
         if (!in.eof() && in.fail()) {
-            result.error = "cannot read input file " + se.absolute.string();
+            result.error = "cannot read input file " + pipr_os::path_to_utf8(se.absolute);
             return result;
         }
         if (read_total != se.meta.size) {
-            result.error = "input file changed size while packing: " + se.absolute.string();
+            result.error = "input file changed size while packing: " + pipr_os::path_to_utf8(se.absolute);
             return result;
         }
         se.meta.crc32 = crc.value();
@@ -1252,7 +1273,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
             need_v2 = true;
         }
         if (stored.size() != se.meta.stored_size) {
-            result.error = "internal per-file stored-size mismatch for " + se.absolute.string();
+            result.error = "internal per-file stored-size mismatch for " + pipr_os::path_to_utf8(se.absolute);
             return result;
         }
         std::vector<uint8_t> &lane = se.meta.lane ? lane1 : lane0;
@@ -1284,10 +1305,29 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
     for (const detail::ScanEntry &se : dirs) result.manifest.entries.push_back(se.meta);
     for (const detail::ScanEntry &se : files) result.manifest.entries.push_back(se.meta);
     std::unordered_set<std::string> packed_paths;
+    std::unordered_set<std::string> folded_packed_paths;
     for (const Entry &e : result.manifest.entries) {
         if (!packed_paths.insert(e.path).second) {
             result.error = "multiple inputs produce the same archive path: " + e.path;
             return result;
+        }
+        if (!folded_packed_paths.insert(upper_ascii(e.path)).second) {
+            result.error = "multiple inputs produce a case-colliding archive path: " + e.path;
+            return result;
+        }
+    }
+    std::unordered_set<std::string> folded_file_paths;
+    for (const Entry &e : result.manifest.entries) {
+        if (e.type == EntryType::File) folded_file_paths.insert(upper_ascii(e.path));
+    }
+    for (const Entry &e : result.manifest.entries) {
+        size_t slash = e.path.find('/');
+        while (slash != std::string::npos) {
+            if (folded_file_paths.find(upper_ascii(e.path.substr(0, slash))) != folded_file_paths.end()) {
+                result.error = "multiple inputs produce a file path blocking a descendant path: " + e.path;
+                return result;
+            }
+            slash = e.path.find('/', slash + 1);
         }
     }
 
@@ -1415,24 +1455,24 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
         return result;
     }
 
-    struct stat dst{};
-    if (pipr_os::lstat_path(destination, &dst) == 0) {
+    pipr_os::FileStat dst{};
+    if (pipr_os::lstat_path(destination, dst) == 0) {
         if (S_ISLNK(dst.st_mode)) {
-            result.error = "destination is a symlink: " + destination.string();
+            result.error = "destination is a symlink: " + pipr_os::path_to_utf8(destination);
             return result;
         }
         if (!S_ISDIR(dst.st_mode)) {
-            result.error = "destination is not a directory: " + destination.string();
+            result.error = "destination is not a directory: " + pipr_os::path_to_utf8(destination);
             return result;
         }
     } else if (errno == ENOENT) {
         std::error_code ec;
         if (!fs::create_directories(destination, ec) && ec) {
-            result.error = "cannot create destination " + destination.string() + ": " + ec.message();
+            result.error = "cannot create destination " + pipr_os::path_to_utf8(destination) + ": " + ec.message();
             return result;
         }
     } else {
-        result.error = "cannot inspect destination " + destination.string() + ": " + std::strerror(errno);
+        result.error = "cannot inspect destination " + pipr_os::path_to_utf8(destination) + ": " + std::strerror(errno);
         return result;
     }
 
@@ -1452,14 +1492,14 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
     std::unordered_set<std::string> created_directories;
     for (const Entry &e : parsed.manifest.entries) {
         if (e.type == EntryType::Directory) {
-            const fs::path target = destination / fs::path(e.path);
-            struct stat before{};
-            const bool existed_before = pipr_os::lstat_path(target, &before) == 0;
+            const fs::path target = destination / pipr_os::path_from_utf8(e.path);
+            pipr_os::FileStat before{};
+            const bool existed_before = pipr_os::lstat_path(target, before) == 0;
             if (!detail::ensure_parent_dirs(destination, e.path + "/x", result.error)) return result;
-            struct stat st{};
-            if (pipr_os::lstat_path(target, &st) != 0 && errno == ENOENT) {
+            pipr_os::FileStat st{};
+            if (pipr_os::lstat_path(target, st) != 0 && errno == ENOENT) {
                 if (pipr_os::mkdir_path(target, 0755) != 0 && errno != EEXIST) {
-                    result.error = "cannot create directory " + target.string() + ": " + std::strerror(errno);
+                    result.error = "cannot create directory " + pipr_os::path_to_utf8(target) + ": " + std::strerror(errno);
                     return result;
                 }
             }
@@ -1469,16 +1509,16 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
         }
 
         if (!detail::ensure_parent_dirs(destination, e.path, result.error)) return result;
-        const fs::path target = destination / fs::path(e.path);
+        const fs::path target = destination / pipr_os::path_from_utf8(e.path);
         int fd = pipr_os::open_path(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0) {
-            result.error = "cannot create file " + target.string() + ": " + std::strerror(errno);
+            result.error = "cannot create file " + pipr_os::path_to_utf8(target) + ": " + std::strerror(errno);
             return result;
         }
         (void)data_base;
         std::vector<uint8_t> original;
         if (!decode_entry_bytes(stream, size, parsed, e, original, result.error)) {
-            ::close(fd);
+            pipr_os::close_fd(fd);
             return result;
         }
         std::function<void(uint64_t)> file_progress;
@@ -1494,20 +1534,20 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
         }
         if (!detail::write_all_fd(fd, original.data(), original.size(), file_progress)) {
             const int saved = errno;
-            ::close(fd);
-            result.error = "cannot write file " + target.string() + ": " + std::strerror(saved);
+            pipr_os::close_fd(fd);
+            result.error = "cannot write file " + pipr_os::path_to_utf8(target) + ": " + std::strerror(saved);
             return result;
         }
         if (UINT64_MAX - output_done < e.size) output_done_overflow = true;
         else output_done += e.size;
         if (!detail::set_file_metadata_fd(fd, e.mode, e.mtime_sec, e.mtime_nsec)) {
             const int saved = errno;
-            ::close(fd);
-            result.error = "cannot restore metadata on " + target.string() + ": " + std::strerror(saved);
+            pipr_os::close_fd(fd);
+            result.error = "cannot restore metadata on " + pipr_os::path_to_utf8(target) + ": " + std::strerror(saved);
             return result;
         }
-        if (::close(fd) != 0) {
-            result.error = "cannot close file " + target.string() + ": " + std::strerror(errno);
+        if (pipr_os::close_fd(fd) != 0) {
+            result.error = "cannot close file " + pipr_os::path_to_utf8(target) + ": " + std::strerror(errno);
             return result;
         }
         ++result.files_written;
@@ -1523,9 +1563,9 @@ inline ExtractResult extract_stream(const uint8_t *stream, size_t size, const fs
     });
     for (const Entry *e : dirs) {
         if (created_directories.find(e->path) == created_directories.end()) continue;
-        const fs::path target = destination / fs::path(e->path);
+        const fs::path target = destination / pipr_os::path_from_utf8(e->path);
         if (!detail::set_path_metadata_nofollow(target, e->mode, e->mtime_sec, e->mtime_nsec)) {
-            result.error = "cannot restore directory metadata on " + target.string() + ": " + std::strerror(errno);
+            result.error = "cannot restore directory metadata on " + pipr_os::path_to_utf8(target) + ": " + std::strerror(errno);
             return result;
         }
     }

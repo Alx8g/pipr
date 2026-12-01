@@ -4,7 +4,7 @@ pipr is a private way to pack files before sharing them. It turns files and fold
 
 Open the [pipr browser app](https://alx8g.github.io/pipr/) to pack or open files. There is no account and nothing to install. pipr does not upload your files. Packing and opening happen on your device. Browser packing supports up to 1 GB or 4,096 files at once, with or without a password.
 
-Native Mac and Linux programs are available from [GitHub Releases](https://github.com/Alx8g/pipr/releases). To run your own browser copy, see the [self hosting guide](docs/self-hosting.md).
+Native Mac, Linux, and Windows programs are available from [GitHub Releases](https://github.com/Alx8g/pipr/releases). To run your own browser copy, see the [self hosting guide](docs/self-hosting.md).
 
 ## Quick start
 
@@ -19,18 +19,19 @@ Get assets from [GitHub Releases](https://github.com/Alx8g/pipr/releases) and ve
 * macOS DMG: `pipr-macos-arm64.dmg`
 * macOS arm64: `pipr-macos-arm64`
 * Linux x86_64: `pipr-linux-x86_64`
+* Windows x86_64: `pipr-windows-x86_64.exe`
 
-Make a command line binary executable before use, for example:
+Make a macOS or Linux command line binary executable before use, for example:
 
 ```sh
 chmod +x pipr-linux-x86_64
 ```
 
-A native Windows build is not currently published. Windows users can use the browser extractor.
+The Windows program is a native x86_64 executable. Its first release does not include ZIP transcoding.
 
 ### Build from source
 
-macOS command line builds require Xcode; app builds also require Pillow. Linux builds require a C++20 compiler plus libarchive and zlib development files. On Ubuntu:
+macOS command line builds require Xcode; app builds also require Pillow. Linux builds require a C++20 compiler plus libarchive and zlib development files. Windows builds use MSYS2 with the MinGW x86_64 GCC toolchain. On Ubuntu:
 
 ```sh
 sudo apt-get install libarchive-dev zlib1g-dev

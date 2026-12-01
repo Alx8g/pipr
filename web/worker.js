@@ -1,5 +1,5 @@
 import { Crc32, createZip, createZipParts } from './zip_writer.js';
-import { FAST_BLOCK_METHOD_STORE, createPiprArchive, validateArchivePath, validateStoredName } from './pipr_creator.js';
+import { FAST_BLOCK_METHOD_STORE, asciiUppercase, createPiprArchive, validateArchivePath, validateStoredName } from './pipr_creator.js';
 import {
   PPRX_HEADER_SIZE,
   PPRX_TAG_SIZE,
@@ -348,6 +348,27 @@ export function validateMetadata(value, dataLength) {
     const crc32 = Number.isSafeInteger(entry.crc32) && entry.crc32 >= 0 ? entry.crc32 >>> 0 : undefined;
     return { path: metadataPath(entry.path), offset, size, isDir, mode, crc32 };
   });
+  const exactPaths = new Set();
+  const foldedPaths = new Set();
+  const filePaths = new Set();
+  for (const entry of entries) {
+    const foldedPath = asciiUppercase(entry.path);
+    if (exactPaths.has(entry.path) || foldedPaths.has(foldedPath)) {
+      throw codedError('decoder metadata entries have duplicate paths or names that differ only by letter case', 'decoder-error');
+    }
+    exactPaths.add(entry.path);
+    foldedPaths.add(foldedPath);
+    if (!entry.isDir) filePaths.add(foldedPath);
+  }
+  for (const entry of entries) {
+    let slash = entry.path.indexOf('/');
+    while (slash !== -1) {
+      if (filePaths.has(asciiUppercase(entry.path.slice(0, slash)))) {
+        throw codedError('decoder metadata has a file path blocking a descendant path', 'decoder-error');
+      }
+      slash = entry.path.indexOf('/', slash + 1);
+    }
+  }
   const intervals = entries
     .filter((entry) => !entry.isDir && entry.size !== 0)
     .slice()
@@ -752,6 +773,7 @@ async function parseStreamingSolidManifest(reader, rawSize) {
   const entries = [];
   let dataOffset = 0;
   const paths = new Set();
+  const foldedPaths = new Set();
   const filePaths = new Set();
   for (let index = 0; index < count; index += 1) {
     const type = (await reader.readExact(1))[0];
@@ -770,15 +792,17 @@ async function parseStreamingSolidManifest(reader, rawSize) {
     } catch {
       return null;
     }
-    if (!validStreamingPath(path) || paths.has(path)) return null;
+    const foldedPath = asciiUppercase(path);
+    if (!validStreamingPath(path) || paths.has(path) || foldedPaths.has(foldedPath)) return null;
     paths.add(path);
+    foldedPaths.add(foldedPath);
     const isDir = type === 2;
     if (isDir) {
       if (size !== 0 || crc32 !== 0) return null;
       entries.push({ path, offset: 0, size: 0, isDir: true, mode, crc32: 0 });
     } else {
       entries.push({ path, offset: dataOffset, size, isDir: false, mode, crc32 });
-      filePaths.add(path);
+      filePaths.add(asciiUppercase(path));
       dataOffset += size;
     }
   }
@@ -786,7 +810,7 @@ async function parseStreamingSolidManifest(reader, rawSize) {
   for (const path of paths) {
     let slash = path.indexOf('/');
     while (slash !== -1) {
-      if (filePaths.has(path.slice(0, slash))) return null;
+      if (filePaths.has(asciiUppercase(path.slice(0, slash)))) return null;
       slash = path.indexOf('/', slash + 1);
     }
   }

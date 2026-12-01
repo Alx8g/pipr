@@ -68,6 +68,9 @@ jobs:
           - os: ubuntu-22.04
             platform: linux-x86_64
             kind: linux
+          - os: windows-latest
+            platform: windows-x86_64
+            kind: windows
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -112,6 +115,36 @@ jobs:
           mkdir -p dist
           cp pipr dist/pipr-linux-x86_64
 
+      - name: Set up MSYS2
+        if: matrix.kind == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            make
+            mingw-w64-x86_64-gcc
+
+      - name: Build Windows x86_64 asset
+        if: matrix.kind == 'windows'
+        shell: msys2 {0}
+        run: |
+          test "$(uname -m)" = "x86_64"
+          make pipr
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp pipr.exe "$smoke_dir/pipr.exe"
+          printf 'Windows release smoke test\n' > "$smoke_dir/input.txt"
+          (
+            cd "$smoke_dir"
+            ./pipr.exe --version
+            ./pipr.exe c -q --mode fast input.txt input.pipr
+            ./pipr.exe d -q input.pipr output.txt
+            cmp input.txt output.txt
+          )
+          mkdir -p dist
+          cp pipr.exe dist/pipr-windows-x86_64.exe
+
       - name: Upload assets
         uses: actions/upload-artifact@v7
         with:
@@ -142,7 +175,8 @@ jobs:
           test -f pipr-macos-arm64
           test -f pipr-linux-x86_64
           test -f pipr-macos-arm64.dmg
-          sha256sum pipr-macos-arm64 pipr-linux-x86_64 pipr-macos-arm64.dmg > SHA256SUMS.txt
+          test -f pipr-windows-x86_64.exe
+          sha256sum pipr-macos-arm64 pipr-linux-x86_64 pipr-macos-arm64.dmg pipr-windows-x86_64.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -158,4 +192,5 @@ jobs:
             dist/pipr-macos-arm64
             dist/pipr-linux-x86_64
             dist/pipr-macos-arm64.dmg
+            dist/pipr-windows-x86_64.exe
             dist/SHA256SUMS.txt

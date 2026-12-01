@@ -40,11 +40,32 @@ function asBytes(data, label) {
   throw new TypeError(`${label} must be binary data`);
 }
 
+function asciiUppercase(value) {
+  return value.replace(/[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+function validUnicodeText(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      return false;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return false;
+  }
+  return true;
+}
+
 function normalizeName(input, isDir) {
   if (typeof input !== 'string') throw new TypeError('ZIP entry name must be a string');
   let name = input;
   if (isDir) name = name.replace(/\/+$/, '');
   if (name.length === 0) throw new Error('ZIP entry name is empty');
+  if (!validUnicodeText(name)) throw new Error(`ZIP entry name is not valid Unicode: ${input}`);
   if (name.includes('\\')) throw new Error(`ZIP entry name contains a backslash: ${input}`);
   if (/[\x00-\x1f\x7f]/.test(name)) throw new Error(`ZIP entry name contains a control character: ${input}`);
   if (name.startsWith('/')) throw new Error(`ZIP entry name is absolute: ${input}`);
@@ -56,6 +77,13 @@ function normalizeName(input, isDir) {
     }
     if (/^[A-Za-z]:/.test(part)) {
       throw new Error(`ZIP entry name has a drive path component: ${input}`);
+    }
+    if (/[<>:"|?*]/.test(part)) {
+      throw new Error(`ZIP entry name contains Windows punctuation: ${input}`);
+    }
+    const deviceBase = asciiUppercase(part.split('.')[0]);
+    if (/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$/.test(deviceBase)) {
+      throw new Error(`ZIP entry name uses a Windows device name: ${input}`);
     }
     if (part.endsWith('.') || part.endsWith(' ')) {
       throw new Error(`ZIP entry name has a trailing dot or space: ${input}`);
@@ -124,8 +152,9 @@ export function createZip(entries) {
   if (prepared.length > 65534) throw new Error('ZIP32 supports at most 65534 entries');
   const seen = new Set();
   for (const entry of prepared) {
-    if (seen.has(entry.cleanName)) throw new Error(`duplicate ZIP entry path: ${entry.cleanName}`);
-    seen.add(entry.cleanName);
+    const foldedName = asciiUppercase(entry.cleanName);
+    if (seen.has(foldedName)) throw new Error(`ZIP entry paths cannot be duplicates or differ only by letter case: ${entry.cleanName}`);
+    seen.add(foldedName);
   }
 
   let totalBytes = 22;
@@ -278,8 +307,9 @@ export function createZipParts(entries) {
   if (prepared.length > 65534) throw new Error('ZIP32 supports at most 65534 entries');
   const seen = new Set();
   for (const entry of prepared) {
-    if (seen.has(entry.cleanName)) throw new Error(`duplicate ZIP entry path: ${entry.cleanName}`);
-    seen.add(entry.cleanName);
+    const foldedName = asciiUppercase(entry.cleanName);
+    if (seen.has(foldedName)) throw new Error(`ZIP entry paths cannot be duplicates or differ only by letter case: ${entry.cleanName}`);
+    seen.add(foldedName);
   }
 
   const parts = [];

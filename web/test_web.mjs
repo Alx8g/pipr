@@ -81,7 +81,14 @@ try {
   assert.throws(() => createZip([
     { name: 'same.txt', data: textBytes },
     { name: 'same.txt', data: textBytes },
-  ]), /duplicate ZIP entry path/);
+  ]), /cannot be duplicates/);
+  assert.throws(() => createZip([
+    { name: 'Foo.txt', data: textBytes },
+    { name: 'foo.txt', data: textBytes },
+  ]), /differ only by letter case/);
+  for (const hostileZipName of ['C:', 'C:x', '\\\\server\\share', 'x/a<b', 'x/a>b', 'x/a"b', 'x/a:b', 'x/a?b', 'x/a*b', 'x/a|b', 'PRN', 'x/AUX.txt', 'x/COM1', 'x/lpt9.txt', 'bad\uD800name']) {
+    assert.throws(() => createZip([{ name: hostileZipName, data: textBytes }]), /backslash|drive|punctuation|device|Unicode/, `hostile ZIP path accepted: ${hostileZipName}`);
+  }
 } finally {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 }
@@ -177,6 +184,42 @@ throwsCode(() => validateMetadata({
     { path: 'b.txt', offset: 2, size: 4, isDir: false },
   ],
 }, 6), 'decoder-error');
+throwsCode(() => validateMetadata({
+  solid: true,
+  rawSize: 0,
+  backend: 'balanced',
+  entries: [
+    { path: 'same.txt', offset: 0, size: 0, isDir: false },
+    { path: 'same.txt', offset: 0, size: 0, isDir: false },
+  ],
+}, 0), 'decoder-error');
+throwsCode(() => validateMetadata({
+  solid: true,
+  rawSize: 0,
+  backend: 'balanced',
+  entries: [
+    { path: 'Foo.txt', offset: 0, size: 0, isDir: false },
+    { path: 'foo.txt', offset: 0, size: 0, isDir: false },
+  ],
+}, 0), 'decoder-error');
+throwsCode(() => validateMetadata({
+  solid: true,
+  rawSize: 0,
+  backend: 'balanced',
+  entries: [
+    { path: 'a', offset: 0, size: 0, isDir: false },
+    { path: 'a/b', offset: 0, size: 0, isDir: false },
+  ],
+}, 0), 'decoder-error');
+throwsCode(() => validateMetadata({
+  solid: true,
+  rawSize: 0,
+  backend: 'balanced',
+  entries: [
+    { path: 'Foo', offset: 0, size: 0, isDir: false },
+    { path: 'foo/bar', offset: 0, size: 0, isDir: false },
+  ],
+}, 0), 'decoder-error');
 
 
 {
@@ -218,11 +261,27 @@ throwsCode(() => validateMetadata({
   assert.ok(recipientNote(false).includes('not uploaded'));
   assert.ok(recipientNote(false).includes('do not need to install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
-  for (const hostile of ['a\\\\b', 'C:x', 'C:/x', 'x/C:y', 'name.', 'name ', 'bad\u0001name', 'bad\u007fname']) {
-    assert.throws(() => planCreateFiles([{ path: hostile, size: 1 }]), /cannot be archived|unsafe|dot or space|control|drive|backslashes/i, `hostile creator path accepted: ${hostile}`);
+  assert.throws(
+    () => planCreateFiles([{ path: 'Foo.txt', size: 1 }, { path: 'foo.txt', size: 1 }]),
+    /letter case/,
+  );
+  assert.throws(
+    () => planCreateFiles([{ path: 'Folder/a.txt', size: 1 }, { path: 'folder/b.txt', size: 1 }]),
+    /letter case/,
+  );
+  assert.throws(
+    () => planCreateFiles([{ path: 'Folder', size: 1 }, { path: 'folder/a.txt', size: 1 }]),
+    /same archive path ignoring letter case/,
+  );
+  const hostilePaths = [
+    'a\\\\b', '\\\\server\\share', 'C:', 'C:x', 'C:/x', 'x/C:y',
+    'x/a<b', 'x/a>b', 'x/a"b', 'x/a:b', 'x/a?b', 'x/a*b', 'x/a|b',
+    'CON', 'PRN', 'x/AUX.txt', 'x/nul.txt', 'x/COM1', 'x/lpt9.txt', 'x/COM¹', 'x/LPT³.txt',
+    'name.', 'name ', 'bad\u0001name', 'bad\u007fname', 'bad\uD800name',
+  ];
+  for (const hostile of hostilePaths) {
+    assert.throws(() => planCreateFiles([{ path: hostile, size: 1 }]), /cannot be archived|unsafe|dot or space|control|drive|backslashes|punctuation|device|unicode/i, `hostile creator path accepted: ${hostile}`);
     assert.throws(() => validateArchivePath(hostile), `hostile worker path accepted: ${hostile}`);
-  }
-  for (const hostile of ['a\\\\b', 'C:x', 'name.', 'name ', 'bad\u0001name']) {
     assert.throws(() => validateStoredName(hostile), `hostile stored name accepted: ${hostile}`);
   }
   assert.throws(() => validateMetadata({ solid: false, filename: 'C:x', rawSize: 1 }), /unsafe path/i);

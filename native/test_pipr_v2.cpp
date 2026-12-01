@@ -26,8 +26,17 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "pipr_solid.hpp"
 #include "pipr_crypt.hpp"
@@ -54,7 +63,10 @@ static void expect(bool ok, const std::string &name) {
 }
 
 static std::string shell_quote(const fs::path &p) {
-    const std::string s = p.string();
+    std::string s = pipr_os::path_to_utf8(p);
+#if defined(_WIN32)
+    std::replace(s.begin(), s.end(), '\\', '/');
+#endif
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "'\\''";
@@ -64,10 +76,53 @@ static std::string shell_quote(const fs::path &p) {
     return out;
 }
 
+static bool create_hardlink_path(const fs::path &target, const fs::path &link) {
+#if defined(_WIN32)
+    return ::CreateHardLinkW(link.c_str(), target.c_str(), nullptr) != 0;
+#else
+    return ::link(target.c_str(), link.c_str()) == 0;
+#endif
+}
+
+static bool create_symlink_path(const fs::path &target, const fs::path &link, bool directory = false) {
+#if defined(_WIN32)
+    DWORD flags = directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+#ifdef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+    flags |= SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+#endif
+    return ::CreateSymbolicLinkW(link.c_str(), target.c_str(), flags) != 0;
+#else
+    (void)directory;
+    return ::symlink(target.c_str(), link.c_str()) == 0;
+#endif
+}
+
 static CmdResult run_shell_capture(const std::string &cmd) {
     CmdResult r;
     auto t0 = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+    // MinGW popen uses cmd.exe, while this suite intentionally writes POSIX
+    // shell pipelines.  Feed the script to the MSYS shell on stdin so cmd.exe
+    // never interprets shell metacharacters or POSIX path quoting.
+    static unsigned script_counter = 0;
+    std::error_code script_ec;
+    fs::path script_dir = fs::temp_directory_path(script_ec) / "pipr-test-shell";
+    if (script_ec) {
+        r.output = "cannot locate temporary directory";
+        return r;
+    }
+    fs::create_directories(script_dir, script_ec);
+    const fs::path script = script_dir / ("cmd-" + std::to_string(::_getpid()) + "-" + std::to_string(++script_counter) + ".sh");
+    {
+        std::ofstream out(script, std::ios::binary | std::ios::trunc);
+        out << cmd << '\n';
+    }
+    std::string script_name = script.string();
+    std::string invoke = "sh -s < \"" + script_name + "\"";
+    FILE *pipe = ::_popen(invoke.c_str(), "rb");
+#else
     FILE *pipe = ::popen(cmd.c_str(), "r");
+#endif
     if (!pipe) {
         r.output = "popen failed";
         return r;
@@ -81,10 +136,17 @@ static CmdResult run_shell_capture(const std::string &cmd) {
             if (std::ferror(pipe)) break;
         }
     }
+#if defined(_WIN32)
+    const int status = ::_pclose(pipe);
+    r.rc = status;
+    std::error_code remove_ec;
+    fs::remove(script, remove_ec);
+#else
     const int status = ::pclose(pipe);
     if (WIFEXITED(status)) r.rc = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) r.rc = 128 + WTERMSIG(status);
     else r.rc = status;
+#endif
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
@@ -851,12 +913,6 @@ static uint64_t path_size(const fs::path &p) {
     return ec ? UINT64_MAX : n;
 }
 
-#if defined(__APPLE__)
-static timespec stat_mtime(const struct stat &st) { return st.st_mtimespec; }
-#else
-static timespec stat_mtime(const struct stat &st) { return st.st_mtim; }
-#endif
-
 static bool compare_tree_metadata(const fs::path &src, const fs::path &dst, std::string &detail) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(src, ec), end; !ec && it != end; it.increment(ec)) {
@@ -867,8 +923,8 @@ static bool compare_tree_metadata(const fs::path &src, const fs::path &dst, std:
             return false;
         }
         const fs::path dp = dst / rel;
-        struct stat ss{}, ds{};
-        if (::lstat(sp.c_str(), &ss) != 0 || ::lstat(dp.c_str(), &ds) != 0) {
+        pipr_os::FileStat ss{}, ds{};
+        if (pipr_os::lstat_path(sp, ss) != 0 || pipr_os::lstat_path(dp, ds) != 0) {
             detail = "missing extracted path " + rel.string();
             return false;
         }
@@ -880,9 +936,7 @@ static bool compare_tree_metadata(const fs::path &src, const fs::path &dst, std:
             detail = "mode mismatch at " + rel.string();
             return false;
         }
-        const timespec sm = stat_mtime(ss);
-        const timespec dm = stat_mtime(ds);
-        if (sm.tv_sec != dm.tv_sec || sm.tv_nsec != dm.tv_nsec) {
+        if (ss.mtime_sec != ds.mtime_sec || ss.mtime_nsec != ds.mtime_nsec) {
             detail = "mtime mismatch at " + rel.string();
             return false;
         }
@@ -925,7 +979,7 @@ static bool make_edge_tree(const fs::path &root) {
                     "spaces and nested paths\n")) return false;
     fs::create_directories(root / "exec", ec);
     if (!write_bytes(root / "exec" / "random.bin", deterministic_bytes(8192, 1234))) return false;
-    if (::chmod((root / "exec" / "random.bin").c_str(), 0755) != 0) return false;
+    if (pipr_os::chmod_path(root / "exec" / "random.bin", 0755) != 0) return false;
     return true;
 }
 
@@ -1565,9 +1619,27 @@ static void run_v3_filename_security(const fs::path &pipr, const fs::path &root)
         {"utf8-bad-byte", std::string("a\xff""b", 3)},
         {"backslash", "a\\b.txt"},
         {"windows-traversal", "..\\x"},
+        {"windows-unc", "\\\\server\\share"},
+        {"drive-root", "C:"},
         {"drive-relative", "C:x"},
         {"drive-slash", "C:/x"},
         {"drive-backslash", "C:\\x"},
+        {"nested-drive", "x/C:y"},
+        {"less-than", "x/a<b"},
+        {"greater-than", "x/a>b"},
+        {"quote", "x/a\"b"},
+        {"colon", "x/a:b"},
+        {"question", "x/a?b"},
+        {"star", "x/a*b"},
+        {"pipe", "x/a|b"},
+        {"device-con", "CON"},
+        {"device-prn", "PRN"},
+        {"device-aux-ext", "x/AUX.txt"},
+        {"device-nul-lower", "x/nul.txt"},
+        {"device-com1", "x/COM1"},
+        {"device-lpt9", "x/lpt9.txt"},
+        {"device-com-superscript", "x/COM\xc2\xb9"},
+        {"device-lpt-superscript-ext", "x/LPT\xc2\xb3.txt"},
         {"control", std::string("a\x01""b", 3)},
         {"delete", std::string("a\x7f""b", 3)},
         {"trailing-dot", "name."},
@@ -1697,6 +1769,10 @@ static void run_solid_manifest_security(const fs::path &pipr, const fs::path &ro
     cases.push_back({"prefix-conflict-deep",
         build_hostile_psld({solid_file("a", 1, crc_x), solid_file("a/b/c", 1, crc_y)}, {'x', 'y'}, 1),
         "conflicts with descendant"});
+    // ASCII case folding applies to ancestor conflicts as well as exact paths.
+    cases.push_back({"prefix-conflict-case-insensitive",
+        build_hostile_psld({solid_file("Foo", 1, crc_x), solid_file("foo/bar", 1, crc_y)}, {'x', 'y'}, 1),
+        "conflicts with descendant"});
 
     // Duplicate paths, including exact duplicates and a file/dir pair.
     cases.push_back({"duplicate-file-path",
@@ -1729,10 +1805,27 @@ static void run_solid_manifest_security(const fs::path &pipr, const fs::path &ro
     const std::vector<std::pair<std::string, std::string>> hostile_paths = {
         {"backslash", "a\\b"},
         {"windows-traversal", "..\\x"},
+        {"windows-unc", "\\\\server\\share"},
+        {"drive-root", "C:"},
         {"drive-relative", "C:x"},
         {"drive-slash", "C:/x"},
         {"drive-backslash", "C:\\x"},
         {"nested-drive", "x/C:y"},
+        {"less-than", "x/a<b"},
+        {"greater-than", "x/a>b"},
+        {"quote", "x/a\"b"},
+        {"colon", "x/a:b"},
+        {"question", "x/a?b"},
+        {"star", "x/a*b"},
+        {"pipe", "x/a|b"},
+        {"device-con", "x/CON"},
+        {"device-prn", "x/PRN"},
+        {"device-aux-ext", "x/AUX.txt"},
+        {"device-nul-lower", "x/nul.txt"},
+        {"device-com1", "x/COM1"},
+        {"device-lpt9", "x/lpt9.txt"},
+        {"device-com-superscript", "x/COM\xc2\xb9"},
+        {"device-lpt-superscript-ext", "x/LPT\xc2\xb3.txt"},
         {"control-byte", std::string("a\x01""b", 3)},
         {"delete-byte", std::string("a\x7f""b", 3)},
         {"trailing-dot", "x/name."},
@@ -1935,6 +2028,13 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
             {dir / "duproot" / "one" / "same", dir / "duproot" / "two" / "same"});
         expect(!pr.ok && contains(pr.error, "multiple inputs produce the same archive path"),
                "extract-duplicate-roots-inprocess");
+        // Case-only differences collide on Windows filesystems even when they
+        // are distinct POSIX filenames, so the portable format rejects them too.
+        const std::vector<uint8_t> case_stream = build_hostile_psld(
+            {solid_file("same/Foo.txt", 1, crc_x), solid_file("same/foo.txt", 1, crc_x)}, {'x', 'y'}, 1);
+        pipr_solid::ParseResult case_parse = pipr_solid::parse_manifest(case_stream.data(), case_stream.size());
+        expect(!case_parse.ok && contains(case_parse.error, "case-colliding"),
+               "extract-case-colliding-paths-rejected");
         // Positive control: distinct leaf names pack fine.
         CmdResult cok = run_pipr(pipr, "c --mode fast -f -o " + shell_quote(dir / "dupok.pipr") + " " +
                                  shell_quote(dir / "duproot" / "one" / "same") + " " +
@@ -1984,7 +2084,7 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
         const std::vector<uint8_t> stream = build_hostile_psld({solid_file("f", 1, crc_x)}, {'x'}, 1);
         const fs::path base = dir / "dstdefense";
         fs::create_directories(base / "real");
-        expect(::symlink((base / "real").c_str(), (base / "linkdest").c_str()) == 0,
+        expect(create_symlink_path(base / "real", base / "linkdest", true),
                "extract-destination-link-fixture-created");
         pipr_solid::ExtractResult ex1 = pipr_solid::extract_stream(stream.data(), stream.size(), base / "linkdest");
         expect(!ex1.ok && contains(ex1.error, "destination is a symlink") && !fs::exists(base / "real" / "f"),
@@ -2038,13 +2138,13 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
     {
         const fs::path outdir = dir / "xh_symlink" / "out";
         fs::create_directories(outdir);
-        expect(::symlink("/tmp", (outdir / "f").c_str()) == 0,
+        expect(create_symlink_path(dir / "xh_symlink", outdir / "f", true),
                "extract-path-link-fixture-created");
         CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "one.pipr") + " " + shell_quote(outdir));
-        struct stat st {};
+        pipr_os::FileStat st {};
         expect(d.rc != 0 && contains(d.output, "symlink") &&
-               ::lstat((outdir / "f").c_str(), &st) == 0 && S_ISLNK(st.st_mode) &&
-               !fs::exists("/tmp/f"),
+               pipr_os::lstat_path(outdir / "f", st) == 0 && S_ISLNK(st.st_mode) &&
+               !fs::exists(dir / "xh_symlink" / "f"),
                "extract-never-follows-symlink-in-path");
     }
     {
@@ -2053,7 +2153,7 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
         const fs::path base = dir / "xh_parentlink";
         fs::create_directories(base / "real");
         fs::create_directories(base / "out");
-        expect(::symlink((base / "real").c_str(), (base / "out" / "sub").c_str()) == 0,
+        expect(create_symlink_path(base / "real", base / "out" / "sub", true),
                "extract-parent-link-fixture-created");
         const std::vector<uint8_t> stream = build_hostile_psld({solid_file("sub/f", 1, crc_x)}, {'x'}, 1);
         write_bytes(dir / "sublink.pipr", wrap_v3_ez_stored(stream, "subarc", true));
@@ -2146,18 +2246,17 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
         fs::remove(input);
     }
 
-    // Double quote is backslash-escaped in terminal output.  Backslash itself
-    // is now rejected as a non portable path separator.  Ordinary printable
-    // UTF-8 (including non-ASCII letters and CJK) passes through unescaped.
+    // Double quote and backslash are non portable Windows filename bytes, so
+    // creation rejects them before display escaping is involved.  Ordinary
+    // printable UTF-8 (including non-ASCII letters and CJK) passes through.
     {
         const std::string leaf = "a\"b.txt";
         const fs::path input = dir / leaf;
         write_text(input, "quote fixture");
         const fs::path arc = dir / "quote.pipr";
         CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
-        CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
-        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=a\\\"b.txt"),
-               "escape-backslash-quote");
+        expect(cc.rc != 0 && !fs::exists(arc), "windows-punctuation-quote-rejected");
+        fs::remove(input);
     }
     {
         const std::string leaf = "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x98\x80.txt";
@@ -2182,6 +2281,7 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
 // coverage: path canonicalization, type confusion, duplicate/colliding entries,
 // resource limits, central-directory inconsistencies, permission sanitization,
 // and the transactional staging cleanup invariant.
+#ifndef PIPR_NO_ZIP
 static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root) {
     const fs::path dir = root / "sec_zip";
     fs::create_directories(dir);
@@ -2447,6 +2547,8 @@ static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root)
     }
 }
 
+#endif
+
 // ---------------------------------------------------------------------------
 // Deadline-enforcing subprocess runner for the fuzz harness.  The popen-based
 // run_pipr cannot interrupt a hang, and "never hangs" is a hard invariant of
@@ -2463,6 +2565,39 @@ static DeadlinedResult run_pipr_deadline(const fs::path &pipr, const std::string
     DeadlinedResult r;
     const std::string cmd = shell_quote(pipr) + " " + args + " >/dev/null 2>&1";
     const auto start = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+    const intptr_t process = ::_spawnlp(_P_NOWAIT, "sh", "sh", "-c", cmd.c_str(), nullptr);
+    if (process == -1) {
+        r.rc = -1;
+        return r;
+    }
+    HANDLE handle = (HANDLE)process;
+    for (;;) {
+        const DWORD wait = ::WaitForSingleObject(handle, 2);
+        if (wait == WAIT_OBJECT_0) break;
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (elapsed > timeout_seconds) {
+            ::TerminateProcess(handle, 1);
+            ::WaitForSingleObject(handle, 1000);
+            ::CloseHandle(handle);
+            r.timed_out = true;
+            r.rc = -1;
+            r.seconds = elapsed;
+            return r;
+        }
+        if (wait == WAIT_FAILED) {
+            ::CloseHandle(handle);
+            r.rc = -1;
+            return r;
+        }
+    }
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(handle, &exit_code);
+    ::CloseHandle(handle);
+    r.rc = (int)exit_code;
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return r;
+#else
     pid_t pid = ::fork();
     if (pid == 0) {
         ::setsid();
@@ -2479,7 +2614,7 @@ static DeadlinedResult run_pipr_deadline(const fs::path &pipr, const std::string
         if (w == pid) break;
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         if (elapsed > timeout_seconds) {
-            ::kill(-pid, SIGKILL); // process group first (setsid in child)
+            ::kill(-pid, SIGKILL);
             ::kill(pid, SIGKILL);
             ::waitpid(pid, &status, 0);
             r.timed_out = true;
@@ -2493,6 +2628,7 @@ static DeadlinedResult run_pipr_deadline(const fs::path &pipr, const std::string
     if (WIFEXITED(status)) r.rc = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) r.rc = 128 + WTERMSIG(status);
     return r;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2775,7 +2911,9 @@ static void run_security_regression_suites(const fs::path &pipr, const fs::path 
     run_solid_manifest_security(pipr, root);
     run_extraction_hardening_security(pipr, root);
     run_filename_escaping_security(pipr, root);
+#ifndef PIPR_NO_ZIP
     run_zip_hostile_security(pipr, root);
+#endif
     run_mutation_fuzz(pipr, root);
 }
 
@@ -2794,10 +2932,13 @@ int main(int argc, char **argv) {
     const fs::path root = fs::absolute(argv[4]);
 
     std::error_code ec;
+#if !defined(_WIN32)
     if (fs::exists(root, ec) && root.string().find("/tmp/pipr2/pipr_v2_test") != 0) {
-        std::fprintf(stderr, "refusing to clean existing test root outside /tmp/pipr2/pipr_v2_test: %s\n", root.c_str());
+        const std::string root_text = pipr_os::path_to_utf8(root);
+        std::fprintf(stderr, "refusing to clean existing test root outside /tmp/pipr2/pipr_v2_test: %s\n", root_text.c_str());
         return 2;
     }
+#endif
     // Hostile fixture trees can carry permission bits that defeat plain
     // recursive removal, so startup cleanup repairs modes first.
     force_remove_tree(root);
@@ -2808,8 +2949,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    const std::string pipr_text = pipr_os::path_to_utf8(pipr);
+    const std::string inputs_text = pipr_os::path_to_utf8(inputs);
+    const std::string root_text = pipr_os::path_to_utf8(root);
     std::printf("pipr v2 integration suite\n  binary=%s\n  inputs=%s\n  root=%s\n",
-                pipr.c_str(), inputs.c_str(), root.c_str());
+                pipr_text.c_str(), inputs_text.c_str(), root_text.c_str());
 
     // Cryptographic primitive and path-validation unit tests.
     {
@@ -2828,9 +2972,27 @@ int main(int argc, char **argv) {
         expect(!pipr_solid::validate_relative_path(std::string("a\0b", 3), err), "path-reject-nul");
         expect(!pipr_solid::validate_relative_path("a\\b", err), "path-reject-backslash");
         expect(!pipr_solid::validate_relative_path("..\\evil", err), "path-reject-windows-traversal");
+        expect(!pipr_solid::validate_relative_path("\\\\server\\share", err), "path-reject-windows-unc");
+        expect(!pipr_solid::validate_relative_path("C:", err), "path-reject-drive-root");
         expect(!pipr_solid::validate_relative_path("C:x", err), "path-reject-drive-component");
         expect(!pipr_solid::validate_relative_path("C:/x", err), "path-reject-drive-path");
         expect(!pipr_solid::validate_relative_path("x/C:y", err), "path-reject-nested-drive-component");
+        expect(!pipr_solid::validate_relative_path("x/a<b", err), "path-reject-less-than-component");
+        expect(!pipr_solid::validate_relative_path("x/a>b", err), "path-reject-greater-than-component");
+        expect(!pipr_solid::validate_relative_path("x/a\"b", err), "path-reject-quote-component");
+        expect(!pipr_solid::validate_relative_path("x/a:b", err), "path-reject-colon-component");
+        expect(!pipr_solid::validate_relative_path("x/a?b", err), "path-reject-question-component");
+        expect(!pipr_solid::validate_relative_path("x/a*b", err), "path-reject-star-component");
+        expect(!pipr_solid::validate_relative_path("x/a|b", err), "path-reject-pipe-component");
+        expect(!pipr_solid::validate_relative_path("CON", err), "path-reject-windows-device-con");
+        expect(!pipr_solid::validate_relative_path("PRN", err), "path-reject-windows-device-prn");
+        expect(!pipr_solid::validate_relative_path("x/AUX.txt", err), "path-reject-windows-device-aux");
+        expect(!pipr_solid::validate_relative_path("x/nul.txt", err), "path-reject-windows-device-nul");
+        expect(!pipr_solid::validate_relative_path("x/COM1", err), "path-reject-windows-device-com1");
+        expect(!pipr_solid::validate_relative_path("x/lpt9.txt", err), "path-reject-windows-device-lpt9");
+        expect(!pipr_solid::validate_relative_path("x/COM\xc2\xb9", err), "path-reject-windows-device-com-superscript");
+        expect(!pipr_solid::validate_relative_path("x/LPT\xc2\xb3.txt", err), "path-reject-windows-device-lpt-superscript");
+        expect(pipr_solid::validate_relative_path("x/cone.txt", err), "path-accept-nondevice-prefix");
         expect(!pipr_solid::validate_relative_path(std::string("a\x1f""b", 3), err), "path-reject-control-byte");
         expect(!pipr_solid::validate_relative_path(std::string("a\x7f""b", 3), err), "path-reject-delete-byte");
         expect(!pipr_solid::validate_relative_path("name.", err), "path-reject-trailing-dot");
@@ -2858,7 +3020,7 @@ int main(int argc, char **argv) {
         if (std::string(only) == "security") {
             std::printf("INFO PIPR_TEST_ONLY=security: running security regression suites only\n");
             run_security_regression_suites(pipr, root);
-            std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root.c_str());
+            std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root_text.c_str());
             return g_fail == 0 ? 0 : 1;
         }
     }
@@ -3182,8 +3344,8 @@ int main(int argc, char **argv) {
     const std::string victim_text = "victim contents";
     write_text(victim_c, victim_text);
     const fs::path link_c = cli / "compress-output-link";
-    ::unlink(link_c.c_str());
-    expect(::symlink(victim_c.filename().c_str(), link_c.c_str()) == 0,
+    pipr_os::unlink_path(link_c);
+    expect(create_symlink_path(victim_c.filename(), link_c),
            "cli-compress-link-fixture-created");
     CmdResult symlink_c = run_pipr(pipr, "c --mode fast -f " + shell_quote(pipe_in) + " " + shell_quote(link_c));
     std::string victim_after_c;
@@ -3194,8 +3356,8 @@ int main(int argc, char **argv) {
     const fs::path victim_d = cli / "victim-decode.bin";
     write_text(victim_d, victim_text);
     const fs::path link_d = cli / "decode-output-link";
-    ::unlink(link_d.c_str());
-    expect(::symlink(victim_d.filename().c_str(), link_d.c_str()) == 0,
+    pipr_os::unlink_path(link_d);
+    expect(create_symlink_path(victim_d.filename(), link_d),
            "cli-decode-link-fixture-created");
     CmdResult symlink_d = run_pipr(pipr, "d -f " + shell_quote(overwrite_arc) + " " + shell_quote(link_d));
     std::string victim_after_d;
@@ -3206,8 +3368,8 @@ int main(int argc, char **argv) {
     const fs::path atomic_victim = cli / "atomic-victim.bin";
     const fs::path atomic_hardlink = cli / "atomic-hardlink.bin";
     write_text(atomic_victim, victim_text);
-    ::unlink(atomic_hardlink.c_str());
-    expect(::link(atomic_victim.c_str(), atomic_hardlink.c_str()) == 0, "cli-atomic-hardlink-fixture-created");
+    pipr_os::unlink_path(atomic_hardlink);
+    expect(create_hardlink_path(atomic_victim, atomic_hardlink), "cli-atomic-hardlink-fixture-created");
     CmdResult atomic_d = run_pipr(pipr, "d -q -f " + shell_quote(overwrite_arc) + " " + shell_quote(atomic_victim));
     std::string hardlink_after;
     bool temp_left = false;
@@ -3470,8 +3632,8 @@ int main(int argc, char **argv) {
     // Symlink input rejection is explicit and clean.
     {
         const fs::path link = root / "broken-link";
-        ::unlink(link.c_str());
-        expect(::symlink("missing-target", link.c_str()) == 0,
+        pipr_os::unlink_path(link);
+        expect(create_symlink_path(pipr_os::path_from_utf8("missing-target"), link),
                "broken-link-fixture-created");
         CmdResult c = run_pipr(pipr, "c --mode fast " + shell_quote(link) + " " + shell_quote(root / "link.pipr"));
         expect(c.rc != 0 && contains(c.output, "symlink"), "symlink-input-rejected");
@@ -3779,6 +3941,6 @@ int main(int argc, char **argv) {
 
     }
 
-    std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root.c_str());
+    std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root_text.c_str());
     return g_fail == 0 ? 0 : 1;
 }
