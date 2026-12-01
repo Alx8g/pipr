@@ -41,6 +41,10 @@ function asciiLower(value) {
   return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
+export function asciiUppercase(value) {
+  return value.replace(/[a-z]/g, (letter) => letter.toUpperCase());
+}
+
 function basenameOf(path) {
   const slash = path.lastIndexOf('/');
   return slash === -1 ? path : path.slice(slash + 1);
@@ -89,12 +93,33 @@ export function validateArchivePath(path) {
   if (/[\x00-\x1f\x7f]/.test(path)) {
     throw createError('File names with control characters are not supported in browser creation.', 'invalid-path');
   }
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < path.length ? path.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+        continue;
+      }
+      throw createError('File names must be valid Unicode.', 'invalid-path');
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw createError('File names must be valid Unicode.', 'invalid-path');
+    }
+  }
   for (const part of path.split('/')) {
     if (!part || part === '.' || part === '..') {
       throw createError('A file path cannot be archived safely.', 'invalid-path');
     }
     if (/^[A-Za-z]:/.test(part)) {
       throw createError('Drive style file paths cannot be archived.', 'invalid-path');
+    }
+    if (/[<>:"|?*]/.test(part)) {
+      throw createError('File names cannot contain Windows punctuation such as colon, question mark, or pipe.', 'invalid-path');
+    }
+    const deviceBase = asciiUppercase(part.split('.')[0]);
+    if (/^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$/.test(deviceBase)) {
+      throw createError('Windows device names cannot be archived.', 'invalid-path');
     }
     if (part.endsWith('.') || part.endsWith(' ')) {
       throw createError('File names cannot end in a dot or space.', 'invalid-path');
@@ -348,10 +373,11 @@ export function planCreateFiles(inputFiles) {
   const seen = new Set();
   let totalBytes = 0;
   for (const file of files) {
-    if (seen.has(file.archivePath)) {
-      throw createError(`Two selected files use the same archive path: ${file.archivePath}`, 'create-input');
+    const foldedPath = asciiUppercase(file.archivePath);
+    if (seen.has(foldedPath)) {
+      throw createError(`Two selected files use the same archive path or differ only by letter case: ${file.archivePath}`, 'create-input');
     }
-    seen.add(file.archivePath);
+    seen.add(foldedPath);
     totalBytes += file.size;
     if (totalBytes > CREATE_MEMORY_CAP_BYTES) {
       throw createError(`Browser creation is limited to ${CREATE_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
@@ -362,17 +388,22 @@ export function planCreateFiles(inputFiles) {
   const solid = files.length > 1 || files.some((file) => file.archivePath.includes('/'));
   const directories = [];
   if (solid) {
-    const seenDirectories = new Set();
-    const filePaths = new Set(files.map((file) => file.archivePath));
+    const seenDirectories = new Map();
+    const filePaths = new Set(files.map((file) => asciiUppercase(file.archivePath)));
     for (const file of files) {
       for (const directory of parentDirectories(file.archivePath)) {
-        if (filePaths.has(directory)) {
-          throw createError(`A file and folder use the same archive path: ${directory}`, 'create-input');
+        const foldedDirectory = asciiUppercase(directory);
+        if (filePaths.has(foldedDirectory)) {
+          throw createError(`A file and folder use the same archive path ignoring letter case: ${directory}`, 'create-input');
         }
-        if (!seenDirectories.has(directory)) seenDirectories.add(directory);
+        const existingDirectory = seenDirectories.get(foldedDirectory);
+        if (existingDirectory !== undefined && existingDirectory !== directory) {
+          throw createError(`Two selected folders use names that differ only by letter case: ${directory}`, 'create-input');
+        }
+        if (existingDirectory === undefined) seenDirectories.set(foldedDirectory, directory);
       }
     }
-    for (const path of Array.from(seenDirectories).sort()) {
+    for (const path of Array.from(seenDirectories.values()).sort()) {
       directories.push({
         type: 2,
         path,

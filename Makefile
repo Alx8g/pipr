@@ -147,9 +147,11 @@ VERSION_STAMP := $(BUILD_DIR)/pipr_version.stamp
 
 PLATFORM_LIBS :=
 ifeq ($(OS),Windows_NT)
-PLATFORM_LIBS += -lbcrypt
+PLATFORM_LIBS += -lbcrypt -lshell32
+LDFLAGS += -static -static-libgcc -static-libstdc++
 else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-PLATFORM_LIBS += -lbcrypt
+PLATFORM_LIBS += -lbcrypt -lshell32
+LDFLAGS += -static -static-libgcc -static-libstdc++
 endif
 
 # Native C++ sources are compiled and linked in one step. Compiler generated
@@ -157,7 +159,10 @@ endif
 # manually maintained manifest.
 DEPFLAGS = -MMD -MP
 
-TEST_BINS := $(BUILD_DIR)/test_filters $(BUILD_DIR)/nctr_test $(BUILD_DIR)/test_pipr_v2
+TEST_FILTERS_BIN := $(BUILD_DIR)/test_filters$(EXEEXT)
+NCTR_TEST_BIN := $(BUILD_DIR)/nctr_test$(EXEEXT)
+TEST_PIPR_BIN := $(BUILD_DIR)/test_pipr_v2$(EXEEXT)
+TEST_BINS := $(TEST_FILTERS_BIN) $(NCTR_TEST_BIN) $(TEST_PIPR_BIN)
 
 .DEFAULT_GOAL := all
 -include $(wildcard $(BUILD_DIR)/*.d)
@@ -209,14 +214,14 @@ $(BUILD_DIR)/pipr-cryptokit: native/pipr_v2.cpp native/pipr_crypto_bridge.swift 
 endif
 
 # Native test binaries.
-$(BUILD_DIR)/test_filters: native/test_filters.cpp | $(BUILD_DIR)
+$(TEST_FILTERS_BIN): native/test_filters.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_filters.d native/test_filters.cpp -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/nctr_test: native/nctr_test.cpp | $(BUILD_DIR)
+$(NCTR_TEST_BIN): native/nctr_test.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/nctr_test.d native/nctr_test.cpp -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_pipr_v2: native/test_pipr_v2.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_pipr_v2.d native/test_pipr_v2.cpp -o $@ $(LDFLAGS)
+$(TEST_PIPR_BIN): native/test_pipr_v2.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_pipr_v2.d native/test_pipr_v2.cpp -o $@ $(LDFLAGS) $(PLATFORM_LIBS)
 
 $(TEST_AESGCM_BIN): native/test_aesgcm.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_aesgcm.d native/test_aesgcm.cpp -o $@
@@ -246,9 +251,9 @@ test-web: pipr web
 
 # Native unit, security, integration, and round trip verification.
 test: pipr $(TEST_BINS) test-inputs
-	$(BUILD_DIR)/test_filters
-	$(BUILD_DIR)/nctr_test
-	$(BUILD_DIR)/test_pipr_v2 $(PIPR_CLI) . $(INPUTS_DIR) $(TEST_ROOT)
+	$(TEST_FILTERS_BIN)
+	$(NCTR_TEST_BIN)
+	$(TEST_PIPR_BIN) $(PIPR_CLI) . $(INPUTS_DIR) $(TEST_ROOT)
 
 ifeq ($(UNAME_S),Darwin)
 ifeq ($(PORTABLE),1)

@@ -116,8 +116,11 @@ struct Worker {
 class Pool {
 public:
     static Pool &instance() {
-        static Pool pool;
-        return pool;
+        // Worker threads park in atomic waits for the whole process lifetime.
+        // Deliberately leak this process scoped pool so no worker can still be
+        // inside a wait while static destruction tears the pool down.
+        static Pool *pool = new Pool();
+        return *pool;
     }
 
     // Borrow up to `count` parked workers (creating them when needed).

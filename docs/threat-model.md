@@ -139,7 +139,7 @@ The `--plaintext-zip` conversion path exists to make unencrypted ZIP files. ZIP 
 
 ### Cross platform path validation
 
-PPR2 stored names and PSLD member paths reject absolute paths, parent traversal, empty components, NUL, ASCII control bytes, DEL, invalid UTF-8, backslash separators, drive style components such as `C:` or nested `C:`, and Windows trailing dots or spaces. These checks apply in native C++ and browser validation. Windows is still not a published or tested target, so additional operating system specific filename rules may be needed before Windows support is offered.
+PPR2 stored names and PSLD member paths reject absolute paths, parent traversal, empty components, NUL, ASCII control bytes, DEL, invalid UTF-8, backslash separators, drive style components such as `C:` or nested `C:`, Windows trailing dots or spaces, Windows punctuation that is invalid in filenames, and Windows reserved device names. Solid manifests also reject paths that differ only by ASCII letter case. They reject a file path that blocks a descendant path even when the spelling differs only by ASCII letter case. These checks apply in native C++ and browser validation on every platform. The native Windows executable also opens files through wide character paths, uses binary standard streams, and refuses symlink or junction reparse points when reading and writing archive data. Windows ZIP transcoding is not yet supported.
 
 ### Parser duplication
 

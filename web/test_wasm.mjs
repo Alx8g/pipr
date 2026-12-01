@@ -456,6 +456,70 @@ function archiveWithStoredName(archive, nameBytes) {
   return out;
 }
 
+function uvarBytes(value) {
+  let remaining = BigInt(value);
+  const out = [];
+  do {
+    let byte = Number(remaining & 0x7fn);
+    remaining >>= 7n;
+    if (remaining !== 0n) byte |= 0x80;
+    out.push(byte);
+  } while (remaining !== 0n);
+  return Buffer.from(out);
+}
+
+function ezStoredFrame(raw) {
+  return Buffer.concat([
+    Buffer.from([0x45, 0x5a, 4, 0]),
+    uvarBytes(raw.length),
+    uvarBytes(1),
+    uvarBytes(raw.length),
+    Buffer.from([1]),
+    raw,
+  ]);
+}
+
+function buildPsld(entries) {
+  const payload = Buffer.concat(entries.map((entry) => entry.data));
+  const parts = [Buffer.from([0x50, 0x53, 0x4c, 0x44, 1, 0, 0, 0]), uvarBytes(entries.length), uvarBytes(payload.length)];
+  for (const entry of entries) {
+    const pathBytes = Buffer.from(entry.path, 'utf8');
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32LE(crc32(entry.data), 0);
+    parts.push(
+      Buffer.from([1]),
+      uvarBytes(pathBytes.length),
+      uvarBytes(0o644),
+      uvarBytes(0),
+      uvarBytes(0),
+      uvarBytes(entry.data.length),
+      crc,
+      pathBytes,
+    );
+  }
+  parts.push(payload);
+  return Buffer.concat(parts);
+}
+
+function wrapV3EzStored(raw, name, solid) {
+  const ez = ezStoredFrame(raw);
+  const fixed = Buffer.alloc(74);
+  fixed.write('PPR2', 0, 'latin1');
+  fixed[4] = 3;
+  fixed[5] = 0x40 | (solid ? 1 : 0);
+  fixed.writeBigUInt64LE(BigInt(raw.length), 6);
+  crypto.createHash('sha256').update(raw).digest().copy(fixed, 14);
+  fixed.writeUInt32LE(crc32(raw), 46);
+  fixed.writeBigUInt64LE(BigInt(raw.length), 50);
+  fixed.writeBigUInt64LE(0n, 58);
+  fixed.writeBigUInt64LE(BigInt(ez.length), 66);
+  const nameBytes = Buffer.from(name, 'utf8');
+  const crcInput = Buffer.concat([fixed, Buffer.from([nameBytes.length]), nameBytes]);
+  const headerCrc = Buffer.alloc(4);
+  headerCrc.writeUInt32LE(crc32(crcInput), 0);
+  return Buffer.concat([fixed, headerCrc, Buffer.from([nameBytes.length]), nameBytes, ez]);
+}
+
 async function archivePartBytes(parts) {
   return Buffer.from(await new Blob(parts).arrayBuffer());
 }
@@ -687,8 +751,21 @@ async function testBrowserCreatedArchives(mod) {
 
   for (const [tag, hostile] of [
     ['backslash', 'a\\b.txt'],
+    ['unc', '\\\\server\\share'],
+    ['drive-root', 'C:'],
     ['drive-relative', 'C:x'],
     ['drive-path', 'C:/x'],
+    ['less-than', 'x/a<b'],
+    ['greater-than', 'x/a>b'],
+    ['quote', 'x/a"b'],
+    ['colon', 'x/a:b'],
+    ['question', 'x/a?b'],
+    ['star', 'x/a*b'],
+    ['pipe', 'x/a|b'],
+    ['windows-device-con', 'CON'],
+    ['windows-device-aux', 'x/AUX.txt'],
+    ['windows-device-com1', 'x/COM1'],
+    ['windows-device-lpt9', 'x/lpt9.txt'],
     ['control', 'a\x01b.txt'],
     ['delete', 'a\x7fb.txt'],
     ['trailing-dot', 'name.'],
@@ -700,6 +777,34 @@ async function testBrowserCreatedArchives(mod) {
     assert.match(hostileDecode.error, /unsafe|invalid|rejected/i, `hostile stored name error missing for ${tag}`);
   }
   note('WASM rejects hostile PPR2 stored names');
+
+  const positivePsld = buildPsld([
+    { path: 'a', data: Buffer.from('x') },
+    { path: 'sub/b', data: Buffer.from('y') },
+  ]);
+  const positiveSolid = await decodePlain(mod, wrapV3EzStored(positivePsld, 'fixture', true), 'hand-built positive solid archive');
+  assert.equal(positiveSolid.ok, 1, `hand-built positive solid archive failed: ${positiveSolid.error}`);
+  assert.equal(positiveSolid.meta.solid, true, 'hand-built positive solid archive metadata mismatch');
+  assert.deepEqual(positiveSolid.meta.entries.map((entry) => entry.path), ['a', 'sub/b']);
+  assert.equal(positiveSolid.data.toString('utf8'), 'xy');
+  for (const [tag, entries] of [
+    ['case-collision', [
+      { path: 'same/Foo.txt', data: Buffer.from('x') },
+      { path: 'same/foo.txt', data: Buffer.from('y') },
+    ]],
+    ['case-insensitive-file-blocks-descendant', [
+      { path: 'Foo', data: Buffer.from('x') },
+      { path: 'foo/bar', data: Buffer.from('y') },
+    ]],
+    ['windows-unc', [{ path: '\\\\server\\share', data: Buffer.from('x') }]],
+    ['windows-device', [{ path: 'x/COM1', data: Buffer.from('x') }]],
+    ['windows-punctuation', [{ path: 'x/a?b', data: Buffer.from('x') }]],
+  ]) {
+    const hostileSolid = await decodePlain(mod, wrapV3EzStored(buildPsld(entries), 'fixture', true), `hostile solid ${tag}`);
+    assert.equal(hostileSolid.ok, 0, `hostile solid archive decoded in WASM: ${tag}`);
+    assert.match(hostileSolid.error, /case-colliding|archive path|conflicts with descendant|unsafe|rejected/i, `hostile solid error missing for ${tag}`);
+  }
+  note('WASM solid manifest path validation matches native');
 
   const corrupted = Buffer.from(fs.readFileSync(fastArchive));
   corrupted[100] ^= 0x40;

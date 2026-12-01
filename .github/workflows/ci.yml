@@ -29,6 +29,9 @@ jobs:
           - os: ubuntu-22.04
             label: Linux integration
             kind: linux
+          - os: windows-latest
+            label: Windows integration
+            kind: windows
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -39,12 +42,68 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip
 
+      - name: Set up MSYS2
+        if: matrix.kind == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            make
+            python
+            diffutils
+            zip
+            unzip
+            mingw-w64-x86_64-gcc
+
+      - name: Run Windows integration suite
+        if: matrix.kind == 'windows'
+        shell: msys2 {0}
+        run: |
+          make test
+          make test-aesgcm
+
       - name: Run macOS integration suite
         if: matrix.kind == 'macos'
-        run: make test
+        run: |
+          make test
+          make test-aesgcm
 
       - name: Run Linux integration suite
         if: matrix.kind == 'linux'
         run: |
           make PORTABLE=1 test
           make PORTABLE=1 test-aesgcm
+
+  web-wasm:
+    name: Web/WASM integration
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip
+
+      - name: Install emsdk
+        run: |
+          git clone --depth 1 --branch 7.0.1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
+          "$HOME/emsdk/emsdk" install 7.0.1
+          "$HOME/emsdk/emsdk" activate 7.0.1
+
+      - name: Run browser and WASM integration suites
+        run: |
+          source "$HOME/emsdk/emsdk_env.sh"
+          node --version
+          em++ --version
+          make pipr
+          node web/test_web.mjs
+          ./web/build-wasm.sh
+          node web/test_wasm.mjs
