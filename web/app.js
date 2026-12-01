@@ -400,7 +400,7 @@ function renderCreateDone(item, panel) {
     const closeButton = element('button', 'link-button', 'Close');
     closeButton.type = 'button';
     closeButton.addEventListener('click', () => {
-      creator.open = false;
+      item.creator = newCreatorState();
       updateItem(item);
     });
     actions.append(closeButton);
