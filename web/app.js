@@ -1188,6 +1188,7 @@ function updateItem(item) {
     item.zipBuffer ? 'zip' : 'no-zip',
     item.error,
     item.zipError,
+    item.saveStatus,
     item.creator?.open ? 'create-open' : 'create-closed',
     item.creator?.status,
     creatorFilesRenderKey(item.creator?.files),
