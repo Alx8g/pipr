@@ -193,6 +193,10 @@ throwsCode(() => validateMetadata({
     ]),
     /file and folder use the same archive path/i,
   );
+  assert.throws(
+    () => planCreateFiles([{ path: 'a'.repeat(256), size: 1 }]),
+    /too long for common filesystems/i,
+  );
   assert.ok(recipientNote(false).includes('zero install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
 }
@@ -234,6 +238,18 @@ throwsCode(() => validateMetadata({
   const repeatedMerged = await mergeCreateFiles([], repeated);
   assert.equal(repeatedMerged.length, 200);
   assert.equal(new Set(repeatedMerged.map(createFileArchivePath)).size, 200);
+
+  const longName = `${'a'.repeat(251)}.txt`;
+  const longMerged = await mergeCreateFiles([], [
+    memoryFile(longName, 'first'),
+    memoryFile(longName, 'secnd'),
+  ]);
+  assert.equal(longMerged.length, 2);
+  for (const entry of longMerged) {
+    const archivePath = createFileArchivePath(entry);
+    assert.ok(Buffer.byteLength(archivePath, 'utf8') <= 255, archivePath);
+  }
+  assert.equal(planCreateFiles(longMerged).files.length, 2);
 }
 
 

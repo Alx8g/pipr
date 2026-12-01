@@ -90,6 +90,9 @@ export function validateArchivePath(path) {
     if (/^[A-Za-z]:/.test(part)) {
       throw createError('Drive style file paths cannot be archived.', 'invalid-path');
     }
+    if (textEncoder.encode(part).length > 255) {
+      throw createError('A file name is too long for common filesystems.', 'invalid-path');
+    }
   }
   return path;
 }
@@ -114,6 +117,35 @@ function timestampParts(value) {
   const sec = Math.floor(milliseconds / 1000);
   const nsec = Math.max(0, Math.min(999999999, Math.round((milliseconds - sec * 1000) * 1000000)));
   return { sec, nsec };
+}
+
+function utf8ByteLength(value) {
+  return textEncoder.encode(value).length;
+}
+
+function truncateUtf8(value, maxBytes) {
+  if (utf8ByteLength(value) <= maxBytes) return value;
+  let result = '';
+  let bytes = 0;
+  for (const character of value) {
+    const characterBytes = utf8ByteLength(character);
+    if (bytes + characterBytes > maxBytes) break;
+    result += character;
+    bytes += characterBytes;
+  }
+  return result;
+}
+
+function numberedCreateFileName(directory, stem, extension, index) {
+  const marker = ` ${index}`;
+  const stemBytesAvailable = 255 - utf8ByteLength(marker) - utf8ByteLength(extension);
+  if (stemBytesAvailable >= 0) {
+    const candidateStem = truncateUtf8(stem, stemBytesAvailable);
+    return `${directory}${candidateStem}${marker}${extension}`;
+  }
+  const base = `${stem}${extension}`;
+  const baseBytesAvailable = 255 - utf8ByteLength(marker);
+  return `${directory}${truncateUtf8(base, baseBytesAvailable)}${marker}`;
 }
 
 function createFileSource(file) {
@@ -203,8 +235,8 @@ function uniqueCreateFilePath(path, pathIndex, suffixCounters) {
   const extension = dot > 0 ? base.slice(dot) : '';
   let index = suffixCounters.get(path) || 2;
   for (;;) {
-    const candidates = [`${directory}${stem} ${index}${extension}`];
-    const rootCandidate = `${stem} ${index}${extension}`;
+    const candidates = [numberedCreateFileName(directory, stem, extension, index)];
+    const rootCandidate = numberedCreateFileName('', stem, extension, index);
     if (rootCandidate !== candidates[0]) candidates.push(rootCandidate);
     for (const candidate of candidates) {
       if (!createFilePathInUse(candidate, pathIndex)) {
