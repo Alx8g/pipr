@@ -8046,14 +8046,15 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, threads), &err, raw_len);
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false) {
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false, bool force_store = false) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
+    if (force_store) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     if (low_memory) {
         std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
         const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
-        const bool rle_valid = rle_size < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)rle_size);
+        const bool rle_valid = rle_size < (size_t)len;
         if (rle_valid && (!lz_valid || rle_size <= lz.size())) {
             return EncodedBlock{METHOD_RLE, rle_encode(in, len)};
         }
@@ -8357,7 +8358,7 @@ struct CompressResult {
 };
 
 inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
-                                      int threads, uint64_t block_size = 0, bool low_memory = false) {
+                                      int threads, uint64_t block_size = 0, bool low_memory = false, bool force_store = false) {
     CompressResult result;
     if (!input_data && input_size != 0) {
         result.error = "null input buffer";
@@ -8534,7 +8535,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory, force_store);
             }
         };
         if (nworkers == 1) {
@@ -8571,6 +8572,11 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     result.archive.reserve((size_t)total_comp);
     for (uint32_t i = 0; i < nblocks; ++i) {
         result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
+    }
+
+    if (low_memory && !force_store) {
+        const uint64_t max_raw_allowed = std::max<uint64_t>(2ull << 20, total_comp * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
+        if (fsize > max_raw_allowed) return compress_buffer(input_data, input_size, threads, block_size, true, true);
     }
 
     result.ok = true;
