@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
-import { CREATE_MEMORY_CAP_BYTES, createFileArchivePath, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
@@ -184,7 +184,16 @@ throwsCode(() => validateMetadata({
   );
   assert.throws(
     () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
-    /limited to 128 MB/i,
+    /limited to 1 GB/i,
+  );
+  assert.equal(
+    planCreateFiles([{ path: 'large.bin', size: CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1 }]).totalBytes,
+    CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1,
+    'unencrypted files above the encrypted cap remain plannable',
+  );
+  await assert.rejects(
+    () => createPiprArchive([{ path: 'large.bin', size: CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1 }], { password: 'secret' }),
+    /Encrypted browser creation is limited to 128 MB/i,
   );
   assert.throws(
     () => planCreateFiles([

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import createPiprDecoder from './pipr_decoder.js';
-import { compressFastBytes } from './worker.js';
+import { compressFastBytes, createStreamingCodec } from './worker.js';
 import { createPiprArchive, recipientNote } from './pipr_creator.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -355,17 +355,23 @@ function expectNativeTree(archivePath, sourceRoot, label, password = '') {
   note(`${label} browser created solid archive decoded natively`);
 }
 
-async function createInBrowser(mod, entries, password = '') {
+async function createInBrowser(mod, entries, password = '', extra = {}) {
   return createPiprArchive(entries, {
     password,
     compressFast: (bytes) => compressFastBytes(mod, bytes),
+    streamCodec: createStreamingCodec(mod),
     deriveKey: (passwordValue, salt) => deriveKey(mod, passwordValue, {
       salt,
       logN: 17,
       r: 8,
       p: 1,
     }),
+    ...extra,
   });
+}
+
+async function archivePartBytes(parts) {
+  return Buffer.from(await new Blob(parts).arrayBuffer());
 }
 
 async function testBrowserCreatedArchives(mod) {
@@ -489,6 +495,39 @@ async function testBrowserCreatedArchives(mod) {
   const uniformArchivePath = path.join(tmp, 'browser-created-uniform.pipr');
   fs.writeFileSync(uniformArchivePath, uniformCreated.archive);
   expectNativeFile(uniformArchivePath, uniform, 'browser-created-uniform');
+
+  const storedStreamInput = crypto.randomBytes(3 * 1024 * 1024 + 123);
+  const storedStreamCreated = await createInBrowser(mod, [
+    { name: 'stored-stream.bin', data: storedStreamInput, lastModified: 1700000000000 },
+  ], '', { forceStream: true });
+  assert.equal(storedStreamCreated.streamed, true, 'forced browser archive did not use streaming creation');
+  const storedStreamArchive = await archivePartBytes(storedStreamCreated.archiveParts);
+  assert.equal(storedStreamArchive.length, storedStreamCreated.archiveSize, 'streaming archive size metadata mismatch');
+  await expectSingle(mod, storedStreamArchive, storedStreamInput, 'stored-stream.bin', 'browser streamed stored blocks');
+  const storedStreamPath = path.join(tmp, 'browser-streamed-stored.pipr');
+  fs.writeFileSync(storedStreamPath, storedStreamArchive);
+  expectNativeFile(storedStreamPath, storedStreamInput, 'browser-streamed-stored');
+
+  const streamSolidInput = path.join(tmp, 'browser-stream-solid-input');
+  const streamSolidFiles = [
+    ['stream-solid/a.bin', Buffer.alloc(1500000, 'a')],
+    ['stream-solid/sub/b.bin', Buffer.alloc(1700000, 'b')],
+    ['stream-solid/c.bin', Buffer.alloc(900000, 'c')],
+  ];
+  for (const [rel, bytes] of streamSolidFiles) writeFileRel(streamSolidInput, rel, bytes);
+  const streamSolidCreated = await createInBrowser(mod, streamSolidFiles.map(([rel, bytes], index) => ({
+    path: rel,
+    data: bytes,
+    lastModified: 1700000000000 + index * 1000,
+  })), '', { forceStream: true });
+  assert.equal(streamSolidCreated.streamed, true, 'forced solid browser archive did not use streaming creation');
+  const streamSolidArchive = await archivePartBytes(streamSolidCreated.archiveParts);
+  assert.equal(streamSolidArchive.length, streamSolidCreated.archiveSize, 'solid streaming archive size metadata mismatch');
+  await expectSolid(mod, streamSolidArchive, streamSolidInput, 'browser streamed multi file');
+  const streamSolidPath = path.join(tmp, 'browser-streamed-solid.pipr');
+  fs.writeFileSync(streamSolidPath, streamSolidArchive);
+  expectNativeTree(streamSolidPath, streamSolidInput, 'browser-streamed-solid');
+  note('streaming browser creation crosses block and file boundaries');
 
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');

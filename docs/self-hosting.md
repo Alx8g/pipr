@@ -32,7 +32,7 @@ You need:
 
 * A static HTTPS web server or static file host.
 * Correct MIME type `application/wasm` for `.wasm` files.
-* Enough memory and CPU on each client device. scrypt uses about 128 MiB per derivation, browser creation currently caps input at 128 MiB and 4096 files, and the WebAssembly memory ceiling is 1 GiB.
+* Enough memory and CPU on each client device. scrypt uses about 128 MiB per derivation, browser creation caps unencrypted input at 1 GiB, encrypted input at 128 MiB, and 4096 files, and the WebAssembly memory ceiling is 1 GiB.
 * No server side runtime, package installation, or user account system.
 
 Do not serve the app through a path that rewrites or injects third party scripts, advertising, analytics, or optimization code.

@@ -113,7 +113,7 @@ The portable AES implementation uses data dependent S-box table lookups. It ther
 
 ### One shot memory resident processing
 
-Encryption, decryption, decompression, and browser archive construction are mostly memory resident rather than streaming. scrypt uses about 128 MiB for one derivation. Browser creation currently limits input to 64 MiB and 4096 files. WebAssembly memory is configured up to 1 GiB.
+Encryption, decryption, and decompression are mostly memory resident rather than streaming. scrypt uses about 128 MiB for one derivation. Unencrypted browser archive construction reads and compresses input in blocks, while encrypted browser construction remains one shot. Browser creation limits unencrypted input to 1 GiB, encrypted input to 128 MiB, and 4096 files. WebAssembly memory is configured up to 1 GiB.
 
 Very large valid archives can consume substantial CPU, memory, or disk. Malformed archive geometry is validated, but resource exhaustion is still possible. Use operating system resource limits for high risk batch extraction.
 
