@@ -434,6 +434,7 @@ function createPasswordRow(item) {
   show.type = 'button';
   show.addEventListener('click', () => {
     creator.showPasswords = !creator.showPasswords;
+    item.renderKey = '';
     updateItem(item);
   });
   const generate = element('button', 'link-button', 'Generate password');
@@ -448,6 +449,7 @@ function createPasswordRow(item) {
     creator.confirm = generated;
     creator.showPasswords = true;
     creator.error = '';
+    item.renderKey = '';
     updateItem(item);
   });
   const copyPassword = element('button', 'link-button', 'Copy password');
@@ -955,7 +957,7 @@ function cancelCreate(item) {
   item.creator.done = 0;
   item.creator.total = 0;
   item.creator.error = '';
-  item.creator.shareStatus = 'Archive creation cancelled.';
+  item.creator.shareStatus = 'Packing cancelled.';
   updateItem(item);
 }
 
@@ -1148,6 +1150,8 @@ function updateStandaloneItem(item) {
     creator.status,
     creatorFilesRenderKey(creator.files),
     creator.encrypt ? 'encrypt' : 'plain',
+    creator.showPasswords ? 'show-passwords' : 'hide-passwords',
+    creator.outputName,
     creator.error,
     creator.shareStatus,
     creatorHasArchive(creator) ? 'create-result' : 'no-create-result',
@@ -1188,6 +1192,8 @@ function updateItem(item) {
     item.creator?.status,
     creatorFilesRenderKey(item.creator?.files),
     item.creator?.encrypt ? 'encrypt' : 'plain',
+    item.creator?.showPasswords ? 'show-passwords' : 'hide-passwords',
+    item.creator?.outputName,
     item.creator?.error,
     item.creator?.shareStatus,
     item.creator && creatorHasArchive(item.creator) ? 'create-result' : 'no-create-result',
@@ -1259,7 +1265,7 @@ function createView(item) {
 
 function createStandaloneView(item) {
   const root = element('article', 'archive standalone-create');
-  root.setAttribute('aria-label', 'Create a pipr');
+  root.setAttribute('aria-label', 'Pack files');
   const body = element('div', 'archive-body');
   root.append(body);
   item.view = { root, body };
