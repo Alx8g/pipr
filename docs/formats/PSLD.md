@@ -76,15 +76,16 @@ File `original size` and CRC-32 always describe the file after inversion of any 
 A path is a byte string using `/` as the separator. It must:
 
 * Be 1 through 4096 bytes long.
-* Not contain NUL.
+* Be valid UTF-8.
+* Not contain NUL, ASCII control bytes, or DEL.
 * Not begin with `/`.
 * Not contain `\`.
 * Not contain an empty component.
 * Not contain a component equal to `.` or `..`.
+* Not contain a drive style component such as `C:x`, whether leading or nested.
+* Not contain a component ending in a dot or space.
 
-A path need not be valid UTF-8 in the current native parser. New portable writers should use UTF-8 so names survive cross platform transfer. The browser extractor currently rejects solid paths that are not valid UTF-8.
-
-The path rules do not explicitly reject a leading drive style component such as `C:` in the current native implementation. Windows is not currently a published target. Portable writers must not emit drive style paths, and this gap is listed in the [threat model](../threat-model.md).
+Windows is not currently a published target, but these rules keep paths portable across common filesystems.
 
 Duplicate paths are invalid. A file path is also invalid when it is a prefix of another file or directory path, because no filesystem object can be both a file and a directory.
 

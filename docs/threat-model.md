@@ -111,7 +111,7 @@ On Linux and other non Apple native platforms, the release build uses handwritte
 
 The portable AES implementation uses data dependent S-box table lookups. It therefore does not provide a constant time guarantee against cache or timing side channels on the local machine. Tag comparison is written as constant time equality, but the cipher core is not constant time.
 
-### One shot memory resident processing
+### Browser and memory resource limits
 
 Encryption and browser archive construction are streaming for current PPRX version 2 archives. scrypt uses about 128 MiB for one derivation. Browser archive construction reads, compresses, and encrypts large input in blocks without assembling the complete inner archive in JavaScript. Browser extraction of streamed fast archives decrypts and decompresses bounded blocks and assembles download output as a chunked Blob. Browser creation limits input to 1 GiB and 4096 files, encrypted or unencrypted. Browser streaming extraction limits file payload data to 1 GiB with a bounded allowance for manifest and container overhead.
 
@@ -123,7 +123,7 @@ Very large valid archives can consume substantial CPU, memory, or disk. Malforme
 
 The scrypt implementation wipes some temporary buffers. That is not a whole system secret erasure guarantee.
 
-The native password input path can retain copies in terminal or C library buffers outside pipr's control. JavaScript strings are immutable and garbage collected, so browsers cannot guarantee erasure of typed passwords. WASM memory, swap, crash dumps, and allocator reuse may retain plaintext or keys. Encryption does not erase existing plaintext files.
+The native password input path can retain copies in terminal or C library buffers outside pipr's control. Browser password entry is converted into mutable bytes and transferred to the worker where practical, and those byte buffers are wiped after use. JavaScript strings are immutable and garbage collected, so browsers cannot guarantee erasure of typed passwords or WebCrypto `CryptoKey` material. WASM memory, swap, crash dumps, and allocator reuse may retain plaintext or keys. Encryption does not erase existing plaintext files.
 
 ### Compression length leakage
 
@@ -137,9 +137,9 @@ AES-GCM proves that ciphertext is intact for someone holding the correct key. Si
 
 The `--plaintext-zip` conversion path exists to make unencrypted ZIP files. ZIP output intentionally exposes names and archive metadata. Conversion also processes plaintext on the local machine. Do not treat ZIP output as encrypted merely because the input was PPRX.
 
-### Windows path validation gap
+### Cross platform path validation
 
-Native PSLD parsing rejects absolute paths, parent traversal, empty components, NUL, and backslashes, but it does not explicitly reject drive style components such as `C:`. PPR2 filename metadata validation rejects NUL and `/` but not `\`. Windows is not currently a published or tested target, and the browser creation path already rejects backslashes and drive style components. Before Windows support is offered, these checks should be made platform complete and tested.
+PPR2 stored names and PSLD member paths reject absolute paths, parent traversal, empty components, NUL, ASCII control bytes, DEL, invalid UTF-8, backslash separators, drive style components such as `C:` or nested `C:`, and Windows trailing dots or spaces. These checks apply in native C++ and browser validation. Windows is still not a published or tested target, so additional operating system specific filename rules may be needed before Windows support is offered.
 
 ### Parser duplication
 

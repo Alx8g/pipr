@@ -4,35 +4,50 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'">
   <title>pipr</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <main class="app">
-    <section id="dropZone" class="drop-zone" tabindex="0" aria-label="Drop files or choose files">
+    <header class="hero">
+      <p class="brand">pipr</p>
+      <h1>Pack files without uploading them.</h1>
+      <p class="hero-copy">Turn files and folders into one file you can send with the apps you already use. Documents and source files can be much smaller than a zip. Add a password if you want.</p>
+      <p class="hero-copy">The person receiving it can open it here in a browser. They do not need an account or a new app.</p>
+    </header>
+    <section id="dropZone" class="drop-zone" aria-labelledby="dropTitle" aria-describedby="dropSubtitle privacyNote">
       <input id="fileInput" type="file" multiple hidden>
       <input id="createFileInput" type="file" multiple hidden>
       <input id="createFolderInput" type="file" webkitdirectory multiple hidden>
       <div id="emptyState" class="empty-state">
-        <button id="chooseButton" class="choose-button" type="button" aria-label="Choose files">
-          <svg class="drop-icon" viewBox="0 0 64 80" aria-hidden="true">
-            <path class="document-sheet" d="M13 2h24l16 17v53a6 6 0 0 1-6 6H13a6 6 0 0 1-6-6V8a6 6 0 0 1 6-6Z" />
-            <path class="document-fold" d="M37 2v12a5 5 0 0 0 5 5h11Z" />
-            <path class="document-arrow" d="M30 29v29m-11-11 11 11 11-11" />
+        <div class="drop-symbol" aria-hidden="true">
+          <svg class="drop-icon" viewBox="0 0 64 64">
+            <path d="M14 24 32 14l18 10v24L32 58 14 48Z" />
+            <path d="M14 24l18 10 18-10M32 34v22" />
           </svg>
-        </button>
-        <p class="drop-title">Drop files or a pipr archive</p>
-        <p class="drop-subtitle">Send or open in this browser</p>
-        <p class="empty-actions"><button id="createButton" class="secondary-button" type="button">Create a pipr</button></p>
+        </div>
+        <h2 id="dropTitle" class="drop-title">
+          <span class="fine-pointer-only">Drop files here</span>
+          <span class="coarse-pointer-only">Choose files to begin</span>
+        </h2>
+        <p id="dropSubtitle" class="drop-subtitle">Pick files to pack, or pick a .pipr file to open.</p>
+        <button id="chooseButton" class="primary-button large-button" type="button">Choose files</button>
       </div>
       <div id="archiveList" class="archive-list"></div>
       <div id="addMore" class="add-more" hidden>
-        <button id="addButton" class="secondary-button" type="button">Add files</button>
+        <button id="addButton" class="secondary-button" type="button">Choose more files</button>
       </div>
     </section>
-    <p class="privacy">Files never leave this device.</p>
+    <p id="privacyNote" class="privacy">Nothing is sent to pipr. Packing and opening happen on this device.</p>
+    <details class="tech-details">
+      <summary>Security and technical details</summary>
+      <p>pipr works locally in your browser. Password protected files hide their contents and file names. Technical format and security notes are on GitHub.</p>
+    </details>
   </main>
+  <div id="dragOverlay" class="drag-overlay" hidden>
+    <div>Drop files to pack or open them</div>
+  </div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

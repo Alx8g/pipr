@@ -1,4 +1,5 @@
 #include "pipr_aesgcm.hpp"
+#include "pipr_scrypt.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -157,6 +158,47 @@ void test_vectors() {
     }
 }
 
+
+struct ScryptVector {
+    const char *name;
+    const char *password;
+    const char *salt;
+    uint64_t n;
+    uint32_t r;
+    uint32_t p;
+    const char *hex;
+};
+
+const ScryptVector kScryptVectors[] = {
+    {"RFC7914-empty", "", "", 16, 1, 1,
+     "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"},
+    {"RFC7914-password-NaCl", "password", "NaCl", 1024, 8, 16,
+     "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"},
+    {"RFC7914-pleaseletmein-16k", "pleaseletmein", "SodiumChloride", 16384, 8, 1,
+     "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887"},
+    {"RFC7914-pleaseletmein-1m", "pleaseletmein", "SodiumChloride", 1048576, 8, 1,
+     "2101cb9b6a511aaeaddbbe09cf70f881ec568d574a2ffd4dabe5ee9820adaa478e56fd8f4ba5d09ffa1c6d927c40f4c337304049e8a952fbcbf45c6fa77a41a4"},
+};
+
+void test_scrypt_vectors() {
+    for (const ScryptVector &v : kScryptVectors) {
+        const std::vector<uint8_t> expected = hex_bytes(v.hex);
+        if (expected.size() != 64) {
+            fail(v.name, "scrypt test vector has invalid length");
+            continue;
+        }
+        std::vector<uint8_t> out(expected.size());
+        if (!pipr_scrypt::derive((const uint8_t *)v.password, std::strlen(v.password),
+                                 (const uint8_t *)v.salt, std::strlen(v.salt),
+                                 v.n, v.r, v.p, out.data(), out.size())) {
+            fail(v.name, "scrypt derivation returned failure");
+            continue;
+        }
+        if (!equal_bytes(out, expected)) fail(v.name, "scrypt digest mismatch");
+        pipr_scrypt::secure_zero(out.data(), out.size());
+    }
+}
+
 void test_decrypt_fail_vector() {
     // CAVS 14.0 gcmDecrypt256.rsp, PTlen = 128, AADlen = 128, Taglen = 128,
     // Count = 2.  NIST marks this authentication case FAIL.
@@ -256,6 +298,7 @@ void test_in_place_roundtrip() {
 
 int main() {
     test_vectors();
+    test_scrypt_vectors();
     test_decrypt_fail_vector();
     test_tamper_and_capacity();
     test_in_place_roundtrip();
@@ -263,7 +306,7 @@ int main() {
         std::fprintf(stderr, "test_aesgcm: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("test_aesgcm: OK (%zu NIST encryption vectors, NIST decrypt failure, tamper, capacity, in-place)\n",
+    std::printf("test_aesgcm: OK (%zu NIST encryption vectors, 4 RFC 7914 scrypt vectors, NIST decrypt failure, tamper, capacity, in-place)\n",
                 sizeof(kVectors) / sizeof(kVectors[0]));
     return 0;
 }

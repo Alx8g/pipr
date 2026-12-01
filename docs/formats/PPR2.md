@@ -82,11 +82,9 @@ When flag bit 6 is set, the filename region starts at offset 78:
 | name length | 1 | byte length, 1 through 255 |
 | name bytes | name length | UTF-8 input leaf name |
 
-The name must be valid UTF-8. It must not be empty, `.`, or `..`. It must not contain NUL or `/`. It is a leaf name, not a path.
+The name must be valid UTF-8. It must not be empty, `.`, or `..`. It must not contain NUL, ASCII control bytes, DEL, `/`, or `\`. It must not be a drive style name such as `C:name` or `C:/name`, and it must not end in a dot or space. It is a leaf name, not a path.
 
 The stored name is metadata for choosing a default output name. It does not prove anything about the original file. Implementations that write it to a filesystem must still treat it as untrusted input.
-
-The current native and browser validators implement the rules above. They do not yet reject `\` or drive style names such as `C:name` because Windows is not a supported target today. Portable writers should avoid both. This is recorded as a known hardening gap in the [threat model](../threat-model.md).
 
 ## Header CRC-32
 

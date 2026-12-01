@@ -96,6 +96,9 @@ export function validateArchivePath(path) {
     if (/^[A-Za-z]:/.test(part)) {
       throw createError('Drive style file paths cannot be archived.', 'invalid-path');
     }
+    if (part.endsWith('.') || part.endsWith(' ')) {
+      throw createError('File names cannot end in a dot or space.', 'invalid-path');
+    }
   }
   return path;
 }
@@ -1100,6 +1103,14 @@ async function importPprxEncryptionKey(password, salt, deriveKey, cryptoObject, 
   }
 }
 
+
+function nonemptyPasswordValue(password) {
+  if (typeof password === 'string') return password.length !== 0;
+  if (password instanceof ArrayBuffer) return password.byteLength !== 0;
+  if (ArrayBuffer.isView(password)) return password.byteLength !== 0;
+  return false;
+}
+
 function requireWebCrypto(cryptoObject) {
   if (!cryptoObject || !cryptoObject.subtle || typeof cryptoObject.getRandomValues !== 'function') {
     throw createError('Encrypted archives need WebCrypto support in a secure browser context.', 'unsupported-browser');
@@ -1173,7 +1184,7 @@ class ArchivePartReader {
 
 export async function encryptPprxArchiveParts(parts, plainSize, password, deriveKey, options = {}) {
   if (!Array.isArray(parts)) throw createError('Compressed archive parts are invalid.', 'create-failed');
-  if (typeof password !== 'string' || password.length === 0) {
+  if (!nonemptyPasswordValue(password)) {
     throw createError('Enter a password or turn encryption off.', 'password-required');
   }
   if (typeof deriveKey !== 'function') {
@@ -1208,7 +1219,7 @@ export async function encryptPprxArchiveParts(parts, plainSize, password, derive
 
 export async function encryptPprxArchive(plainArchive, password, deriveKey) {
   const plain = asUint8Array(plainArchive, 'plaintext archive');
-  if (typeof password !== 'string' || password.length === 0) {
+  if (!nonemptyPasswordValue(password)) {
     throw createError('Enter a password or turn encryption off.', 'password-required');
   }
   if (typeof deriveKey !== 'function') {
@@ -1260,15 +1271,15 @@ export function suggestedArchiveName(plan) {
 }
 
 export function recipientNote(encrypted) {
-  let note = 'Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/';
-  if (encrypted) note += ' It is password protected. Use the password I sent separately.';
+  let note = 'I sent you a pipr file. Open https://alx8g.github.io/pipr/ and choose the file. It may be in your Downloads folder. The page opens it on your device. You do not need to install anything, and the file is not uploaded.';
+  if (encrypted) note += ' It needs the password I sent separately.';
   return note;
 }
 
 export async function createPiprArchive(inputFiles, options = {}) {
   const plan = planCreateFiles(inputFiles);
   const isCancelled = options.isCancelled;
-  const encrypted = typeof options.password === 'string' && options.password.length !== 0;
+  const encrypted = nonemptyPasswordValue(options.password);
   if (encrypted && plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES) {
     throw createError(`Encrypted browser creation is limited to ${CREATE_ENCRYPTED_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
   }

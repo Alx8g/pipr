@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { BROWSER_DECODE_STREAM_ARCHIVE_CAP_BYTES, createResultMeta, decodeArchiveInput, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
-import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, concatenateArchiveParts, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, concatenateArchiveParts, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName, validateArchivePath, validateStoredName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
@@ -140,6 +140,22 @@ throwsCode(() => parsePprxHeader(makePprx().slice(0, 50)), 'invalid-container');
   assert.deepEqual(Array.from(decrypted), Array.from(plain));
 }
 
+{
+  // This vector is also compiled into native/test_aesgcm.cpp, so WebCrypto and
+  // the native implementations are pinned to the same bytes.
+  const hex = (value) => Uint8Array.from(value.match(/../g) || [], (byte) => parseInt(byte, 16));
+  const keyBytes = hex('92e11dcdaa866f5ce790fd24501f92509aacf4cb8b1339d50c9c1240935dd08b');
+  const nonce = hex('ac93a1a6145299bde902f21a');
+  const plaintext = hex('2d71bcfa914e4ac045b2aa60955fad24');
+  const aad = hex('1e0889016f67601c8ebea4943bc23ad6');
+  const expected = hex('8995ae2e6df3dbf96fac7b7137bae67feca5aa77d51d4a0a14d9c51e1da474ab');
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, key, plaintext));
+  assert.deepEqual(Array.from(sealed), Array.from(expected), 'cross-platform AES-GCM encryption vector mismatch');
+  const opened = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, key, sealed));
+  assert.deepEqual(Array.from(opened), Array.from(plaintext), 'cross-platform AES-GCM decryption vector mismatch');
+}
+
 const singleMeta = validateMetadata({ solid: false, filename: 'example.txt', rawSize: 4, backend: 'balanced' }, 4);
 assert.equal(singleMeta.filename, 'example.txt');
 const solidMeta = validateMetadata({
@@ -199,8 +215,18 @@ throwsCode(() => validateMetadata({
     1,
     'valid Unicode names over 255 UTF-8 bytes remain archivable',
   );
-  assert.ok(recipientNote(false).includes('zero install'));
+  assert.ok(recipientNote(false).includes('not uploaded'));
+  assert.ok(recipientNote(false).includes('do not need to install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
+  for (const hostile of ['a\\\\b', 'C:x', 'C:/x', 'x/C:y', 'name.', 'name ', 'bad\u0001name', 'bad\u007fname']) {
+    assert.throws(() => planCreateFiles([{ path: hostile, size: 1 }]), /cannot be archived|unsafe|dot or space|control|drive|backslashes/i, `hostile creator path accepted: ${hostile}`);
+    assert.throws(() => validateArchivePath(hostile), `hostile worker path accepted: ${hostile}`);
+  }
+  for (const hostile of ['a\\\\b', 'C:x', 'name.', 'name ', 'bad\u0001name']) {
+    assert.throws(() => validateStoredName(hostile), `hostile stored name accepted: ${hostile}`);
+  }
+  assert.throws(() => validateMetadata({ solid: false, filename: 'C:x', rawSize: 1 }), /unsafe path/i);
+  assert.throws(() => validateMetadata({ solid: true, entries: [{ path: 'x/C:y', offset: 0, size: 1, isDir: false, mode: 0, crc32: 0 }], rawSize: 1 }, 1), /unsafe path/i);
 }
 
 {
@@ -272,6 +298,8 @@ throwsCode(() => validateMetadata({
   const swSource = fs.readFileSync(new URL('./sw.js', import.meta.url), 'utf8');
   assert.ok(swSource.includes("'./pipr_creator.js'"), 'service worker must cache pipr_creator.js');
   assert.ok(swSource.includes("'./format.js'"), 'service worker must cache format.js');
+  assert.ok(swSource.includes("'./sw.js'"), 'service worker asset list must cover the full deployment set');
+  assert.ok(!swSource.includes('ignoreSearch'), 'service worker must not use query-insensitive executable matching');
   const pagesWorkflow = fs.readFileSync(new URL('../.github/workflows/pages.yml', import.meta.url), 'utf8');
   assert.ok(pagesWorkflow.includes('web/pipr_creator.js'), 'Pages artifact must include pipr_creator.js');
   assert.ok(pagesWorkflow.includes('web/pipr_crypto.js'), 'Pages artifact must include pipr_crypto.js');
@@ -308,16 +336,13 @@ throwsCode(() => validateMetadata({
 
 {
   const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  assert.ok(appSource.includes('Your browser calls this upload; nothing leaves your device.'), 'picker copy must explain browser upload wording');
   assert.ok(appSource.includes('openStandaloneCreator(sendFiles)'), 'ordinary dropped files must enter browser creation');
   assert.ok(appSource.includes("type: 'warmup'"), 'decoder and creator workers must warm up');
-  assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
-  assert.ok(appSource.includes('queueCreatorFileMerge(item, files)'), 'Add files must merge into an unfinished send draft');
-  assert.ok(appSource.includes('Create another'), 'standalone creation must offer a fresh draft after completion');
-  assert.ok(appSource.includes('if (!item.creator?.open)'), 'send back creation must replace the extraction result while open');
-  assert.ok(appSource.includes('creatorFilesRenderKey(creator.files)'), 'standalone draft rendering must notice same-count file replacement');
-  assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
-  assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');
+  assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives may prepare ZIP output in the background');
+  assert.ok(appSource.includes('queueCreatorFileMerge(item, files)'), 'Choose more files must merge into an unfinished draft');
+  assert.ok(appSource.includes('Pack more files'), 'standalone creation must offer a fresh draft after completion');
+  assert.ok(!appSource.includes('autoDownloaded: true'), 'single file output must not download automatically');
+  assert.ok(!appSource.includes('if (!item.encrypted) downloadZip(item)'), 'ZIP output must wait for an explicit save action');
   assert.ok(appSource.includes('webkitGetAsEntry'), 'folder drops must use directory entries when available');
   assert.ok(appSource.includes('item.getAsEntry'), 'folder drops must use the unprefixed entry API when available');
   assert.ok(appSource.includes('getAsFileSystemHandle'), 'folder drops must fall back to file system handles');
@@ -325,14 +350,16 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('readEntries(resolve, reject)'), 'folder drop traversal must read every directory batch');
   assert.ok(appSource.includes('unreadableDirectory'), 'folder drop traversal failure must be reported safely');
   assert.ok(appSource.includes('file.fromDirectory'), 'nested folder payload files must not open as archives');
-  assert.ok(appSource.includes('Selected files'), 'draft files must be inspectable');
+  assert.ok(appSource.includes('file-summary'), 'draft files must be inspectable');
   assert.ok(appSource.includes('removeCreatorFile(item, index)'), 'draft files must be individually removable');
   const indexSource = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-  assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
+  assert.ok(indexSource.includes('id="dragOverlay"'), 'landing page must expose whole page drag feedback');
+  assert.ok(!indexSource.includes('id="createButton"'), 'landing page must not expose a duplicate creation route');
+  assert.ok(indexSource.includes('Nothing is sent to pipr'), 'landing page must explain local processing plainly');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
   assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
   assert.ok(selfHosting.includes('pipr_crypto.js'), 'self hosting deployment list must include pipr_crypto.js');
-  assert.ok(selfHosting.includes('pipr-extractor-v7'), 'self hosting cache version must match sw.js');
+  assert.ok(selfHosting.includes('pipr-extractor-v8'), 'self hosting cache version must match sw.js');
 }
 
 {

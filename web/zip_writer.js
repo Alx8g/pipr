@@ -57,6 +57,9 @@ function normalizeName(input, isDir) {
     if (/^[A-Za-z]:/.test(part)) {
       throw new Error(`ZIP entry name has a drive path component: ${input}`);
     }
+    if (part.endsWith('.') || part.endsWith(' ')) {
+      throw new Error(`ZIP entry name has a trailing dot or space: ${input}`);
+    }
   }
   return name;
 }
