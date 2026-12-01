@@ -32,7 +32,7 @@ You need:
 
 * A static HTTPS web server or static file host.
 * Correct MIME type `application/wasm` for `.wasm` files.
-* Enough memory and CPU on each client device. scrypt uses about 128 MiB per derivation, browser creation caps unencrypted input at 1 GiB, encrypted input at 128 MiB, and 4096 files, and the WebAssembly memory ceiling is 1 GiB.
+* Enough memory and CPU on each client device. scrypt uses about 128 MiB per derivation, browser creation caps input at 1 GiB and 4096 files, streamed fast archives are decoded in bounded blocks, other browser decoding is limited to 256 MiB, and the WebAssembly memory ceiling is 1 GiB.
 * No server side runtime, package installation, or user account system.
 
 Do not serve the app through a path that rewrites or injects third party scripts, advertising, analytics, or optimization code.
@@ -65,7 +65,7 @@ The full native suites are `make test` and `make test-aesgcm`. They verify the n
 
 ## Files to deploy
 
-After building, deploy these ten files together as one immutable set:
+After building, deploy these eleven files together as one immutable set:
 
 ```text
 index.html
@@ -76,6 +76,7 @@ worker.js
 zip_writer.js
 format.js
 pipr_creator.js
+pipr_crypto.js
 pipr_decoder.js
 pipr_decoder.wasm
 ```
@@ -85,8 +86,8 @@ For example:
 ```sh
 mkdir -p dist/pipr
 cp web/index.html web/app.js web/style.css web/sw.js web/worker.js \
-  web/zip_writer.js web/format.js web/pipr_creator.js web/pipr_decoder.js \
-  web/pipr_decoder.wasm dist/pipr/
+  web/zip_writer.js web/format.js web/pipr_creator.js web/pipr_crypto.js \
+  web/pipr_decoder.js web/pipr_decoder.wasm dist/pipr/
 ```
 
 Do not mix files from different commits or builds. `pipr_decoder.js` and `pipr_decoder.wasm` are generated together.
@@ -143,12 +144,12 @@ Other static servers are acceptable if they preserve exact bytes, serve `.wasm` 
 
 ## Service worker behavior and updates
 
-`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v6`.
+`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v7`.
 
 When deploying an update:
 
 1. Build and test the new file set.
-2. Deploy all ten files as one versioned set. A versioned directory plus an atomic symlink switch, or an equivalent static host deployment, avoids mixed versions.
+2. Deploy all eleven files as one versioned set. A versioned directory plus an atomic symlink switch, or an equivalent static host deployment, avoids mixed versions.
 3. Keep `sw.js` uncached or very fresh at the HTTP cache layer so browsers notice updates.
 4. Hard refresh once in a browser and confirm the new version works.
 5. Keep the old immutable copy if you need rollback or audit comparison.
@@ -171,7 +172,7 @@ For stronger verification, compare the deployed file hashes with hashes from you
 ```sh
 cd dist/pipr
 sha256sum index.html app.js style.css sw.js worker.js zip_writer.js \
-  format.js pipr_creator.js pipr_decoder.js pipr_decoder.wasm
+  format.js pipr_creator.js pipr_crypto.js pipr_decoder.js pipr_decoder.wasm
 ```
 
 Record those hashes with the source commit. They do not protect users by themselves, but they make accidental deployment drift visible.

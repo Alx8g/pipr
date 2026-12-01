@@ -38,7 +38,7 @@ PPR2 without PPRX provides no confidentiality.
 
 ### Integrity and corruption detection
 
-PPRX authenticates the complete plaintext archive using AES-GCM. Header parameters are additional authenticated data. A recipient should either receive the complete original plaintext or receive an error.
+PPRX version 2 authenticates every 2 MiB plaintext chunk using AES-GCM. Header parameters, chunk index, chunk length, and final chunk status are additional authenticated data. Legacy PPRX version 1 authenticates the complete plaintext in one AEAD message. A recipient should either receive the complete original plaintext or receive an error.
 
 PPR2 detects accidental corruption using CRC-32 and SHA-256. Because those values are unauthenticated, an attacker who can alter a PPR2 archive can alter the payload and recompute both values. Unencrypted archives therefore need a trusted transport or an external authenticity mechanism.
 
@@ -113,9 +113,11 @@ The portable AES implementation uses data dependent S-box table lookups. It ther
 
 ### One shot memory resident processing
 
-Encryption, decryption, and decompression are mostly memory resident rather than streaming. scrypt uses about 128 MiB for one derivation. Browser archive construction reads and compresses large input in blocks, while PPRX encryption and decryption still require the complete inner archive in memory. Browser creation limits unencrypted input to 1 GiB, encrypted input to 128 MiB, and 4096 files. WebAssembly memory is configured up to 1 GiB.
+Encryption and browser archive construction are streaming for current PPRX version 2 archives. scrypt uses about 128 MiB for one derivation. Browser archive construction reads, compresses, and encrypts large input in blocks without assembling the complete inner archive in JavaScript. Browser extraction of streamed fast archives decrypts and decompresses bounded blocks and assembles download output as a chunked Blob. Browser creation limits input to 1 GiB and 4096 files, encrypted or unencrypted. Browser streaming extraction limits file payload data to 1 GiB with a bounded allowance for manifest and container overhead.
 
-Very large valid archives can consume substantial CPU, memory, or disk. Malformed archive geometry is validated, but resource exhaustion is still possible. Use operating system resource limits for high risk batch extraction.
+Archive forms outside that streaming fast path use the memory resident browser decoder. That decoder rejects archives, raw payloads, filtered payloads, or solid outputs above 256 MiB, and rejects solid archives above 8192 entries. These limits are enforced before deliberate large allocations where the format exposes the sizes. Compressed data can still require substantial CPU before authentication and integrity checks complete. WebAssembly memory is configured up to 1 GiB.
+
+Very large valid archives can consume substantial CPU, memory, or disk. Malformed archive geometry is validated, but resource exhaustion is still possible within those limits. Use operating system resource limits for high risk batch extraction.
 
 ### Incomplete secret erasure
 
@@ -166,7 +168,7 @@ The hosted extractor does not intentionally receive file contents or passwords. 
 ## Guidance for integrators
 
 * Treat every archive as hostile input even when the sender is trusted.
-* Never emit partial plaintext before PPRX tag verification succeeds.
+* Never emit plaintext from a PPRX chunk whose tag verification fails, and never emit partial plaintext after any later chunk failure.
 * Validate again at filesystem use time; archive format validation is not a filesystem race defense.
 * Use restrictive initial file permissions and do not follow symlinks.
 * Keep password entry, key storage, plaintext caching, and logging separated. Never log passwords, keys, plaintext, or full archive contents.

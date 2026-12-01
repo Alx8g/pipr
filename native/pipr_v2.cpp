@@ -1945,9 +1945,10 @@ struct CliOptions {
 inline void print_version() {
     std::printf("pipr %s\n", PIPR_VERSION);
     std::printf("commit: %s\n", PIPR_COMMIT);
-    std::printf("formats: PPR2 %u,%u,%u; PSLD 1,2; PPRX %u\n",
+    std::printf("formats: PPR2 %u,%u,%u; PSLD 1,2; PPRX %u,%u\n",
                 (unsigned)FORMAT_VERSION, (unsigned)FORMAT_VERSION_LANES,
-                (unsigned)FORMAT_VERSION_NAMES, (unsigned)pipr_crypt::kVersion);
+                (unsigned)FORMAT_VERSION_NAMES, (unsigned)pipr_crypt::kVersion1,
+                (unsigned)pipr_crypt::kVersion2);
 }
 
 inline void usage(const char *argv0) {

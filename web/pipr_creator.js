@@ -1,11 +1,12 @@
 import { Crc32, crc32 } from './zip_writer.js';
+import { PPRX_CHUNK_SIZE, PPRX_HEADER_SIZE, PPRX_TAG_SIZE, derivePprxChunkNonce, makePprxChunkAad, makePprxV2Header, pprxChunkCount, pprxChunkPlainSize, writeBe64 } from './pipr_crypto.js';
 
 const textEncoder = new TextEncoder();
 
 export const CREATE_MEMORY_CAP_BYTES = 1024 * 1024 * 1024;
 export const CREATE_MEMORY_CAP_LABEL = '1 GB';
-export const CREATE_ENCRYPTED_MEMORY_CAP_BYTES = 128 * 1024 * 1024;
-export const CREATE_ENCRYPTED_MEMORY_CAP_LABEL = '128 MB';
+export const CREATE_ENCRYPTED_MEMORY_CAP_BYTES = CREATE_MEMORY_CAP_BYTES;
+export const CREATE_ENCRYPTED_MEMORY_CAP_LABEL = CREATE_MEMORY_CAP_LABEL;
 export const CREATE_STREAM_BLOCK_SIZE = 2 * 1024 * 1024;
 const CREATE_ENCRYPTED_STREAMING_THRESHOLD_BYTES = 32 * 1024 * 1024;
 export const FAST_BLOCK_METHOD_STORE = 1;
@@ -945,12 +946,123 @@ export async function buildPpr2Archive(raw, options) {
   return archive;
 }
 
-function writeBe64(bytes, offset, value) {
-  let remaining = BigInt(value);
-  for (let i = 7; i >= 0; i -= 1) {
-    bytes[offset + i] = Number(remaining & 0xffn);
-    remaining >>= 8n;
+async function importPprxEncryptionKey(password, salt, deriveKey, cryptoObject, usage) {
+  const keyBytes = asUint8Array(await deriveKey(password, salt), 'derived key');
+  if (keyBytes.length !== 32) {
+    keyBytes.fill(0);
+    throw createError('Password key derivation failed.', 'create-failed');
   }
+  try {
+    return await cryptoObject.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, [usage]);
+  } finally {
+    keyBytes.fill(0);
+  }
+}
+
+function requireWebCrypto(cryptoObject) {
+  if (!cryptoObject || !cryptoObject.subtle || typeof cryptoObject.getRandomValues !== 'function') {
+    throw createError('Encrypted archives need WebCrypto support in a secure browser context.', 'unsupported-browser');
+  }
+}
+
+async function sealPprxChunk(cryptoObject, key, header, plainChunk, chunkIndex, finalChunk) {
+  const nonce = derivePprxChunkNonce(header.subarray(28, 40), chunkIndex);
+  const aad = makePprxChunkAad(header, chunkIndex, plainChunk.length, finalChunk);
+  return new Uint8Array(await cryptoObject.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 },
+    key,
+    plainChunk,
+  ));
+}
+
+class ArchivePartReader {
+  constructor(parts) {
+    this.parts = parts;
+    this.index = 0;
+    this.current = null;
+    this.currentOffset = 0;
+  }
+
+  async prepare() {
+    while (!this.current || this.currentOffset >= this.current.length) {
+      if (this.index >= this.parts.length) return false;
+      const part = this.parts[this.index];
+      const bytes = await archivePartBytes(part);
+      this.parts[this.index] = null;
+      this.index += 1;
+      this.currentOffset = 0;
+      if (bytes.length === 0) continue;
+      this.current = bytes;
+    }
+    return true;
+  }
+
+  advance(length) {
+    this.currentOffset += length;
+    if (this.currentOffset >= this.current.length) {
+      this.current = null;
+      this.currentOffset = 0;
+    }
+  }
+
+  async readChunk(length, scratch) {
+    if (length === 0) return { bytes: new Uint8Array(0), scratch: false };
+    if (!(await this.prepare())) throw createError('Compressed archive parts have inconsistent sizes.', 'create-failed');
+    const available = this.current.length - this.currentOffset;
+    if (available >= length) {
+      const bytes = this.current.subarray(this.currentOffset, this.currentOffset + length);
+      this.advance(length);
+      return { bytes, scratch: false };
+    }
+    let written = 0;
+    while (written < length) {
+      if (!(await this.prepare())) throw createError('Compressed archive parts have inconsistent sizes.', 'create-failed');
+      const take = Math.min(length - written, this.current.length - this.currentOffset);
+      scratch.set(this.current.subarray(this.currentOffset, this.currentOffset + take), written);
+      written += take;
+      this.advance(take);
+    }
+    return { bytes: scratch.subarray(0, length), scratch: true };
+  }
+
+  async atEnd() {
+    return !(await this.prepare());
+  }
+}
+
+export async function encryptPprxArchiveParts(parts, plainSize, password, deriveKey, options = {}) {
+  if (!Array.isArray(parts)) throw createError('Compressed archive parts are invalid.', 'create-failed');
+  if (typeof password !== 'string' || password.length === 0) {
+    throw createError('Enter a password or turn encryption off.', 'password-required');
+  }
+  if (typeof deriveKey !== 'function') {
+    throw createError('The browser encryption helper is unavailable.', 'encoder-unavailable');
+  }
+  const cryptoObject = globalThis.crypto;
+  requireWebCrypto(cryptoObject);
+  const chunkCount = pprxChunkCount(plainSize);
+  const header = makePprxV2Header(plainSize, cryptoObject);
+  const key = await importPprxEncryptionKey(password, header.slice(12, 28), deriveKey, cryptoObject, 'encrypt');
+  const outputParts = [header];
+  const reader = new ArchivePartReader(parts);
+  const scratch = new Uint8Array(Math.min(PPRX_CHUNK_SIZE, Math.max(1, plainSize)));
+  let archiveSize = PPRX_HEADER_SIZE;
+  let plainDone = 0;
+  for (let index = 0; index < chunkCount; index += 1) {
+    checkCancelled(options.isCancelled);
+    const length = pprxChunkPlainSize(plainSize, index);
+    const chunk = await reader.readChunk(length, scratch);
+    const sealed = await sealPprxChunk(cryptoObject, key, header, chunk.bytes, index, index + 1 === chunkCount);
+    if (sealed.length !== length + PPRX_TAG_SIZE) throw createError('AES-GCM encryption returned an invalid chunk.', 'create-failed');
+    outputParts.push(typeof Blob === 'function' ? new Blob([sealed]) : sealed);
+    archiveSize += sealed.length;
+    plainDone += length;
+    if (chunk.scratch) chunk.bytes.fill(0);
+    notify(options.onProgress, 'encrypting', plainDone, plainSize);
+  }
+  scratch.fill(0);
+  if (!(await reader.atEnd())) throw createError('Compressed archive parts have inconsistent sizes.', 'create-failed');
+  return { archiveParts: outputParts, archiveSize };
 }
 
 export async function encryptPprxArchive(plainArchive, password, deriveKey) {
@@ -962,40 +1074,29 @@ export async function encryptPprxArchive(plainArchive, password, deriveKey) {
     throw createError('The browser encryption helper is unavailable.', 'encoder-unavailable');
   }
   const cryptoObject = globalThis.crypto;
-  if (!cryptoObject || !cryptoObject.subtle || typeof cryptoObject.getRandomValues !== 'function') {
-    throw createError('Encrypted archives need WebCrypto support in a secure browser context.', 'unsupported-browser');
-  }
+  requireWebCrypto(cryptoObject);
 
-  const header = new Uint8Array(48);
-  header.set([0x50, 0x50, 0x52, 0x58, 1, 1, 1, 0, 17, 8, 1, 0], 0);
-  cryptoObject.getRandomValues(header.subarray(12, 28));
-  cryptoObject.getRandomValues(header.subarray(28, 40));
-  writeBe64(header, 40, plain.length);
-
-  const keyBytes = asUint8Array(await deriveKey(password, header.slice(12, 28)), 'derived key');
-  if (keyBytes.length !== 32) {
-    keyBytes.fill(0);
-    throw createError('Password key derivation failed.', 'create-failed');
-  }
-  let key;
-  try {
-    key = await cryptoObject.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
-  } finally {
-    keyBytes.fill(0);
-  }
-  const encrypted = new Uint8Array(await cryptoObject.subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: header.subarray(28, 40),
-      additionalData: header,
-      tagLength: 128,
-    },
-    key,
-    plain,
-  ));
-  const output = new Uint8Array(header.length + encrypted.length);
+  const header = makePprxV2Header(plain.length, cryptoObject);
+  const key = await importPprxEncryptionKey(password, header.slice(12, 28), deriveKey, cryptoObject, 'encrypt');
+  const chunkCount = pprxChunkCount(plain.length);
+  const output = new Uint8Array(PPRX_HEADER_SIZE + plain.length + chunkCount * PPRX_TAG_SIZE);
   output.set(header, 0);
-  output.set(encrypted, header.length);
+  let inputOffset = 0;
+  let outputOffset = PPRX_HEADER_SIZE;
+  for (let index = 0; index < chunkCount; index += 1) {
+    const length = pprxChunkPlainSize(plain.length, index);
+    const sealed = await sealPprxChunk(
+      cryptoObject,
+      key,
+      header,
+      plain.subarray(inputOffset, inputOffset + length),
+      index,
+      index + 1 === chunkCount,
+    );
+    output.set(sealed, outputOffset);
+    inputOffset += length;
+    outputOffset += sealed.length;
+  }
   return output;
 }
 
@@ -1040,15 +1141,20 @@ export async function createPiprArchive(inputFiles, options = {}) {
       return streamed;
     }
 
-    notify(options.onProgress, 'encrypting', 0, 0);
-    const plainArchive = await concatenateArchiveParts(streamed.archiveParts, streamed.archiveSize, isCancelled);
+    notify(options.onProgress, 'encrypting', 0, streamed.plainSize);
+    const encryptedStream = await encryptPprxArchiveParts(
+      streamed.archiveParts,
+      streamed.plainSize,
+      options.password,
+      options.deriveKey,
+      { onProgress: options.onProgress, isCancelled },
+    );
     streamed.archiveParts = null;
-    const archive = await encryptPprxArchive(plainArchive, options.password, options.deriveKey);
-    plainArchive.fill(0);
     checkCancelled(isCancelled);
     notify(options.onProgress, 'finishing', 0, 0);
     return {
-      archive,
+      archiveParts: encryptedStream.archiveParts,
+      archiveSize: encryptedStream.archiveSize,
       streamed: true,
       solid: streamed.solid,
       encrypted,

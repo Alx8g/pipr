@@ -49,6 +49,11 @@ constexpr uint8_t FLAG_BACKEND_EXT = 1u << 5;
 constexpr uint8_t FLAG_NAME = 1u << 6;
 constexpr unsigned BACKEND_SHIFT = 2;
 constexpr size_t MAX_STORED_NAME_BYTES = 255;
+constexpr uint64_t kMaxBrowserArchiveBytes = 256ull * 1024 * 1024;
+constexpr uint64_t kMaxBrowserRawBytes = 256ull * 1024 * 1024;
+constexpr uint64_t kMaxBrowserFilteredBytes = 256ull * 1024 * 1024;
+constexpr uint64_t kMaxBrowserSolidBytes = 256ull * 1024 * 1024;
+constexpr uint64_t kMaxBrowserEntries = 8192;
 
 enum class Backend : uint8_t { Fast = 0, Balanced = 1, Ultra = 2, Turbo = 3, Swift = 4, Hutter = 5 };
 
@@ -89,6 +94,90 @@ inline uint64_t load_u64le(const uint8_t *p) noexcept {
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (i * 8);
     return v;
+}
+
+
+inline bool read_stream_uvar(const uint8_t *&p, const uint8_t *end, uint64_t &value) noexcept {
+    value = 0;
+    unsigned shift = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        if (p >= end) return false;
+        const uint8_t byte = *p++;
+        if (i == 9 && byte > 1) return false;
+        value |= (uint64_t)(byte & 0x7f) << shift;
+        if ((byte & 0x80) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+inline bool magic_bytes(const uint8_t *data, size_t size, const char *magic, size_t length) noexcept {
+    return size >= length && std::memcmp(data, magic, length) == 0;
+}
+
+// Compressed formats carry their own output length before the compressed body.
+// Reading that small header lets the browser reject impossible allocations
+// before invoking a backend whose outer PPR2 length fields may be maliciously
+// inconsistent.  Failure to recognize a header is not itself an error; the
+// normal backend validator remains authoritative.
+inline bool backend_declared_output_size(Backend backend, const uint8_t *data, size_t size, uint64_t &output) noexcept {
+    output = 0;
+    if (!data && size != 0) return false;
+    switch (backend) {
+        case Backend::Fast: {
+            if (!magic_bytes(data, size, "EZ", 2) || size < 6 || data[2] != 4 || data[3] != 0) return false;
+            const uint8_t *p = data + 4;
+            const uint8_t *end = data + size;
+            uint64_t raw = 0, blocks = 0;
+            if (!read_stream_uvar(p, end, raw) || !read_stream_uvar(p, end, blocks)) return false;
+            output = raw;
+            return true;
+        }
+        case Backend::Balanced:
+        case Backend::Ultra: {
+            if (magic_bytes(data, size, "PTCM", 4) && size >= 18) {
+                output = load_u64le(data + 10);
+                return true;
+            }
+            if (magic_bytes(data, size, "PIPR", 4) && size >= 16) {
+                output = load_u64le(data + 8);
+                return true;
+            }
+            return false;
+        }
+        case Backend::Turbo: {
+            if (magic_bytes(data, size, "PCM1", 4) && size >= 24) {
+                output = load_u64le(data + 8);
+                return true;
+            }
+            if (magic_bytes(data, size, "PIPR", 4) && size >= 9) {
+                if (data[4] >= 6) {
+                    const uint8_t *p = data + 8;
+                    const uint8_t *end = data + size;
+                    uint64_t raw = 0;
+                    if (!read_stream_uvar(p, end, raw)) return false;
+                    output = raw;
+                } else if (size >= 16) {
+                    output = load_u64le(data + 8);
+                } else {
+                    return false;
+                }
+                return true;
+            }
+            return false;
+        }
+        case Backend::Swift: {
+            if (!magic_bytes(data, size, "LCM1", 4) || size < 16) return false;
+            output = load_u64le(data + 8);
+            return true;
+        }
+        case Backend::Hutter: {
+            if (!magic_bytes(data, size, "H50A", 4) || size < 16) return false;
+            output = load_u64le(data + 8);
+            return true;
+        }
+    }
+    return false;
 }
 
 inline const char *backend_name(Backend b) noexcept {
@@ -154,6 +243,10 @@ inline void append_json_string(std::string &out, const std::string &s) {
 }
 
 inline bool parse_header(const uint8_t *archive, size_t archive_size, ArchiveInfo &info, std::string &error) {
+    if ((uint64_t)archive_size > kMaxBrowserArchiveBytes) {
+        error = "archive exceeds browser decoder resource limits";
+        return false;
+    }
     if (archive_size < HEADER_SIZE) {
         error = "truncated PPR2 header";
         return false;
@@ -238,6 +331,10 @@ inline bool parse_header(const uint8_t *archive, size_t archive_size, ArchiveInf
     if (info.raw_size > (uint64_t)SIZE_MAX || info.filtered_size > (uint64_t)SIZE_MAX ||
         info.filter_meta_size > (uint64_t)SIZE_MAX || info.backend_size > (uint64_t)SIZE_MAX) {
         error = "archive size does not fit in memory";
+        return false;
+    }
+    if (info.raw_size > kMaxBrowserRawBytes || info.filtered_size > kMaxBrowserFilteredBytes) {
+        error = "archive exceeds browser decoder resource limits";
         return false;
     }
     if (info.filter_meta_size > archive_size || info.backend_size > archive_size) {
@@ -361,9 +458,25 @@ inline void append_entry_json(std::string &json, bool &first, const pipr_solid::
 // and dedup SHA-256 values are authenticated before success is reported.
 inline bool unpack_solid_payload(const std::vector<uint8_t> &stream, std::vector<uint8_t> &out,
                                  std::string &entries_json, std::string &error) {
+    if (stream.size() >= 8 && std::memcmp(stream.data(), "PSLD", 4) == 0) {
+        const uint8_t *count_ptr = stream.data() + 8;
+        const uint8_t *count_end = stream.data() + stream.size();
+        uint64_t declared_entries = 0;
+        uint64_t declared_data_size = 0;
+        if (pipr_solid::read_uvar(count_ptr, count_end, declared_entries) &&
+            pipr_solid::read_uvar(count_ptr, count_end, declared_data_size) &&
+            (declared_entries > kMaxBrowserEntries || declared_data_size > kMaxBrowserSolidBytes)) {
+            error = "solid archive exceeds browser decoder resource limits";
+            return false;
+        }
+    }
     pipr_solid::ParseResult parsed = pipr_solid::parse_manifest(stream.data(), stream.size());
     if (!parsed.ok) {
         error = parsed.error;
+        return false;
+    }
+    if (parsed.manifest.entries.size() > kMaxBrowserEntries) {
+        error = "solid archive exceeds browser decoder resource limits";
         return false;
     }
 
@@ -385,6 +498,11 @@ inline bool unpack_solid_payload(const std::vector<uint8_t> &stream, std::vector
             error = "solid archive path is not valid UTF-8: " + e.path;
             return false;
         }
+    }
+
+    if (total_size > kMaxBrowserSolidBytes) {
+        error = "solid archive exceeds browser decoder resource limits";
+        return false;
     }
 
     out.clear();
@@ -445,6 +563,12 @@ inline bool decode_archive_memory(const uint8_t *archive, size_t archive_size,
 
     const uint8_t *filter_meta = archive + info.metadata_offset;
     const uint8_t *payload = archive + info.payload_offset;
+    uint64_t declared_backend_output = 0;
+    if (backend_declared_output_size(info.backend, payload, (size_t)info.backend_size, declared_backend_output) &&
+        declared_backend_output > kMaxBrowserFilteredBytes) {
+        error = "archive exceeds browser decoder resource limits";
+        return false;
+    }
     DecodedPayload decoded = decode_backend(info.backend, payload, (size_t)info.backend_size);
     if (!decoded.ok) {
         error = decoded.error;
@@ -606,6 +730,52 @@ int pipr_wasm_compress_fast_block(const uint8_t *data, int len) {
     } catch (...) {
         clear_result_storage();
         set_error("unknown fast backend block compression exception");
+        return 0;
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_decompress_fast_block(const uint8_t *data, int len, int method, int raw_len, int update_hashes) {
+    clear_result_storage();
+    g_last_error.clear();
+    if (len < 0 || raw_len < 0 || (!data && len != 0)) {
+        set_error("invalid fast block input");
+        return 0;
+    }
+    try {
+        g_result.resize((size_t)raw_len);
+        bool ok = false;
+        if (method == pipr_lzp::METHOD_STORE) {
+            ok = len == raw_len;
+            if (ok && raw_len != 0) std::memcpy(g_result.data(), data, (size_t)raw_len);
+        } else if (method == pipr_lzp::METHOD_RLE) {
+            ok = pipr_lzp::rle_decode(data, (size_t)len, g_result.data(), (uint32_t)raw_len);
+        } else if (method == pipr_lzp::METHOD_LZ) {
+            ok = pipr_lzp::decompress_lz_block(data, (size_t)len, g_result.data(), (uint32_t)raw_len);
+        } else {
+            set_error("fast block method is not streamable");
+            clear_result_storage();
+            return 0;
+        }
+        if (!ok) {
+            clear_result_storage();
+            set_error("fast backend block decompression failed");
+            return 0;
+        }
+        if (update_hashes) {
+            if (!g_result.empty()) {
+                g_crc32.update(g_result.data(), g_result.size());
+                g_sha256.update(g_result.data(), g_result.size());
+            }
+        }
+        return 1;
+    } catch (const std::exception &e) {
+        clear_result_storage();
+        set_error(std::string("fast backend block decompression exception: ") + e.what());
+        return 0;
+    } catch (...) {
+        clear_result_storage();
+        set_error("unknown fast backend block decompression exception");
         return 0;
     }
 }

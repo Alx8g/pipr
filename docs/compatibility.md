@@ -8,7 +8,7 @@ The frozen public baseline is:
 |---|---|---|
 | PPR2 | 1, 2, 3 | unencrypted archive container |
 | PSLD | 1, 2 | solid file and directory payload |
-| PPRX | 1 | encrypted archive wrapper |
+| PPRX | 1, 2 | encrypted archive wrapper |
 
 The detailed byte layouts are in [formats](formats/README.md).
 

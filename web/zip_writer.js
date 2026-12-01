@@ -195,3 +195,123 @@ export function createZip(entries) {
   if (offset !== output.length) throw new Error('internal ZIP size calculation mismatch');
   return output;
 }
+
+function zipDataLength(data) {
+  if (data instanceof Uint8Array || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return asBytes(data, 'ZIP entry data').length;
+  if (typeof Blob === 'function' && data instanceof Blob) return data.size;
+  throw new TypeError('ZIP streaming entry data must be binary data or a Blob');
+}
+
+function prepareStreamingEntry(entry, index) {
+  if (!entry || typeof entry !== 'object') throw new TypeError(`ZIP entry ${index + 1} is not an object`);
+  const isDir = Boolean(entry.isDir);
+  const cleanName = normalizeName(entry.name ?? entry.path, isDir);
+  const zipName = isDir ? `${cleanName}/` : cleanName;
+  const nameBytes = encoder.encode(zipName);
+  if (nameBytes.length > 65535) throw new Error(`ZIP entry name is too long: ${cleanName}`);
+  const data = isDir ? new Uint8Array(0) : entry.data;
+  const length = isDir ? 0 : zipDataLength(data);
+  if (length >= 0xffffffff) throw new Error(`ZIP entry is too large for ZIP32: ${cleanName}`);
+  if (!isDir && (!Number.isSafeInteger(entry.crc32) || entry.crc32 < 0 || entry.crc32 > 0xffffffff)) {
+    throw new Error(`ZIP streaming entry lacks a verified CRC-32: ${cleanName}`);
+  }
+  const stamp = dosDateTime(entry.mtime);
+  return {
+    cleanName,
+    nameBytes,
+    data,
+    length,
+    isDir,
+    mode: unixMode(entry.mode, isDir),
+    time: stamp.time,
+    date: stamp.date,
+    crc: isDir ? 0 : entry.crc32 >>> 0,
+    offset: 0,
+  };
+}
+
+function writeLocalZipHeader(output, entry) {
+  const view = new DataView(output.buffer);
+  view.setUint32(0, 0x04034b50, true);
+  view.setUint16(4, 10, true);
+  view.setUint16(6, 0x0800, true);
+  view.setUint16(8, 0, true);
+  view.setUint16(10, entry.time, true);
+  view.setUint16(12, entry.date, true);
+  view.setUint32(14, entry.crc, true);
+  view.setUint32(18, entry.length, true);
+  view.setUint32(22, entry.length, true);
+  view.setUint16(26, entry.nameBytes.length, true);
+  view.setUint16(28, 0, true);
+}
+
+function writeCentralZipHeader(output, entry) {
+  const view = new DataView(output.buffer);
+  view.setUint32(0, 0x02014b50, true);
+  view.setUint16(4, (3 << 8) | 10, true);
+  view.setUint16(6, 10, true);
+  view.setUint16(8, 0x0800, true);
+  view.setUint16(10, 0, true);
+  view.setUint16(12, entry.time, true);
+  view.setUint16(14, entry.date, true);
+  view.setUint32(16, entry.crc, true);
+  view.setUint32(20, entry.length, true);
+  view.setUint32(24, entry.length, true);
+  view.setUint16(28, entry.nameBytes.length, true);
+  view.setUint16(30, 0, true);
+  view.setUint16(32, 0, true);
+  view.setUint16(34, 0, true);
+  view.setUint16(36, 0, true);
+  const dosDirectoryBit = entry.isDir ? 0x10 : 0;
+  view.setUint32(38, (entry.mode * 65536 + dosDirectoryBit) >>> 0, true);
+  view.setUint32(42, entry.offset, true);
+}
+
+export function createZipParts(entries) {
+  if (!Array.isArray(entries) && !(entries && typeof entries[Symbol.iterator] === 'function')) {
+    throw new TypeError('createZipParts expects an array of entries');
+  }
+  const prepared = Array.from(entries, prepareStreamingEntry);
+  if (prepared.length > 65534) throw new Error('ZIP32 supports at most 65534 entries');
+  const seen = new Set();
+  for (const entry of prepared) {
+    if (seen.has(entry.cleanName)) throw new Error(`duplicate ZIP entry path: ${entry.cleanName}`);
+    seen.add(entry.cleanName);
+  }
+
+  const parts = [];
+  let offset = 0;
+  for (const entry of prepared) {
+    if (offset >= 0xffffffff) throw new Error('ZIP output offset is too large for ZIP32');
+    entry.offset = offset;
+    const local = new Uint8Array(30);
+    writeLocalZipHeader(local, entry);
+    parts.push(local, entry.nameBytes);
+    offset += 30 + entry.nameBytes.length;
+    if (entry.length !== 0) {
+      parts.push(entry.data);
+      offset += entry.length;
+    }
+  }
+
+  const centralOffset = offset;
+  let centralSize = 0;
+  for (const entry of prepared) {
+    const central = new Uint8Array(46);
+    writeCentralZipHeader(central, entry);
+    parts.push(central, entry.nameBytes);
+    centralSize += 46 + entry.nameBytes.length;
+  }
+  offset += centralSize;
+  if (offset >= 0xffffffff) throw new Error('ZIP output is too large for ZIP32');
+
+  const end = new Uint8Array(22);
+  const endView = new DataView(end.buffer);
+  endView.setUint32(0, 0x06054b50, true);
+  endView.setUint16(8, prepared.length, true);
+  endView.setUint16(10, prepared.length, true);
+  endView.setUint32(12, centralSize, true);
+  endView.setUint32(16, centralOffset, true);
+  parts.push(end);
+  return { parts, size: offset + 22 };
+}
