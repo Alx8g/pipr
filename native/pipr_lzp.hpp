@@ -2869,13 +2869,36 @@ static inline void scan_byte_runs(const uint8_t *in, uint32_t len, RunFn &&fn) {
     }
 }
 
+// Keep even a perfect run below the decoder's archive-wide expansion policy.
+// Splitting at 256 KiB costs only a few bytes per chunk while preserving very
+// high compression for uniform data; unlimited ULEB runs would otherwise let
+// the encoder emit archives its own decoder rejects as implausibly small.
+static constexpr uint32_t RLE_MAX_LONG_RUN = 262144;
+
+static inline uint32_t rle_next_chunk(uint32_t run) noexcept {
+    uint32_t chunk = std::min<uint32_t>(run, RLE_MAX_LONG_RUN);
+    const uint32_t tail = run - chunk;
+    if (tail && tail < 4) chunk -= 4 - tail;
+    return chunk;
+}
+
+static inline size_t rle_run_encoded_size(uint32_t run) noexcept {
+    size_t total = 0;
+    while (run) {
+        const uint32_t chunk = rle_next_chunk(run);
+        total += (chunk <= 130) ? 2 : (2 + uleb128_size_u32(chunk));
+        run -= chunk;
+    }
+    return total;
+}
+
 static size_t rle_encoded_size(const uint8_t *in, uint32_t len) noexcept {
     size_t total = 0;
     uint32_t literal_begin = 0;
     scan_byte_runs(in, len, [&](uint32_t start, uint32_t run) {
         const size_t literals = (size_t)(start - literal_begin);
         total += literals + (literals + 127) / 128;
-        total += (run <= 130) ? 2 : (2 + uleb128_size_u32(run));
+        total += rle_run_encoded_size(run);
         literal_begin = start + run;
     });
     const size_t literals = (size_t)(len - literal_begin);
@@ -2900,13 +2923,18 @@ static std::vector<uint8_t> rle_encode(const uint8_t *in, uint32_t len) {
     scan_byte_runs(in, len, [&](uint32_t start, uint32_t run) {
         rle_emit_literals(out, in, literal_begin, start);
         const uint8_t b = in[start];
-        if (run <= 130) {
-            out.push_back((uint8_t)(124 + run)); // 128..254 => run length 4..130
-            out.push_back(b);
-        } else {
-            out.push_back(255);
-            write_uleb128_u32(out, run);
-            out.push_back(b);
+        uint32_t remaining = run;
+        while (remaining) {
+            const uint32_t chunk = rle_next_chunk(remaining);
+            if (chunk <= 130) {
+                out.push_back((uint8_t)(124 + chunk)); // 128..254 => run length 4..130
+                out.push_back(b);
+            } else {
+                out.push_back(255);
+                write_uleb128_u32(out, chunk);
+                out.push_back(b);
+            }
+            remaining -= chunk;
         }
         literal_begin = start + run;
     });

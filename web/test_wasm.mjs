@@ -480,6 +480,16 @@ async function testBrowserCreatedArchives(mod) {
   fs.writeFileSync(repetitiveArchivePath, repetitiveCreated.archive);
   expectNativeFile(repetitiveArchivePath, repetitive, 'browser-created-repetitive');
 
+  const uniform = Buffer.alloc(24 * 1024 * 1024);
+  const uniformCreated = await createInBrowser(mod, [
+    { name: 'uniform.bin', data: uniform, lastModified: 1700000000000 },
+  ]);
+  assert.ok(uniformCreated.archive.length < 64 * 1024, `large uniform browser archive expanded to ${uniformCreated.archive.length}`);
+  await expectSingle(mod, uniformCreated.archive, uniform, 'uniform.bin', 'browser created large uniform');
+  const uniformArchivePath = path.join(tmp, 'browser-created-uniform.pipr');
+  fs.writeFileSync(uniformArchivePath, uniformCreated.archive);
+  expectNativeFile(uniformArchivePath, uniform, 'browser-created-uniform');
+
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');
