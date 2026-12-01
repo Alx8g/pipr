@@ -134,6 +134,108 @@ function downloadZip(item) {
   downloadBlob(new Blob([item.zipBuffer], { type: 'application/zip' }), zipName(item));
 }
 
+function droppedPayloadFile(file, path) {
+  return {
+    source: file,
+    path,
+    name: file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+    fromDirectory: path.includes('/'),
+    arrayBuffer: () => file.arrayBuffer(),
+    slice: (start, end) => file.slice(start, end),
+  };
+}
+
+function readEntryFile(entry) {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+function readEntryBatch(reader) {
+  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+}
+
+async function readDirectoryEntries(reader) {
+  const entries = [];
+  for (;;) {
+    const batch = await readEntryBatch(reader);
+    if (!batch.length) return entries;
+    entries.push(...batch);
+  }
+}
+
+async function collectDroppedEntry(entry, path, files) {
+  if (entry.isFile) {
+    const file = await readEntryFile(entry);
+    files.push(droppedPayloadFile(file, path));
+    return;
+  }
+  if (!entry.isDirectory) return;
+  const reader = entry.createReader();
+  const children = await readDirectoryEntries(reader);
+  for (const child of children) {
+    await collectDroppedEntry(child, `${path}/${child.name}`, files);
+  }
+}
+
+function snapshotDropItems(dataTransfer) {
+  return Array.from(dataTransfer?.items || [])
+    .filter((item) => item.kind === 'file')
+    .map((item) => {
+      let entry = null;
+      let file = null;
+      const getAsEntry = item.webkitGetAsEntry || item.getAsEntry;
+      if (typeof getAsEntry === 'function') {
+        try {
+          entry = getAsEntry.call(item);
+        } catch {
+          entry = null;
+        }
+      }
+      try {
+        file = item.getAsFile();
+      } catch {
+        file = null;
+      }
+      return { entry, file };
+    });
+}
+
+async function resolveDroppedFiles(dataTransfer) {
+  const snapshots = snapshotDropItems(dataTransfer);
+  if (!snapshots.some((item) => item.entry)) {
+    return { files: Array.from(dataTransfer?.files || []), hadDirectory: false };
+  }
+  const files = [];
+  let hadDirectory = false;
+  for (const item of snapshots) {
+    if (item.entry) {
+      hadDirectory = hadDirectory || Boolean(item.entry.isDirectory);
+      await collectDroppedEntry(item.entry, item.entry.name, files);
+    } else if (item.file) {
+      files.push(item.file);
+    }
+  }
+  return { files, hadDirectory };
+}
+
+function showDropError(message) {
+  openStandaloneCreator();
+  const item = standaloneCreateId ? items.get(standaloneCreateId) : null;
+  if (!item || item.creator.status === 'working') return;
+  item.creator.error = message;
+  updateItem(item);
+}
+
+async function handleDrop(dataTransfer) {
+  const dropped = await resolveDroppedFiles(dataTransfer);
+  if (dropped.files.length) {
+    addFiles(dropped.files);
+  } else if (dropped.hadDirectory) {
+    showDropError('The dropped folder is empty.');
+  }
+}
+
 function newCreatorState() {
   return {
     open: false,
@@ -223,6 +325,64 @@ function createPasswordRow(item) {
   return row;
 }
 
+function resetCreatorFiles(item) {
+  const creator = item.creator;
+  creator.selectionVersion = (creator.selectionVersion || 0) + 1;
+  creator.status = 'idle';
+  creator.error = '';
+  creator.shareStatus = '';
+  creator.showNote = false;
+  creator.resultBuffer = null;
+  creator.archiveParts = null;
+  creator.meta = null;
+  updateItem(item);
+}
+
+function removeCreatorFile(item, index) {
+  const creator = item.creator;
+  if (creator.status === 'working' || index < 0 || index >= creator.files.length) return;
+  creator.files.splice(index, 1);
+  resetCreatorFiles(item);
+}
+
+function populateCreatorFileRows(item, rows) {
+  const fragment = document.createDocumentFragment();
+  item.creator.files.forEach((file, index) => {
+    const row = element('li', 'file-row');
+    const archivePath = createFileArchivePath(file);
+    const path = element('span', 'file-path', archivePath);
+    path.title = archivePath;
+    const size = element('span', 'file-size', formatBytes(file.size || 0));
+    const remove = element('button', 'link-button', 'Remove');
+    remove.type = 'button';
+    remove.addEventListener('click', () => removeCreatorFile(item, index));
+    row.append(path, size, remove);
+    fragment.append(row);
+  });
+  rows.append(fragment);
+}
+
+function selectedFilesDetails(item) {
+  const creator = item.creator;
+  const details = element('details', 'file-details create-file-details');
+  const summary = element('summary', '', 'Selected files');
+  const rows = element('ul', 'file-rows');
+  details.append(summary, rows);
+  details.open = Boolean(creator.showFiles);
+  if (details.open) {
+    details.dataset.loaded = 'true';
+    populateCreatorFileRows(item, rows);
+  }
+  details.addEventListener('toggle', () => {
+    creator.showFiles = details.open;
+    if (details.open && !details.dataset.loaded) {
+      details.dataset.loaded = 'true';
+      populateCreatorFileRows(item, rows);
+    }
+  });
+  return details;
+}
+
 function renderCreateIdle(item, panel) {
   const creator = item.creator;
   const title = element('div', 'result-title');
@@ -248,6 +408,7 @@ function renderCreateIdle(item, panel) {
     ? `${createFileCountLabel(creator.files.length)}, ${formatBytes(totalBytes)}`
     : `Fast mode, up to ${formatBytes(creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_BYTES : CREATE_MEMORY_CAP_BYTES)}`;
   panel.append(element('p', 'result-stats', summary));
+  if (creator.files.length) panel.append(selectedFilesDetails(item));
 
   const encryptLabel = element('label', 'check-row');
   const encryptInput = element('input');
@@ -267,6 +428,15 @@ function renderCreateIdle(item, panel) {
   createButton.type = 'button';
   createButton.addEventListener('click', () => startCreate(item));
   actions.append(createButton);
+  if (creator.files.length) {
+    const clearButton = element('button', 'link-button', 'Clear');
+    clearButton.type = 'button';
+    clearButton.addEventListener('click', () => {
+      creator.files = [];
+      resetCreatorFiles(item);
+    });
+    actions.append(clearButton);
+  }
   if (!item.createOnly) {
     const closeButton = element('button', 'link-button', 'Close');
     closeButton.type = 'button';
@@ -1011,9 +1181,10 @@ async function addFiles(fileList) {
   if (files.length === 0) return;
   const archiveFiles = [];
   const sendFiles = [];
-  const magicResults = await Promise.all(files.map((file) => hasPiprMagic(file)));
+  const magicResults = await Promise.all(files.map((file) => (file.fromDirectory ? false : hasPiprMagic(file))));
   files.forEach((file, index) => {
-    if (magicResults[index] || file.name.toLowerCase().endsWith('.pipr')) archiveFiles.push(file);
+    const nestedPayload = Boolean(file.fromDirectory);
+    if (!nestedPayload && (magicResults[index] || file.name.toLowerCase().endsWith('.pipr'))) archiveFiles.push(file);
     else sendFiles.push(file);
   });
   for (const file of archiveFiles) {
@@ -1211,7 +1382,9 @@ dropZone.addEventListener('drop', (event) => {
   event.preventDefault();
   dragDepth = 0;
   dropZone.classList.remove('dragging');
-  addFiles(event.dataTransfer.files);
+  handleDrop(event.dataTransfer).catch(() => {
+    showDropError('The dropped files could not be read.');
+  });
 });
 
 window.addEventListener('dragover', (event) => event.preventDefault());

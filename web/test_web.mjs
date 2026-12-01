@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
-import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, concatenateArchiveParts, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
@@ -312,10 +312,26 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('creatorFilesRenderKey(creator.files)'), 'standalone draft rendering must notice same-count file replacement');
   assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
   assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');
+  assert.ok(appSource.includes('webkitGetAsEntry'), 'folder drops must use directory entries when available');
+  assert.ok(appSource.includes('readEntries(resolve, reject)'), 'folder drop traversal must read every directory batch');
+  assert.ok(appSource.includes('file.fromDirectory'), 'nested folder payload files must not open as archives');
+  assert.ok(appSource.includes('Selected files'), 'draft files must be inspectable');
+  assert.ok(appSource.includes('removeCreatorFile(item, index)'), 'draft files must be individually removable');
   const indexSource = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
   assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
+}
+
+{
+  const parts = [new Uint8Array([1, 2]), new Blob([new Uint8Array([3, 4])]), new Uint8Array([5])];
+  const joined = await concatenateArchiveParts(parts, 5);
+  assert.deepEqual(Array.from(joined), [1, 2, 3, 4, 5]);
+  assert.equal(parts[0], null, 'concatenation should release archive part references');
+  await assert.rejects(
+    () => concatenateArchiveParts([new Uint8Array([1, 2])], 3),
+    /inconsistent sizes/i,
+  );
 }
 
 console.log('web tests passed');
