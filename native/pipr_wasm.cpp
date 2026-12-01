@@ -214,7 +214,11 @@ inline bool valid_utf8(const std::string &s) {
 
 inline bool valid_stored_name(const std::string &name) {
     if (name.empty() || name.size() > MAX_STORED_NAME_BYTES || name == "." || name == ".." || !valid_utf8(name)) return false;
-    return name.find('\0') == std::string::npos && name.find('/') == std::string::npos;
+    if (pipr_solid::drive_letterish_component(name) || pipr_solid::windows_trailing_component(name)) return false;
+    for (const unsigned char c : name) {
+        if (c == 0 || c < 0x20 || c == 0x7f || c == '/' || c == '\\') return false;
+    }
+    return true;
 }
 
 inline void append_json_string(std::string &out, const std::string &s) {

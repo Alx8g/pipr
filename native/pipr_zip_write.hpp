@@ -663,14 +663,14 @@ inline bool inspect_input_root(const std::string &input, InputRoot &root, std::s
         return false;
     }
     if (S_ISLNK(root.st.st_mode)) {
-        root.symlink = true;
-        if (!read_link_target(host, root.symlink_target, error)) return false;
+        error = "symlink input root is refused: " + quote(input);
+        return false;
     } else if (S_ISDIR(root.st.st_mode)) {
         root.directory = true;
     } else if (S_ISREG(root.st.st_mode)) {
         root.directory = false;
     } else {
-        error = "input root is not a regular file, directory, or symlink: " + quote(input);
+        error = "input root is not a regular file or directory: " + quote(input);
         return false;
     }
 
@@ -991,7 +991,11 @@ inline bool scan_directory(const ScanDirectory &directory,
             return false;
         }
         const bool child_symlink = S_ISLNK(child_stat.st_mode);
-        if (!child_symlink && !S_ISREG(child_stat.st_mode) && !S_ISDIR(child_stat.st_mode)) {
+        if (child_symlink) {
+            error = "symlink input member is refused: " + quote(directory.host_path + "/" + name);
+            return false;
+        }
+        if (!S_ISREG(child_stat.st_mode) && !S_ISDIR(child_stat.st_mode)) {
             error = "special input member is refused: " + quote(directory.host_path + "/" + name);
             return false;
         }

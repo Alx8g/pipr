@@ -1303,7 +1303,7 @@ static void run_encrypted_container_tests(const fs::path &pipr, const fs::path &
     const std::string wrong = "printf 'wrong horse\\n' | ";
     CmdResult c = run_cmd(pass + base + " c --encrypt --password-stdin " + shell_quote(input) + " " + shell_quote(archive) + " 2>&1");
     expect(c.rc == 0, "encrypted-compress" + (c.rc == 0 ? "" : (":" + c.output)));
-    const std::string encrypted_note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/ It is password protected. Use the password I sent separately.";
+    const std::string encrypted_note = "I sent you a pipr file. Open https://alx8g.github.io/pipr/ and choose the file. It may be in your Downloads folder. The page opens it on your device. You do not need to install anything, and the file is not uploaded. It needs the password I sent separately.";
     expect(contains(c.output, "recipient note (copy the next line):") && contains(c.output, "\n" + encrypted_note + "\n"),
            "encrypted-recipient-note-printed");
     std::vector<uint8_t> encrypted;
@@ -1563,6 +1563,15 @@ static void run_v3_filename_security(const fs::path &pipr, const fs::path &root)
         {"utf8-surrogate", std::string("\xed\xa0\x80", 3)},
         {"utf8-out-of-range", std::string("\xf4\x90\x80\x80", 4)},
         {"utf8-bad-byte", std::string("a\xff""b", 3)},
+        {"backslash", "a\\b.txt"},
+        {"windows-traversal", "..\\x"},
+        {"drive-relative", "C:x"},
+        {"drive-slash", "C:/x"},
+        {"drive-backslash", "C:\\x"},
+        {"control", std::string("a\x01""b", 3)},
+        {"delete", std::string("a\x7f""b", 3)},
+        {"trailing-dot", "name."},
+        {"trailing-space", "name "},
     };
     for (const auto &[tag, hostile] : hostile_names) {
         const fs::path arc = write_case("hostile-" + tag, wrap_v3_ez_stored(raw_payload, hostile, false));
@@ -1714,6 +1723,26 @@ static void run_solid_manifest_security(const fs::path &pipr, const fs::path &ro
     cases.push_back({"payload-truncated",
         build_hostile_psld({solid_file("a", 2, crc_x)}, {'x'}, 1, UINT64_MAX, 2),
         "payload size mismatch"});
+
+    // Cross-platform hostile path spellings.  These are format-level invalid
+    // even though POSIX itself would treat some of them as ordinary bytes.
+    const std::vector<std::pair<std::string, std::string>> hostile_paths = {
+        {"backslash", "a\\b"},
+        {"windows-traversal", "..\\x"},
+        {"drive-relative", "C:x"},
+        {"drive-slash", "C:/x"},
+        {"drive-backslash", "C:\\x"},
+        {"nested-drive", "x/C:y"},
+        {"control-byte", std::string("a\x01""b", 3)},
+        {"delete-byte", std::string("a\x7f""b", 3)},
+        {"trailing-dot", "x/name."},
+        {"trailing-space", "x/name "},
+        {"invalid-utf8", std::string("bad\xc0\xaf", 6)},
+    };
+    for (const auto &[tag, hostile_path] : hostile_paths) {
+        HostileSolidEntry e = solid_file(hostile_path, 1, crc_x);
+        cases.push_back({"path-" + tag, build_hostile_psld({e}, {'x'}, 1), "archive path"});
+    }
 
     // Field validation inside entries.
     {
@@ -2090,26 +2119,9 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
         want.push_back(hexd[c >> 4]);
         want.push_back(hexd[c & 15]);
         want += "b.txt";
-        // The escaped rendering must be present and the unescaped rendering of
-        // the name (raw control byte in position) must never appear.
-        std::string unescaped = "name=a";
-        unescaped.push_back((char)c);
-        unescaped += "b.txt";
-        const bool raw_absent = !contains(info.output, unescaped);
-        const bool pass = cc.rc == 0 && info.rc == 0 && contains(info.output, want) && raw_absent;
-        expect(pass, "escape-control-byte-0x" + std::to_string(c) + (pass ? "" : (":" + info.output)));
-        // The `l` listing is a second terminal-facing display path for the
-        // same stored name and must escape identically.
-        CmdResult l = run_pipr(pipr, "l " + shell_quote(arc));
-        expect(cc.rc == 0 && l.rc == 0 && contains(l.output, want) && !contains(l.output, unescaped),
-               "escape-control-byte-listing-0x" + std::to_string(c));
-        // Round-trip: decoding must reproduce the byte-exact leaf name.
-        const fs::path work = dir / ("esc_rt_" + std::to_string(c));
-        fs::create_directories(work);
-        write_bytes(work / "renamed.pipr", read_bytes_ok(arc));
-        CmdResult d = run_pipr(pipr, "d -q " + shell_quote(work / "renamed.pipr"));
-        expect(cc.rc == 0 && d.rc == 0 && compare_files(input, work / leaf),
-               "escape-control-roundtrip-0x" + std::to_string(c));
+        // Control bytes are not portable stored names.  Creation must reject
+        // them before an archive exists rather than relying on display escaping.
+        expect(cc.rc != 0, "escape-control-byte-0x" + std::to_string(c) + (cc.rc != 0 ? "" : (":unexpectedly accepted")));
         fs::remove(input);
     }
 
@@ -2134,16 +2146,17 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
         fs::remove(input);
     }
 
-    // Backslash and double-quote are backslash-escaped; ordinary printable
+    // Double quote is backslash-escaped in terminal output.  Backslash itself
+    // is now rejected as a non portable path separator.  Ordinary printable
     // UTF-8 (including non-ASCII letters and CJK) passes through unescaped.
     {
-        const std::string leaf = "a\"b\\c.txt";
+        const std::string leaf = "a\"b.txt";
         const fs::path input = dir / leaf;
         write_text(input, "quote fixture");
         const fs::path arc = dir / "quote.pipr";
         CmdResult cc = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(arc) + " " + shell_quote(input));
         CmdResult info = run_pipr(pipr, "info " + shell_quote(arc));
-        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=a\\\"b\\\\c.txt"),
+        expect(cc.rc == 0 && info.rc == 0 && contains(info.output, "name=a\\\"b.txt"),
                "escape-backslash-quote");
     }
     {
@@ -2813,6 +2826,18 @@ int main(int argc, char **argv) {
         expect(!pipr_solid::validate_relative_path("/etc/passwd", err), "path-reject-absolute");
         expect(!pipr_solid::validate_relative_path("a//b", err), "path-reject-empty-component");
         expect(!pipr_solid::validate_relative_path(std::string("a\0b", 3), err), "path-reject-nul");
+        expect(!pipr_solid::validate_relative_path("a\\b", err), "path-reject-backslash");
+        expect(!pipr_solid::validate_relative_path("..\\evil", err), "path-reject-windows-traversal");
+        expect(!pipr_solid::validate_relative_path("C:x", err), "path-reject-drive-component");
+        expect(!pipr_solid::validate_relative_path("C:/x", err), "path-reject-drive-path");
+        expect(!pipr_solid::validate_relative_path("x/C:y", err), "path-reject-nested-drive-component");
+        expect(!pipr_solid::validate_relative_path(std::string("a\x1f""b", 3), err), "path-reject-control-byte");
+        expect(!pipr_solid::validate_relative_path(std::string("a\x7f""b", 3), err), "path-reject-delete-byte");
+        expect(!pipr_solid::validate_relative_path("name.", err), "path-reject-trailing-dot");
+        expect(!pipr_solid::validate_relative_path("name ", err), "path-reject-trailing-space");
+        expect(!pipr_solid::validate_relative_path(std::string("bad\xc0\xaf", 6), err), "path-reject-invalid-utf8");
+        expect(pipr_solid::validate_relative_path("caf\x65\xcc\x81.txt", err), "path-accept-unicode-nfd");
+        expect(pipr_solid::validate_relative_path("caf\xc3\xa9.txt", err), "path-accept-unicode-nfc");
     }
 
     {
@@ -3198,9 +3223,8 @@ int main(int argc, char **argv) {
     const fs::path newline_arc = cli / "newline-name.pipr";
     CmdResult newline_c = run_pipr(pipr, "c -q -f --mode fast -o " + shell_quote(newline_arc) + " " + shell_quote(newline_input));
     CmdResult newline_info = run_pipr(pipr, "info " + shell_quote(newline_arc));
-    expect(newline_c.rc == 0 && newline_info.rc == 0 &&
-               contains(newline_info.output, "name=bad\\x0aname.bin"),
-           "cli-info-escapes-control-characters-in-stored-name");
+    expect(newline_c.rc != 0 && !fs::exists(newline_arc),
+           "cli-control-characters-in-stored-name-rejected");
 
     const fs::path bidi_input = cli / "evil\xe2\x80\xaename.bin";
     write_text(bidi_input, "bidi escape test");
@@ -3216,7 +3240,7 @@ int main(int argc, char **argv) {
         pipr_cmd(pipr) + " c --mode fast " + shell_quote(pipe_in) + " " + shell_quote(note_arc),
         fs::path(), cli / "recipient-note.stdout", cli / "recipient-note.stderr");
     std::string note_err;
-    const std::string recipient_note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/";
+    const std::string recipient_note = "I sent you a pipr file. Open https://alx8g.github.io/pipr/ and choose the file. It may be in your Downloads folder. The page opens it on your device. You do not need to install anything, and the file is not uploaded.";
     expect(note_c.rc == 0 && path_size(cli / "recipient-note.stdout") == 0 &&
                read_text_file(cli / "recipient-note.stderr", note_err) &&
                contains(note_err, "recipient note (copy the next line):") &&
@@ -3347,8 +3371,8 @@ int main(int argc, char **argv) {
                    fs::read_symlink(links_dst / "sub/linkup", link_ec) == fs::path("../file.txt"),
                "zip-import-preserves-contained-symlinks");
 
-        // Extension-driven ZIP creation: Unicode names and contained symlinks
-        // must survive an independent unzip validation plus pipr list/test/extract.
+        // Extension-driven ZIP creation rejects symlinks consistently, then
+        // validates Unicode regular files with independent unzip plus pipr.
         const fs::path zmake_src = root / "zip_make_src" / "zmake";
         fs::create_directories(zmake_src / "sub");
         write_text(zmake_src / "file.txt", "created zip alpha\n");
@@ -3361,6 +3385,13 @@ int main(int argc, char **argv) {
         sym_ec.clear();
         fs::create_symlink("../file.txt", zmake_src / "sub" / "linkup", sym_ec);
         const bool link_two_ok = !sym_ec;
+        const fs::path created_symlink_zip = root / "pipr-created-symlink.zip";
+        CmdResult zsymlink_create = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(created_symlink_zip) + " " + shell_quote(zmake_src));
+        expect(link_one_ok && link_two_ok && zsymlink_create.rc != 0 && contains(zsymlink_create.output, "symlink") &&
+                   !fs::exists(created_symlink_zip),
+               "zip-create-rejects-symlink-inputs");
+        fs::remove(zmake_src / "link");
+        fs::remove(zmake_src / "sub" / "linkup");
         const fs::path created_zip = root / "pipr-created.zip";
         CmdResult zcreate = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(created_zip) + " " + shell_quote(zmake_src));
         CmdResult zunzip = run_cmd("unzip -t " + shell_quote(created_zip));
@@ -3369,17 +3400,13 @@ int main(int argc, char **argv) {
         const fs::path created_dst = root / "zip_created_dst";
         CmdResult zcreated_extract = run_pipr(pipr, "d -q " + shell_quote(created_zip) + " " + shell_quote(created_dst));
         std::error_code created_link_ec;
-        expect(link_one_ok && link_two_ok && zcreate.rc == 0 && zunzip.rc == 0 && ztest.rc == 0 &&
-                   zlist.rc == 0 && contains(zlist.output, "link") && contains(zlist.output, unicode_leaf) &&
+        expect(zcreate.rc == 0 && zunzip.rc == 0 && ztest.rc == 0 &&
+                   zlist.rc == 0 && contains(zlist.output, unicode_leaf) &&
                    zcreated_extract.rc == 0 &&
                    compare_files(zmake_src / "file.txt", created_dst / "file.txt") &&
                    compare_files(zmake_src / "sub" / "nested.txt", created_dst / "sub" / "nested.txt") &&
-                   compare_files(zmake_src / unicode_leaf, created_dst / unicode_leaf) &&
-                   fs::is_symlink(created_dst / "link", created_link_ec) &&
-                   fs::read_symlink(created_dst / "link", created_link_ec) == fs::path("file.txt") &&
-                   fs::is_symlink(created_dst / "sub/linkup", created_link_ec) &&
-                   fs::read_symlink(created_dst / "sub/linkup", created_link_ec) == fs::path("../file.txt"),
-               "zip-create-list-test-extract-unicode-symlink-roundtrip");
+                   compare_files(zmake_src / unicode_leaf, created_dst / unicode_leaf),
+               "zip-create-list-test-extract-unicode-roundtrip");
 
         std::vector<uint8_t> truncated_zip;
         expect(read_bytes(zip_arc, truncated_zip) && truncated_zip.size() > 16, "zip-truncate-fixture-read");

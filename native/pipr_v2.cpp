@@ -182,7 +182,11 @@ inline bool valid_utf8(const std::string &s) {
 
 inline bool valid_stored_name(const std::string &name) {
     if (name.empty() || name.size() > MAX_STORED_NAME_BYTES || name == "." || name == ".." || !valid_utf8(name)) return false;
-    return name.find('\0') == std::string::npos && name.find('/') == std::string::npos;
+    if (pipr_solid::drive_letterish_component(name) || pipr_solid::windows_trailing_component(name)) return false;
+    for (const unsigned char c : name) {
+        if (c == 0 || c < 0x20 || c == 0x7f || c == '/' || c == '\\') return false;
+    }
+    return true;
 }
 
 inline std::string cli_escape(const std::string &s) {
@@ -1690,7 +1694,11 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     stats.threads = threads;
 
     ArchiveInfo info;
-    if (input_name && !input_name->empty() && valid_stored_name(*input_name)) {
+    if (input_name && !input_name->empty()) {
+        if (!valid_stored_name(*input_name)) {
+            error = "input name is not portable enough to store safely: " + cli_escape(*input_name);
+            return false;
+        }
         info.input_name = *input_name;
     }
     info.solid = solid;
@@ -1956,8 +1964,8 @@ inline void print_compress_summary(const CompressStats &st, const std::string &o
 }
 
 inline std::string recipient_note(bool encrypted) {
-    std::string note = "Open this pipr archive in any browser with zero install (files stay on your device): https://alx8g.github.io/pipr/";
-    if (encrypted) note += " It is password protected. Use the password I sent separately.";
+    std::string note = "I sent you a pipr file. Open https://alx8g.github.io/pipr/ and choose the file. It may be in your Downloads folder. The page opens it on your device. You do not need to install anything, and the file is not uploaded.";
+    if (encrypted) note += " It needs the password I sent separately.";
     return note;
 }
 

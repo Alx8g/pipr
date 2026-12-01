@@ -440,6 +440,22 @@ async function createInBrowser(mod, entries, password = '', extra = {}) {
   });
 }
 
+function archiveWithStoredName(archive, nameBytes) {
+  const original = Buffer.from(archive);
+  assert.equal((original[5] & 0x40) !== 0, true, 'fixture archive needs v3 stored-name metadata');
+  const oldLength = original[78];
+  const payload = original.subarray(79 + oldLength);
+  const out = Buffer.concat([
+    original.subarray(0, 78),
+    Buffer.from([nameBytes.length]),
+    Buffer.from(nameBytes),
+    payload,
+  ]);
+  const crcInput = Buffer.concat([out.subarray(0, 74), Buffer.from([nameBytes.length]), Buffer.from(nameBytes)]);
+  out.writeUInt32LE(crc32(crcInput), 74);
+  return out;
+}
+
 async function archivePartBytes(parts) {
   return Buffer.from(await new Blob(parts).arrayBuffer());
 }
@@ -665,9 +681,25 @@ async function testBrowserCreatedArchives(mod) {
   note('PPRX v2 truncation reorder duplication AAD and password tamper rejection');
 
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
-  assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
+  assert.ok(recipientNote(true).includes('password I sent separately'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');
 }
+
+  for (const [tag, hostile] of [
+    ['backslash', 'a\\b.txt'],
+    ['drive-relative', 'C:x'],
+    ['drive-path', 'C:/x'],
+    ['control', 'a\x01b.txt'],
+    ['delete', 'a\x7fb.txt'],
+    ['trailing-dot', 'name.'],
+    ['trailing-space', 'name '],
+  ]) {
+    const hostileArchive = archiveWithStoredName(fs.readFileSync(fastArchive), Buffer.from(hostile, 'utf8'));
+    const hostileDecode = await decodePlain(mod, hostileArchive, `hostile stored name ${tag}`);
+    assert.equal(hostileDecode.ok, 0, `hostile stored name decoded: ${tag}`);
+    assert.match(hostileDecode.error, /unsafe|invalid|rejected/i, `hostile stored name error missing for ${tag}`);
+  }
+  note('WASM rejects hostile PPR2 stored names');
 
   const corrupted = Buffer.from(fs.readFileSync(fastArchive));
   corrupted[100] ^= 0x40;

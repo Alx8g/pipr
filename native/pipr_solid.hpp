@@ -451,6 +451,38 @@ inline std::string reverse_lower_basename(const std::string &path) {
     return base;
 }
 
+inline bool valid_utf8(const std::string &s) {
+    const auto *p = (const uint8_t *)s.data();
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = p[i];
+        if (c < 0x80) { ++i; continue; }
+        const auto cont = [&](size_t n) {
+            if (i + n > s.size()) return false;
+            for (size_t j = 1; j < n; ++j) if ((p[i + j] & 0xc0) != 0x80) return false;
+            return true;
+        };
+        if (c >= 0xc2 && c <= 0xdf && cont(2)) { i += 2; continue; }
+        if (c >= 0xe0 && c <= 0xef && cont(3) &&
+            !(c == 0xe0 && p[i + 1] < 0xa0) && !(c == 0xed && p[i + 1] >= 0xa0)) { i += 3; continue; }
+        if (c >= 0xf0 && c <= 0xf4 && cont(4) &&
+            !(c == 0xf0 && p[i + 1] < 0x90) && !(c == 0xf4 && p[i + 1] >= 0x90)) { i += 4; continue; }
+        return false;
+    }
+    return true;
+}
+
+inline bool ascii_alpha(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+inline bool drive_letterish_component(const std::string &component) noexcept {
+    return component.size() >= 2 && ascii_alpha(component[0]) && component[1] == ':';
+}
+
+inline bool windows_trailing_component(const std::string &component) noexcept {
+    return !component.empty() && (component.back() == '.' || component.back() == ' ');
+}
+
 inline bool validate_relative_path(const std::string &path, std::string &error) {
     if (path.empty()) {
         error = "empty archive path";
@@ -460,16 +492,12 @@ inline bool validate_relative_path(const std::string &path, std::string &error) 
         error = "archive path exceeds 4096 bytes";
         return false;
     }
-    if (path.find('\0') != std::string::npos) {
-        error = "archive path contains a NUL byte";
+    if (!valid_utf8(path)) {
+        error = "archive path is not valid UTF-8";
         return false;
     }
     if (path.front() == '/') {
         error = "absolute archive path rejected: " + path;
-        return false;
-    }
-    if (path.find('\\') != std::string::npos) {
-        error = "backslash archive path rejected: " + path;
         return false;
     }
 
@@ -485,6 +513,20 @@ inline bool validate_relative_path(const std::string &path, std::string &error) 
         if (comp == "." || comp == "..") {
             error = "path traversal component rejected: " + path;
             return false;
+        }
+        if (drive_letterish_component(comp)) {
+            error = "drive-style archive path component rejected: " + path;
+            return false;
+        }
+        if (windows_trailing_component(comp)) {
+            error = "trailing dot or space in archive path component rejected: " + path;
+            return false;
+        }
+        for (const unsigned char c : comp) {
+            if (c == 0 || c < 0x20 || c == 0x7f || c == '\\') {
+                error = "unsafe byte in archive path rejected: " + path;
+                return false;
+            }
         }
         if (slash == std::string::npos) break;
         pos = slash + 1;

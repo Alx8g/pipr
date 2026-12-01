@@ -1,8 +1,9 @@
-const cacheName = 'pipr-extractor-v7';
+const cacheName = 'pipr-extractor-v8';
 const coreAssets = [
   './',
   './index.html',
   './style.css',
+  './sw.js',
   './app.js',
   './worker.js',
   './zip_writer.js',
@@ -12,6 +13,32 @@ const coreAssets = [
   './pipr_decoder.js',
   './pipr_decoder.wasm',
 ];
+const coreFiles = new Set([
+  'index.html',
+  'style.css',
+  'sw.js',
+  'app.js',
+  'worker.js',
+  'zip_writer.js',
+  'format.js',
+  'pipr_creator.js',
+  'pipr_crypto.js',
+  'pipr_decoder.js',
+  'pipr_decoder.wasm',
+]);
+const scopePath = new URL('./', self.location).pathname;
+
+function corePath(url) {
+  if (!url.pathname.startsWith(scopePath)) return null;
+  const relative = url.pathname.slice(scopePath.length);
+  const bare = relative === '' ? 'index.html' : relative.replace(/\/+$/, '');
+  return coreFiles.has(bare) ? bare : null;
+}
+
+function isCoreRequest(request) {
+  const url = new URL(request.url);
+  return url.origin === self.location.origin && url.search === '' && corePath(url) !== null;
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -38,13 +65,15 @@ self.addEventListener('fetch', (event) => {
     const cache = await caches.open(cacheName);
     try {
       const fresh = await fetch(request);
-      if (fresh.ok) await cache.put(request, fresh.clone()).catch(() => {});
+      if (fresh.ok && fresh.type === 'basic' && isCoreRequest(request)) {
+        await cache.put(request, fresh.clone()).catch(() => {});
+      }
       return fresh;
     } catch (error) {
-      const cached = await caches.match(request, { ignoreSearch: true });
+      const cached = isCoreRequest(request) ? await cache.match(request) : null;
       if (cached) return cached;
       if (request.mode === 'navigate') {
-        const fallback = await caches.match('./index.html');
+        const fallback = await cache.match('./index.html');
         if (fallback) return fallback;
       }
       throw error;

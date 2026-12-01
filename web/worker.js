@@ -189,8 +189,15 @@ function readCString(module, ptr) {
   return textDecoder.decode(memory.subarray(ptr, end));
 }
 
+function passwordBytesFromValue(password) {
+  if (typeof password === 'string') return textEncoder.encode(password);
+  if (password instanceof ArrayBuffer) return new Uint8Array(password);
+  if (ArrayBuffer.isView(password)) return new Uint8Array(password.buffer, password.byteOffset, password.byteLength);
+  return new Uint8Array(0);
+}
+
 async function deriveKeyBytes(module, password, container) {
-  const passwordBytes = textEncoder.encode(password);
+  const passwordBytes = passwordBytesFromValue(password);
   if (passwordBytes.length === 0) {
     throw codedError('encrypted archive requires a password', 'password-required');
   }
@@ -231,7 +238,7 @@ async function deriveKeyBytes(module, password, container) {
 }
 
 async function importPprxKey(module, password, container) {
-  if (typeof password !== 'string' || password.length === 0) {
+  if (passwordBytesFromValue(password).length === 0) {
     throw codedError('encrypted archive requires a password', 'password-required');
   }
   if (!globalThis.crypto || !globalThis.crypto.subtle) {
@@ -307,6 +314,14 @@ function requireInteger(value, label) {
   return value;
 }
 
+function metadataPath(path, storedName = false) {
+  try {
+    return storedName ? validateStoredName(path) : validateArchivePath(path);
+  } catch {
+    throw codedError('decoder metadata has an unsafe path', 'decoder-error');
+  }
+}
+
 export function validateMetadata(value, dataLength) {
   if (!value || typeof value !== 'object') throw codedError('decoder metadata is not an object', 'decoder-error');
   if (typeof value.solid !== 'boolean') throw codedError('decoder metadata has an invalid solid flag', 'decoder-error');
@@ -316,7 +331,7 @@ export function validateMetadata(value, dataLength) {
     if (typeof value.filename !== 'string' || value.filename.length === 0) {
       throw codedError('decoder metadata has no filename', 'decoder-error');
     }
-    return { solid: false, filename: value.filename, rawSize, backend };
+    return { solid: false, filename: metadataPath(value.filename, true), rawSize, backend };
   }
   if (!Array.isArray(value.entries)) throw codedError('decoder metadata has no entry list', 'decoder-error');
   const entries = value.entries.map((entry, index) => {
@@ -331,7 +346,7 @@ export function validateMetadata(value, dataLength) {
     }
     const mode = Number.isSafeInteger(entry.mode) && entry.mode >= 0 ? entry.mode : undefined;
     const crc32 = Number.isSafeInteger(entry.crc32) && entry.crc32 >= 0 ? entry.crc32 >>> 0 : undefined;
-    return { path: entry.path, offset, size, isDir, mode, crc32 };
+    return { path: metadataPath(entry.path), offset, size, isDir, mode, crc32 };
   });
   const intervals = entries
     .filter((entry) => !entry.isDir && entry.size !== 0)
@@ -1250,7 +1265,7 @@ async function processCreate(message) {
     report({ stage: 'loading-encoder', done: 0, total: 0 });
     const module = await getDecoder();
     const created = await createPiprArchive(message.files, {
-      password: typeof message.password === 'string' ? message.password : '',
+      password: message.password || '',
       compressFast: (bytes) => compressFastBytes(module, bytes),
       streamCodec: createStreamingCodec(module),
       blockEncoderFactory: typeof Worker === 'function' ? () => new NestedBlockEncoder() : undefined,

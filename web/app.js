@@ -1,6 +1,7 @@
 import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_ENCRYPTED_MEMORY_CAP_LABEL, CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, createFileArchivePath, mergeCreateFiles, recipientNote } from './pipr_creator.js';
 import { compressionLine, formatBytes, formatPercent } from './format.js';
 
+const textEncoder = new TextEncoder();
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
 const createFileInput = document.getElementById('createFileInput');
@@ -10,6 +11,8 @@ const archiveList = document.getElementById('archiveList');
 const addMore = document.getElementById('addMore');
 const addButton = document.getElementById('addButton');
 const chooseButton = document.getElementById('chooseButton');
+const dragOverlay = document.getElementById('dragOverlay');
+const folderPickerSupported = Boolean(createFolderInput && 'webkitdirectory' in createFolderInput);
 const createOpenButton = document.getElementById('createButton');
 
 const items = new Map();
@@ -44,38 +47,74 @@ function compressionStatsElement(rawBytes, archiveBytes) {
   return text ? element('p', 'result-stats', text) : null;
 }
 
+function savingsElement(rawBytes, archiveBytes) {
+  if (!Number.isFinite(rawBytes) || !Number.isFinite(archiveBytes) || rawBytes <= 0) return null;
+  const wrap = element('div', 'savings-visual');
+  const before = element('div', 'savings-number');
+  before.append(element('strong', '', formatBytes(rawBytes)), element('span', '', 'before'));
+  const after = element('div', 'savings-number');
+  after.append(element('strong', '', formatBytes(archiveBytes)), element('span', '', 'after'));
+  wrap.append(before, after);
+  if (archiveBytes < rawBytes) {
+    const change = (1 - archiveBytes / rawBytes) * 100;
+    const percent = change < 0.1 ? '<0.1' : formatPercent(change);
+    wrap.append(element('div', 'savings-percent', `${percent}% smaller`));
+  } else {
+    wrap.append(element('div', 'result-stats', 'packed into one file'));
+  }
+  return wrap;
+}
+
+function instructionsBlock(note) {
+  const area = element('textarea', 'instruction-note');
+  area.readOnly = true;
+  area.value = note;
+  area.setAttribute('aria-label', 'Instructions for the recipient');
+  return area;
+}
+
+async function copyInstructions(text) {
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function stageLabel(stage) {
   switch (stage) {
-    case 'reading': return 'Reading archive';
-    case 'loading-decoder': return 'Loading decoder';
-    case 'deriving-key': return 'Deriving key';
-    case 'decrypting': return 'Decrypting';
-    case 'decoding': return 'Decoding';
+    case 'reading': return 'Reading your file';
+    case 'loading-decoder': return 'Getting ready';
+    case 'deriving-key': return 'Checking password';
+    case 'decrypting': return 'Unlocking';
+    case 'decoding': return 'Opening';
     case 'finishing': return 'Finishing';
-    case 'building-zip': return 'Building ZIP';
+    case 'building-zip': return 'Preparing your files';
     default: return 'Working';
   }
 }
 
 function createStageLabel(stage) {
   switch (stage) {
-    case 'loading-encoder': return 'Loading compressor';
+    case 'loading-encoder': return 'Getting ready';
     case 'reading': return 'Reading files';
-    case 'hashing': return 'Hashing files';
-    case 'compressing': return 'Compressing';
-    case 'encrypting': return 'Encrypting';
+    case 'hashing': return 'Checking files';
+    case 'compressing': return 'Making files smaller';
+    case 'encrypting': return 'Locking with password';
     case 'finishing': return 'Finishing';
-    default: return 'Creating archive';
+    default: return 'Packing files';
   }
 }
 
 function statusText(item) {
   switch (item.status) {
-    case 'scanning': return 'Checking archive';
-    case 'password': return 'Encrypted archive';
+    case 'scanning': return 'Checking file';
+    case 'password': return 'Password protected';
     case 'queued': return 'Waiting';
     case 'working': return stageLabel(item.stage);
-    case 'done': return item.zipBuilding ? 'Building ZIP' : 'Ready';
+    case 'done': return item.zipBuilding ? 'Preparing your files' : 'Ready';
     case 'error': return 'Error';
     default: return '';
   }
@@ -304,6 +343,8 @@ function newCreatorState() {
     encrypt: false,
     password: '',
     confirm: '',
+    outputName: '',
+    showPasswords: false,
     status: 'idle',
     stage: '',
     done: 0,
@@ -322,7 +363,12 @@ function createFileCountLabel(count) {
 }
 
 function createOutputName(creator) {
-  return safeDownloadName(creator.meta?.suggestedName, 'files.pipr');
+  return safeDownloadName(creator.outputName || creator.meta?.suggestedName, 'files.pipr');
+}
+
+function normalizeOutputName(value) {
+  const clean = safeDownloadName(value, 'files.pipr').trim();
+  return clean.toLowerCase().endsWith('.pipr') ? clean : `${clean}.pipr`;
 }
 
 function createProgressText(creator) {
@@ -363,28 +409,61 @@ function openCreatePicker(item, input) {
 
 function createPasswordRow(item) {
   const creator = item.creator;
+  const wrapper = element('div', 'create-password-wrap');
   const row = element('div', 'create-passwords');
-  const password = element('input', 'password-input');
-  password.type = 'password';
-  password.placeholder = 'Password';
-  password.autocomplete = 'new-password';
-  password.value = creator.password;
-  password.setAttribute('aria-label', 'New archive password');
-  const confirm = element('input', 'password-input');
-  confirm.type = 'password';
-  confirm.placeholder = 'Repeat password';
-  confirm.autocomplete = 'new-password';
-  confirm.value = creator.confirm;
-  confirm.setAttribute('aria-label', 'Repeat new archive password');
-  password.addEventListener('input', () => {
-    creator.password = password.value;
+  const makeField = (labelText, value, key, autocomplete) => {
+    const label = element('label', 'password-field');
+    label.append(element('span', '', labelText));
+    const input = element('input', 'password-input');
+    input.type = creator.showPasswords ? 'text' : 'password';
+    input.autocomplete = autocomplete;
+    input.value = value;
+    input.addEventListener('input', () => {
+      creator[key] = input.value;
+    });
+    label.append(input);
+    return { label, input };
+  };
+  const password = makeField('Password', creator.password, 'password', 'new-password');
+  const confirm = makeField('Password again', creator.confirm, 'confirm', 'new-password');
+  row.append(password.label, confirm.label);
+  wrapper.append(row);
+
+  const tools = element('div', 'password-tools');
+  const show = element('button', 'link-button', creator.showPasswords ? 'Hide passwords' : 'Show passwords');
+  show.type = 'button';
+  show.addEventListener('click', () => {
+    creator.showPasswords = !creator.showPasswords;
+    updateItem(item);
   });
-  confirm.addEventListener('input', () => {
-    creator.confirm = confirm.value;
+  const generate = element('button', 'link-button', 'Generate password');
+  generate.type = 'button';
+  generate.addEventListener('click', () => {
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const raw = Array.from(bytes, (byte) => alphabet[byte & 31]).join('');
+    const generated = `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12)}`;
+    creator.password = generated;
+    creator.confirm = generated;
+    creator.showPasswords = true;
+    creator.error = '';
+    updateItem(item);
   });
-  row.append(password, confirm);
-  return row;
+  const copyPassword = element('button', 'link-button', 'Copy password');
+  copyPassword.type = 'button';
+  copyPassword.addEventListener('click', async () => {
+    if (!creator.password) return;
+    const copied = await copyInstructions(creator.password);
+    creator.error = copied ? '' : 'Copy the password manually.';
+    creator.shareStatus = copied ? 'Password copied.' : '';
+    updateItem(item);
+  });
+  tools.append(show, generate, copyPassword);
+  wrapper.append(tools);
+  return wrapper;
 }
+
 
 function resetCreatorFiles(item) {
   const creator = item.creator;
@@ -429,7 +508,7 @@ function selectedFilesDetails(item) {
   const summary = element('summary', '', 'Selected files');
   const rows = element('ul', 'file-rows');
   details.append(summary, rows);
-  details.open = Boolean(creator.showFiles);
+  details.open = creator.showFiles ?? creator.files.length <= 8;
   if (details.open) {
     details.dataset.loaded = 'true';
     populateCreatorFileRows(item, rows);
@@ -447,7 +526,7 @@ function selectedFilesDetails(item) {
 function renderCreateIdle(item, panel) {
   const creator = item.creator;
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', item.createOnly ? 'Create a pipr' : 'Send files back'));
+  title.append(element('span', 'output-name', item.createOnly ? 'Pack files' : 'Pack files to send back'));
   panel.append(title);
 
   const chooser = element('div', 'create-choice');
@@ -455,21 +534,50 @@ function renderCreateIdle(item, panel) {
   chooseFiles.type = 'button';
   chooseFiles.addEventListener('click', () => openCreatePicker(item, createFileInput));
   chooser.append(chooseFiles);
-  if (createFolderInput) {
+  if (folderPickerSupported) {
     const chooseFolder = element('button', 'secondary-button', 'Choose folder');
     chooseFolder.type = 'button';
     chooseFolder.addEventListener('click', () => openCreatePicker(item, createFolderInput));
     chooser.append(chooseFolder);
   }
   panel.append(chooser);
-  panel.append(element('p', 'result-stats', 'Your browser calls this upload; nothing leaves your device.'));
+  panel.append(element('p', 'result-stats', 'Your files stay on this device while pipr packs them.'));
 
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
-  const summary = creator.files.length
-    ? `${createFileCountLabel(creator.files.length)}, ${formatBytes(totalBytes)}`
-    : `Fast mode, up to ${formatBytes(creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_BYTES : CREATE_MEMORY_CAP_BYTES)}`;
-  panel.append(element('p', 'result-stats', summary));
-  if (creator.files.length) panel.append(selectedFilesDetails(item));
+  panel.append(element('p', 'limit-note', creator.encrypt
+    ? 'Browser limit with a password: 1 GB or 4,096 files at once.'
+    : 'Browser limit: 1 GB or 4,096 files at once.'));
+  if (creator.files.length) {
+    panel.append(element('p', 'file-summary', `${createFileCountLabel(creator.files.length)} selected, ${formatBytes(totalBytes)} total`));
+    panel.append(selectedFilesDetails(item));
+  }
+
+  const nameLabel = element('label', 'filename-field');
+  nameLabel.append(element('span', 'field-label', 'Name your file'));
+  const nameInput = element('input', 'filename-input');
+  nameInput.type = 'text';
+  nameInput.value = creator.outputName || creator.meta?.suggestedName || 'files.pipr';
+  const nameError = element('p', 'field-error');
+  const validateName = () => {
+    if (/[\\/\x00-\x1f\x7f]/.test(nameInput.value)) {
+      nameError.textContent = 'The file name cannot contain slashes or control characters.';
+      return false;
+    }
+    nameError.textContent = '';
+    return true;
+  };
+  nameInput.addEventListener('input', () => {
+    creator.outputName = nameInput.value;
+    validateName();
+  });
+  nameInput.addEventListener('blur', () => {
+    if (!validateName()) return;
+    creator.outputName = normalizeOutputName(nameInput.value);
+    nameInput.value = creator.outputName;
+  });
+  nameLabel.append(nameInput, nameError);
+  validateName();
+  panel.append(nameLabel);
 
   const encryptLabel = element('label', 'check-row');
   const encryptInput = element('input');
@@ -479,45 +587,45 @@ function renderCreateIdle(item, panel) {
     creator.encrypt = encryptInput.checked;
     creator.error = '';
     updateItem(item);
+    if (creator.encrypt) setTimeout(() => panel.querySelector('.password-input')?.focus(), 0);
   });
-  encryptLabel.append(encryptInput, document.createTextNode('Encrypt with a password'));
+  encryptLabel.append(encryptInput, document.createTextNode('Add a password'));
   panel.append(encryptLabel);
-  if (creator.encrypt) panel.append(createPasswordRow(item));
+  if (creator.encrypt) {
+    panel.append(element('p', 'password-help', 'Only people with the password can open the file. Send the password in a separate message.'));
+    panel.append(createPasswordRow(item));
+  }
 
   const actions = element('div', 'result-actions');
-  const createButton = element('button', 'primary-button', 'Create pipr');
+  const count = creator.files.length;
+  const createButton = element('button', 'primary-button', count === 1 ? 'Pack 1 file' : count > 1 ? `Pack ${count} files` : 'Pack files');
   createButton.type = 'button';
+  if (!count) createButton.disabled = true;
   createButton.addEventListener('click', () => startCreate(item));
   actions.append(createButton);
   if (creator.files.length) {
+    const addFilesButton = element('button', 'secondary-button', 'Choose more files');
+    addFilesButton.type = 'button';
+    addFilesButton.addEventListener('click', () => openCreatePicker(item, createFileInput));
     const clearButton = element('button', 'link-button', 'Clear');
     clearButton.type = 'button';
     clearButton.addEventListener('click', () => {
       creator.files = [];
+      creator.outputName = '';
       resetCreatorFiles(item);
     });
-    actions.append(clearButton);
-  }
-  if (!item.createOnly) {
-    const closeButton = element('button', 'link-button', 'Close');
-    closeButton.type = 'button';
-    closeButton.addEventListener('click', () => {
-      creator.open = false;
-      creator.error = '';
-      creator.shareStatus = '';
-      updateItem(item);
-    });
-    actions.append(closeButton);
+    actions.append(addFilesButton, clearButton);
   }
   panel.append(actions);
   if (creator.error) panel.append(element('p', 'error-text', creator.error));
   if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
 }
 
+
 function renderCreateWorking(item, panel) {
   const creator = item.creator;
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', 'Creating pipr'));
+  title.append(element('span', 'output-name', 'Packing files'));
   const line = progressElement();
   line.classList.add('create-progress-line');
   const status = element('p', 'result-stats create-stage', createProgressText(creator));
@@ -550,23 +658,18 @@ function downloadCreated(item) {
   downloadBlob(new Blob(parts, { type: 'application/octet-stream' }), createOutputName(creator));
 }
 
-async function downloadWithRecipientNote(item, file, note) {
+async function saveCreatedAndCopy(item) {
   const creator = item.creator;
+  if (!creatorHasArchive(creator) || !creator.meta) return;
+  const file = createdFile(creator);
+  const note = recipientNote(creator.meta.encrypted);
   downloadBlob(file, file.name);
-  let copied = false;
-  try {
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      throw new Error('clipboard unavailable');
-    }
-    await navigator.clipboard.writeText(note);
-    copied = true;
-  } catch {
-    copied = false;
-  }
+  const copied = await copyInstructions(note);
   creator.shareStatus = copied
-    ? 'Archive downloaded. Recipient note copied.'
-    : 'Archive downloaded. Copy the recipient note below.';
-  creator.showNote = !copied;
+    ? 'File saved. Instructions copied. Attach the file in your message, then paste the instructions.'
+    : 'File saved. Copy these instructions.';
+  creator.showNote = true;
+  updateItem(item);
 }
 
 async function shareCreated(item) {
@@ -575,31 +678,27 @@ async function shareCreated(item) {
   const file = createdFile(creator);
   const note = recipientNote(creator.meta.encrypted);
   creator.shareStatus = '';
-  creator.showNote = false;
-
-  let shared = false;
-  let cancelled = false;
+  creator.showNote = true;
   if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function') {
     const shareData = { files: [file], text: note };
     try {
       if (navigator.canShare(shareData)) {
         await navigator.share(shareData);
-        shared = true;
+        creator.shareStatus = 'File ready to send. The instructions were included.';
+        updateItem(item);
+        return;
       }
     } catch (error) {
-      cancelled = error && error.name === 'AbortError';
+      if (error && error.name === 'AbortError') {
+        creator.shareStatus = 'Sharing cancelled.';
+        updateItem(item);
+        return;
+      }
     }
   }
-
-  if (shared) {
-    creator.shareStatus = 'Shared with the recipient note.';
-  } else if (cancelled) {
-    creator.shareStatus = 'Sharing cancelled.';
-  } else {
-    await downloadWithRecipientNote(item, file, note);
-  }
-  updateItem(item);
+  await saveCreatedAndCopy(item);
 }
+
 
 function resetStandaloneCreator(item) {
   item.creator = newCreatorState();
@@ -611,46 +710,61 @@ function resetStandaloneCreator(item) {
 function renderCreateDone(item, panel) {
   const creator = item.creator;
   const meta = creator.meta;
+  const note = recipientNote(meta.encrypted);
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', createOutputName(creator)));
-  const stats = compressionStatsElement(meta.inputSize ?? meta.rawSize, meta.archiveSize);
+  title.append(element('span', 'output-name', `${createOutputName(creator)} is ready`));
+  panel.append(title);
+  const savings = savingsElement(meta.inputSize ?? meta.rawSize, meta.archiveSize);
+  if (savings) panel.append(savings);
+  else {
+    const stats = compressionStatsElement(meta.inputSize ?? meta.rawSize, meta.archiveSize);
+    if (stats) panel.append(stats);
+  }
+  if (meta.encrypted) panel.append(element('p', 'password-reminder', 'Password protected. Send the password in a separate message.'));
+
   const actions = element('div', 'result-actions');
-  const shareButton = element('button', 'primary-button', 'Share');
-  shareButton.type = 'button';
-  shareButton.addEventListener('click', () => shareCreated(item));
-  const downloadButton = element('button', 'secondary-button', 'Download');
-  downloadButton.type = 'button';
-  downloadButton.addEventListener('click', () => downloadCreated(item));
-  actions.append(shareButton, downloadButton);
+  const canShare = typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  const primary = element('button', 'primary-button', canShare ? 'Send file' : 'Save file and copy instructions');
+  primary.type = 'button';
+  primary.addEventListener('click', () => shareCreated(item));
+  const save = element('button', 'secondary-button', 'Save file');
+  save.type = 'button';
+  save.addEventListener('click', () => {
+    downloadCreated(item);
+    creator.shareStatus = 'The download has started. Check your browser downloads.';
+    updateItem(item);
+  });
+  const copy = element('button', 'secondary-button', 'Copy instructions');
+  copy.type = 'button';
+  copy.addEventListener('click', async () => {
+    const copied = await copyInstructions(note);
+    creator.shareStatus = copied ? 'Instructions copied.' : 'Copy these instructions.';
+    creator.showNote = true;
+    updateItem(item);
+  });
+  actions.append(primary, save, copy);
   if (item.createOnly) {
-    const anotherButton = element('button', 'link-button', 'Create another');
+    const anotherButton = element('button', 'link-button', 'Pack more files');
     anotherButton.type = 'button';
     anotherButton.addEventListener('click', () => resetStandaloneCreator(item));
     actions.append(anotherButton);
-  } else {
-    const closeButton = element('button', 'link-button', 'Close');
-    closeButton.type = 'button';
-    closeButton.addEventListener('click', () => {
-      item.creator = newCreatorState();
-      updateItem(item);
-    });
-    actions.append(closeButton);
   }
-  panel.append(title);
-  if (stats) panel.append(stats);
   panel.append(actions);
+  panel.append(element('p', 'result-next-steps', 'Attach the saved file in your message, then paste these instructions.'));
+  panel.append(instructionsBlock(note));
   if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
-  if (creator.showNote) panel.append(element('p', 'recipient-note', recipientNote(meta.encrypted)));
+  setTimeout(() => primary.focus(), 0);
 }
+
 
 function renderCreateSection(item, body) {
   const creator = item.creator;
   const section = element('div', 'send-back');
-  if (!creator.open) section.append(element('p', 'made-line', 'pipr made this'));
+  if (!creator.open) section.append(element('p', 'made-line', 'Need to reply with files?'));
   else section.classList.add('send-back-open');
   if (!creator.open) {
     const actions = element('div', 'result-actions create-intro-actions');
-    const sendButton = element('button', 'secondary-button', 'Send files back');
+    const sendButton = element('button', 'secondary-button', 'Pack files to send back');
     sendButton.type = 'button';
     sendButton.addEventListener('click', () => {
       creator.open = true;
@@ -707,7 +821,7 @@ function ensureCreatorWorker() {
       item.creator.stage = '';
       item.creator.done = 0;
       item.creator.total = 0;
-      item.creator.error = message.message || 'The archive could not be created.';
+      item.creator.error = message.message || 'The file could not be packed. Try again with fewer or smaller files.';
       updateItem(item);
     }
   });
@@ -721,7 +835,7 @@ function ensureCreatorWorker() {
     if (item) {
       item.creator.status = 'error';
       item.creator.stage = '';
-      item.creator.error = 'The archive creator stopped unexpectedly.';
+      item.creator.error = 'Packing stopped before the file was finished. Try again with fewer or smaller files.';
       updateItem(item);
     }
   });
@@ -737,8 +851,14 @@ async function startCreate(item) {
   creator.error = '';
   creator.shareStatus = '';
   creator.showNote = false;
+  if (/[\\/\x00-\x1f\x7f]/.test(creator.outputName || '')) {
+    creator.error = 'The file name cannot contain slashes or control characters.';
+    updateItem(item);
+    return;
+  }
+  if (creator.outputName) creator.outputName = normalizeOutputName(creator.outputName);
   if (!creator.files.length) {
-    creator.error = 'Choose files before creating an archive.';
+    creator.error = 'Choose files to pack.';
     updateItem(item);
     return;
   }
@@ -747,33 +867,38 @@ async function startCreate(item) {
   const memoryCapLabel = creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_LABEL : CREATE_MEMORY_CAP_LABEL;
   if (totalBytes > memoryCap) {
     creator.error = creator.encrypt
-      ? `Encrypted browser creation is limited to ${memoryCapLabel} of files.`
-      : `Browser creation is limited to ${memoryCapLabel} of files.`;
+      ? `Packing with a password is limited to ${memoryCapLabel} of files at once in this browser.`
+      : `Browser packing is limited to ${memoryCapLabel} of files at once.`;
     updateItem(item);
     return;
   }
   if (activeCreate) {
-    creator.error = 'Wait for the current archive creation to finish.';
+    creator.error = 'Wait for the current file to finish packing.';
     updateItem(item);
     return;
   }
-  let password = '';
+  let passwordBytes = null;
   if (creator.encrypt) {
     if (!creator.password) {
-      creator.error = 'Enter a password or turn encryption off.';
+      creator.error = 'Enter a password.';
+      updateItem(item);
+      return;
+    }
+    if (!creator.confirm) {
+      creator.error = 'Enter the password again.';
       updateItem(item);
       return;
     }
     if (creator.password !== creator.confirm) {
-      creator.error = 'The passwords do not match.';
+      creator.error = 'The two passwords do not match.';
       updateItem(item);
       return;
     }
-    password = creator.password;
+    passwordBytes = textEncoder.encode(creator.password);
   }
   const instance = ensureCreatorWorker();
   if (!instance) {
-    creator.error = 'This browser cannot run the archive creator.';
+    creator.error = 'This browser cannot pack pipr files. Try a current version of Safari, Chrome, Firefox, or Edge.';
     updateItem(item);
     return;
   }
@@ -794,18 +919,26 @@ async function startCreate(item) {
     lastModified: file.lastModified,
   }));
   try {
+    const transfer = [];
+    let password = null;
+    if (passwordBytes && passwordBytes.length) {
+      password = passwordBytes.buffer.slice(passwordBytes.byteOffset, passwordBytes.byteOffset + passwordBytes.byteLength);
+      transfer.push(password);
+      passwordBytes.fill(0);
+    }
     instance.postMessage({
       type: 'createArchive',
       jobId: item.id,
       files: workerFiles,
       password,
-    });
+    }, transfer);
     creator.password = '';
     creator.confirm = '';
   } catch {
+    if (passwordBytes) passwordBytes.fill(0);
     activeCreate = null;
     creator.status = 'error';
-    creator.error = 'The selected files could not be sent to the archive creator.';
+    creator.error = 'These files could not be read. Try choosing them again.';
     updateItem(item);
   }
 }
@@ -826,12 +959,13 @@ function cancelCreate(item) {
   updateItem(item);
 }
 
-function requestZip(item) {
+function requestZip(item, saveWhenReady = false) {
   if (!worker) return;
   if (item.zipBuffer) {
-    downloadZip(item);
+    if (saveWhenReady) downloadZip(item);
     return;
   }
+  if (saveWhenReady) item.zipSaveRequested = true;
   if (item.zipBuilding || !item.resultBuffer) return;
   const resultBuffer = item.resultBuffer;
   item.resultBuffer = null;
@@ -846,7 +980,7 @@ function requestZip(item) {
   } catch {
     item.resultBuffer = resultBuffer;
     item.zipBuilding = false;
-    item.zipError = 'ZIP packaging could not be started.';
+    item.zipError = 'The zip file could not be started.';
     updateItem(item);
   }
 }
@@ -886,7 +1020,7 @@ function populateFileRows(item, list) {
     if (entry.isDir) {
       row.append(element('span'));
     } else {
-      const button = element('button', 'link-button', 'Download');
+      const button = element('button', 'link-button', 'Save');
       button.type = 'button';
       button.disabled = !item.resultBuffer;
       button.addEventListener('click', () => downloadEntry(item, entry));
@@ -899,41 +1033,61 @@ function populateFileRows(item, list) {
 
 function renderSingleResult(item, body) {
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', outputName(item)));
-  const stats = compressionStatsElement(item.meta.rawSize, item.file.size);
+  title.append(element('span', 'output-name', `${outputName(item)} is ready`));
   const actions = element('div', 'result-actions');
-  const button = element('button', 'primary-button', 'Download');
+  const button = element('button', 'primary-button', 'Save file');
   button.type = 'button';
-  button.addEventListener('click', () => downloadSingle(item));
+  button.addEventListener('click', () => {
+    downloadSingle(item);
+    if (!item.saveStatus) {
+      item.saveStatus = 'The download has started. Check your browser downloads.';
+      updateItem(item);
+    }
+  });
   actions.append(button);
   body.append(title);
-  if (stats) body.append(stats);
+  body.append(element('p', 'result-stats', formatBytes(item.meta.rawSize)));
   body.append(actions);
+  if (item.saveStatus) body.append(element('p', 'result-stats', item.saveStatus));
 }
 
 function renderSolidResult(item, body) {
   const entries = Array.isArray(item.meta.entries) ? item.meta.entries : [];
   const fileCount = entries.filter((entry) => !entry.isDir).length;
+  const directoryCount = entries.filter((entry) => entry.isDir).length;
   const totalBytes = entries.reduce((sum, entry) => sum + (entry.isDir ? 0 : entry.size), 0);
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', `${entries.length} entries`));
-  const totals = element('p', 'result-stats', `${fileCount} files, ${formatBytes(totalBytes)} total`);
-  const savings = compressionStatsElement(totalBytes, item.file.size);
+  const countText = directoryCount
+    ? `${fileCount} files and ${directoryCount} folders are ready`
+    : `${fileCount === 1 ? '1 file' : `${fileCount} files`} ready`;
+  title.append(element('span', 'output-name', countText));
   const actions = element('div', 'result-actions');
-  const zipButton = element('button', 'primary-button', item.zipBuilding ? 'Building ZIP' : 'Download as ZIP');
+  const zipButton = element('button', 'primary-button', item.zipBuilding ? 'Preparing files' : 'Save all as ZIP');
   zipButton.type = 'button';
   zipButton.disabled = item.zipBuilding;
-  zipButton.addEventListener('click', () => requestZip(item));
+  zipButton.addEventListener('click', () => {
+    requestZip(item, true);
+    if (!item.zipBuffer) {
+      item.saveStatus = 'Preparing your files. The download will start when they are ready.';
+      updateItem(item);
+    }
+  });
   actions.append(zipButton);
-  body.append(title, totals);
-  if (savings) body.append(savings);
+  body.append(title, element('p', 'result-stats', `${formatBytes(totalBytes)} total`));
   body.append(actions);
+  body.append(element('p', 'result-stats', 'They will download together as one zip file.'));
+  if (item.saveStatus) body.append(element('p', 'result-stats', item.saveStatus));
   if (item.zipError) body.append(element('p', 'error-text', item.zipError));
 
   const details = element('details', 'file-details');
   const summary = element('summary', '', 'Files');
   const rows = element('ul', 'file-rows');
   details.append(summary, rows);
+  details.open = entries.length <= 8;
+  if (details.open) {
+    details.dataset.loaded = 'true';
+    populateFileRows(item, rows);
+  }
   details.addEventListener('toggle', () => {
     if (details.open && !details.dataset.loaded) {
       details.dataset.loaded = 'true';
@@ -942,6 +1096,7 @@ function renderSolidResult(item, body) {
   });
   body.append(details);
 }
+
 
 function renderDoneBody(item, body) {
   if (!item.meta) {
@@ -958,7 +1113,7 @@ function renderDoneBody(item, body) {
 function renderBody(item, body) {
   body.replaceChildren();
   if (item.status === 'error') {
-    body.append(element('p', 'error-text', item.error || 'The archive could not be opened.'));
+    body.append(element('p', 'error-text', item.error || 'The file could not be opened.'));
   } else if (item.status === 'done') {
     renderDoneBody(item, body);
   }
@@ -1059,19 +1214,29 @@ function createView(item) {
 
   const passwordForm = element('form', 'password-form');
   passwordForm.hidden = true;
+  const passwordLabel = element('label', 'password-field');
+  passwordLabel.append(element('span', '', 'Password'));
   const passwordInput = element('input', 'password-input');
   passwordInput.type = 'password';
-  passwordInput.placeholder = 'Password';
-  passwordInput.autocomplete = 'off';
+  passwordInput.autocomplete = 'current-password';
   passwordInput.required = true;
   passwordInput.setAttribute('aria-label', `Password for ${item.file.name}`);
-  const openButton = element('button', 'primary-button', 'Open');
+  passwordLabel.append(passwordInput);
+  const showButton = element('button', 'secondary-button', 'Show');
+  showButton.type = 'button';
+  showButton.addEventListener('click', () => {
+    const showing = passwordInput.type === 'text';
+    passwordInput.type = showing ? 'password' : 'text';
+    showButton.textContent = showing ? 'Show' : 'Hide';
+    passwordInput.focus();
+  });
+  const openButton = element('button', 'primary-button', 'Open file');
   openButton.type = 'submit';
-  passwordForm.append(passwordInput, openButton);
+  passwordForm.append(passwordLabel, showButton, openButton);
   passwordForm.addEventListener('submit', (event) => {
     event.preventDefault();
     if (!passwordInput.value) {
-      item.passwordError = 'Enter the archive password.';
+      item.passwordError = 'Enter the password the sender gave you.';
       updateItem(item);
       return;
     }
@@ -1109,6 +1274,7 @@ function queueCreatorFileMerge(item, files) {
     const merged = await mergeCreateFiles(creator.files, files);
     if ((creator.selectionVersion || 0) !== selectionVersion || creator.status === 'working') return;
     creator.files = merged;
+    if (!creator.outputName && creator.files.length) creator.outputName = 'files.pipr';
     creator.status = 'idle';
     creator.error = '';
     creator.shareStatus = '';
@@ -1119,7 +1285,7 @@ function queueCreatorFileMerge(item, files) {
     updateItem(item);
   }).catch(() => {
     if ((creator.selectionVersion || 0) !== selectionVersion || creator.status === 'working') return;
-    creator.error = 'The selected files could not be read.';
+    creator.error = 'Some files could not be read. Try choosing them again.';
     updateItem(item);
   });
 }
@@ -1129,7 +1295,7 @@ function openStandaloneCreator(files = []) {
   if (!item) {
     item = {
       id: nextId,
-      file: { name: 'Create a pipr' },
+      file: { name: 'Pack files' },
       createOnly: true,
       creator: newCreatorState(),
       renderKey: '',
@@ -1158,7 +1324,7 @@ function updateLayout() {
 function enqueueItem(item, password) {
   if (!worker) {
     item.status = 'error';
-    item.error = 'This browser cannot run the decoder.';
+    item.error = 'This browser cannot open pipr files. Try a current version of Safari, Chrome, Firefox, or Edge.';
     updateItem(item);
     return;
   }
@@ -1166,7 +1332,8 @@ function enqueueItem(item, password) {
   item.stage = '';
   item.error = '';
   updateItem(item);
-  pending.push({ item, password });
+  const passwordBytes = typeof password === 'string' && password.length ? textEncoder.encode(password) : null;
+  pending.push({ item, passwordBytes });
   pumpQueue();
 }
 
@@ -1174,19 +1341,27 @@ async function pumpQueue() {
   if (!worker || workerBusy) return;
   const next = pending.shift();
   if (!next) return;
-  const { item, password } = next;
+  const { item, passwordBytes } = next;
   workerBusy = true;
   activeDecode = item;
   item.status = 'working';
   item.stage = 'reading';
   updateItem(item);
   try {
-    worker.postMessage({ type: 'decode', jobId: item.id, input: item.file, password });
+    const transfer = [];
+    let password = null;
+    if (passwordBytes && passwordBytes.length) {
+      password = passwordBytes.buffer.slice(passwordBytes.byteOffset, passwordBytes.byteOffset + passwordBytes.byteLength);
+      transfer.push(password);
+      passwordBytes.fill(0);
+    }
+    worker.postMessage({ type: 'decode', jobId: item.id, input: item.file, password }, transfer);
+    if (item.view) item.view.passwordInput.value = '';
   } catch {
     workerBusy = false;
     activeDecode = null;
     item.status = 'error';
-    item.error = 'The archive could not be read.';
+    item.error = 'The file could not be read.';
     updateItem(item);
     pumpQueue();
   }
@@ -1216,12 +1391,12 @@ async function inspectItem(item) {
       enqueueItem(item);
     } else {
       item.status = 'error';
-      item.error = 'Not a pipr archive.';
+      item.error = 'This file cannot be opened by pipr. Check that it ends in .pipr, or ask the sender for a new copy.';
       updateItem(item);
     }
   } catch {
     item.status = 'error';
-    item.error = 'The archive could not be read.';
+    item.error = 'The file could not be read.';
     updateItem(item);
   }
 }
@@ -1261,6 +1436,7 @@ async function addFiles(fileList) {
       zipBuffer: null,
       zipBuilding: false,
       zipError: '',
+      zipSaveRequested: false,
       autoDownloaded: false,
       creator: newCreatorState(),
       renderKey: '',
@@ -1292,12 +1468,7 @@ function handleWorkerResult(message) {
   updateItem(item);
   if (item.meta?.solid && !item.zipBuffer && !item.zipBuilding) requestZip(item);
   finishDecode(item);
-  if (!item.meta?.solid && !item.autoDownloaded && !item.encrypted) {
-    item.autoDownloaded = true;
-    setTimeout(() => {
-      if (item.status === 'done') downloadSingle(item);
-    }, 300);
-  }
+
 }
 
 function handleWorkerError(message) {
@@ -1306,15 +1477,18 @@ function handleWorkerError(message) {
     finishDecode(null);
     return;
   }
-  if (message.code === 'wrong-password') {
+  if (message.code === 'password-required' || message.code === 'wrong-password') {
     item.status = 'password';
-    item.passwordError = 'Wrong password or the archive is corrupt.';
+    item.passwordError = message.code === 'wrong-password'
+      ? 'That password did not work. Check it and try again. If it still fails, ask the sender for a new copy.'
+      : 'Enter the password the sender gave you.';
+    if (item.view) item.view.passwordInput.select();
     item.error = '';
     updateItem(item);
     setTimeout(() => item.view?.passwordInput.focus(), 0);
   } else {
     item.status = 'error';
-    item.error = message.message || 'The archive could not be decoded.';
+    item.error = message.message || 'This file could not be opened. Try downloading it again, or ask the sender for a new copy.';
     updateItem(item);
   }
   finishDecode(item);
@@ -1341,13 +1515,17 @@ if (worker) {
       item.zipBuilding = false;
       item.zipError = '';
       updateItem(item);
-      if (!item.encrypted) downloadZip(item);
+      if (item.zipSaveRequested) {
+        item.zipSaveRequested = false;
+        downloadZip(item);
+      }
     } else if (message.type === 'zipError') {
       const item = items.get(message.jobId);
       if (!item) return;
       if (message.result) item.resultBuffer = message.result;
       item.zipBuilding = false;
-      item.zipError = message.message || 'The ZIP archive could not be created.';
+      item.zipError = message.message || 'The files could not be put into a zip. Try saving files one at a time.';
+      item.zipSaveRequested = false;
       updateItem(item);
     }
   });
@@ -1355,13 +1533,13 @@ if (worker) {
   worker.addEventListener('error', () => {
     if (activeDecode) {
       activeDecode.status = 'error';
-      activeDecode.error = 'The decoder worker stopped unexpectedly.';
+      activeDecode.error = 'Opening stopped before the file was finished. Try again, or use a current browser.';
       updateItem(activeDecode);
       finishDecode(activeDecode);
     }
   });
 } else {
-  emptyState.querySelector('.drop-subtitle').textContent = 'This browser cannot run the decoder';
+  emptyState.querySelector('.drop-subtitle').textContent = 'This browser cannot open pipr files. Try a current version of Safari, Chrome, Firefox, or Edge.';
 }
 
 function openFilePicker() {
@@ -1380,8 +1558,6 @@ function handleCreateInput(input) {
   createPickerItem = null;
   const files = Array.from(input.files || []);
   if (item && files.length && item.creator.status !== 'working') {
-    item.creator.selectionVersion = (item.creator.selectionVersion || 0) + 1;
-    item.creator.files = files;
     item.creator.status = 'idle';
     item.creator.error = '';
     item.creator.shareStatus = '';
@@ -1389,6 +1565,7 @@ function handleCreateInput(input) {
     item.creator.resultBuffer = null;
     item.creator.archiveParts = null;
     item.creator.meta = null;
+    queueCreatorFileMerge(item, files);
     updateItem(item);
   }
   input.value = '';
@@ -1411,44 +1588,46 @@ dropZone.addEventListener('click', (event) => {
   if (items.size === 0 || event.target === dropZone) openFilePicker();
 });
 
-dropZone.addEventListener('keydown', (event) => {
-  if (document.activeElement !== dropZone) return;
-  if (event.key === 'Enter' || event.key === ' ') {
-    event.preventDefault();
-    openFilePicker();
-  }
-});
-
 let dragDepth = 0;
-dropZone.addEventListener('dragenter', (event) => {
+function draggedFiles(event) {
+  return Array.from(event.dataTransfer?.types || []).includes('Files');
+}
+function showDragOverlay(show) {
+  if (dragOverlay) dragOverlay.hidden = !show;
+  dropZone.classList.toggle('dragging', show);
+}
+window.addEventListener('dragenter', (event) => {
+  if (!draggedFiles(event)) return;
   event.preventDefault();
   dragDepth += 1;
-  dropZone.classList.add('dragging');
+  showDragOverlay(true);
 });
-
-dropZone.addEventListener('dragover', (event) => {
+window.addEventListener('dragover', (event) => {
+  if (!draggedFiles(event)) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = 'copy';
-  dropZone.classList.add('dragging');
+  showDragOverlay(true);
 });
-
-dropZone.addEventListener('dragleave', (event) => {
-  event.preventDefault();
+window.addEventListener('dragleave', (event) => {
+  if (!draggedFiles(event)) return;
   dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dropZone.classList.remove('dragging');
+  if (dragDepth === 0) showDragOverlay(false);
 });
-
-dropZone.addEventListener('drop', (event) => {
+window.addEventListener('drop', (event) => {
+  if (!draggedFiles(event)) return;
   event.preventDefault();
   dragDepth = 0;
-  dropZone.classList.remove('dragging');
+  showDragOverlay(false);
   handleDrop(event.dataTransfer).catch(() => {
     showDropError('The dropped files could not be read.');
   });
 });
-
-window.addEventListener('dragover', (event) => event.preventDefault());
-window.addEventListener('drop', (event) => event.preventDefault());
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    dragDepth = 0;
+    showDragOverlay(false);
+  }
+});
 
 if (createOpenButton) {
   createOpenButton.addEventListener('click', (event) => {

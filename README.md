@@ -1,12 +1,16 @@
 # pipr
 
-pipr is a fast lossless archiver that creates compact `.pipr` archives, optionally encrypted to hide filenames and metadata. Use the [browser app](https://alx8g.github.io/pipr/) for local creation and extraction with zero install and zero upload, or get binaries from [GitHub Releases](https://github.com/Alx8g/pipr/releases).
+pipr is a private way to pack files before sharing them. It turns files and folders into one `.pipr` file you can send with the apps you already use. Add a password if you want. Documents and source files can be much smaller than a zip.
+
+Open the [pipr browser app](https://alx8g.github.io/pipr/) to pack or open files. There is no account and nothing to install. pipr does not upload your files. Packing and opening happen on your device. Browser packing supports up to 1 GB or 4,096 files at once, with or without a password.
+
+Native Mac and Linux programs are available from [GitHub Releases](https://github.com/Alx8g/pipr/releases). To run your own browser copy, see the [self hosting guide](docs/self-hosting.md).
 
 ## Quick start
 
 ### Browser app
 
-Open the [browser app](https://alx8g.github.io/pipr/) and drop in files to send or a `.pipr` archive to extract. Everything runs locally in the browser; nothing is uploaded. To run your own copy, see the [self hosting guide](docs/self-hosting.md).
+Drop files into the [browser app](https://alx8g.github.io/pipr/) to pack them, or drop in a `.pipr` file to open it. If you use a password, send it in a separate message.
 
 ### Download release binaries
 
@@ -121,7 +125,7 @@ pipr tozip --plaintext-zip secret.pipr documents.zip
 
 ## Benchmarks
 
-Measured on 28 November 2026 with a MacBook Pro using an Apple M1 Pro, 10 CPU cores, 32 GB of memory, and macOS 27.3.
+Measured on 2 December 2026 with a MacBook Pro using an Apple M1 Pro, 10 CPU cores, 32 GB of memory, and macOS 27.3.
 
 * Input: deterministic tar snapshot of 128 tracked C++, Swift, Python, JSON, and Markdown files from commit `464f56e8c887cda6b61e407bb5b5038fef4aeab6`
 * Size: `corpus.tar`, exactly 6,205,440 bytes, SHA256 `83fe4bdf070bebb3e01a2288937177a057a63ca080291fdec33d5b28abb05ffb`; payload bytes before tar framing were 6,092,160
@@ -130,13 +134,13 @@ Measured on 28 November 2026 with a MacBook Pro using an Apple M1 Pro, 10 CPU co
 
 | tool | output bytes | output/input | median seconds | MiB/s |
 |---|---:|---:|---:|---:|
-| pipr fast | 794,371 | 12.80% | 0.757644 | 7.811 |
-| pipr auto | 589,462 | 9.50% | 19.617926 | 0.302 |
-| pipr smallest | 589,462 | 9.50% | 21.033219 | 0.281 |
-| zip | 1,271,624 | 20.49% | 0.140534 | 42.111 |
-| gzip | 1,270,419 | 20.47% | 0.122483 | 48.316 |
-| zstd | 1,187,800 | 19.14% | 0.022958 | 257.771 |
-| xz | 812,816 | 13.10% | 1.448106 | 4.087 |
+| pipr fast | 780,937 | 12.58% | 0.357576 | 16.550 |
+| pipr auto | 589,462 | 9.50% | 18.573289 | 0.319 |
+| pipr smallest | 589,462 | 9.50% | 17.318524 | 0.342 |
+| zip | 1,271,624 | 20.49% | 0.139050 | 42.560 |
+| gzip | 1,270,419 | 20.47% | 0.122521 | 48.301 |
+| zstd | 1,187,800 | 19.14% | 0.028831 | 205.266 |
+| xz | 812,816 | 13.10% | 1.802928 | 3.282 |
 
 Tool versions were zip 3.0, Apple gzip 487.60.2, zstd 1.5.7, and xz 5.8.4. `pipr auto` and `pipr smallest` resolved to the same backend on this input and produced byte identical archives. These are local measurements, not guaranteed performance.
 

@@ -19,10 +19,11 @@ connect-src 'self';
 worker-src 'self';
 object-src 'none';
 base-uri 'none';
-form-action 'self'
+form-action 'self';
+frame-ancestors 'none'
 ```
 
-`connect-src 'self'` prevents deliberate third party network calls, but a hostile host controls the same origin. Treat this as a hardening layer, not proof against a compromised server.
+`connect-src 'self'` prevents deliberate third party network calls, but a hostile host controls the same origin. Treat this as a hardening layer, not proof against a compromised server. Browsers ignore `frame-ancestors` when it is delivered in a meta element, so a self hosted deployment should also send the content security policy as an HTTP response header when the host supports headers. GitHub Pages cannot set custom response headers; its pages therefore rely on the other meta directives plus normal browser framing protections rather than a host enforced `frame-ancestors` policy.
 
 ## Requirements
 
@@ -123,6 +124,8 @@ server {
     root /var/www/pipr;
     index index.html;
 
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" always;
+
     location / {
         try_files $uri $uri/ =404;
     }
@@ -144,7 +147,7 @@ Other static servers are acceptable if they preserve exact bytes, serve `.wasm` 
 
 ## Service worker behavior and updates
 
-`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v7`.
+`sw.js` caches only the eleven explicit application files for offline use. It uses network first behavior when online, does not treat query strings as matching executable files, and falls back to exact cached assets when the network fails. The cache name is currently `pipr-extractor-v8`.
 
 When deploying an update:
 
