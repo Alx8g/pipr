@@ -19,6 +19,11 @@ export function formatPercent(value) {
 
 export function compressionLine(rawBytes, archiveBytes) {
   if (!Number.isFinite(rawBytes) || !Number.isFinite(archiveBytes) || rawBytes <= 0 || archiveBytes >= rawBytes) return '';
+  const ratio = rawBytes / archiveBytes;
+  if (ratio >= 100) {
+    const rounded = ratio >= 1000 ? Math.round(ratio).toLocaleString('en-US') : formatPercent(ratio);
+    return `${formatBytes(rawBytes)} original, ${formatBytes(archiveBytes)} archive, ${rounded}x smaller`;
+  }
   const change = ((rawBytes - archiveBytes) / rawBytes) * 100;
   const percent = change < 0.1 ? '<0.1' : formatPercent(change);
   return `${formatBytes(rawBytes)} original, ${formatBytes(archiveBytes)} archive, ${percent}% smaller`;
