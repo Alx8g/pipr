@@ -186,6 +186,13 @@ throwsCode(() => validateMetadata({
     () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
     /limited to 128 MB/i,
   );
+  assert.throws(
+    () => planCreateFiles([
+      { path: 'folder', size: 1 },
+      { path: 'folder/a.txt', size: 1 },
+    ]),
+    /file and folder use the same archive path/i,
+  );
   assert.ok(recipientNote(false).includes('zero install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
 }

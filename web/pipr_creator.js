@@ -186,8 +186,12 @@ export function planCreateFiles(inputFiles) {
   const directories = [];
   if (solid) {
     const seenDirectories = new Set();
+    const filePaths = new Set(files.map((file) => file.archivePath));
     for (const file of files) {
       for (const directory of parentDirectories(file.archivePath)) {
+        if (filePaths.has(directory)) {
+          throw createError(`A file and folder use the same archive path: ${directory}`, 'create-input');
+        }
         if (!seenDirectories.has(directory)) seenDirectories.add(directory);
       }
     }
