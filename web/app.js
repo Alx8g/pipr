@@ -831,6 +831,22 @@ function createStandaloneView(item) {
   return root;
 }
 
+function creatorFileKey(file) {
+  return [file.webkitRelativePath || '', file.name, file.size || 0, file.lastModified || 0].join('\u0000');
+}
+
+function mergeCreatorFiles(existingFiles, addedFiles) {
+  const merged = [...existingFiles];
+  const seen = new Set(existingFiles.map(creatorFileKey));
+  for (const file of addedFiles) {
+    const key = creatorFileKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(file);
+  }
+  return merged;
+}
+
 function openStandaloneCreator(files = []) {
   let item = standaloneCreateId ? items.get(standaloneCreateId) : null;
   if (!item) {
@@ -848,7 +864,7 @@ function openStandaloneCreator(files = []) {
     archiveList.prepend(createStandaloneView(item));
   }
   if (files.length && item.creator.status !== 'working') {
-    item.creator.files = files;
+    item.creator.files = mergeCreatorFiles(item.creator.files, files);
     item.creator.status = 'idle';
     item.creator.error = '';
     item.creator.shareStatus = '';
