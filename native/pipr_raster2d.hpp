@@ -1030,7 +1030,7 @@ public:
             }
 #else
             for (size_t i = 0; i < p.f.size(); ++i) {
-                f.w[i] = std::clamp(f.w[i] + (mu * err / den) * (double)p.f[i], -8.0, 8.0);
+                f.w[i] = std::clamp(f.w[i] + (muerr / den) * (double)p.f[i], -8.0, 8.0);
             }
 #endif
         }

@@ -1,7 +1,6 @@
 // pipr_hutter.hpp -- "hutter" mode engine: parallel-lane lean context mixing.
 //
-// Goal: the best ratio reachable on large text inputs (enwik9) at a wall-clock
-// budget of about 50 s for 1 GB on an 8-core machine, i.e. ~2.5 MB/s per core.
+// Goal: high compression on large text inputs with parallel lanes.
 //
 // Layout of a lane model (one per contiguous input segment, one thread each):
 //   - bit-history states in nibble-grouped slots: order 0/1/2 direct tables,
@@ -1253,9 +1252,9 @@ inline bool compress(const uint8_t *in, size_t n, const Options &opt, std::vecto
 }
 
 // Decoder resource policy.  The BWT/BCM backend can encode very long constant
-// runs in almost constant space (measured above 1.3 million:1 at 512 MiB), so
-// its ratio ceiling is necessarily high; CM lanes are much tighter.  The
-// absolute ceiling matches the encoder's BWT input limit instead of the old
+// runs in almost constant space, so its ratio ceiling is necessarily high;
+// CM lanes are much tighter.  The absolute ceiling matches the encoder's
+// BWT input limit instead of the old
 // attacker-controlled 1 TiB upper bound.
 #ifndef H50_DECODE_EXPANSION_BWT
 #define H50_DECODE_EXPANSION_BWT (1u << 22)

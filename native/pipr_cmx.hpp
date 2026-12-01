@@ -782,7 +782,7 @@ private:
     std::vector<wt_t> w_;
     int sel_[NMIX] = {};
     int sel0_hi_ = 0, sel1_hi_ = 0, sel2_hi_ = 0;
-    [[maybe_unused]] int sel3_hi_ = 0;
+    int sel3_hi_ = 0;
 #if CMX_LRD
     std::vector<uint8_t> wn_;
 #endif

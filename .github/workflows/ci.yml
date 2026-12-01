@@ -37,13 +37,7 @@ jobs:
         if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip zstd xz-utils
-
-      - name: Install macOS test tools
-        if: matrix.kind == 'macos'
-        run: |
-          command -v zstd >/dev/null 2>&1 || brew install zstd
-          command -v xz >/dev/null 2>&1 || brew install xz
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip
 
       - name: Run macOS integration suite
         if: matrix.kind == 'macos'

@@ -1,11 +1,9 @@
-// pipr v2 -- unified zero-dependency lossless archiver.
+// pipr v2: unified lossless archiver.
 //
-// One binary wraps the fast NCTR-Deflate/LZP engine (exp_lzpfinal.cpp), the
-// deep NCTR-X/context-mixing engine (exp_fusion.cpp), reversible content
-// filters, and solid multi-file directory archives in the self-describing
-// PPR2 container.  The implementation is deliberately library-first: the two
-// engine sources are included directly with PIPR_EMBEDDED_LIB so future engine
-// improvements are inherited immediately without source duplication.
+// One binary wraps the fast LZP engine, the Fusion context mixing engines,
+// reversible content filters, and solid multi-file directory archives in the
+// self-describing PPR2 container. Codec implementations are included directly
+// so the native CLI and WebAssembly decoder use the same bitstream logic.
 //
 // PPR2 header (all multi-byte integers little-endian):
 //   0   4   magic "PPR2"
@@ -59,10 +57,9 @@
 #endif
 #include "pipr_crypt.hpp"
 
-#define PIPR_EMBEDDED_LIB 1
-#include "exp_fusion.cpp"
-#include "exp_lzpfinal.cpp"
-#include "exp_fastcm.cpp"
+#include "pipr_fusion.hpp"
+#include "pipr_lzp.hpp"
+#include "pipr_fastcm.hpp"
 #include "pipr_pcm.hpp"
 #include "pipr_hutter.hpp"
 #include "pipr_lcm.hpp"
@@ -1761,15 +1758,11 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
         }
     }
 
-    // Learned-dictionary text transform (pipr_wrt.hpp) in front of the fast
-    // backend. It bypasses itself on non-text; when it does transform, it is kept
-    // only if the backend output is smaller than without it.
-    // Measured: it loses on turbo (enwik10m 2,414,959 -> 2,494,782) and on fast
-    // inputs that fit one BWT block (enwik10m, lean1m), so only large fast inputs try it.
+    // Learned-dictionary text transform (pipr_wrt.hpp) in front of large fast
+    // and pcm inputs, where the dictionary cost can be amortized.  It bypasses
+    // itself on non-text; the selection policy below decides whether the
+    // transformed archive needs a full comparison against the unfiltered result.
     stt.mark("enc-filters");
-    // pcm: the transform cuts CM work by the symbol count (enwik8 -39%) and bytes
-    // (enwik8 8 lanes wide 20,684,600 -> 20,341,550), so it is kept without a second raw pass.
-    // On 1 MB files at 8 lanes it loses (enwik1m 250,195 -> 255,675), hence the 16 MB floor.
     const bool wrt_try = (mode == Mode::Fast && raw.size() >= 16u * 1024u * 1024u) ||
                          (mode == Mode::Pcm && raw.size() >= 16u * 1024u * 1024u);
     if (!split_store_lane && enable_filters && !solid && !use_filters && wrt_try) {
@@ -1825,9 +1818,9 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
                 return false;
             }
             stt.mark("enc-wrt-backend");
-            // Cheap gate for inputs below the trial size: when the transform removes
-            // more than a quarter of the symbols the input is word-dominated text and
-            // the transformed encode wins (enwik8 -4%); skip the raw comparison encode.
+            // Cheap gate for inputs below the trial size: when the transform
+            // removes more than a quarter of the symbols, treat the input as
+            // word-dominated text and skip the raw comparison encode.
             if (!have_encoded && (mode == Mode::Pcm || wbuf.size() < raw.size() / 4u * 3u)) skip_raw_trial = true;
             if (skip_raw_trial) {
                 engine_input = std::move(wbuf);
@@ -1970,21 +1963,12 @@ inline void usage(const char *argv0) {
         "\n"
         "Compression modes:\n"
         "  -1, --mode fast       fast engine: minimum latency (default)\n"
-        "      --mode auto        automatic expert routing\n"
+        "      --mode auto        automatic routing\n"
         "      --mode smallest    maximum practical compression\n"
-        "  -2, --mode balanced   NCTR-X + deep context-mixing engine\n"
-        "  -3/-7/-8, --mode ultra  high-ratio fusion + online deep-LSTM neural lanes\n"
-        "  -9, --mode max        maximum fusion + HybridSparseLstmX neural lanes\n"
-        "  -4, --mode turbo      warm-seeded lean CM + structured fast paths\n"
-        "  -5, --mode pcm        parallel lean CM: warm-started lanes, one thread each\n"
-        "  -6, --mode hutter     word transform + 8 parallel context-mixing lanes (large text)\n"
-        "      --mode swift      lockstep context mixing: one shared model, 8 parallel lanes\n"
-        "      --mode cmx        compact symmetric CM (balanced pipeline, far fewer instructions)\n"
         "\n"
         "Options:\n"
         "  -T, --threads N       worker threads (default: auto, 1T under 1.5 MiB, max 8T)\n"
         "      --no-filter       disable reversible executable/media/base64 filters\n"
-        "      --neural          legacy accepted flag (ultra/max enable neural automatically)\n"
         "  -c, --stdout          write archive/output bytes to stdout (same as output '-')\n"
         "  -f, --force           overwrite an existing regular output file (never a symlink)\n"
         "      --unique          choose a non-conflicting default extraction output name\n"
@@ -2017,6 +2001,8 @@ inline bool parse_common_option(int &i, int argc, char **argv, CliOptions &opt,
         }
         return argv[++i];
     };
+    // Research backends remain accepted for regression fixtures and existing
+    // scripts, while the product help advertises only fast, auto, and smallest.
     if (a == "-1" || a == "--fast") opt.mode = Mode::Fast;
     else if (a == "--auto" || a == "--automatic") opt.mode = Mode::Auto;
     else if (a == "--smallest" || a == "--small" || a == "--best") opt.mode = Mode::Smallest;

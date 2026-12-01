@@ -3462,8 +3462,8 @@ private:
 // ---------------------------------------------------------------------------
 // W10-6 sparse/Delta-rule associative memory + online LSTM hybrid.
 //
-// This namespace is a production adaptation of the zero-prior HybridSparseLstmX
-// prototype.  Unlike the research driver, prediction and target training are
+// This namespace adapts the zero-prior HybridSparseLstmX design for pipr.
+// Unlike the research driver, prediction and target training are
 // split at the byte boundary: begin_byte() publishes three exact 256-way causal
 // distributions (sparse-only, dense-LSTM-only, and their additive-logit hybrid),
 // while train_byte() applies the online sparse update and records the BPTT

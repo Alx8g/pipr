@@ -1,8 +1,6 @@
-// exp_lzpfinal — high-order PPMd lossless compressor with general RLE blocks
-// Self-contained C++20, bit-exact symmetric encode/decode, zero external priors.
-// The embedded PPMdI core is derived from Igor Pavlov's and Dmitry Shkarin's
-// public-domain PPMd8 implementation; integration, framing, threading, RLE
-// method selection, and fallback storage are original to this experiment.
+// Fast LZP/NCTR codec used by pipr fast backend.
+// Includes symmetric block encoding and decoding, reversible transforms, RLE
+// handling, PPMd integration, threading, and fallback storage.
 
 
 #include <cstdint>
@@ -13,7 +11,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <fstream>
 #include <string>
 #include <thread>
 #include <memory>
@@ -5499,10 +5496,9 @@ static inline int qrecord_bit_node(int bitpos, int prefix) noexcept {
 
 static inline void qrecord_mix_encode(FastRangeEnc &enc, uint16_t &full, uint16_t &cls,
                                       unsigned bit) {
-    // Equal-weighted exact-previous-byte and quantized-previous-byte contexts
-    // gave the best measured sao1m tradeoff (2:3 full:class), with both adap-
-    // tations at shift 4.  The mixture is fixed and deterministic, so decode
-    // needs no side information.
+    // Exact-previous-byte and quantized-previous-byte contexts use a fixed
+    // 2:3 full:class mixture, with both adaptations at shift 4.  The mixture
+    // is deterministic, so decode needs no side information.
     const uint32_t pm = ((uint32_t)full * 2 + (uint32_t)cls * 3) / 5;
     enc.encode_bit_p(pm, bit);
     fast_adapt_bit(full, bit, 4);
@@ -6283,8 +6279,7 @@ static bool zip_build_nctr_streams(const uint8_t *in, uint32_t len, NctrStreamSe
 
 // Order-0/order-1 mixed adaptive bitwise byte coder.  This is deliberately
 // small and deterministic: each bit tree probability adapts with shift 4 and
-// the two context orders are averaged.  It is much faster than PPMd on small
-// categorical streams while staying within a percent of their compressed cost.
+// the two context orders are averaged.
 static void nctr_abit_encode(const uint8_t *in, size_t len, std::vector<uint8_t> &out) {
     constexpr int SHIFT = 4;
     std::vector<uint16_t> p0(256, 2048);
@@ -6470,8 +6465,7 @@ static bool nctr_abit3_decode(const uint8_t *in, size_t in_len, uint8_t *out, si
 // LZ compression of the DEFLATE literal byte stream with entropy-coded
 // residual literals.  The parse catches cross-member repeated text that the
 // literal-only byte stream still contains; the residuals are then bit-coded
-// instead of stored raw.  This is both smaller and several times faster than
-// a whole-stream PPMd pass for this lane.
+// instead of stored raw.
 static std::vector<uint8_t> nctr_lzbit_compress(const std::vector<uint8_t> &raw) {
     if (raw.empty() || raw.size() > 0xffffffffu) return {};
     const uint32_t len = (uint32_t)raw.size();
@@ -7986,8 +7980,8 @@ static inline uint64_t fast_bwt_block_size_cfg() {
     static const uint64_t v = []() -> uint64_t {
         const char *e = std::getenv("PIPR_BWT_BLOCK_MB");
         if (e && *e) return std::clamp<uint64_t>((uint64_t)std::atoll(e) << 20, 1ull << 20, 2000ull << 20);
-        // One BWT block up to 1 GiB (was 64 MiB).  Measured, 8 threads:
-        // enwik9 185,730,506 -> 162,479,312 B (WRT output is one 633 MB block).
+        // One BWT block up to 1 GiB keeps large transformed streams in one
+        // history while leaving memory headroom for parallel workers.
         return 1024ull << 20;
     }();
     return v;
@@ -8548,42 +8542,6 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     return result;
 }
 
-#ifndef PIPR_EMBEDDED_LIB
-static int run_compress(const std::string &inpath, const std::string &outpath,
-                        int threads, uint64_t block_size, uint64_t max_bytes) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    uint64_t fsize = (uint64_t)fin.tellg();
-    if (max_bytes > 0 && max_bytes < fsize) fsize = max_bytes;
-    fin.seekg(0);
-    std::vector<uint8_t> data((size_t)fsize);
-    if (fsize > 0) fin.read((char *)data.data(), (std::streamsize)fsize);
-    fin.close();
-
-    CompressResult result = compress_buffer(data.data(), data.size(), threads, block_size);
-    if (!result.ok) {
-        std::fprintf(stderr, "compression failed: %s\n", result.error.c_str());
-        return 1;
-    }
-
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!result.archive.empty()) {
-        fout.write((const char *)result.archive.data(), (std::streamsize)result.archive.size());
-    }
-    fout.close();
-
-    std::fprintf(stderr,
-        "COMPRESSED raw=%llu comp=%llu (%.4f bpb, %.2f%%) blocks=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        (unsigned long long)result.raw_size, (unsigned long long)result.compressed_size,
-        result.raw_size ? 8.0 * result.compressed_size / result.raw_size : 0.0,
-        result.raw_size ? 100.0 * result.compressed_size / result.raw_size : 0.0,
-        result.blocks, result.workers, result.total_seconds,
-        result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
-    return 0;
-}
-#endif // PIPR_EMBEDDED_LIB
-
 static constexpr uint64_t LZP_ENTROPY_MAX_EXPANSION_RATIO = 65536;
 
 static inline bool entropy_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
@@ -8610,7 +8568,7 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     g_runtime_threads.store(threads);
     auto t0 = std::chrono::steady_clock::now();
     if (csize < 6 || comp[0] != 'E' || comp[1] != 'Z') {
-        std::fprintf(stderr, "invalid exp_lzpfinal archive\n");
+        std::fprintf(stderr, "invalid LZP archive\n");
         return result;
     }
     if (comp[2] != FORMAT_VERSION) {
@@ -8869,59 +8827,4 @@ inline DecompressResult decompress_buffer(const uint8_t *comp, size_t csize, int
     result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return result;
 }
-
-#ifndef PIPR_EMBEDDED_LIB
-static int run_decompress(const std::string &inpath, const std::string &outpath, int threads) {
-    std::ifstream fin(inpath, std::ios::binary | std::ios::ate);
-    if (!fin) { std::fprintf(stderr, "cannot open %s\n", inpath.c_str()); return 1; }
-    size_t csize = (size_t)fin.tellg();
-    fin.seekg(0);
-    std::vector<uint8_t> comp(csize);
-    if (csize > 0) fin.read((char *)comp.data(), (std::streamsize)csize);
-    fin.close();
-
-    DecompressResult result = decompress_buffer(comp.data(), comp.size(), threads);
-    if (!result.ok) return 1;
-
-    std::ofstream fout(outpath, std::ios::binary);
-    if (!fout) { std::fprintf(stderr, "cannot write %s\n", outpath.c_str()); return 1; }
-    if (!result.data.empty()) fout.write((const char *)result.data.data(), (std::streamsize)result.data.size());
-    fout.close();
-
-    std::fprintf(stderr,
-        "DECOMPRESSED comp=%zu raw=%llu blocks=%u threads=%d time=%.3fs (%.2f MB/s)\n",
-        csize, (unsigned long long)result.raw_size, result.blocks, result.workers,
-        result.total_seconds, result.raw_size / std::max(result.total_seconds, 1e-9) / 1e6);
-    return 0;
-}
-#endif // PIPR_EMBEDDED_LIB
-
 } // namespace pipr_lzp
-
-#ifndef PIPR_EMBEDDED_LIB
-int main(int argc, char **argv) {
-    if (argc < 4) {
-        std::fprintf(stderr, "Usage: %s c|d <in> <out> [--threads N] [--block-mb M] [--max-bytes B]\n", argv[0]);
-        return 1;
-    }
-    std::string mode = argv[1];
-    std::string inpath = argv[2];
-    std::string outpath = argv[3];
-    int threads = (int)std::thread::hardware_concurrency();
-    if (threads < 1) threads = 1;
-    uint64_t block_size = 0;
-    uint64_t max_bytes = 0;
-
-    for (int i = 4; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (a == "--block-mb" && i + 1 < argc) block_size = (uint64_t)std::atoll(argv[++i]) * 1024ULL * 1024ULL;
-        else if (a == "--max-bytes" && i + 1 < argc) max_bytes = (uint64_t)std::atoll(argv[++i]);
-    }
-    if (threads < 1) threads = 1;
-    if (mode == "c") return pipr_lzp::run_compress(inpath, outpath, threads, block_size, max_bytes);
-    if (mode == "d") return pipr_lzp::run_decompress(inpath, outpath, threads);
-    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
-    return 1;
-}
-#endif // PIPR_EMBEDDED_LIB

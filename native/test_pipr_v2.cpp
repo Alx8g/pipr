@@ -1,7 +1,7 @@
-// test_pipr_v2.cpp -- end-to-end integration, security, and benchmark suite
-// for the unified pipr v2 product binary.  The harness itself uses only the
-// C++ standard library/POSIX plus the system archiver CLIs used as benchmark
-// baselines.  It is intentionally run outside the repository tree:
+// test_pipr_v2.cpp -- end-to-end integration and security suite for the
+// unified pipr v2 product binary.  The harness itself uses only the C++
+// standard library/POSIX plus zip and unzip for archive interoperability.
+// It is intentionally run outside the repository tree:
 //   test_pipr_v2 <pipr-binary> <repo-root> <inputs-dir> <test-root>
 
 #include <algorithm>
@@ -928,14 +928,6 @@ static bool make_edge_tree(const fs::path &root) {
     return true;
 }
 
-struct StandardRow {
-    std::string input;
-    std::string mode;
-    uint64_t raw = 0;
-    uint64_t compressed = 0;
-    double compress_seconds = 0.0;
-};
-
 // ===========================================================================
 // PPR2 v3 security-regression fixtures.
 //
@@ -953,7 +945,7 @@ static std::vector<uint8_t> read_bytes_ok(const fs::path &path) {
     return out;
 }
 
-// EZ backend stored-block framing for a single block (see exp_lzpfinal.cpp):
+// EZ backend stored-block framing for a single block (see pipr_lzp.hpp):
 //   'E','Z', version(4), flags(0), uvar raw_size, uvar nblocks(1),
 //   uvar comp_len(raw_size), method STORE(1), then verbatim bytes.
 static std::vector<uint8_t> ez_stored_frame(const std::vector<uint8_t> &raw) {
@@ -1907,7 +1899,8 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
         const std::vector<uint8_t> stream = build_hostile_psld({solid_file("f", 1, crc_x)}, {'x'}, 1);
         const fs::path base = dir / "dstdefense";
         fs::create_directories(base / "real");
-        ::symlink((base / "real").c_str(), (base / "linkdest").c_str());
+        expect(::symlink((base / "real").c_str(), (base / "linkdest").c_str()) == 0,
+               "extract-destination-link-fixture-created");
         pipr_solid::ExtractResult ex1 = pipr_solid::extract_stream(stream.data(), stream.size(), base / "linkdest");
         expect(!ex1.ok && contains(ex1.error, "destination is a symlink") && !fs::exists(base / "real" / "f"),
                "extract-destination-symlink-refused");
@@ -1960,7 +1953,8 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
     {
         const fs::path outdir = dir / "xh_symlink" / "out";
         fs::create_directories(outdir);
-        ::symlink("/tmp", (outdir / "f").c_str());
+        expect(::symlink("/tmp", (outdir / "f").c_str()) == 0,
+               "extract-path-link-fixture-created");
         CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "one.pipr") + " " + shell_quote(outdir));
         struct stat st {};
         expect(d.rc != 0 && contains(d.output, "symlink") &&
@@ -1974,7 +1968,8 @@ static void run_extraction_hardening_security(const fs::path &pipr, const fs::pa
         const fs::path base = dir / "xh_parentlink";
         fs::create_directories(base / "real");
         fs::create_directories(base / "out");
-        ::symlink((base / "real").c_str(), (base / "out" / "sub").c_str());
+        expect(::symlink((base / "real").c_str(), (base / "out" / "sub").c_str()) == 0,
+               "extract-parent-link-fixture-created");
         const std::vector<uint8_t> stream = build_hostile_psld({solid_file("sub/f", 1, crc_x)}, {'x'}, 1);
         write_bytes(dir / "sublink.pipr", wrap_v3_ez_stored(stream, "subarc", true));
         CmdResult d = run_pipr(pipr, "d -q -f " + shell_quote(dir / "sublink.pipr") + " " + shell_quote(base / "out"));
@@ -2776,7 +2771,7 @@ int main(int argc, char **argv) {
 
     // Targeted-run fast path: PIPR_TEST_ONLY=security runs only the v3
     // container/extraction security regression suites (plus the unit tests
-    // above) so hardening iterations do not pay for the benchmark suite.
+    // above) so hardening iterations do not pay for the full suite.
     // Unset or empty means the full suite.
     if (const char *only = std::getenv("PIPR_TEST_ONLY")) {
         if (std::string(only) == "security") {
@@ -3107,7 +3102,8 @@ int main(int argc, char **argv) {
     write_text(victim_c, victim_text);
     const fs::path link_c = cli / "compress-output-link";
     ::unlink(link_c.c_str());
-    ::symlink(victim_c.filename().c_str(), link_c.c_str());
+    expect(::symlink(victim_c.filename().c_str(), link_c.c_str()) == 0,
+           "cli-compress-link-fixture-created");
     CmdResult symlink_c = run_pipr(pipr, "c --mode fast -f " + shell_quote(pipe_in) + " " + shell_quote(link_c));
     std::string victim_after_c;
     expect(symlink_c.rc != 0 && contains(symlink_c.output, "symlink") &&
@@ -3118,7 +3114,8 @@ int main(int argc, char **argv) {
     write_text(victim_d, victim_text);
     const fs::path link_d = cli / "decode-output-link";
     ::unlink(link_d.c_str());
-    ::symlink(victim_d.filename().c_str(), link_d.c_str());
+    expect(::symlink(victim_d.filename().c_str(), link_d.c_str()) == 0,
+           "cli-decode-link-fixture-created");
     CmdResult symlink_d = run_pipr(pipr, "d -f " + shell_quote(overwrite_arc) + " " + shell_quote(link_d));
     std::string victim_after_d;
     expect(symlink_d.rc != 0 && contains(symlink_d.output, "symlink") &&
@@ -3337,23 +3334,19 @@ int main(int argc, char **argv) {
         expect(zdamage.rc != 0 && !fs::exists(root / "zip_damage_dst"), "zip-import-rejects-damaged-archive");
     }
 
-    // Mach-O executable filter proof: filtered archive must be smaller and bit-exact.
+    // Executable filter proof: filtered archive must be smaller and bit-exact.
     {
-        fs::path macho = "/Users/alex/pipr/native/exp_fusion";
-        if (!fs::exists(macho)) macho = pipr;
-        const fs::path dir = root / "macho";
+        const fs::path executable = pipr;
+        const fs::path dir = root / "executable_filter";
         fs::create_directories(dir);
         const fs::path with = dir / "with.pipr";
         const fs::path without = dir / "without.pipr";
-        const fs::path out = dir / "macho.out";
-        CmdResult cf = run_pipr(pipr, "c --mode fast " + shell_quote(macho) + " " + shell_quote(with));
-        CmdResult cn = run_pipr(pipr, "c --mode fast --no-filter " + shell_quote(macho) + " " + shell_quote(without));
+        const fs::path out = dir / "executable.out";
+        CmdResult cf = run_pipr(pipr, "c --mode fast " + shell_quote(executable) + " " + shell_quote(with));
+        CmdResult cn = run_pipr(pipr, "c --mode fast --no-filter " + shell_quote(executable) + " " + shell_quote(without));
         CmdResult d = run_pipr(pipr, "d " + shell_quote(with) + " " + shell_quote(out));
-        expect(cf.rc == 0 && cn.rc == 0 && d.rc == 0 && compare_files(macho, out), "macho-roundtrip");
-        expect(path_size(with) < path_size(without), "macho-filter-shrinks-archive");
-        std::printf("INFO macho filtered=%llu unfiltered=%llu saving=%lld bytes\n",
-                    (unsigned long long)path_size(with), (unsigned long long)path_size(without),
-                    (long long)path_size(without) - (long long)path_size(with));
+        expect(cf.rc == 0 && cn.rc == 0 && d.rc == 0 && compare_files(executable, out), "executable-roundtrip");
+        expect(path_size(with) < path_size(without), "executable-filter-shrinks-archive");
     }
 
     // Solid archive edge tree: empty file, one byte, empty dirs, spaces,
@@ -3395,7 +3388,8 @@ int main(int argc, char **argv) {
     {
         const fs::path link = root / "broken-link";
         ::unlink(link.c_str());
-        ::symlink("missing-target", link.c_str());
+        expect(::symlink("missing-target", link.c_str()) == 0,
+               "broken-link-fixture-created");
         CmdResult c = run_pipr(pipr, "c --mode fast " + shell_quote(link) + " " + shell_quote(root / "link.pipr"));
         expect(c.rc != 0 && contains(c.output, "symlink"), "symlink-input-rejected");
     }
@@ -3490,7 +3484,6 @@ int main(int argc, char **argv) {
     const std::vector<std::string> standard_names = {
         "lean1m.bin", "mozilla1m.bin", "xray1m.bin", "enwik1m.bin", "random64k.bin", "zeros1m.bin"
     };
-    std::vector<StandardRow> rows;
     const fs::path standard_dir = root / "standard";
     fs::create_directories(standard_dir);
     for (const std::string mode : {"fast", "balanced", "turbo", "hutter", "swift"}) {
@@ -3511,23 +3504,8 @@ int main(int argc, char **argv) {
             const bool backend_ok = contains(l.output, "backend=" + mode) ||
                                     (mode == "swift" && contains(l.output, "backend=fast"));
             expect(l.rc == 0 && backend_ok, "standard-list-" + mode + "-" + name);
-            rows.push_back({name, mode, exists ? path_size(in) : 0, path_size(arc), c.seconds});
         }
     }
-    {
-        std::ofstream csv(root / "standard_results.csv");
-        csv << "input,mode,raw,compressed,ratio_percent,bpb,compress_wall_seconds\n";
-        for (const StandardRow &r : rows) {
-            const double ratio = r.raw ? 100.0 * (double)r.compressed / (double)r.raw : 0.0;
-            const double bpb = r.raw ? 8.0 * (double)r.compressed / (double)r.raw : 0.0;
-            csv << r.input << ',' << r.mode << ',' << r.raw << ',' << r.compressed << ','
-                << ratio << ',' << bpb << ',' << r.compress_seconds << "\n";
-            std::printf("INFO standard %s %-8s raw=%llu comp=%llu ratio=%.2f%% bpb=%.4f\n",
-                        r.input.c_str(), r.mode.c_str(), (unsigned long long)r.raw,
-                        (unsigned long long)r.compressed, ratio, bpb);
-        }
-    }
-
     // Corruption and truncation: checksums or strict framing must reject before output.
     {
         const fs::path rand_in = root / "random4k.bin";
@@ -3683,27 +3661,17 @@ int main(int argc, char **argv) {
     // coverage (golden vectors, hostile manifests, hostile ZIPs, fuzz).
     run_security_regression_suites(pipr, root);
 
-    // Real-world solid repository-source benchmark versus tar+zstd/xz/zip.
+    // Repository-source solid archive correctness and metadata coverage.
     const fs::path repo_src = root / "repo_src";
     copy_repo_sources(repo, repo_src);
-    expect(fs::exists(repo_src / "native" / "pipr_v2.cpp") || fs::exists(repo_src / "native" / "exp_fusion.cpp"),
+    expect(fs::exists(repo_src / "native" / "pipr_v2.cpp") && fs::exists(repo_src / "native" / "pipr_fusion.hpp"),
            "repo-source-fixture-created");
     {
-        const fs::path tar = root / "repo.tar";
-        const fs::path zst = root / "repo.tar.zst";
-        const fs::path xz = root / "repo.tar.xz";
-        const fs::path zip = root / "repo.zip";
-        CmdResult tar_r = run_cmd("tar -cf " + shell_quote(tar) + " -C " + shell_quote(repo_src) + " .");
-        CmdResult zst_r = run_cmd("zstd -19 -q -f " + shell_quote(tar) + " -o " + shell_quote(zst));
-        CmdResult xz_r = run_cmd("xz -9e -c " + shell_quote(tar) + " > " + shell_quote(xz));
-        CmdResult zip_r = run_cmd("(cd " + shell_quote(repo_src) + " && zip -9 -q -r " + shell_quote(zip) + " .)");
-        expect(tar_r.rc == 0 && zst_r.rc == 0 && xz_r.rc == 0 && zip_r.rc == 0, "benchmark-baselines-created");
-
         const fs::path fast_arc = root / "repo.fast.pipr";
         const fs::path bal_arc = root / "repo.balanced.pipr";
         CmdResult fast_c = run_pipr(pipr, "c --mode fast " + shell_quote(repo_src) + " " + shell_quote(fast_arc));
         CmdResult bal_c = run_pipr(pipr, "c --mode balanced " + shell_quote(repo_src) + " " + shell_quote(bal_arc));
-        expect(fast_c.rc == 0 && bal_c.rc == 0, "benchmark-pipr-archives-created");
+        expect(fast_c.rc == 0 && bal_c.rc == 0, "repo-solid-archives-created");
 
         const fs::path fast_dst = root / "repo_fast_dst";
         const fs::path bal_dst = root / "repo_bal_dst";
@@ -3713,34 +3681,19 @@ int main(int argc, char **argv) {
         CmdResult diff_bal = run_cmd("diff -rq " + shell_quote(repo_src) + " " + shell_quote(bal_dst));
         std::string meta_detail;
         const bool meta_ok = compare_tree_metadata(repo_src, bal_dst, meta_detail);
-        expect(fast_d.rc == 0 && bal_d.rc == 0, "benchmark-pipr-extracts");
-        expect(diff_fast.rc == 0, "benchmark-fast-diff-rq");
-        expect(diff_bal.rc == 0, "benchmark-balanced-diff-rq");
-        expect(meta_ok, "benchmark-balanced-mode-mtime" + (meta_ok ? "" : (":" + meta_detail)));
+        expect(fast_d.rc == 0 && bal_d.rc == 0, "repo-solid-extracts");
+        expect(diff_fast.rc == 0, "repo-solid-fast-diff-rq");
+        expect(diff_bal.rc == 0, "repo-solid-balanced-diff-rq");
+        expect(meta_ok, "repo-solid-balanced-mode-mtime" + (meta_ok ? "" : (":" + meta_detail)));
 
         CmdResult fast_t = run_pipr(pipr, "t " + shell_quote(fast_arc));
         CmdResult bal_t = run_pipr(pipr, "t " + shell_quote(bal_arc));
         CmdResult fast_l = run_pipr(pipr, "l " + shell_quote(fast_arc));
         CmdResult bal_l = run_pipr(pipr, "l " + shell_quote(bal_arc));
-        expect(fast_t.rc == 0 && bal_t.rc == 0, "benchmark-pipr-test-pass");
-        expect(fast_l.rc == 0 && bal_l.rc == 0 && contains(bal_l.output, "exp_fusion.cpp"),
-               "benchmark-pipr-list-pass");
+        expect(fast_t.rc == 0 && bal_t.rc == 0, "repo-solid-test-pass");
+        expect(fast_l.rc == 0 && bal_l.rc == 0 && contains(bal_l.output, "pipr_fusion.hpp"),
+               "repo-solid-list-pass");
 
-        const uint64_t zst_sz = path_size(zst);
-        const uint64_t xz_sz = path_size(xz);
-        const uint64_t zip_sz = path_size(zip);
-        const uint64_t fast_sz = path_size(fast_arc);
-        const uint64_t bal_sz = path_size(bal_arc);
-        std::ofstream csv(root / "solid_benchmark.csv");
-        csv << "tool,bytes,wall_seconds\n";
-        csv << "tar+zstd-19," << zst_sz << ',' << zst_r.seconds << "\n";
-        csv << "tar+xz-9e," << xz_sz << ',' << xz_r.seconds << "\n";
-        csv << "zip-9," << zip_sz << ',' << zip_r.seconds << "\n";
-        csv << "pipr-fast," << fast_sz << ',' << fast_c.seconds << "\n";
-        csv << "pipr-balanced," << bal_sz << ',' << bal_c.seconds << "\n";
-        std::printf("INFO benchmark tar+zstd-19=%llu tar+xz-9e=%llu zip-9=%llu pipr-fast=%llu pipr-balanced=%llu\n",
-                    (unsigned long long)zst_sz, (unsigned long long)xz_sz, (unsigned long long)zip_sz,
-                    (unsigned long long)fast_sz, (unsigned long long)bal_sz);
     }
 
     std::printf("SUMMARY pass=%d fail=%d root=%s\n", g_pass, g_fail, root.c_str());

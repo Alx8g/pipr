@@ -32,10 +32,10 @@ macOS command line builds require Xcode; app builds also require Pillow. Linux b
 sudo apt-get install libarchive-dev zlib1g-dev
 ```
 
-The native integration suite also uses the `zip`, `unzip`, `zstd`, and `xz` command line tools:
+The native integration suite also uses the `zip` and `unzip` command line tools:
 
 ```sh
-sudo apt-get install zip unzip zstd xz-utils
+sudo apt-get install zip unzip
 ```
 
 Clone:

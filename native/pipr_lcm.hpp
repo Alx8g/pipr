@@ -1026,6 +1026,7 @@ struct Lane {
         }
         if (mlen && !readable(mptr)) { mlen = 0; fwlen = 0; }
     }
+#if LCM_MM2
     void match2_update(uint8_t c) {
         if (mlen2) {
             if (buf[mptr2] == c) { if (mlen2 < 65535) ++mlen2; ++mptr2; }
@@ -1047,6 +1048,7 @@ struct Lane {
         }
         if (mlen2 && !readable(mptr2)) mlen2 = 0;
     }
+#endif
 
     // Adaptive confirmed-match gate.  The probability is lane-private state,
     // updated only when a match is long enough to be eligible, so encoder and
@@ -1474,12 +1476,14 @@ struct Lane {
             return;
         }
         fetch(nk);
+#if defined(__clang__)
 #pragma clang loop unroll(full)
+#endif
         for (int bp = 0, j = 1; bp < 4; ++bp) {
             j = (j << 1) | code_bit(bp, j);
             if constexpr (!Coder::kKnowsInput) {
                 if (bp == 2 && direct) {
-                    // decoder (L == 1 only: measured slower at L = 8): c0 = 1abc, so the low nibble is abc0 or abc1;
+                    // decoder (L == 1 only): c0 = 1abc, so the low nibble is abc0 or abc1;
                     // prefetch both candidates' buckets one bit ahead
                     NKeys kq;
                     make_keys(*sh, pnshift, h, 16u + ((c0 & 7) << 1), kq);
@@ -1492,7 +1496,9 @@ struct Lane {
         if constexpr (!Coder::kKnowsInput) make_keys(*sh, pnshift, h, 16u + (c0 & 15), k1);
         fetch(k1);
         // decoder: hashes and keys of both next-byte candidates (made at bit 7)
+#if defined(__clang__)
 #pragma clang loop unroll(full)
+#endif
         for (int bp = 4, j = 1; bp < 8; ++bp) {
             j = (j << 1) | code_bit(bp, j);
             if constexpr (!Coder::kKnowsInput) {
@@ -1675,7 +1681,7 @@ static void sync_apm(APM &M, std::vector<uint32_t> &stamp, uint32_t gen, int whi
 #if LCM_SMSYNC
 // Order-0 / match-state-map sync at a commit (one thread): replay every
 // lane's recorded slot updates onto the master in lane order, then give every
-// lane the master copy.  Off by default: lane-local maps measured better.
+// lane the master copy.  Off by default so lanes keep local adaptation state.
 static void sync_slots(uint16_t *master, Lane *const *lanes, int L) {
     for (int l = 0; l < L; ++l)
         for (uint16_t r : lanes[l]->srec) master[r & 511] = upd_slot(master[r & 511], r >> 15);
@@ -1776,7 +1782,7 @@ struct Params {
 static int table_bits_for(uint64_t n) {
     int b = 16;
     while (b < 22 && ((uint64_t)1 << b) < n) ++b;
-    // Measured on enwik8 (one lane): 2^24 buckets gave -1.2% vs 2^22.
+    // Large inputs use wider tables to reduce context collisions.
     if (n >= (64ull << 20)) b = LCM_TB_BIG;
     if (n >= (256ull << 20)) b = LCM_TB_HUGE;
     return b;
@@ -2466,9 +2472,9 @@ inline std::vector<uint8_t> compress(const uint8_t *in, size_t n, const Params &
     uint8_t wlenpack[64] = {};
     bool use_wrt = false;
     // Small inputs cannot amortise a learned dictionary through this byte-wise
-    // model; below 4 MiB the raw engine is both smaller and faster.  Above it,
-    // WRT still has to shrink the input by at least 5% after paying its own
-    // dictionary and chunk table.
+    // model.  WRT is considered only at 4 MiB or more, and it still has to
+    // shrink the input by at least 5% after paying its own dictionary and
+    // chunk table.
     if (prm.wrt && n >= (size_t(4) << 20) && text_rich(xin, n)) {
         pipr_wrt::Options wopt = pipr_wrt::backend_options(true);
         wopt.space_join = LCM_WRT_SPACE_JOIN != 0;

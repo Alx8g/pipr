@@ -496,7 +496,7 @@ final class PiprPPR2MetadataView: NSView {
 // Design: view-based, AppKit-native, and metadata-only.  No Electron, no
 // embedded web view, and no privileged helper are involved.  For a production
 // extension this file belongs in a Quick Look Preview Extension target; the
-// extension Info.plist contract is documented in IntegrationNotes.swift.
+// extension contract belongs in the Quick Look extension Info.plist.
 
 final class PiprQuickLookPreviewViewController: NSViewController, QLPreviewingController {
     private var metadataView: PiprPPR2MetadataView? {

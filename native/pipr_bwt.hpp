@@ -1663,10 +1663,9 @@ struct LzpResult {
 constexpr size_t kLzpAhead = 16;
 constexpr size_t kLzpMaxChunks = 16;
 
-// NEGATIVE (measured): 4 MiB chunks lost 1.2 MB of LZP matches on ns_corpus
-// (+1.6% archive) and 8.7 KB on enwik10m, so chunking only starts at 256 MiB,
-// i.e. never for the <= 64 MiB fast-mode BWT blocks; the chunk table stays in
-// the format for very large single blocks.
+// Chunking only starts at 256 MiB so ordinary multi-MiB blocks keep matches
+// across their full history; the chunk table stays in the format for very
+// large single blocks.
 // Counts of 8 or more are rounded down to a multiple of 8 so an 8-thread run
 // has no straggler chunk (a 606 MB block gave 9 chunks: two rounds).
 inline size_t lzp_chunk_count(size_t n) noexcept {
@@ -1777,10 +1776,9 @@ inline bool lzp_encode_chunk(const uint8_t *in, size_t n, uint8_t esc, int min_l
 }
 
 // Cheap deterministic probe for large blocks whose long-match density is
-// effectively zero (notably WRT-transformed enwik8).  Three fixed windows are
-// encoded with the same match length/hash parameters; if even their aggregate
-// savings is below 0.1%, the full scan is skipped.  The probe is deliberately
-// conservative: useful LZP streams measured here save roughly 2-19%.
+// effectively zero.  Three fixed windows are encoded with the same match
+// length/hash parameters; if even their aggregate saving is below 0.1%, the
+// full scan is skipped.  The probe is deliberately conservative.
 inline bool lzp_worth_scanning(const uint8_t *in, size_t n, int min_len, int ht_bits) noexcept {
     if (n < (size_t{16} << 20)) return true;
     constexpr size_t kProbeLen = 256 * 1024;
@@ -2006,31 +2004,25 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
     const uint32_t count = aux_count_for(n, r);
     if (count == 0 || count > kMaxAuxIndexes) return false;
     // Free space after the n-entry suffix array lets libsais use larger
-    // bucket tables in the 32-bit recursion.  Very large free regions are
-    // not needed by the byte-alphabet entry point and cost cache/memory
-    // bandwidth; n/64 (with a small floor) matched n/4 in direct measurements
-    // while allocating hundreds of MiB less on whole-file enwik9 blocks.
+    // bucket tables in the 32-bit recursion.  The n/64 cap avoids allocating
+    // very large free regions that the byte-alphabet entry point does not need.
     const size_t fs_cap = (size_t)std::numeric_limits<int32_t>::max() - n - 1;
     const size_t fs_want = std::max(n / 64, size_t{1} << 20);
     const int32_t fs = (int32_t)std::min({fs_want, n / 4, fs_cap});
     std::unique_ptr<int32_t[]> A(new int32_t[n + (size_t)fs]);
     std::vector<int32_t> I(count, 0);
-    // libsais' in-block parallel induced sorting synchronises every ~200K
-    // suffixes; on a shared, oversubscribed machine it measured 2-6x slower
-    // than one thread (enwik10m 0.26 s at 1T vs 1.41 s at 8T, load ~20).  On a
-    // quiet machine it is about 2x faster at 8 threads (x86 WSL: enwik8 one
-    // 100 MB block 3.19 s -> 1.64 s), which matters now that one block can
-    // be the whole input, so the block's thread budget is used by default.
-    // PIPR_BWT_FWD_T=1 restores the single-threaded sort (same bytes).
+    // libsais' in-block parallel induced sorting synchronises suffix regions,
+    // so oversubscribed machines can make extra workers counterproductive.
+    // Use the block's thread budget by default while keeping an explicit
+    // single-threaded escape hatch.  PIPR_BWT_FWD_T=1 restores the
+    // single-threaded sort (same bytes).
     static const int fwd_cfg = [] {
         const char *e = std::getenv("PIPR_BWT_FWD_T");
         return (e && *e) ? std::atoi(e) : 0;
     }();
     // Default (PIPR_BWT_FWD_T unset): parallel only on blocks of 8 MiB or
-    // more and only while the machine is not oversubscribed.  Under load the
-    // per-region barriers dominate: a 16 MB block took 6.6 s at 8T with load
-    // ~45 on 20 threads versus 0.3 s on the quiet machine.  The BWT is unique,
-    // so the thread choice never changes the bytes.
+    // more and only while the machine is not oversubscribed.  The BWT is
+    // unique, so the thread choice never changes the bytes.
     int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
     if (fwd_cfg <= 0 && fwd_t > 1) {
         if (n < (size_t{8} << 20)) {

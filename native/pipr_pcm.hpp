@@ -10,7 +10,7 @@
 //   byte x match state and by match state x which orders were seen) averaged
 //   in the logistic domain, one order-1 APM, and a 32-bit binary arithmetic
 //   coder.  The wide variant (default) adds order 0, 5, 8 and a word-bigram
-//   context; the lean variant is about 1.4x faster.
+//   context; the lean variant uses the smaller context set.
 //
 // Every lane starts from a copy of one model that was trained (while coding)
 // on a short serial warm-up head, so lanes do not start cold; the decoder
@@ -1374,7 +1374,7 @@ inline bool pcm_text_rich(const U8 *in, size_t n) {
     return good * 5 >= cnt * 4 && letters * 8 >= cnt;
 }
 
-// wide: 12-input context set (best bytes); lean: 8 inputs (about 1.4x faster).
+// wide: 12-input context set; lean: 8 inputs.
 inline std::vector<U8> compress(const U8 *in, size_t n, int lanes, bool wide = PCM_DEFAULT_WIDE, int hbits = 0,
                                 size_t head_bytes = 0, const U8 *wmask = nullptr) {
     if (head_bytes == 0) head_bytes = wide ? PCM_HEAD_WIDE : PCM_HEAD;

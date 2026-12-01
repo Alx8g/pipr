@@ -5,7 +5,7 @@ import AppKit
 // This file deliberately does not know about ContentView, Runner, or any
 // SwiftUI view state.  The app UI installs one small work handler here; the
 // Services/open-url/menu-bar integration only constructs value-type requests.
-// That keeps this prototype compilable without copying or owning UI logic.
+// That keeps this implementation compilable without copying or owning UI logic.
 
 enum PiprIntegrationOperation: String, Equatable {
     case compress
