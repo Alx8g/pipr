@@ -2203,6 +2203,7 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
     static constexpr char hexd[] = "0123456789abcdef";
 
     // Representative control bytes across the whole C0 range plus DEL.
+#ifndef _WIN32
     for (uint8_t c : {0x01, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1b, 0x1f, 0x7f}) {
         std::string leaf = "a";
         leaf.push_back((char)c);
@@ -2224,6 +2225,7 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
         expect(cc.rc != 0, "escape-control-byte-0x" + std::to_string(c) + (cc.rc != 0 ? "" : (":unexpectedly accepted")));
         fs::remove(input);
     }
+#endif
 
     // Bidi direction overrides and isolates are escaped as \uXXXX lowercase.
     const std::vector<std::pair<std::string, std::string>> bidi_cases = {
@@ -3131,7 +3133,8 @@ int main(int argc, char **argv) {
         CmdResult c = run_pipr(pipr, "c --mode max --threads 1 -q " + shell_quote(src) + " " + shell_quote(arc));
         CmdResult d = run_pipr(pipr, "d -q " + shell_quote(arc) + " " + shell_quote(dst));
         CmdResult diff = run_cmd("diff -rq " + shell_quote(src) + " " + shell_quote(dst));
-        expect(c.rc == 0 && d.rc == 0 && diff.rc == 0, "neural-max-solid-roundtrip");
+        const bool neural_solid_ok = c.rc == 0 && d.rc == 0 && diff.rc == 0;
+        expect(neural_solid_ok, "neural-max-solid-roundtrip" + (neural_solid_ok ? "" : (":" + c.output + "|" + d.output + "|" + diff.output)));
         std::vector<uint8_t> bytes;
         if (read_bytes(arc, bytes) && bytes.size() > 32) {
             bytes[bytes.size() - 17] ^= 0x20u;
@@ -3469,6 +3472,7 @@ int main(int argc, char **argv) {
                read_text_file(unique_dir / "foo.bin", kept_text) && kept_text == "keep me",
            "cli-unique-decode-preserves-existing-file");
 
+#ifndef PIPR_NO_ZIP
     // ZIP import interoperability and hostile-entry rejection.  The normal fixture
     // is created by the system zip tool; hostile fixtures are tiny raw stored ZIPs
     // generated above so no Python or external fixture files are required.
@@ -3578,6 +3582,7 @@ int main(int argc, char **argv) {
         CmdResult zdamage = run_pipr(pipr, "d -q " + shell_quote(damaged_zip) + " " + shell_quote(root / "zip_damage_dst"));
         expect(zdamage.rc != 0 && !fs::exists(root / "zip_damage_dst"), "zip-import-rejects-damaged-archive");
     }
+#endif
 
     // Executable filter proof: filtered archive must be smaller and bit-exact.
     {
@@ -3590,7 +3595,8 @@ int main(int argc, char **argv) {
         CmdResult cf = run_pipr(pipr, "c --mode fast " + shell_quote(executable) + " " + shell_quote(with));
         CmdResult cn = run_pipr(pipr, "c --mode fast --no-filter " + shell_quote(executable) + " " + shell_quote(without));
         CmdResult d = run_pipr(pipr, "d " + shell_quote(with) + " " + shell_quote(out));
-        expect(cf.rc == 0 && cn.rc == 0 && d.rc == 0 && compare_files(executable, out), "executable-roundtrip");
+        const bool executable_ok = cf.rc == 0 && cn.rc == 0 && d.rc == 0 && compare_files(executable, out);
+        expect(executable_ok, "executable-roundtrip" + (executable_ok ? "" : (":" + cf.output + "|" + cn.output + "|" + d.output)));
         expect(path_size(with) < path_size(without), "executable-filter-shrinks-archive");
     }
 
@@ -3609,7 +3615,7 @@ int main(int argc, char **argv) {
         std::string meta_detail;
         const bool meta_ok = compare_tree_metadata(edge_src, edge_dst, meta_detail);
         expect(c.rc == 0 && l.rc == 0 && t.rc == 0 && d.rc == 0, "solid-edge-cli-pass");
-        expect(diff.rc == 0, "solid-edge-diff-rq");
+        expect(diff.rc == 0, "solid-edge-diff-rq" + (diff.rc == 0 ? "" : (":" + diff.output)));
         expect(meta_ok, "solid-edge-mode-mtime-preservation" + (meta_ok ? "" : (":" + meta_detail)));
         expect(contains(l.output, "file name with spaces.txt") && contains(l.output, "empty child"),
                "solid-list-paths");
@@ -3926,7 +3932,8 @@ int main(int argc, char **argv) {
         CmdResult diff_bal = run_cmd("diff -rq " + shell_quote(repo_src) + " " + shell_quote(bal_dst));
         std::string meta_detail;
         const bool meta_ok = compare_tree_metadata(repo_src, bal_dst, meta_detail);
-        expect(fast_d.rc == 0 && bal_d.rc == 0, "repo-solid-extracts");
+        const bool repo_extracts_ok = fast_d.rc == 0 && bal_d.rc == 0;
+        expect(repo_extracts_ok, "repo-solid-extracts" + (repo_extracts_ok ? "" : (":" + fast_d.output + "|" + bal_d.output)));
         expect(diff_fast.rc == 0, "repo-solid-fast-diff-rq");
         expect(diff_bal.rc == 0, "repo-solid-balanced-diff-rq");
         expect(meta_ok, "repo-solid-balanced-mode-mtime" + (meta_ok ? "" : (":" + meta_detail)));

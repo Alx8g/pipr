@@ -129,6 +129,10 @@ inline bool configure_binary_stdio(std::string &error) {
         error = "cannot switch stdout to binary mode";
         return false;
     }
+    if (::_setmode(::_fileno(stderr), O_BINARY) < 0) {
+        error = "cannot switch stderr to binary mode";
+        return false;
+    }
 #else
     (void)error;
 #endif
