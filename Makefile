@@ -13,6 +13,7 @@ TEST_ROOT ?= /tmp/pipr2/pipr_v2_test_make
 ACCEL ?= 1
 PORTABLE ?= 0
 STATIC_ZIP ?= 0
+ZIP_WRITE_PORTABLE ?= 0
 
 PIPR_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')
 ifeq ($(strip $(PIPR_VERSION)),)
@@ -35,13 +36,12 @@ ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
 EXEEXT := .exe
 endif
 
-# libarchive is part of the default Unix build.  Native Windows builds usually
-# do not have it, so zip transcoding starts disabled there unless NO_ZIP=0 is
-# requested explicitly.
+# libarchive is part of the default Unix build.  Native Windows builds use the
+# portable ZIP writer instead, so no archive or compression DLL is needed there.
 ifeq ($(OS),Windows_NT)
-NO_ZIP ?= 1
+NO_ZIP ?= 0
 else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-NO_ZIP ?= 1
+NO_ZIP ?= 0
 else
 NO_ZIP ?= 0
 endif
@@ -103,6 +103,17 @@ endif
 ifeq ($(NO_ZIP),1)
 ZIP_DEFS := -DPIPR_NO_ZIP=1
 ZIP_LIBS :=
+else ifeq ($(OS),Windows_NT)
+ZIP_DEFS := -DPIPR_ZIP_WRITE_PORTABLE=1 -DPIPR_NO_ZIP_READ=1
+ZIP_LIBS :=
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+ZIP_DEFS := -DPIPR_ZIP_WRITE_PORTABLE=1 -DPIPR_NO_ZIP_READ=1
+ZIP_LIBS :=
+endif
+ifneq ($(filter 1 true yes on TRUE YES ON,$(ZIP_WRITE_PORTABLE)),)
+ifeq ($(NO_ZIP),0)
+ZIP_DEFS += -DPIPR_ZIP_WRITE_PORTABLE=1
+endif
 endif
 
 LTO_FLAG := -flto
@@ -167,7 +178,7 @@ TEST_BINS := $(TEST_FILTERS_BIN) $(NCTR_TEST_BIN) $(TEST_PIPR_BIN)
 .DEFAULT_GOAL := all
 -include $(wildcard $(BUILD_DIR)/*.d)
 
-.PHONY: all test test-inputs test-aesgcm test-web asan app dmg clean pipr-portable web
+.PHONY: all test test-inputs test-aesgcm test-web test-installers asan app dmg clean pipr-portable web
 .DELETE_ON_ERROR:
 
 all: pipr
@@ -248,6 +259,17 @@ web: web/build-wasm.sh native/pipr_wasm.cpp $(wildcard native/*.hpp)
 test-web: pipr web
 	node web/test_wasm.mjs
 	node web/test_web.mjs
+
+# Installer verification uses a local mock HTTP release.  Windows runs the
+# PowerShell installer; POSIX hosts run the shell installer.
+test-installers:
+ifeq ($(OS),Windows_NT)
+	PIPR_INSTALLER_KIND=powershell python tests/test_installers.py
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+	PIPR_INSTALLER_KIND=powershell python tests/test_installers.py
+else
+	PIPR_INSTALLER_KIND=shell python3 tests/test_installers.py
+endif
 
 # Native unit, security, integration, and round trip verification.
 test: pipr $(TEST_BINS) test-inputs

@@ -1930,26 +1930,53 @@ inline bool lzp_decode_chunks(const uint8_t *in, size_t in_len, const std::vecto
     return ok.load();
 }
 
-inline bool qlfc_encode_segment(const uint8_t *p, size_t n, std::vector<uint8_t> &out) {
+struct QlfcScratch {
+    size_t rank_capacity = 0;
+    size_t coded_capacity = 0;
+    std::unique_ptr<uint8_t[]> rankbuf;
+    std::unique_ptr<uint8_t[]> coded;
+    std::unique_ptr<QlfcStatisticalModel2> model;
+
+    bool ensure(size_t n, size_t cap) {
+        if (rank_capacity < n) {
+            rankbuf.reset(new uint8_t[n]);
+            rank_capacity = n;
+        }
+        if (coded_capacity < cap) {
+            coded.reset(new uint8_t[cap]);
+            coded_capacity = cap;
+        }
+        if (!model) model = std::make_unique_for_overwrite<QlfcStatisticalModel2>();
+        return rankbuf != nullptr && coded != nullptr && model != nullptr;
+    }
+};
+
+inline bool qlfc_encode_segment(const uint8_t *p, size_t n, std::vector<uint8_t> &out,
+                                QlfcScratch *reuse = nullptr) {
     if (n == 0 || n > (size_t)std::numeric_limits<int>::max()) return false;
     if (n > (std::numeric_limits<size_t>::max() - 1024) / 2) return false;
     // Scratch buffers are left uninitialised: zero-filling 3n bytes per
     // segment showed up as __bzero in profiles and the coder writes before it
-    // reads.  Only the q coded bytes are copied out.
+    // reads.  bsc_qlfc_init_model resets every model lane that participates in
+    // the bitstream, so reusing the allocation per worker is exact.
     const size_t cap = n * 2 + 1024;
-    std::unique_ptr<uint8_t[]> rankbuf(new uint8_t[n]);
-    std::unique_ptr<uint8_t[]> coded(new uint8_t[cap]);
-    auto model = std::make_unique<QlfcStatisticalModel2>();
-    const int q = bsc_qlfc_adaptive_encode(p, coded.get(), rankbuf.get(), (int)n, (int)cap, model.get());
+    QlfcScratch local;
+    QlfcScratch &scratch = reuse ? *reuse : local;
+    if (!scratch.ensure(n, cap)) return false;
+    const int q = bsc_qlfc_adaptive_encode(p, scratch.coded.get(), scratch.rankbuf.get(), (int)n, (int)cap,
+                                           scratch.model.get());
     if (q < 0) return false;
-    out.assign(coded.get(), coded.get() + q);
+    out.assign(scratch.coded.get(), scratch.coded.get() + q);
     return true;
 }
 
-inline bool qlfc_decode_segment(const uint8_t *p, size_t comp_len, uint8_t *out, size_t n) {
+inline bool qlfc_decode_segment(const uint8_t *p, size_t comp_len, uint8_t *out, size_t n,
+                                QlfcScratch *reuse = nullptr) {
     if (n == 0 || n > (size_t)std::numeric_limits<int>::max()) return false;
-    auto model = std::make_unique<QlfcStatisticalModel2>();
-    return bsc_qlfc_adaptive_decode(p, comp_len, out, (int)n, model.get()) == (int)n;
+    QlfcScratch local;
+    QlfcScratch &scratch = reuse ? *reuse : local;
+    if (!scratch.ensure(1, 1024)) return false;
+    return bsc_qlfc_adaptive_decode(p, comp_len, out, (int)n, scratch.model.get()) == (int)n;
 }
 
 // ---------------------------------------------------------------------------
@@ -2207,12 +2234,16 @@ inline bool compress(const uint8_t *in, size_t len, std::vector<uint8_t> &out, c
         };
         std::vector<Segment> segments(seg_count);
         std::atomic<bool> entropy_ok{true};
+        const size_t entropy_workers = std::min(seg_count, (size_t)threads);
+        std::vector<QlfcScratch> entropy_scratch(entropy_workers == 0 ? 1 : entropy_workers);
         parallel_for_jobs(seg_count, threads, [&](size_t si) {
             const size_t off = si * seg_len;
             const size_t n = std::min(seg_len, work_len - off);
             Segment &seg = segments[si];
             seg.plain_len = (uint32_t)n;
-            if (!qlfc_encode_segment(fwd.L.data() + off, n, seg.coded)) {
+            const size_t scratch_index = entropy_workers <= 1 ? 0
+                : std::min((size_t)pipr_omp::thread_num(), entropy_workers - 1);
+            if (!qlfc_encode_segment(fwd.L.data() + off, n, seg.coded, &entropy_scratch[scratch_index])) {
                 entropy_ok.store(false, std::memory_order_relaxed);
                 return;
             }
@@ -2415,10 +2446,15 @@ inline bool decompress_core(const uint8_t *in, size_t len, std::vector<uint8_t> 
         double d_ent = 0, d_ibwt = 0, d_lzp = 0;
         std::unique_ptr<uint8_t[]> L(new uint8_t[work_len]);
         std::atomic<bool> decode_ok{true};
+        const size_t decode_workers = std::min((size_t)seg_count, (size_t)worker_count);
+        std::vector<QlfcScratch> decode_scratch(decode_workers == 0 ? 1 : decode_workers);
         parallel_for_jobs(seg_count, worker_count, [&](size_t si) {
             const SegmentWire &s = segments[si];
+            const size_t scratch_index = decode_workers <= 1 ? 0
+                : std::min((size_t)pipr_omp::thread_num(), decode_workers - 1);
             if (!qlfc_decode_segment(in + s.archive_offset, s.comp_len,
-                                     L.get() + s.plain_offset, s.plain_len)) {
+                                     L.get() + s.plain_offset, s.plain_len,
+                                     &decode_scratch[scratch_index])) {
                 decode_ok.store(false, std::memory_order_relaxed);
             }
         });

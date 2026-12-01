@@ -12,7 +12,23 @@ Native Mac, Linux, and Windows programs are available from [GitHub Releases](htt
 
 Drop files into the [browser app](https://alx8g.github.io/pipr/) to pack them, or drop in a `.pipr` file to open it. If you use a password, send it in a separate message.
 
-### Download release binaries
+### Quick install
+
+macOS arm64 and Linux x86_64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Alx8g/pipr/main/install.sh | sh
+```
+
+Windows x86_64:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Alx8g/pipr/main/install.ps1 | iex"
+```
+
+The installer downloads the newest release asset and `SHA256SUMS.txt`, checks the binary hash first, and installs only a verified file. Set `PIPR_VERSION` such as `v0.6.0` to choose a release. Set `PIPR_INSTALL_DIR` to choose the install directory. The default paths are `~/.local/bin/pipr` on macOS and Linux, and `%LOCALAPPDATA%\pipr\bin\pipr.exe` on Windows.
+
+### Download release binaries by hand
 
 Get assets from [GitHub Releases](https://github.com/Alx8g/pipr/releases) and verify them against `SHA256SUMS.txt`.
 
@@ -27,7 +43,7 @@ Make a macOS or Linux command line binary executable before use, for example:
 chmod +x pipr-linux-x86_64
 ```
 
-The Windows program is a native x86_64 executable. Its first release does not include ZIP transcoding.
+The Windows program is a native x86_64 executable. It uses only standard Windows system libraries at runtime.
 
 ### Build from source
 

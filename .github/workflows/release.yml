@@ -123,7 +123,10 @@ jobs:
           update: true
           install: >-
             make
+            python
             diffutils
+            zip
+            unzip
             mingw-w64-x86_64-gcc
 
       - name: Build Windows x86_64 asset
@@ -142,7 +145,36 @@ jobs:
             ./pipr.exe c -q --mode fast input.txt input.pipr
             ./pipr.exe d -q input.pipr output.txt
             cmp input.txt output.txt
+            ./pipr.exe tozip input.pipr input.zip
+            python - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("input.zip") as archive:
+              assert archive.testzip() is None
+              assert archive.read("input.txt") == b"Windows release smoke test\n"
+          PY
+            printf 'release-password\n' | ./pipr.exe c -q --encrypt --password-stdin input.txt encrypted.pipr
+            if ./pipr.exe tozip encrypted.pipr encrypted.zip >/dev/null 2>&1; then
+              echo "encrypted tozip succeeded without --plaintext-zip" >&2
+              exit 1
+            fi
+            printf 'release-password\n' | ./pipr.exe tozip --plaintext-zip --password-stdin encrypted.pipr encrypted.zip
+            python - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("encrypted.zip") as archive:
+              assert archive.testzip() is None
+              assert archive.read("input.txt") == b"Windows release smoke test\n"
+          PY
           )
+          objdump -p pipr.exe | awk '/DLL Name/{print $3}' | sort -u | tee "$smoke_dir/dlls.txt"
+          bad=0
+          while IFS= read -r dll; do
+            lower=$(printf '%s' "$dll" | tr 'A-Z' 'a-z')
+            case "$lower" in
+              kernel32.dll|shell32.dll|bcrypt.dll|advapi32.dll|user32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-crt-*.dll) ;;
+              *) echo "unexpected runtime DLL import: $dll" >&2; bad=1 ;;
+            esac
+          done < "$smoke_dir/dlls.txt"
+          test "$bad" -eq 0
           mkdir -p dist
           cp pipr.exe dist/pipr-windows-x86_64.exe
 

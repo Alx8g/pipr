@@ -2283,7 +2283,7 @@ static void run_filename_escaping_security(const fs::path &pipr, const fs::path 
 // coverage: path canonicalization, type confusion, duplicate/colliding entries,
 // resource limits, central-directory inconsistencies, permission sanitization,
 // and the transactional staging cleanup invariant.
-#ifndef PIPR_NO_ZIP
+#ifndef PIPR_NO_ZIP_READ
 static void run_zip_hostile_security(const fs::path &pipr, const fs::path &root) {
     const fs::path dir = root / "sec_zip";
     fs::create_directories(dir);
@@ -2913,7 +2913,7 @@ static void run_security_regression_suites(const fs::path &pipr, const fs::path 
     run_solid_manifest_security(pipr, root);
     run_extraction_hardening_security(pipr, root);
     run_filename_escaping_security(pipr, root);
-#ifndef PIPR_NO_ZIP
+#ifndef PIPR_NO_ZIP_READ
     run_zip_hostile_security(pipr, root);
 #endif
     run_mutation_fuzz(pipr, root);
@@ -3472,7 +3472,7 @@ int main(int argc, char **argv) {
                read_text_file(unique_dir / "foo.bin", kept_text) && kept_text == "keep me",
            "cli-unique-decode-preserves-existing-file");
 
-#ifndef PIPR_NO_ZIP
+#ifndef PIPR_NO_ZIP_READ
     // ZIP import interoperability and hostile-entry rejection.  The normal fixture
     // is created by the system zip tool; hostile fixtures are tiny raw stored ZIPs
     // generated above so no Python or external fixture files are required.
@@ -3581,6 +3581,64 @@ int main(int argc, char **argv) {
         write_bytes(damaged_zip, truncated_zip);
         CmdResult zdamage = run_pipr(pipr, "d -q " + shell_quote(damaged_zip) + " " + shell_quote(root / "zip_damage_dst"));
         expect(zdamage.rc != 0 && !fs::exists(root / "zip_damage_dst"), "zip-import-rejects-damaged-archive");
+    }
+#endif
+
+#ifndef PIPR_NO_ZIP_WRITE
+    // ZIP writing and pipr-to-ZIP transcoding are independent of ZIP import.
+    // Independent unzip validation keeps this useful on native Windows builds.
+    {
+        const fs::path zsrc = root / "zip_write_src" / "zsrc";
+        fs::create_directories(zsrc / "sub");
+        write_text(zsrc / "file.txt", "portable zip alpha\n");
+        write_text(zsrc / "sub" / "nested.txt", "portable zip beta\n");
+        const std::string unicode_leaf = "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c.txt";
+        write_text(zsrc / unicode_leaf, "unicode zip\n");
+
+        const fs::path direct_zip = root / "direct-portable.zip";
+        CmdResult zcreate = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(direct_zip) + " " + shell_quote(zsrc));
+        CmdResult zunzip_test = run_cmd("unzip -t " + shell_quote(direct_zip));
+        expect(zcreate.rc == 0 && zunzip_test.rc == 0,
+               "zip-write-direct-unzip-valid" + (zcreate.rc == 0 ? "" : (":" + zcreate.output)));
+
+        const fs::path source_arc = root / "zip-write-source.pipr";
+        const fs::path transcoded_zip = root / "transcoded-portable.zip";
+        CmdResult csource = run_pipr(pipr, "c -q --mode fast " + shell_quote(zsrc) + " " + shell_quote(source_arc));
+        CmdResult tozip = run_pipr(pipr, "tozip " + shell_quote(source_arc) + " " + shell_quote(transcoded_zip));
+        CmdResult unzip_test = run_cmd("unzip -t " + shell_quote(transcoded_zip));
+        const fs::path unzip_out = root / "zip_write_unzip_out";
+        fs::create_directories(unzip_out);
+        CmdResult unzip_extract = run_cmd("unzip -q " + shell_quote(transcoded_zip) + " -d " + shell_quote(unzip_out));
+        expect(csource.rc == 0 && tozip.rc == 0 && unzip_test.rc == 0 && unzip_extract.rc == 0 &&
+                   compare_files(zsrc / "file.txt", unzip_out / "zsrc" / "file.txt") &&
+                   compare_files(zsrc / "sub" / "nested.txt", unzip_out / "zsrc" / "sub" / "nested.txt") &&
+                   compare_files(zsrc / unicode_leaf, unzip_out / "zsrc" / unicode_leaf),
+               "tozip-unencrypted-roundtrip" + (tozip.rc == 0 ? "" : (":" + tozip.output)));
+
+        const fs::path encrypted_arc = root / "zip-write-encrypted.pipr";
+        CmdResult cencrypted = run_cmd("printf 'wave5-password\\n' | " + pipr_cmd(pipr) +
+                                       " c -q --encrypt --password-stdin " + shell_quote(zsrc) + " " + shell_quote(encrypted_arc));
+        const fs::path encrypted_zip = root / "encrypted-output.zip";
+        CmdResult tozip_refused = run_pipr(pipr, "tozip " + shell_quote(encrypted_arc) + " " + shell_quote(encrypted_zip));
+        CmdResult tozip_plain = run_cmd("printf 'wave5-password\\n' | " + pipr_cmd(pipr) +
+                                        " tozip --plaintext-zip --password-stdin " + shell_quote(encrypted_arc) + " " + shell_quote(encrypted_zip));
+        CmdResult encrypted_unzip_test = run_cmd("unzip -t " + shell_quote(encrypted_zip));
+        expect(cencrypted.rc == 0 && tozip_refused.rc != 0 &&
+                   contains(tozip_refused.output, "--plaintext-zip") &&
+                   tozip_plain.rc == 0 && encrypted_unzip_test.rc == 0,
+               "tozip-encrypted-requires-explicit-plaintext" +
+                   (tozip_plain.rc == 0 ? "" : (":" + tozip_plain.output)));
+
+        const fs::path link_target = zsrc / "file.txt";
+        const fs::path link_path = zsrc / "link";
+        pipr_os::unlink_path(link_path);
+        if (create_symlink_path(pipr_os::path_from_utf8("file.txt"), link_path)) {
+            const fs::path symlink_zip = root / "symlink-write-refused.zip";
+            CmdResult zsymlink = run_pipr(pipr, "c -q --mode fast -o " + shell_quote(symlink_zip) + " " + shell_quote(zsrc));
+            expect(zsymlink.rc != 0 && contains(zsymlink.output, "symlink") && !fs::exists(symlink_zip),
+                   "zip-write-rejects-symlink-input");
+            pipr_os::unlink_path(link_path);
+        }
     }
 #endif
 
