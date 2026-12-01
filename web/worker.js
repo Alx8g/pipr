@@ -1,5 +1,5 @@
 import { createZip } from './zip_writer.js';
-import { createPiprArchive } from './pipr_creator.js';
+import { FAST_BLOCK_METHOD_STORE, createPiprArchive } from './pipr_creator.js';
 
 export const PPRX_HEADER_SIZE = 48;
 export const PPRX_TAG_SIZE = 16;
@@ -107,6 +107,13 @@ async function loadDecoder() {
     '_free',
     '_pipr_wasm_scrypt',
     '_pipr_wasm_compress_fast',
+    '_pipr_wasm_compress_fast_block',
+    '_pipr_wasm_crc32_begin',
+    '_pipr_wasm_crc32_update',
+    '_pipr_wasm_crc32_value',
+    '_pipr_wasm_sha256_begin',
+    '_pipr_wasm_sha256_update',
+    '_pipr_wasm_sha256_final',
     '_pipr_wasm_decode',
     '_pipr_wasm_result_ptr',
     '_pipr_wasm_result_len',
@@ -376,6 +383,107 @@ export async function compressFastBytes(module, bytes) {
   }
 }
 
+function withModuleInput(module, bytes, label, fn) {
+  const input = asUint8Array(bytes, label);
+  let inputPtr = 0;
+  try {
+    inputPtr = module._malloc(Math.max(1, input.length));
+    if (!inputPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
+    writeModuleBytes(module, inputPtr, input, label);
+    return fn(inputPtr, input.length);
+  } finally {
+    if (inputPtr) module._free(inputPtr);
+  }
+}
+
+function updateCrc32Bytes(module, bytes) {
+  withModuleInput(module, bytes, 'CRC-32 input', (ptr, length) => {
+    if (module._pipr_wasm_crc32_update(ptr, length) !== 1) {
+      throw codedError('CRC-32 input hashing failed', 'create-failed');
+    }
+  });
+}
+
+function copyFastBlockResult(module, inputLength) {
+  const resultPtr = Number(module._pipr_wasm_result_ptr());
+  const resultLength = Number(module._pipr_wasm_result_len());
+  if (resultLength < 1) throw codedError('fast backend returned an empty block', 'create-failed');
+  const memory = checkRange(module, resultPtr, resultLength, 'compressed block');
+  const method = memory[resultPtr];
+  const payloadLength = resultLength - 1;
+  let payload = null;
+  if (!(method === FAST_BLOCK_METHOD_STORE && payloadLength === inputLength)) {
+    payload = copyModuleBytes(module, resultPtr + 1, payloadLength, 'compressed block payload');
+  }
+  return { method, payload, payloadLength };
+}
+
+export function createStreamingCodec(module) {
+  return {
+    beginFileCrc() {
+      module._pipr_wasm_crc32_begin();
+    },
+    updateFileCrc(bytes) {
+      updateCrc32Bytes(module, bytes);
+    },
+    fileCrcValue() {
+      return module._pipr_wasm_crc32_value() >>> 0;
+    },
+    beginStreamHashes() {
+      module._pipr_wasm_crc32_begin();
+      module._pipr_wasm_sha256_begin();
+    },
+    compressFastBlock(bytes) {
+      const input = asUint8Array(bytes, 'compression input');
+      let inputPtr = 0;
+      let freeResult = false;
+      try {
+        inputPtr = module._malloc(Math.max(1, input.length));
+        if (!inputPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
+        writeModuleBytes(module, inputPtr, input, 'compression input');
+        if (module._pipr_wasm_crc32_update(inputPtr, input.length) !== 1 ||
+            module._pipr_wasm_sha256_update(inputPtr, input.length) !== 1) {
+          throw codedError('archive input hashing failed', 'create-failed');
+        }
+        const ok = module._pipr_wasm_compress_fast_block(inputPtr, input.length);
+        if (ok !== 1) {
+          const detail = readCString(module, module._pipr_wasm_last_error_ptr());
+          throw codedError(detail || 'fast block compression failed', 'create-failed');
+        }
+        freeResult = true;
+        const result = copyFastBlockResult(module, input.length);
+        module._pipr_wasm_free_result();
+        freeResult = false;
+        return result;
+      } finally {
+        if (freeResult) {
+          try {
+            module._pipr_wasm_free_result();
+          } catch {
+          }
+        }
+        if (inputPtr) module._free(inputPtr);
+      }
+    },
+    finishStreamHashes() {
+      let digestPtr = 0;
+      try {
+        digestPtr = module._malloc(32);
+        if (!digestPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
+        if (module._pipr_wasm_sha256_final(digestPtr) !== 1) {
+          throw codedError('archive SHA-256 finalization failed', 'create-failed');
+        }
+        return {
+          crc32: module._pipr_wasm_crc32_value() >>> 0,
+          sha256: copyModuleBytes(module, digestPtr, 32, 'SHA-256 digest'),
+        };
+      } finally {
+        if (digestPtr) module._free(digestPtr);
+      }
+    },
+  };
+}
+
 async function processDecode(message) {
   const jobId = message.jobId;
   try {
@@ -439,6 +547,7 @@ async function processCreate(message) {
     const created = await createPiprArchive(message.files, {
       password: typeof message.password === 'string' ? message.password : '',
       compressFast: (bytes) => compressFastBytes(module, bytes),
+      streamCodec: createStreamingCodec(module),
       deriveKey: (password, salt) => deriveKeyBytes(module, password, {
         salt,
         logN: 17,
@@ -447,19 +556,31 @@ async function processCreate(message) {
       }),
       onProgress: report,
     });
-    const archiveBytes = asUint8Array(created.archive, 'created archive');
-    const archiveBuffer = archiveBytes.byteOffset === 0 && archiveBytes.byteLength === archiveBytes.buffer.byteLength
-      ? archiveBytes.buffer
-      : archiveBytes.slice().buffer;
-    post(
-      {
+    if (Array.isArray(created.archiveParts)) {
+      const archiveSize = Number.isSafeInteger(created.archiveSize)
+        ? created.archiveSize
+        : created.archiveParts.reduce((sum, part) => sum + (part?.size ?? part?.byteLength ?? part?.length ?? 0), 0);
+      post({
         type: 'createResult',
         jobId,
-        archive: archiveBuffer,
-        meta: createResultMeta(created, archiveBytes.byteLength),
-      },
-      [archiveBuffer],
-    );
+        archiveParts: created.archiveParts,
+        meta: createResultMeta(created, archiveSize),
+      });
+    } else {
+      const archiveBytes = asUint8Array(created.archive, 'created archive');
+      const archiveBuffer = archiveBytes.byteOffset === 0 && archiveBytes.byteLength === archiveBytes.buffer.byteLength
+        ? archiveBytes.buffer
+        : archiveBytes.slice().buffer;
+      post(
+        {
+          type: 'createResult',
+          jobId,
+          archive: archiveBuffer,
+          meta: createResultMeta(created, archiveBytes.byteLength),
+        },
+        [archiveBuffer],
+      );
+    }
   } catch (error) {
     const info = errorInfo(error);
     if (info.code === 'decode-failed') info.code = 'create-failed';

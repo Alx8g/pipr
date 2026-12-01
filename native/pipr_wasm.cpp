@@ -78,6 +78,8 @@ struct DecodedPayload {
 std::vector<uint8_t> g_result;
 std::string g_meta;
 std::string g_last_error;
+pipr_solid::Crc32 g_crc32;
+pipr_solid::Sha256 g_sha256;
 
 inline uint32_t load_u32le(const uint8_t *p) noexcept {
     return pipr_solid::load_u32(p);
@@ -530,6 +532,82 @@ int pipr_wasm_scrypt(const uint8_t *password, int password_len, const uint8_t *s
     const uint64_t n = 1ull << (unsigned)log_n;
     return pipr_scrypt::derive(password, (size_t)password_len, salt, (size_t)salt_len,
                                n, (uint32_t)r, (uint32_t)p, out_key32, 32) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void pipr_wasm_crc32_begin() {
+    g_crc32 = pipr_solid::Crc32();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_crc32_update(const uint8_t *data, int len) {
+    if (len < 0 || (!data && len != 0)) return 0;
+    g_crc32.update(data, (size_t)len);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t pipr_wasm_crc32_value() {
+    return g_crc32.value();
+}
+
+EMSCRIPTEN_KEEPALIVE
+void pipr_wasm_sha256_begin() {
+    g_sha256 = pipr_solid::Sha256();
+}
+
+EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_sha256_update(const uint8_t *data, int len) {
+    if (len < 0 || (!data && len != 0)) return 0;
+    g_sha256.update(data, (size_t)len);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_sha256_final(uint8_t *out_digest32) {
+    if (!out_digest32) return 0;
+    const std::array<uint8_t, 32> digest = g_sha256.final();
+    std::copy(digest.begin(), digest.end(), out_digest32);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int pipr_wasm_compress_fast_block(const uint8_t *data, int len) {
+    clear_result_storage();
+    g_last_error.clear();
+    if (len < 0) {
+        set_error("negative input length");
+        return 0;
+    }
+    if (!data && len != 0) {
+        set_error("null input buffer");
+        return 0;
+    }
+    try {
+        pipr_lzp::EncodedBlock block = len == 0
+            ? pipr_lzp::EncodedBlock{pipr_lzp::METHOD_STORE, {}}
+            : pipr_lzp::compress_block(data, (uint32_t)len, false, 1, true, false);
+        if (block.method != pipr_lzp::METHOD_STORE &&
+            !pipr_lzp::compressed_block_geometry_valid((uint32_t)len, block.payload.size())) {
+            block = pipr_lzp::EncodedBlock{pipr_lzp::METHOD_STORE, std::vector<uint8_t>(data, data + len)};
+        }
+        if (block.method == pipr_lzp::METHOD_STORE && block.payload.size() != (size_t)len) {
+            set_error("fast backend store block length mismatch");
+            return 0;
+        }
+        g_result.reserve(block.payload.size() + 1);
+        g_result.push_back(block.method);
+        g_result.insert(g_result.end(), block.payload.begin(), block.payload.end());
+        return 1;
+    } catch (const std::exception &e) {
+        clear_result_storage();
+        set_error(std::string("fast backend block compression exception: ") + e.what());
+        return 0;
+    } catch (...) {
+        clear_result_storage();
+        set_error("unknown fast backend block compression exception");
+        return 0;
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE

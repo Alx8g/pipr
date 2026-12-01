@@ -2,8 +2,12 @@ import { Crc32, crc32 } from './zip_writer.js';
 
 const textEncoder = new TextEncoder();
 
-export const CREATE_MEMORY_CAP_BYTES = 128 * 1024 * 1024;
-export const CREATE_MEMORY_CAP_LABEL = '128 MB';
+export const CREATE_MEMORY_CAP_BYTES = 1024 * 1024 * 1024;
+export const CREATE_MEMORY_CAP_LABEL = '1 GB';
+export const CREATE_ENCRYPTED_MEMORY_CAP_BYTES = 128 * 1024 * 1024;
+export const CREATE_ENCRYPTED_MEMORY_CAP_LABEL = '128 MB';
+export const CREATE_STREAM_BLOCK_SIZE = 2 * 1024 * 1024;
+export const FAST_BLOCK_METHOD_STORE = 1;
 export const CREATE_MAX_FILES = 4096;
 
 export function createError(message, code = 'create-failed') {
@@ -569,6 +573,268 @@ export async function readSingleFile(plan, onProgress, isCancelled) {
   };
 }
 
+async function readFileRange(file, start, end) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > file.size) {
+    throw createError('A selected file range is invalid.', 'create-input');
+  }
+  const length = end - start;
+  if (file.data) {
+    const bytes = asUint8Array(file.data, 'file data').subarray(start, end);
+    if (bytes.length !== length) throw createError('A selected file changed while it was being read.', 'create-input');
+    return bytes;
+  }
+  const source = createFileSource(file);
+  if (source && typeof source.slice === 'function') {
+    const bytes = new Uint8Array(await source.slice(start, end).arrayBuffer());
+    if (bytes.length !== length) throw createError('A selected file changed while it was being read.', 'create-input');
+    return bytes;
+  }
+  if (source && typeof source.arrayBuffer === 'function' && start === 0 && end === file.size) {
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    if (bytes.length !== length) throw createError('A selected file changed while it was being read.', 'create-input');
+    return bytes;
+  }
+  throw createError('A selected file could not be read in ranges.', 'create-input');
+}
+
+function sliceSectionPiece(section, start, end, fallback) {
+  if (section.bytes) return section.bytes.subarray(start, end);
+  const file = section.file;
+  if (file && file.data) return asUint8Array(file.data, 'file data').subarray(start, end);
+  const source = file ? createFileSource(file) : null;
+  if (source && typeof source.slice === 'function') return source.slice(start, end);
+  return fallback;
+}
+
+function logicalSections(plan, manifest) {
+  const sections = [];
+  if (manifest && manifest.length) sections.push({ bytes: manifest, size: manifest.length });
+  for (const file of plan.files) sections.push({ file, size: file.size });
+  return sections;
+}
+
+async function readLogicalRange(sections, offset, length) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) {
+    throw createError('Archive input range is invalid.', 'create-input');
+  }
+  if (length === 0) return { bytes: new Uint8Array(0), outputParts: [new Uint8Array(0)] };
+  const end = offset + length;
+  const byteParts = [];
+  const outputParts = [];
+  let sectionOffset = 0;
+  let found = 0;
+  for (const section of sections) {
+    const sectionEnd = sectionOffset + section.size;
+    const overlapStart = Math.max(offset, sectionOffset);
+    const overlapEnd = Math.min(end, sectionEnd);
+    if (overlapStart < overlapEnd) {
+      const localStart = overlapStart - sectionOffset;
+      const localEnd = overlapEnd - sectionOffset;
+      const bytes = section.bytes
+        ? section.bytes.subarray(localStart, localEnd)
+        : await readFileRange(section.file, localStart, localEnd);
+      if (bytes.length !== localEnd - localStart) {
+        throw createError('A selected file changed while it was being read.', 'create-input');
+      }
+      byteParts.push(bytes);
+      outputParts.push(sliceSectionPiece(section, localStart, localEnd, bytes));
+      found += bytes.length;
+    }
+    sectionOffset = sectionEnd;
+    if (sectionOffset >= end) break;
+  }
+  if (found !== length) throw createError('A selected file could not be read completely.', 'create-input');
+  if (byteParts.length === 1) return { bytes: byteParts[0], outputParts };
+  const bytes = new Uint8Array(length);
+  let written = 0;
+  for (const part of byteParts) {
+    bytes.set(part, written);
+    written += part.length;
+  }
+  return { bytes, outputParts };
+}
+
+async function crc32FileStreaming(file, streamCodec, progress, isCancelled) {
+  streamCodec.beginFileCrc();
+  let offset = 0;
+  const chunkSize = 4 * 1024 * 1024;
+  while (offset < file.size) {
+    checkCancelled(isCancelled);
+    const end = Math.min(file.size, offset + chunkSize);
+    const bytes = await readFileRange(file, offset, end);
+    await streamCodec.updateFileCrc(bytes);
+    offset = end;
+    progress.done += bytes.length;
+    notify(progress.callback, 'reading', progress.done, progress.total);
+  }
+  return streamCodec.fileCrcValue() >>> 0;
+}
+
+async function buildSolidManifestStreaming(plan, streamCodec, onProgress, isCancelled) {
+  const progress = { done: 0, total: plan.totalBytes, callback: onProgress };
+  const crcValues = [];
+  for (const file of plan.files) {
+    crcValues.push(await crc32FileStreaming(file, streamCodec, progress, isCancelled));
+  }
+  notify(onProgress, 'reading', plan.totalBytes, plan.totalBytes);
+  let dataSize = 0;
+  const fileEntries = plan.files.map((file, index) => {
+    file.dataOffset = dataSize;
+    dataSize += file.size;
+    return {
+      type: 1,
+      path: file.archivePath,
+      mode: file.mode,
+      mtimeSec: file.mtimeSec,
+      mtimeNsec: file.mtimeNsec,
+      size: file.size,
+      crc32: crcValues[index],
+    };
+  });
+  const entries = [...plan.directories, ...fileEntries];
+  return serializeSolidManifest(entries, dataSize).manifest;
+}
+
+function pushUvar(writer, value) {
+  writer.uvar(value);
+}
+
+export function buildFastStreamHeader(rawSize, blocks) {
+  const writer = new ByteWriter();
+  writer.push(0x45);
+  writer.push(0x5a);
+  writer.push(4);
+  writer.push(0);
+  pushUvar(writer, rawSize);
+  pushUvar(writer, blocks.length);
+  for (const block of blocks) {
+    if (blocks.length > 1) pushUvar(writer, block.rawLength);
+    pushUvar(writer, block.compressedLength);
+    writer.push(block.method);
+  }
+  return writer.finish();
+}
+
+function outputPartLength(part) {
+  if (!part) return 0;
+  if (Number.isSafeInteger(part.size)) return part.size;
+  if (Number.isSafeInteger(part.byteLength)) return part.byteLength;
+  if (Number.isSafeInteger(part.length)) return part.length;
+  return 0;
+}
+
+function requireStreamingCodec(streamCodec) {
+  const required = [
+    'beginFileCrc',
+    'updateFileCrc',
+    'fileCrcValue',
+    'beginStreamHashes',
+    'finishStreamHashes',
+    'compressFastBlock',
+  ];
+  if (!streamCodec || required.some((name) => typeof streamCodec[name] !== 'function')) {
+    throw createError('The streaming browser compressor is unavailable.', 'encoder-unavailable');
+  }
+  return streamCodec;
+}
+
+async function compressLogicalStream(sections, rawSize, streamCodec, onProgress, isCancelled) {
+  requireStreamingCodec(streamCodec);
+  const blocks = [];
+  const payloadParts = [];
+  const blockCount = Math.max(1, Math.ceil(rawSize / CREATE_STREAM_BLOCK_SIZE));
+  let offset = 0;
+  streamCodec.beginStreamHashes();
+  for (let index = 0; index < blockCount; index += 1) {
+    checkCancelled(isCancelled);
+    const length = Math.max(0, Math.min(CREATE_STREAM_BLOCK_SIZE, rawSize - offset));
+    const range = await readLogicalRange(sections, offset, length);
+    const compressed = await streamCodec.compressFastBlock(range.bytes);
+    if (!compressed || !Number.isSafeInteger(compressed.method) || !Number.isSafeInteger(compressed.payloadLength) || compressed.payloadLength < 0) {
+      throw createError('The streaming compressor returned an invalid block.', 'create-failed');
+    }
+    let parts;
+    if (compressed.method === FAST_BLOCK_METHOD_STORE) {
+      if (compressed.payloadLength !== length) {
+        throw createError('The streaming compressor returned an invalid stored block.', 'create-failed');
+      }
+      parts = range.outputParts;
+    } else {
+      if (!(compressed.payload instanceof Uint8Array) || compressed.payload.length !== compressed.payloadLength) {
+        throw createError('The streaming compressor returned invalid compressed data.', 'create-failed');
+      }
+      parts = [compressed.payload];
+    }
+    const partLength = parts.reduce((sum, part) => sum + outputPartLength(part), 0);
+    if (partLength !== compressed.payloadLength) {
+      throw createError('The streaming compressor returned inconsistent block data.', 'create-failed');
+    }
+    blocks.push({
+      rawLength: length,
+      compressedLength: compressed.payloadLength,
+      method: compressed.method,
+    });
+    payloadParts.push(...parts);
+    offset += length;
+    notify(onProgress, 'compressing', offset, rawSize);
+  }
+  if (offset !== rawSize) throw createError('Archive input could not be read completely.', 'create-input');
+  const hashes = await streamCodec.finishStreamHashes();
+  const rawSha256 = asUint8Array(hashes && hashes.sha256, 'raw SHA-256 digest');
+  if (rawSha256.length !== 32 || !Number.isSafeInteger(hashes.crc32)) {
+    throw createError('Archive input hashing failed.', 'create-failed');
+  }
+  const header = buildFastStreamHeader(rawSize, blocks);
+  const compressedSize = header.length + blocks.reduce((sum, block) => sum + block.compressedLength, 0);
+  return {
+    header,
+    payloadParts,
+    compressedSize,
+    rawCrc32: hashes.crc32 >>> 0,
+    rawSha256,
+  };
+}
+
+async function createPiprArchiveStreaming(plan, options) {
+  const streamCodec = requireStreamingCodec(options.streamCodec);
+  const isCancelled = options.isCancelled;
+  let manifest = new Uint8Array(0);
+  if (plan.solid) {
+    notify(options.onProgress, 'reading', 0, plan.totalBytes);
+    manifest = await buildSolidManifestStreaming(plan, streamCodec, options.onProgress, isCancelled);
+  }
+  checkCancelled(isCancelled);
+  const sections = logicalSections(plan, manifest);
+  const rawSize = sections.reduce((sum, section) => sum + section.size, 0);
+  notify(options.onProgress, 'hashing', 0, 0);
+  const compressed = await compressLogicalStream(sections, rawSize, streamCodec, options.onProgress, isCancelled);
+  checkCancelled(isCancelled);
+  const ppr2Header = buildPpr2Header({
+    solid: plan.solid,
+    inputName: plan.inputName,
+    rawSize,
+    rawSha256: compressed.rawSha256,
+    rawCrc32: compressed.rawCrc32,
+    compressedSize: compressed.compressedSize,
+  });
+  const archiveParts = [ppr2Header, compressed.header, ...compressed.payloadParts];
+  const archiveSize = archiveParts.reduce((sum, part) => sum + outputPartLength(part), 0);
+  return {
+    archiveParts,
+    archiveSize,
+    streamed: true,
+    solid: plan.solid,
+    encrypted: false,
+    rawSize,
+    inputSize: plan.totalBytes,
+    plainSize: archiveSize,
+    fileCount: plan.files.length,
+    directoryCount: plan.directories.length,
+    inputName: plan.inputName,
+    suggestedName: suggestedArchiveName(plan),
+  };
+}
+
 async function sha256Bytes(bytes) {
   const subtle = globalThis.crypto && globalThis.crypto.subtle;
   if (!subtle) {
@@ -581,10 +847,49 @@ function writeHeaderU64(view, offset, value) {
   view.setBigUint64(offset, BigInt(value), true);
 }
 
+export function buildPpr2Header(options) {
+  const rawSize = options && options.rawSize;
+  const compressedSize = options && options.compressedSize;
+  if (!Number.isSafeInteger(rawSize) || rawSize < 0 || !Number.isSafeInteger(compressedSize) || compressedSize < 0) {
+    throw createError('Archive sizes are invalid.', 'create-failed');
+  }
+  const rawSha256 = asUint8Array(options && options.rawSha256, 'raw SHA-256 digest');
+  if (rawSha256.length !== 32) throw createError('Raw SHA-256 digest is invalid.', 'create-failed');
+  const rawCrc32 = options.rawCrc32 >>> 0;
+  const solid = Boolean(options.solid);
+  const inputName = options.inputName ? validateStoredName(options.inputName) : '';
+
+  const nameBytes = inputName ? textEncoder.encode(inputName) : new Uint8Array(0);
+  const hasName = nameBytes.length !== 0;
+  const headerSize = 78 + (hasName ? 1 + nameBytes.length : 0);
+  const header = new Uint8Array(headerSize);
+  const view = new DataView(header.buffer);
+  header.set([0x50, 0x50, 0x52, 0x32], 0);
+  header[4] = hasName ? 3 : 1;
+  header[5] = (solid ? 1 : 0) | (hasName ? 0x40 : 0);
+  writeHeaderU64(view, 6, rawSize);
+  header.set(rawSha256, 14);
+  view.setUint32(46, rawCrc32, true);
+  writeHeaderU64(view, 50, rawSize);
+  writeHeaderU64(view, 58, 0);
+  writeHeaderU64(view, 66, compressedSize);
+
+  const headerCrc = new Crc32();
+  headerCrc.update(header.subarray(0, 74));
+  if (hasName) {
+    headerCrc.update(Uint8Array.of(nameBytes.length));
+    headerCrc.update(nameBytes);
+  }
+  view.setUint32(74, headerCrc.value(), true);
+  if (hasName) {
+    header[78] = nameBytes.length;
+    header.set(nameBytes, 79);
+  }
+  return header;
+}
+
 export async function buildPpr2Archive(raw, options) {
   const bytes = asUint8Array(raw, 'raw archive payload');
-  const solid = Boolean(options && options.solid);
-  const inputName = options && options.inputName ? validateStoredName(options.inputName) : '';
   const compressFast = options && options.compressFast;
   if (typeof compressFast !== 'function') {
     throw createError('The browser compressor is unavailable.', 'encoder-unavailable');
@@ -593,34 +898,17 @@ export async function buildPpr2Archive(raw, options) {
   const rawSha256 = await sha256Bytes(bytes);
   if (options && typeof options.onProgress === 'function') options.onProgress({ stage: 'compressing', done: 0, total: 0 });
   const compressed = asUint8Array(await compressFast(bytes), 'compressed payload');
-
-  const nameBytes = inputName ? textEncoder.encode(inputName) : new Uint8Array(0);
-  const hasName = nameBytes.length !== 0;
-  const headerSize = 78 + (hasName ? 1 + nameBytes.length : 0);
-  const archive = new Uint8Array(headerSize + compressed.length);
-  const view = new DataView(archive.buffer);
-  archive.set([0x50, 0x50, 0x52, 0x32], 0);
-  archive[4] = hasName ? 3 : 1;
-  archive[5] = (solid ? 1 : 0) | (hasName ? 0x40 : 0);
-  writeHeaderU64(view, 6, bytes.length);
-  archive.set(rawSha256, 14);
-  view.setUint32(46, rawCrc32, true);
-  writeHeaderU64(view, 50, bytes.length);
-  writeHeaderU64(view, 58, 0);
-  writeHeaderU64(view, 66, compressed.length);
-
-  const headerCrc = new Crc32();
-  headerCrc.update(archive.subarray(0, 74));
-  if (hasName) {
-    headerCrc.update(Uint8Array.of(nameBytes.length));
-    headerCrc.update(nameBytes);
-  }
-  view.setUint32(74, headerCrc.value(), true);
-  if (hasName) {
-    archive[78] = nameBytes.length;
-    archive.set(nameBytes, 79);
-  }
-  archive.set(compressed, headerSize);
+  const header = buildPpr2Header({
+    solid: options && options.solid,
+    inputName: options && options.inputName,
+    rawSize: bytes.length,
+    rawSha256,
+    rawCrc32,
+    compressedSize: compressed.length,
+  });
+  const archive = new Uint8Array(header.length + compressed.length);
+  archive.set(header, 0);
+  archive.set(compressed, header.length);
   return archive;
 }
 
@@ -705,6 +993,17 @@ export function recipientNote(encrypted) {
 export async function createPiprArchive(inputFiles, options = {}) {
   const plan = planCreateFiles(inputFiles);
   const isCancelled = options.isCancelled;
+  const encrypted = typeof options.password === 'string' && options.password.length !== 0;
+  if (encrypted && plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES) {
+    throw createError(`Encrypted browser creation is limited to ${CREATE_ENCRYPTED_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
+  }
+  if (!encrypted && (options.forceStream || plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES)) {
+    const streamed = await createPiprArchiveStreaming(plan, options);
+    checkCancelled(isCancelled);
+    notify(options.onProgress, 'finishing', 0, 0);
+    return streamed;
+  }
+
   checkCancelled(isCancelled);
   notify(options.onProgress, 'reading', 0, plan.totalBytes);
   const packed = plan.solid
@@ -722,7 +1021,6 @@ export async function createPiprArchive(inputFiles, options = {}) {
   });
   checkCancelled(isCancelled);
 
-  const encrypted = typeof options.password === 'string' && options.password.length !== 0;
   let archive = plainArchive;
   if (encrypted) {
     notify(options.onProgress, 'encrypting', 0, 0);

@@ -1,4 +1,4 @@
-import { CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, createFileArchivePath, mergeCreateFiles, recipientNote } from './pipr_creator.js';
+import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_ENCRYPTED_MEMORY_CAP_LABEL, CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, createFileArchivePath, mergeCreateFiles, recipientNote } from './pipr_creator.js';
 import { compressionLine, formatBytes, formatPercent } from './format.js';
 
 const dropZone = document.getElementById('dropZone');
@@ -147,6 +147,7 @@ function newCreatorState() {
     total: 0,
     error: '',
     resultBuffer: null,
+    archiveParts: null,
     meta: null,
     shareStatus: '',
     showNote: false,
@@ -245,7 +246,7 @@ function renderCreateIdle(item, panel) {
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
   const summary = creator.files.length
     ? `${createFileCountLabel(creator.files.length)}, ${formatBytes(totalBytes)}`
-    : `Fast mode, up to ${formatBytes(CREATE_MEMORY_CAP_BYTES)}`;
+    : `Fast mode, up to ${formatBytes(creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_BYTES : CREATE_MEMORY_CAP_BYTES)}`;
   panel.append(element('p', 'result-stats', summary));
 
   const encryptLabel = element('label', 'check-row');
@@ -297,14 +298,25 @@ function renderCreateWorking(item, panel) {
   panel.append(title, line, status, actions);
 }
 
+function creatorArchiveParts(creator) {
+  if (Array.isArray(creator.archiveParts) && creator.archiveParts.length) return creator.archiveParts;
+  if (creator.resultBuffer) return [creator.resultBuffer];
+  return [];
+}
+
+function creatorHasArchive(creator) {
+  return creatorArchiveParts(creator).length !== 0;
+}
+
 function createdFile(creator) {
-  return new File([creator.resultBuffer], createOutputName(creator), { type: 'application/octet-stream' });
+  return new File(creatorArchiveParts(creator), createOutputName(creator), { type: 'application/octet-stream' });
 }
 
 function downloadCreated(item) {
   const creator = item.creator;
-  if (!creator.resultBuffer) return;
-  downloadBlob(new Blob([creator.resultBuffer], { type: 'application/octet-stream' }), createOutputName(creator));
+  const parts = creatorArchiveParts(creator);
+  if (!parts.length) return;
+  downloadBlob(new Blob(parts, { type: 'application/octet-stream' }), createOutputName(creator));
 }
 
 async function downloadWithRecipientNote(item, file, note) {
@@ -328,7 +340,7 @@ async function downloadWithRecipientNote(item, file, note) {
 
 async function shareCreated(item) {
   const creator = item.creator;
-  if (!creator.resultBuffer || !creator.meta) return;
+  if (!creatorHasArchive(creator) || !creator.meta) return;
   const file = createdFile(creator);
   const note = recipientNote(creator.meta.encrypted);
   creator.shareStatus = '';
@@ -410,7 +422,7 @@ function renderCreateSection(item, body) {
   } else {
     const panel = element('div', 'create-panel');
     if (creator.status === 'working') renderCreateWorking(item, panel);
-    else if (creator.status === 'done' && creator.resultBuffer && creator.meta) renderCreateDone(item, panel);
+    else if (creator.status === 'done' && creatorHasArchive(creator) && creator.meta) renderCreateDone(item, panel);
     else renderCreateIdle(item, panel);
     section.append(panel);
   }
@@ -440,7 +452,8 @@ function ensureCreatorWorker() {
       item.creator.done = 0;
       item.creator.total = 0;
       item.creator.error = '';
-      item.creator.resultBuffer = message.archive;
+      item.creator.resultBuffer = message.archive || null;
+      item.creator.archiveParts = Array.isArray(message.archiveParts) ? message.archiveParts : null;
       item.creator.meta = message.meta;
       item.creator.files = [];
       item.creator.password = '';
@@ -490,8 +503,12 @@ async function startCreate(item) {
     return;
   }
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
-  if (totalBytes > CREATE_MEMORY_CAP_BYTES) {
-    creator.error = `Browser creation is limited to ${CREATE_MEMORY_CAP_LABEL} of files.`;
+  const memoryCap = creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_BYTES : CREATE_MEMORY_CAP_BYTES;
+  const memoryCapLabel = creator.encrypt ? CREATE_ENCRYPTED_MEMORY_CAP_LABEL : CREATE_MEMORY_CAP_LABEL;
+  if (totalBytes > memoryCap) {
+    creator.error = creator.encrypt
+      ? `Encrypted browser creation is limited to ${memoryCapLabel} of files.`
+      : `Browser creation is limited to ${memoryCapLabel} of files.`;
     updateItem(item);
     return;
   }
@@ -525,6 +542,7 @@ async function startCreate(item) {
   creator.done = 0;
   creator.total = 0;
   creator.resultBuffer = null;
+  creator.archiveParts = null;
   creator.meta = null;
   activeCreate = item;
   updateItem(item);
@@ -709,7 +727,7 @@ function renderStandaloneCreator(item, body) {
   const creator = item.creator;
   const panel = element('div', 'create-panel standalone-panel');
   if (creator.status === 'working') renderCreateWorking(item, panel);
-  else if (creator.status === 'done' && creator.resultBuffer && creator.meta) renderCreateDone(item, panel);
+  else if (creator.status === 'done' && creatorHasArchive(creator) && creator.meta) renderCreateDone(item, panel);
   else renderCreateIdle(item, panel);
   body.append(panel);
 }
@@ -735,7 +753,7 @@ function updateStandaloneItem(item) {
     creator.encrypt ? 'encrypt' : 'plain',
     creator.error,
     creator.shareStatus,
-    creator.resultBuffer ? 'create-result' : 'no-create-result',
+    creatorHasArchive(creator) ? 'create-result' : 'no-create-result',
     creator.showNote ? 'show-note' : 'hide-note',
   ].join('|');
   if (key !== item.renderKey) {
@@ -775,7 +793,7 @@ function updateItem(item) {
     item.creator?.encrypt ? 'encrypt' : 'plain',
     item.creator?.error,
     item.creator?.shareStatus,
-    item.creator?.resultBuffer ? 'create-result' : 'no-create-result',
+    item.creator && creatorHasArchive(item.creator) ? 'create-result' : 'no-create-result',
     item.creator?.showNote ? 'show-note' : 'hide-note',
   ].join('|');
   if (key !== item.renderKey) {
@@ -854,6 +872,7 @@ function queueCreatorFileMerge(item, files) {
     creator.shareStatus = '';
     creator.showNote = false;
     creator.resultBuffer = null;
+    creator.archiveParts = null;
     creator.meta = null;
     updateItem(item);
   }).catch(() => {
@@ -1126,6 +1145,7 @@ function handleCreateInput(input) {
     item.creator.shareStatus = '';
     item.creator.showNote = false;
     item.creator.resultBuffer = null;
+    item.creator.archiveParts = null;
     item.creator.meta = null;
     updateItem(item);
   }
