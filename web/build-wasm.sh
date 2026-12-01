@@ -13,7 +13,7 @@ if [ -z "$EMPP" ]; then
 fi
 
 "$EMPP" \
-    -O2 -std=c++20 -fno-rtti -fexceptions -ffp-contract=off \
+    -O3 -std=c++20 -fno-rtti -fexceptions -ffp-contract=off \
     -Wno-shift-count-overflow -Wno-tautological-constant-out-of-range-compare \
     native/pipr_wasm.cpp \
     -o web/pipr_decoder.js \

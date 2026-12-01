@@ -1121,7 +1121,19 @@ inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw, b
 
     if (p.text) {
         if (requested == Mode::Smallest) return raw.size() <= 2u * MiB ? Mode::Max : Mode::Swift;
-        return raw.size() < 128u * 1024u ? Mode::Cmx : Mode::Swift;
+        if (raw.size() < 128u * 1024u) return Mode::Cmx;
+        if (raw.size() > 8u * MiB) {
+            std::vector<uint8_t> probe = distributed_probe(raw, 256u * 1024u);
+            pipr_lzp::CompressResult fast_probe = pipr_lzp::compress_buffer(probe.data(), probe.size(), 1, 0);
+            pipr_lcm::Params swift_prm;
+            swift_prm.lanes = 1;
+            const std::vector<uint8_t> swift_probe = pipr_lcm::compress(probe.data(), probe.size(), swift_prm);
+            if (fast_probe.ok && !swift_probe.empty() &&
+                (double)swift_probe.size() > (double)fast_probe.archive.size() * 0.90) {
+                return Mode::Fast;
+            }
+        }
+        return Mode::Swift;
     }
     if (incompressible) return Mode::Fast;
 
@@ -1134,6 +1146,7 @@ inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw, b
     // pipeline where its ratio advantage is large, use turbo for moderately
     // compressible small inputs, and fall back to the fast engine for large or
     // weakly compressible data.
+    if (compressible && raw.size() > 8u * MiB) return Mode::Fast;
     if (compressible && raw.size() <= 8u * MiB) {
         if (raw.size() >= 512u * 1024u) {
             std::vector<uint8_t> probe = distributed_probe(raw, 32u * 1024u);
@@ -1158,6 +1171,30 @@ inline Mode resolve_user_mode(Mode requested, const std::vector<uint8_t> &raw, b
     return Mode::Fast;
 }
 
+inline bool fast_hutter_candidate(const std::vector<uint8_t> &input) noexcept {
+    if (input.size() < 4ull * 1024ull * 1024ull) return false;
+    std::array<uint64_t, 256> freq{};
+    constexpr size_t kProbeBytes = 256u * 1024u;
+    constexpr size_t kPieces = 4;
+    const size_t probe_len = std::min(input.size(), kProbeBytes);
+    const size_t piece = std::max<size_t>(1, probe_len / kPieces);
+    size_t seen = 0;
+    for (size_t i = 0; i < kPieces && seen < probe_len; ++i) {
+        const size_t pos = input.size() <= piece ? 0 : ((input.size() - piece) * i) / (kPieces - 1);
+        const size_t take = std::min(piece, input.size() - pos);
+        for (size_t j = 0; j < take; ++j) ++freq[input[pos + j]];
+        seen += take;
+    }
+    if (!seen) return false;
+    double entropy = 0.0;
+    for (uint64_t count : freq) {
+        if (!count) continue;
+        const double q = (double)count / (double)seen;
+        entropy -= q * std::log2(q);
+    }
+    return entropy < 5.60;
+}
+
 inline EncodedPayload encode_backend_impl(Mode mode, const std::vector<uint8_t> &input, int threads) {
     EncodedPayload out;
     try {
@@ -1175,13 +1212,26 @@ inline EncodedPayload encode_backend_impl(Mode mode, const std::vector<uint8_t> 
             }
             out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else if (mode == Mode::Fast) {
-            pipr_lzp::CompressResult r = pipr_lzp::compress_buffer(input.data(), input.size(), threads, 0);
-            if (!r.ok) {
-                out.error = r.error.empty() ? "fast backend compression failed" : r.error;
-                return out;
+            if (fast_hutter_candidate(input)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                pipr_hutter::Options hopt;
+                hopt.lanes = 8;
+                hopt.threads = threads;
+                if (!pipr_hutter::compress(input.data(), input.size(), hopt, out.bytes)) {
+                    out.error = "fast lane compression failed";
+                    return out;
+                }
+                out.backend = (int)Backend::Hutter;
+                out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            } else {
+                pipr_lzp::CompressResult r = pipr_lzp::compress_buffer(input.data(), input.size(), threads, 0);
+                if (!r.ok) {
+                    out.error = r.error.empty() ? "fast backend compression failed" : r.error;
+                    return out;
+                }
+                out.bytes = std::move(r.archive);
+                out.seconds = r.total_seconds;
             }
-            out.bytes = std::move(r.archive);
-            out.seconds = r.total_seconds;
         } else if (mode == Mode::Pcm) {
             auto t0 = std::chrono::steady_clock::now();
             out.bytes = pipr_pcm::compress(input.data(), input.size(), std::max(1, threads));
@@ -1865,7 +1915,8 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
     if (encoded.backend >= 0) {
         info.backend = (Backend)encoded.backend;
         stats.backend = info.backend;
-        if ((uint8_t)info.backend < 4u && !info.store_lane) info.container_version = FORMAT_VERSION;
+        if ((uint8_t)info.backend >= 4u) info.container_version = FORMAT_VERSION_LANES;
+        else if (!info.store_lane) info.container_version = FORMAT_VERSION;
     }
     info.filters = use_filters;
     info.filtered_size = split_store_lane ? raw.size() : engine_data->size();

@@ -43,24 +43,54 @@ namespace pipr_solid {
 
 namespace fs = std::filesystem;
 
+inline bool looks_already_compressed(const std::vector<uint8_t> &data) noexcept {
+    const size_t n = data.size();
+    const uint8_t *d = data.data();
+    if (n >= 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff) return true;
+    if (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' &&
+        d[4] == 0x0d && d[5] == 0x0a && d[6] == 0x1a && d[7] == 0x0a) return true;
+    if (n >= 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8' &&
+        (d[4] == '7' || d[4] == '9') && d[5] == 'a') return true;
+    if (n >= 4 && d[0] == 'P' && d[1] == 'K' &&
+        ((d[2] == 3 && d[3] == 4) || (d[2] == 5 && d[3] == 6) || (d[2] == 7 && d[3] == 8))) return true;
+    if (n >= 2 && d[0] == 0x1f && d[1] == 0x8b) return true;
+    if (n >= 4 && d[0] == 0x28 && d[1] == 0xb5 && d[2] == 0x2f && d[3] == 0xfd) return true;
+    if (n >= 6 && d[0] == 0xfd && d[1] == '7' && d[2] == 'z' && d[3] == 'X' && d[4] == 'Z' && d[5] == 0x00) return true;
+    if (n >= 3 && d[0] == 'B' && d[1] == 'Z' && d[2] == 'h') return true;
+    if (n >= 6 && d[0] == '7' && d[1] == 'z' && d[2] == 0xbc && d[3] == 0xaf && d[4] == 0x27 && d[5] == 0x1c) return true;
+    if (n >= 7 && d[0] == 'R' && d[1] == 'a' && d[2] == 'r' && d[3] == '!' && d[4] == 0x1a && d[5] == 0x07) return true;
+    if (n >= 12 && d[4] == 'f' && d[5] == 't' && d[6] == 'y' && d[7] == 'p') return true;
+    if (n >= 4 && d[0] == 0x1a && d[1] == 0x45 && d[2] == 0xdf && d[3] == 0xa3) return true;
+    if (n >= 12 && ((d[0] == 0xff && d[1] == 0x0a) ||
+                    (d[0] == 0x00 && d[1] == 0x00 && d[2] == 0x00 && d[3] == 0x0c &&
+                     d[4] == 'J' && d[5] == 'X' && d[6] == 'L' && d[7] == ' '))) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Streaming CRC-32 (IEEE 802.3, reflected polynomial)
 // ---------------------------------------------------------------------------
-static constexpr std::array<uint32_t, 256> make_crc32_table() noexcept {
-    std::array<uint32_t, 256> t{};
+static constexpr std::array<std::array<uint32_t, 256>, 4> make_crc32_tables() noexcept {
+    std::array<std::array<uint32_t, 256>, 4> tables{};
     for (uint32_t i = 0; i < 256; ++i) {
         uint32_t c = i;
         for (int k = 0; k < 8; ++k) {
             c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
         }
-        t[i] = c;
+        tables[0][i] = c;
     }
-    return t;
+    for (size_t n = 0; n < 256; ++n) {
+        for (size_t t = 1; t < 4; ++t) {
+            tables[t][n] = (tables[t - 1][n] >> 8) ^ tables[0][tables[t - 1][n] & 0xffu];
+        }
+    }
+    return tables;
 }
 
 class Crc32 {
 private:
-    static constexpr std::array<uint32_t, 256> kTable = make_crc32_table();
+    static constexpr std::array<std::array<uint32_t, 256>, 4> kTables = make_crc32_tables();
+    static constexpr std::array<uint32_t, 256> kTable = kTables[0];
 
 public:
     Crc32() = default;
@@ -92,6 +122,15 @@ public:
         }
         if (len != 0) c = __crc32b(c, *data);
 #else
+        while (len >= 4) {
+            const uint32_t v = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+                               ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+            c ^= v;
+            c = kTables[3][c & 0xffu] ^ kTables[2][(c >> 8) & 0xffu] ^
+                kTables[1][(c >> 16) & 0xffu] ^ kTables[0][c >> 24];
+            data += 4;
+            len -= 4;
+        }
         for (size_t i = 0; i < len; ++i) {
             c = kTable[(c ^ data[i]) & 0xffu] ^ (c >> 8);
         }
@@ -1151,7 +1190,6 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
         if (se.meta.dedup) continue;
 
         std::vector<uint8_t> stored = std::move(original);
-        const bool jpeg_magic = stored.size() >= 4 && stored[0] == 0xff && stored[1] == 0xd8 && stored[2] == 0xff;
         if (options.per_file_filters && stored.size() >= 32) {
             pipr_filters::ApplyResult filtered = pipr_filters::apply(stored);
             if (filtered.active()) {
@@ -1167,7 +1205,7 @@ inline PackResult pack_inputs(const std::vector<fs::path> &inputs,
         }
         // Even a corrupt/unsupported JPEG is already entropy-coded.  Keep it
         // out of the CM lane rather than wasting time and context on noise.
-        if (jpeg_magic && se.meta.lane == 0) {
+        if (looks_already_compressed(stored) && se.meta.lane == 0) {
             se.meta.lane = 1;
             need_v2 = true;
         }

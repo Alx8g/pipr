@@ -1025,6 +1025,95 @@ function copyFastBlockResult(module, inputLength) {
   return { method, payload, payloadLength };
 }
 
+function compressFastBlockPayload(module, input) {
+  let inputPtr = 0;
+  let freeResult = false;
+  try {
+    inputPtr = module._malloc(Math.max(1, input.length));
+    if (!inputPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
+    writeModuleBytes(module, inputPtr, input, 'compression input');
+    const ok = module._pipr_wasm_compress_fast_block(inputPtr, input.length);
+    if (ok !== 1) {
+      const detail = readCString(module, module._pipr_wasm_last_error_ptr());
+      throw codedError(detail || 'fast block compression failed', 'create-failed');
+    }
+    freeResult = true;
+    const result = copyFastBlockResult(module, input.length);
+    module._pipr_wasm_free_result();
+    freeResult = false;
+    return result;
+  } finally {
+    if (freeResult) {
+      try {
+        module._pipr_wasm_free_result();
+      } catch {
+      }
+    }
+    if (inputPtr) module._free(inputPtr);
+  }
+}
+
+class NestedBlockEncoder {
+  constructor() {
+    if (typeof Worker !== 'function') {
+      throw codedError('nested compression workers are unavailable', 'encoder-unavailable');
+    }
+    try {
+      this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    } catch {
+      throw codedError('nested compression workers are unavailable', 'encoder-unavailable');
+    }
+    this.nextJobId = 1;
+    this.pending = new Map();
+    this.worker.addEventListener('message', (event) => {
+      const message = event.data;
+      if (!message || typeof message !== 'object') return;
+      if (message.type !== 'blockResult' && message.type !== 'blockError') return;
+      const pending = this.pending.get(message.jobId);
+      if (!pending) return;
+      this.pending.delete(message.jobId);
+      if (message.type === 'blockError') {
+        pending.reject(codedError(message.message || 'fast block compression failed', message.code || 'create-failed'));
+      } else {
+        pending.resolve({
+          method: message.method,
+          payloadLength: message.payloadLength,
+          payload: message.payload ? new Uint8Array(message.payload) : null,
+        });
+      }
+    });
+    this.worker.addEventListener('error', () => {
+      const error = codedError('nested compression worker failed', 'encoder-unavailable');
+      for (const pending of this.pending.values()) pending.reject(error);
+      this.pending.clear();
+    });
+  }
+
+  encode(bytes, blockIndex) {
+    const input = asUint8Array(bytes, 'compression input');
+    const copy = input.length ? new Uint8Array(input) : new Uint8Array(0);
+    const jobId = this.nextJobId;
+    this.nextJobId += 1;
+    return new Promise((resolve, reject) => {
+      this.pending.set(jobId, { resolve, reject });
+      this.worker.postMessage({
+        type: 'encodeBlock',
+        jobId,
+        blockIndex,
+        buffer: copy.buffer,
+      }, [copy.buffer]);
+    });
+  }
+
+  terminate() {
+    for (const pending of this.pending.values()) {
+      pending.reject(codedError('nested compression worker was terminated', 'create-cancelled'));
+    }
+    this.pending.clear();
+    this.worker.terminate();
+  }
+}
+
 export function createStreamingCodec(module) {
   return {
     beginFileCrc() {
@@ -1040,37 +1129,27 @@ export function createStreamingCodec(module) {
       module._pipr_wasm_crc32_begin();
       module._pipr_wasm_sha256_begin();
     },
-    compressFastBlock(bytes) {
-      const input = asUint8Array(bytes, 'compression input');
-      let inputPtr = 0;
-      let freeResult = false;
-      try {
-        inputPtr = module._malloc(Math.max(1, input.length));
-        if (!inputPtr) throw codedError('encoder memory allocation failed', 'encoder-error');
-        writeModuleBytes(module, inputPtr, input, 'compression input');
-        if (module._pipr_wasm_crc32_update(inputPtr, input.length) !== 1 ||
-            module._pipr_wasm_sha256_update(inputPtr, input.length) !== 1) {
+    updateStreamHashes(bytes) {
+      const input = asUint8Array(bytes, 'hash input');
+      if (input.length === 0) return;
+      withModuleInput(module, input, 'hash input', (ptr, length) => {
+        if (module._pipr_wasm_crc32_update(ptr, length) !== 1 ||
+            module._pipr_wasm_sha256_update(ptr, length) !== 1) {
           throw codedError('archive input hashing failed', 'create-failed');
         }
-        const ok = module._pipr_wasm_compress_fast_block(inputPtr, input.length);
-        if (ok !== 1) {
-          const detail = readCString(module, module._pipr_wasm_last_error_ptr());
-          throw codedError(detail || 'fast block compression failed', 'create-failed');
+      });
+    },
+    updateStreamCrc32(bytes) {
+      const input = asUint8Array(bytes, 'CRC-32 input');
+      if (input.length === 0) return;
+      withModuleInput(module, input, 'CRC-32 input', (ptr, length) => {
+        if (module._pipr_wasm_crc32_update(ptr, length) !== 1) {
+          throw codedError('archive CRC-32 hashing failed', 'create-failed');
         }
-        freeResult = true;
-        const result = copyFastBlockResult(module, input.length);
-        module._pipr_wasm_free_result();
-        freeResult = false;
-        return result;
-      } finally {
-        if (freeResult) {
-          try {
-            module._pipr_wasm_free_result();
-          } catch {
-          }
-        }
-        if (inputPtr) module._free(inputPtr);
-      }
+      });
+    },
+    compressFastBlock(bytes) {
+      return compressFastBlockPayload(module, asUint8Array(bytes, 'compression input'));
     },
     finishStreamHashes() {
       let digestPtr = 0;
@@ -1089,6 +1168,35 @@ export function createStreamingCodec(module) {
       }
     },
   };
+}
+
+async function processEncodeBlock(message) {
+  const jobId = message.jobId;
+  try {
+    if (!(message.buffer instanceof ArrayBuffer)) {
+      throw codedError('worker received no block input', 'create-input');
+    }
+    const module = await getDecoder();
+    const compressed = compressFastBlockPayload(module, new Uint8Array(message.buffer));
+    let payloadBuffer = null;
+    const transfer = [];
+    if (compressed.payload) {
+      payloadBuffer = compressed.payload.byteOffset === 0 && compressed.payload.byteLength === compressed.payload.buffer.byteLength
+        ? compressed.payload.buffer
+        : compressed.payload.slice().buffer;
+      transfer.push(payloadBuffer);
+    }
+    post({
+      type: 'blockResult',
+      jobId,
+      blockIndex: message.blockIndex,
+      method: compressed.method,
+      payloadLength: compressed.payloadLength,
+      payload: payloadBuffer,
+    }, transfer);
+  } catch (error) {
+    post({ type: 'blockError', jobId, blockIndex: message.blockIndex, ...errorInfo(error) });
+  }
 }
 
 async function processDecode(message) {
@@ -1145,6 +1253,7 @@ async function processCreate(message) {
       password: typeof message.password === 'string' ? message.password : '',
       compressFast: (bytes) => compressFastBytes(module, bytes),
       streamCodec: createStreamingCodec(module),
+      blockEncoderFactory: typeof Worker === 'function' ? () => new NestedBlockEncoder() : undefined,
       deriveKey: (password, salt) => deriveKeyBytes(module, password, {
         salt,
         logN: 17,
@@ -1218,6 +1327,7 @@ async function processBuildZip(message) {
 async function processMessage(message) {
   if (!message || typeof message !== 'object') return;
   if (message.type === 'decode') await processDecode(message);
+  else if (message.type === 'encodeBlock') await processEncodeBlock(message);
   else if (message.type === 'createArchive') await processCreate(message);
   else if (message.type === 'buildZip') await processBuildZip(message);
   else if (message.type === 'warmup') await getDecoder().catch(() => {});
