@@ -1710,9 +1710,12 @@ inline bool compress_raw_stream(const std::vector<uint8_t> &raw, bool solid, Mod
             const bool whole_file_filter =
                 filtered.stats.csv_rows != 0 || filtered.stats.json_items != 0 ||
                 filtered.stats.embedded_jpeg_items != 0 || size_delta * 100u >= raw.size();
+            // Sparse filter hits cannot repay a second whole-input compression
+            // pass in fast mode.  Below ten percent coverage the possible
+            // savings are small compared with the near doubling of send time.
             const bool skip_tiny_large_fast =
                 (mode == Mode::Fast || mode == Mode::Hutter) && raw.size() >= 4u * 1024u * 1024u &&
-                !whole_file_filter && touched_bytes * 100u < raw.size();
+                !whole_file_filter && touched_bytes * 10u < raw.size();
             if (skip_tiny_large_fast) {
                 fallback = true;
             } else {

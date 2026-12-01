@@ -1,4 +1,4 @@
-import { CREATE_MEMORY_CAP_BYTES, recipientNote } from './pipr_creator.js';
+import { CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, recipientNote } from './pipr_creator.js';
 import { compressionLine, formatBytes, formatPercent } from './format.js';
 
 const dropZone = document.getElementById('dropZone');
@@ -10,6 +10,7 @@ const archiveList = document.getElementById('archiveList');
 const addMore = document.getElementById('addMore');
 const addButton = document.getElementById('addButton');
 const chooseButton = document.getElementById('chooseButton');
+const createOpenButton = document.getElementById('createButton');
 
 const items = new Map();
 const pending = [];
@@ -19,6 +20,7 @@ let activeDecode = null;
 let creatorWorker = null;
 let activeCreate = null;
 let createPickerItem = null;
+let standaloneCreateId = null;
 
 function createWorkerInstance() {
   try {
@@ -223,7 +225,7 @@ function createPasswordRow(item) {
 function renderCreateIdle(item, panel) {
   const creator = item.creator;
   const title = element('div', 'result-title');
-  title.append(element('span', 'output-name', 'Send files back'));
+  title.append(element('span', 'output-name', item.createOnly ? 'Create a pipr' : 'Send files back'));
   panel.append(title);
 
   const chooser = element('div', 'create-choice');
@@ -263,15 +265,18 @@ function renderCreateIdle(item, panel) {
   const createButton = element('button', 'primary-button', 'Create pipr');
   createButton.type = 'button';
   createButton.addEventListener('click', () => startCreate(item));
-  const closeButton = element('button', 'link-button', 'Close');
-  closeButton.type = 'button';
-  closeButton.addEventListener('click', () => {
-    creator.open = false;
-    creator.error = '';
-    creator.shareStatus = '';
-    updateItem(item);
-  });
-  actions.append(createButton, closeButton);
+  actions.append(createButton);
+  if (!item.createOnly) {
+    const closeButton = element('button', 'link-button', 'Close');
+    closeButton.type = 'button';
+    closeButton.addEventListener('click', () => {
+      creator.open = false;
+      creator.error = '';
+      creator.shareStatus = '';
+      updateItem(item);
+    });
+    actions.append(closeButton);
+  }
   panel.append(actions);
   if (creator.error) panel.append(element('p', 'error-text', creator.error));
   if (creator.shareStatus) panel.append(element('p', 'result-stats', creator.shareStatus));
@@ -384,6 +389,7 @@ function renderCreateSection(item, body) {
     sendButton.type = 'button';
     sendButton.addEventListener('click', () => {
       creator.open = true;
+      ensureCreatorWorker();
       updateItem(item);
     });
     actions.append(sendButton);
@@ -453,6 +459,9 @@ function ensureCreatorWorker() {
       updateItem(item);
     }
   });
+  try {
+    creatorWorker.postMessage({ type: 'warmup' });
+  } catch {}
   return creatorWorker;
 }
 
@@ -468,7 +477,7 @@ function startCreate(item) {
   }
   const totalBytes = creator.files.reduce((sum, file) => sum + (file.size || 0), 0);
   if (totalBytes > CREATE_MEMORY_CAP_BYTES) {
-    creator.error = 'Browser creation is limited to 64 MB of files in this first version.';
+    creator.error = `Browser creation is limited to ${CREATE_MEMORY_CAP_LABEL} of files.`;
     updateItem(item);
     return;
   }
@@ -681,7 +690,43 @@ function renderBody(item, body) {
   }
 }
 
+function renderStandaloneCreator(item, body) {
+  body.replaceChildren();
+  const creator = item.creator;
+  const panel = element('div', 'create-panel standalone-panel');
+  if (creator.status === 'working') renderCreateWorking(item, panel);
+  else if (creator.status === 'done' && creator.resultBuffer && creator.meta) renderCreateDone(item, panel);
+  else renderCreateIdle(item, panel);
+  body.append(panel);
+}
+
+function updateStandaloneItem(item) {
+  const view = item.view;
+  if (!view) return;
+  const creator = item.creator;
+  view.root.dataset.status = creator.status === 'working' ? 'working' : 'done';
+  view.root.setAttribute('aria-busy', String(creator.status === 'working'));
+  const key = [
+    creator.status,
+    creator.files.length,
+    creator.encrypt ? 'encrypt' : 'plain',
+    creator.error,
+    creator.shareStatus,
+    creator.resultBuffer ? 'create-result' : 'no-create-result',
+    creator.showNote ? 'show-note' : 'hide-note',
+  ].join('|');
+  if (key !== item.renderKey) {
+    item.renderKey = key;
+    renderStandaloneCreator(item, view.body);
+  }
+  updateCreatorProgress(item);
+}
+
 function updateItem(item) {
+  if (item.createOnly) {
+    updateStandaloneItem(item);
+    return;
+  }
   const view = item.view;
   if (!view) return;
   view.root.dataset.status = item.status;
@@ -764,6 +809,46 @@ function createView(item) {
   return root;
 }
 
+function createStandaloneView(item) {
+  const root = element('article', 'archive standalone-create');
+  root.setAttribute('aria-label', 'Create a pipr');
+  const body = element('div', 'archive-body');
+  root.append(body);
+  item.view = { root, body };
+  return root;
+}
+
+function openStandaloneCreator(files = []) {
+  let item = standaloneCreateId ? items.get(standaloneCreateId) : null;
+  if (!item) {
+    item = {
+      id: nextId,
+      file: { name: 'Create a pipr' },
+      createOnly: true,
+      creator: newCreatorState(),
+      renderKey: '',
+      view: null,
+    };
+    nextId += 1;
+    standaloneCreateId = item.id;
+    items.set(item.id, item);
+    archiveList.prepend(createStandaloneView(item));
+  }
+  if (files.length && item.creator.status !== 'working') {
+    item.creator.files = files;
+    item.creator.status = 'idle';
+    item.creator.error = '';
+    item.creator.shareStatus = '';
+    item.creator.showNote = false;
+    item.creator.resultBuffer = null;
+    item.creator.meta = null;
+  }
+  ensureCreatorWorker();
+  updateItem(item);
+  updateLayout();
+  item.view.root.scrollIntoView({ block: 'nearest' });
+}
+
 function updateLayout() {
   const hasFiles = items.size !== 0;
   dropZone.classList.toggle('has-files', hasFiles);
@@ -842,10 +927,27 @@ async function inspectItem(item) {
   }
 }
 
-function addFiles(fileList) {
+async function hasPiprMagic(file) {
+  try {
+    const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    const magic = magicOf(header);
+    return magic === 'PPR2' || magic === 'PPRX';
+  } catch {
+    return false;
+  }
+}
+
+async function addFiles(fileList) {
   const files = Array.from(fileList || []).filter((file) => file && typeof file.arrayBuffer === 'function');
   if (files.length === 0) return;
-  for (const file of files) {
+  const archiveFiles = [];
+  const sendFiles = [];
+  const magicResults = await Promise.all(files.map((file) => hasPiprMagic(file)));
+  files.forEach((file, index) => {
+    if (magicResults[index] || file.name.toLowerCase().endsWith('.pipr')) archiveFiles.push(file);
+    else sendFiles.push(file);
+  });
+  for (const file of archiveFiles) {
     const item = {
       id: nextId,
       file,
@@ -870,6 +972,7 @@ function addFiles(fileList) {
     updateItem(item);
     inspectItem(item);
   }
+  if (sendFiles.length) openStandaloneCreator(sendFiles);
   updateLayout();
 }
 
@@ -887,6 +990,7 @@ function handleWorkerResult(message) {
   item.error = '';
   item.passwordError = '';
   updateItem(item);
+  if (item.meta?.solid && !item.zipBuffer && !item.zipBuilding) requestZip(item);
   finishDecode(item);
   if (!item.meta?.solid && !item.autoDownloaded) {
     item.autoDownloaded = true;
@@ -981,6 +1085,8 @@ function handleCreateInput(input) {
     item.creator.error = '';
     item.creator.shareStatus = '';
     item.creator.showNote = false;
+    item.creator.resultBuffer = null;
+    item.creator.meta = null;
     updateItem(item);
   }
   input.value = '';
@@ -1039,6 +1145,19 @@ dropZone.addEventListener('drop', (event) => {
 
 window.addEventListener('dragover', (event) => event.preventDefault());
 window.addEventListener('drop', (event) => event.preventDefault());
+
+if (createOpenButton) {
+  createOpenButton.addEventListener('click', (event) => {
+    event.stopPropagation();
+    openStandaloneCreator();
+  });
+}
+
+if (worker) {
+  try {
+    worker.postMessage({ type: 'warmup' });
+  } catch {}
+}
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});

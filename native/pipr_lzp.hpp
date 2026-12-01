@@ -4024,7 +4024,12 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
 
     const uint32_t hsize = 1u << 21;
     std::vector<int32_t> head(hsize, -1);
-    std::vector<int32_t> prev(len, -1);
+    // Matches older than the LZ window are unreachable.  Keep their chain
+    // links in a power-of-two ring instead of allocating four bytes for every
+    // input byte.  A slot cannot be overwritten until its position leaves
+    // the window, so every candidate accepted below still uses its exact link.
+    const uint32_t chain_entries = (uint32_t)std::min<uint64_t>(len, WINDOW);
+    std::vector<int32_t> prev(chain_entries, -1);
     int inserted_upto = -1;
     uint32_t parse_reps[4] = {0, 0, 0, 0};
     unsigned parse_nreps = 0;
@@ -4032,7 +4037,7 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
     auto insert_pos = [&](uint32_t p) {
         if (p + MIN_MATCH <= len) {
             const uint32_t h = lz_hash4(in + p);
-            prev[p] = head[h];
+            prev[p & (WINDOW - 1)] = head[h];
             head[h] = (int32_t)p;
         }
     };
@@ -4062,7 +4067,7 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
                     if (best >= 256) break;
                 }
             }
-            cand = prev[cp];
+            cand = prev[cp & (WINDOW - 1)];
         }
         return best >= MIN_MATCH ? best : 0;
     };
@@ -8046,11 +8051,10 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, threads), &err, raw_len);
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false, bool force_store = false) {
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
-    if (force_store) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     if (low_memory) {
         std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
         const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
@@ -8358,7 +8362,7 @@ struct CompressResult {
 };
 
 inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
-                                      int threads, uint64_t block_size = 0, bool low_memory = false, bool force_store = false) {
+                                      int threads, uint64_t block_size = 0, bool low_memory = false) {
     CompressResult result;
     if (!input_data && input_size != 0) {
         result.error = "null input buffer";
@@ -8535,7 +8539,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory, force_store);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory);
             }
         };
         if (nworkers == 1) {
@@ -8572,11 +8576,6 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
     result.archive.reserve((size_t)total_comp);
     for (uint32_t i = 0; i < nblocks; ++i) {
         result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
-    }
-
-    if (low_memory && !force_store) {
-        const uint64_t max_raw_allowed = std::max<uint64_t>(2ull << 20, total_comp * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
-        if (fsize > max_raw_allowed) return compress_buffer(input_data, input_size, threads, block_size, true, true);
     }
 
     result.ok = true;

@@ -494,6 +494,7 @@ async function processMessage(message) {
   if (message.type === 'decode') await processDecode(message);
   else if (message.type === 'createArchive') await processCreate(message);
   else if (message.type === 'buildZip') await processBuildZip(message);
+  else if (message.type === 'warmup') await getDecoder().catch(() => {});
 }
 
 const workerScope = globalThis.self;

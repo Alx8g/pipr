@@ -2,7 +2,8 @@ import { Crc32, crc32 } from './zip_writer.js';
 
 const textEncoder = new TextEncoder();
 
-export const CREATE_MEMORY_CAP_BYTES = 64 * 1024 * 1024;
+export const CREATE_MEMORY_CAP_BYTES = 128 * 1024 * 1024;
+export const CREATE_MEMORY_CAP_LABEL = '128 MB';
 export const CREATE_MAX_FILES = 4096;
 
 export function createError(message, code = 'create-failed') {
@@ -176,7 +177,7 @@ export function planCreateFiles(inputFiles) {
     seen.add(file.archivePath);
     totalBytes += file.size;
     if (totalBytes > CREATE_MEMORY_CAP_BYTES) {
-      throw createError('Browser creation is limited to 64 MB of files in this first version.', 'memory-cap');
+      throw createError(`Browser creation is limited to ${CREATE_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
     }
   }
 

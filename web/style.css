@@ -102,12 +102,15 @@ button { touch-action: manipulation; }
 .drop-title, .drop-subtitle, .privacy { margin: 0; }
 .drop-title { margin-top: 16px; font-size: 13px; font-weight: 500; }
 .drop-subtitle { margin-top: 4px; font-size: 11px; color: var(--muted); }
+.empty-actions { margin: 12px 0 0; }
 .privacy { margin-top: 14px; color: var(--muted); font-size: 11px; text-align: center; }
 
 .archive-list { display: none; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 .has-files .archive-list { display: block; }
 .archive { position: relative; padding: 24px 0; border-top: 1px solid var(--line); text-align: center; }
 .archive:first-child { padding-top: 0; border-top: 0; }
+.standalone-create { padding-top: 8px; }
+.standalone-create .create-panel { margin-top: 0; }
 .archive-top { margin-top: 8px; }
 .archive-name { margin: 0; overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .archive-status { margin: 4px 0 0; color: var(--muted); font-size: 11px; }

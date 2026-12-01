@@ -184,7 +184,7 @@ throwsCode(() => validateMetadata({
   );
   assert.throws(
     () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
-    /limited to 64 MB/i,
+    /limited to 128 MB/i,
   );
   assert.ok(recipientNote(false).includes('zero install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
@@ -229,6 +229,11 @@ throwsCode(() => validateMetadata({
 {
   const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
   assert.ok(appSource.includes('Your browser calls this upload; nothing leaves your device.'), 'picker copy must explain browser upload wording');
+  assert.ok(appSource.includes('openStandaloneCreator(sendFiles)'), 'ordinary dropped files must enter browser creation');
+  assert.ok(appSource.includes("type: 'warmup'"), 'decoder and creator workers must warm up');
+  assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
+  const indexSource = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
   assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
 }

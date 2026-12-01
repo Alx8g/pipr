@@ -1,12 +1,12 @@
 # pipr
 
-pipr is a fast lossless archiver that creates compact `.pipr` archives, optionally encrypted to hide filenames and metadata. Use the [browser extractor](https://alx8g.github.io/pipr/) for local extraction with zero install and zero upload, or get binaries from [GitHub Releases](https://github.com/Alx8g/pipr/releases).
+pipr is a fast lossless archiver that creates compact `.pipr` archives, optionally encrypted to hide filenames and metadata. Use the [browser app](https://alx8g.github.io/pipr/) for local creation and extraction with zero install and zero upload, or get binaries from [GitHub Releases](https://github.com/Alx8g/pipr/releases).
 
 ## Quick start
 
-### Browser extractor
+### Browser app
 
-Open the [browser extractor](https://alx8g.github.io/pipr/) and drop in a `.pipr` archive. Extraction runs locally in the browser; nothing is uploaded. To run your own copy, see the [self hosting guide](docs/self-hosting.md).
+Open the [browser app](https://alx8g.github.io/pipr/) and drop in files to send or a `.pipr` archive to extract. Everything runs locally in the browser; nothing is uploaded. To run your own copy, see the [self hosting guide](docs/self-hosting.md).
 
 ### Download release binaries
 
@@ -152,7 +152,7 @@ The script rebuilds the deterministic input in a temporary directory, runs three
 
 * `native/`: command line archiver, compression engines, format code, and native tests
 * `app/`: macOS app, Finder Services, and Quick Look integration
-* `web/`: browser extractor and WebAssembly decoder source
+* `web/`: browser app and WebAssembly codec source
 * `bench/`: benchmark and integration input scripts
 * `docs/`: public format specifications, compatibility policy, threat model, and self hosting guide
 
