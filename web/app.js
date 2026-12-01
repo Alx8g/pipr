@@ -113,35 +113,47 @@ function downloadBlob(blob, filename) {
   }, 30000);
 }
 
+function blobOutput(value, type) {
+  return value instanceof Blob ? value : new Blob([value], { type });
+}
+
+function resultByteLength(value) {
+  return value instanceof Blob ? value.size : value?.byteLength || 0;
+}
+
 function downloadSingle(item) {
   if (!item.resultBuffer) return;
-  downloadBlob(new Blob([item.resultBuffer], { type: 'application/octet-stream' }), outputName(item));
+  downloadBlob(blobOutput(item.resultBuffer, 'application/octet-stream'), outputName(item));
 }
 
 function downloadEntry(item, entry) {
   if (!item.resultBuffer || entry.isDir) return;
+  const length = resultByteLength(item.resultBuffer);
   if (!Number.isSafeInteger(entry.offset) || !Number.isSafeInteger(entry.size) ||
-      entry.offset < 0 || entry.size < 0 || entry.offset + entry.size > item.resultBuffer.byteLength) {
+      entry.offset < 0 || entry.size < 0 || entry.offset + entry.size > length) {
     return;
   }
-  const bytes = new Uint8Array(item.resultBuffer, entry.offset, entry.size);
+  const bytes = item.resultBuffer instanceof Blob
+    ? item.resultBuffer.slice(entry.offset, entry.offset + entry.size, 'application/octet-stream')
+    : new Uint8Array(item.resultBuffer, entry.offset, entry.size);
   const fallback = safeDownloadName(entry.path, 'extracted file');
-  downloadBlob(new Blob([bytes], { type: 'application/octet-stream' }), fallback);
+  downloadBlob(blobOutput(bytes, 'application/octet-stream'), fallback);
 }
 
 function downloadZip(item) {
   if (!item.zipBuffer) return;
-  downloadBlob(new Blob([item.zipBuffer], { type: 'application/zip' }), zipName(item));
+  downloadBlob(blobOutput(item.zipBuffer, 'application/zip'), zipName(item));
 }
 
 function droppedPayloadFile(file, path) {
+  const archivePath = path || file.webkitRelativePath || file.name;
   return {
     source: file,
-    path,
+    path: archivePath,
     name: file.name,
     size: file.size,
     lastModified: file.lastModified,
-    fromDirectory: path.includes('/'),
+    fromDirectory: archivePath.includes('/'),
     arrayBuffer: () => file.arrayBuffer(),
     slice: (start, end) => file.slice(start, end),
   };
@@ -178,12 +190,25 @@ async function collectDroppedEntry(entry, path, files) {
   }
 }
 
+async function collectDroppedHandle(handle, path, files) {
+  if (!handle) return;
+  if (handle.kind === 'file' && typeof handle.getFile === 'function') {
+    files.push(droppedPayloadFile(await handle.getFile(), path));
+    return;
+  }
+  if (handle.kind !== 'directory' || typeof handle.entries !== 'function') return;
+  for await (const [name, child] of handle.entries()) {
+    await collectDroppedHandle(child, `${path}/${name}`, files);
+  }
+}
+
 function snapshotDropItems(dataTransfer) {
   return Array.from(dataTransfer?.items || [])
     .filter((item) => item.kind === 'file')
     .map((item) => {
       let entry = null;
       let file = null;
+      let handlePromise = null;
       const getAsEntry = item.webkitGetAsEntry || item.getAsEntry;
       if (typeof getAsEntry === 'function') {
         try {
@@ -192,31 +217,64 @@ function snapshotDropItems(dataTransfer) {
           entry = null;
         }
       }
+      if (!entry && typeof item.getAsFileSystemHandle === 'function') {
+        try {
+          handlePromise = Promise.resolve(item.getAsFileSystemHandle()).catch(() => null);
+        } catch {
+          handlePromise = null;
+        }
+      }
       try {
         file = item.getAsFile();
       } catch {
         file = null;
       }
-      return { entry, file };
+      return { entry, file, handlePromise };
     });
 }
 
 async function resolveDroppedFiles(dataTransfer) {
   const snapshots = snapshotDropItems(dataTransfer);
-  if (!snapshots.some((item) => item.entry)) {
-    return { files: Array.from(dataTransfer?.files || []), hadDirectory: false };
+  if (!snapshots.some((item) => item.entry || item.handlePromise)) {
+    return {
+      files: Array.from(dataTransfer?.files || []).map((file) => droppedPayloadFile(file)),
+      hadDirectory: false,
+    };
   }
   const files = [];
   let hadDirectory = false;
+  let unreadableDirectory = false;
   for (const item of snapshots) {
+    const collected = [];
+    let usedStructuredEntry = false;
+    let itemUnreadableDirectory = false;
     if (item.entry) {
       hadDirectory = hadDirectory || Boolean(item.entry.isDirectory);
-      await collectDroppedEntry(item.entry, item.entry.name, files);
-    } else if (item.file) {
-      files.push(item.file);
+      try {
+        await collectDroppedEntry(item.entry, item.entry.name, collected);
+        usedStructuredEntry = true;
+      } catch {
+        itemUnreadableDirectory = Boolean(item.entry.isDirectory);
+      }
+    } else if (item.handlePromise) {
+      const handle = await item.handlePromise;
+      if (handle) {
+        hadDirectory = hadDirectory || handle.kind === 'directory';
+        try {
+          await collectDroppedHandle(handle, handle.name || item.file?.name || 'folder', collected);
+          usedStructuredEntry = collected.length !== 0 || handle.kind === 'directory';
+        } catch {
+          itemUnreadableDirectory = handle.kind === 'directory';
+        }
+      }
+    }
+    unreadableDirectory = unreadableDirectory || itemUnreadableDirectory;
+    if (collected.length) files.push(...collected);
+    if (!usedStructuredEntry && item.file && !itemUnreadableDirectory) {
+      files.push(droppedPayloadFile(item.file));
     }
   }
-  return { files, hadDirectory };
+  return { files, hadDirectory, unreadableDirectory };
 }
 
 function showDropError(message) {
@@ -231,6 +289,9 @@ async function handleDrop(dataTransfer) {
   const dropped = await resolveDroppedFiles(dataTransfer);
   if (dropped.files.length) {
     addFiles(dropped.files);
+    if (dropped.unreadableDirectory) showDropError('Part of the dropped folder could not be read.');
+  } else if (dropped.unreadableDirectory) {
+    showDropError('This browser could not read the dropped folder. Choose the folder instead.');
   } else if (dropped.hadDirectory) {
     showDropError('The dropped folder is empty.');
   }
@@ -780,7 +841,7 @@ function requestZip(item) {
   try {
     worker.postMessage(
       { type: 'buildZip', jobId: item.id, meta: item.meta, resultBuffer },
-      [resultBuffer],
+      resultBuffer instanceof ArrayBuffer ? [resultBuffer] : undefined,
     );
   } catch {
     item.resultBuffer = resultBuffer;
@@ -1120,8 +1181,7 @@ async function pumpQueue() {
   item.stage = 'reading';
   updateItem(item);
   try {
-    const buffer = await item.file.arrayBuffer();
-    worker.postMessage({ type: 'decode', jobId: item.id, buffer, password }, [buffer]);
+    worker.postMessage({ type: 'decode', jobId: item.id, input: item.file, password });
   } catch {
     workerBusy = false;
     activeDecode = null;
@@ -1285,7 +1345,7 @@ if (worker) {
     } else if (message.type === 'zipError') {
       const item = items.get(message.jobId);
       if (!item) return;
-      if (message.result instanceof ArrayBuffer) item.resultBuffer = message.result;
+      if (message.result) item.resultBuffer = message.result;
       item.zipBuilding = false;
       item.zipError = message.message || 'The ZIP archive could not be created.';
       updateItem(item);

@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "pipr_solid.hpp"
+#include "pipr_crypt.hpp"
 
 namespace fs = std::filesystem;
 
@@ -1339,6 +1340,61 @@ static void run_encrypted_container_tests(const fs::path &pipr, const fs::path &
         expect(write_bytes(badparam, bad_header), "encrypted-param-fixture-write");
         CmdResult hp = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(badparam) + " 2>&1");
         expect(hp.rc != 0 && contains(hp.output, "unsupported encrypted"), "encrypted-header-corruption-rejected");
+    }
+
+    if (encrypted.size() > pipr_crypt::kHeaderSize + 4 * pipr_crypt::kTagSize) {
+        std::vector<uint8_t> truncated = encrypted;
+        truncated.resize(truncated.size() - 1);
+        const fs::path truncated_path = dir / "truncated.pipr";
+        expect(write_bytes(truncated_path, truncated), "encrypted-truncated-fixture-write");
+        CmdResult tr = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(truncated_path) + " 2>&1");
+        expect(tr.rc != 0, "encrypted-truncation-rejected");
+    }
+
+    const fs::path biginput = dir / "chunked.bin";
+    std::vector<uint8_t> bigdata(3 * 1024 * 1024 + 17);
+    uint32_t state = 0x12345678u;
+    for (uint8_t &byte : bigdata) {
+        state = state * 1664525u + 1013904223u;
+        byte = (uint8_t)(state >> 24);
+    }
+    expect(write_bytes(biginput, bigdata), "encrypted-chunked-input-write");
+    const fs::path bigarchive = dir / "chunked.pipr";
+    const fs::path bigout = dir / "chunked-out.bin";
+    CmdResult bc = run_cmd(pass + base + " c -q --fast --encrypt --password-stdin " + shell_quote(biginput) + " " + shell_quote(bigarchive) + " 2>&1");
+    expect(bc.rc == 0, "encrypted-chunked-compress" + (bc.rc == 0 ? "" : (":" + bc.output)));
+    std::vector<uint8_t> bigenc;
+    expect(read_bytes(bigarchive, bigenc) && bigenc.size() > pipr_crypt::kHeaderSize + 2 * pipr_crypt::kTagSize &&
+           bigenc.size() > pipr_crypt::kHeaderSize + pipr_crypt::kChunkSize + pipr_crypt::kTagSize,
+           "encrypted-chunked-multi-chunk");
+    expect(bigenc.size() > 4 && bigenc[4] == pipr_crypt::kVersion2, "encrypted-container-version-2");
+    CmdResult bd = run_cmd(pass + base + " d -q --password-stdin " + shell_quote(bigarchive) + " " + shell_quote(bigout) + " 2>&1");
+    std::vector<uint8_t> biground;
+    expect(bd.rc == 0 && read_bytes(bigout, biground) && biground == bigdata, "encrypted-chunked-roundtrip");
+
+    if (!bigenc.empty()) {
+        const size_t first_off = pipr_crypt::kHeaderSize;
+        const size_t second_off = pipr_crypt::kHeaderSize + pipr_crypt::kChunkSize + pipr_crypt::kTagSize;
+        const size_t second_len = bigenc.size() - second_off;
+        if (bigenc.size() > second_off + pipr_crypt::kTagSize) {
+            std::vector<uint8_t> swapped;
+            swapped.insert(swapped.end(), bigenc.begin(), bigenc.begin() + first_off);
+            swapped.insert(swapped.end(), bigenc.begin() + (ptrdiff_t)second_off, bigenc.end());
+            swapped.insert(swapped.end(), bigenc.begin() + (ptrdiff_t)first_off, bigenc.begin() + (ptrdiff_t)second_off);
+            const fs::path swapped_path = dir / "chunked-reordered.pipr";
+            expect(write_bytes(swapped_path, swapped), "encrypted-reordered-fixture-write");
+            CmdResult sr = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(swapped_path) + " 2>&1");
+            expect(sr.rc != 0, "encrypted-chunk-reorder-rejected");
+
+            std::vector<uint8_t> duplicated = bigenc;
+            duplicated.resize(first_off + pipr_crypt::kChunkSize + pipr_crypt::kTagSize + second_len);
+            std::copy(bigenc.begin() + (ptrdiff_t)first_off, bigenc.begin() + (ptrdiff_t)(first_off + second_len),
+                      duplicated.begin() + (ptrdiff_t)second_off);
+            const fs::path dup_path = dir / "chunked-duplicated.pipr";
+            expect(write_bytes(dup_path, duplicated), "encrypted-duplicated-fixture-write");
+            CmdResult dr = run_cmd(pass + base + " t -q --password-stdin " + shell_quote(dup_path) + " 2>&1");
+            expect(dr.rc != 0, "encrypted-chunk-duplication-or-truncation-rejected");
+        }
     }
 
     const fs::path zipout = dir / "encrypted.zip";
@@ -2765,7 +2821,7 @@ int main(int argc, char **argv) {
                    contains(version.output, "commit: ") &&
                    contains(version.output, "PPR2 1,2,3") &&
                    contains(version.output, "PSLD 1,2") &&
-                   contains(version.output, "PPRX 1"),
+                   contains(version.output, "PPRX 1,2"),
                "cli-version-reports-identity-and-formats");
     }
 

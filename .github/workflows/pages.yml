@@ -49,7 +49,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           mkdir -p pages
-          cp web/index.html web/app.js web/style.css web/sw.js web/worker.js web/zip_writer.js web/format.js web/pipr_creator.js web/pipr_decoder.js web/pipr_decoder.wasm pages/
+          cp web/index.html web/app.js web/style.css web/sw.js web/worker.js web/zip_writer.js web/format.js web/pipr_creator.js web/pipr_crypto.js web/pipr_decoder.js web/pipr_decoder.wasm pages/
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
-import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
+import { BROWSER_DECODE_STREAM_ARCHIVE_CAP_BYTES, createResultMeta, decodeArchiveInput, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
 import { CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, concatenateArchiveParts, createFileArchivePath, createPiprArchive, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
@@ -186,15 +186,7 @@ throwsCode(() => validateMetadata({
     () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
     /limited to 1 GB/i,
   );
-  assert.equal(
-    planCreateFiles([{ path: 'large.bin', size: CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1 }]).totalBytes,
-    CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1,
-    'unencrypted files above the encrypted cap remain plannable',
-  );
-  await assert.rejects(
-    () => createPiprArchive([{ path: 'large.bin', size: CREATE_ENCRYPTED_MEMORY_CAP_BYTES + 1 }], { password: 'secret' }),
-    /Encrypted browser creation is limited to 128 MB/i,
-  );
+  assert.equal(CREATE_ENCRYPTED_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_BYTES, 'encrypted and unencrypted browser caps match');
   assert.throws(
     () => planCreateFiles([
       { path: 'folder', size: 1 },
@@ -264,11 +256,25 @@ throwsCode(() => validateMetadata({
 
 
 {
+  const hugeInput = {
+    size: BROWSER_DECODE_STREAM_ARCHIVE_CAP_BYTES + 1,
+    slice() {
+      throw new Error('oversized input should be rejected before ranged reads');
+    },
+  };
+  await assert.rejects(
+    () => decodeArchiveInput(null, hugeInput, '', 0),
+    (error) => error && error.code === 'memory-cap' && /streaming decoder limit/i.test(error.message),
+  );
+}
+
+{
   const swSource = fs.readFileSync(new URL('./sw.js', import.meta.url), 'utf8');
   assert.ok(swSource.includes("'./pipr_creator.js'"), 'service worker must cache pipr_creator.js');
   assert.ok(swSource.includes("'./format.js'"), 'service worker must cache format.js');
   const pagesWorkflow = fs.readFileSync(new URL('../.github/workflows/pages.yml', import.meta.url), 'utf8');
   assert.ok(pagesWorkflow.includes('web/pipr_creator.js'), 'Pages artifact must include pipr_creator.js');
+  assert.ok(pagesWorkflow.includes('web/pipr_crypto.js'), 'Pages artifact must include pipr_crypto.js');
   assert.ok(pagesWorkflow.includes('web/format.js'), 'Pages artifact must include format.js');
 }
 
@@ -313,7 +319,11 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
   assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');
   assert.ok(appSource.includes('webkitGetAsEntry'), 'folder drops must use directory entries when available');
+  assert.ok(appSource.includes('item.getAsEntry'), 'folder drops must use the unprefixed entry API when available');
+  assert.ok(appSource.includes('getAsFileSystemHandle'), 'folder drops must fall back to file system handles');
+  assert.ok(appSource.includes('webkitRelativePath'), 'folder drop fallback must preserve browser supplied nested paths');
   assert.ok(appSource.includes('readEntries(resolve, reject)'), 'folder drop traversal must read every directory batch');
+  assert.ok(appSource.includes('unreadableDirectory'), 'folder drop traversal failure must be reported safely');
   assert.ok(appSource.includes('file.fromDirectory'), 'nested folder payload files must not open as archives');
   assert.ok(appSource.includes('Selected files'), 'draft files must be inspectable');
   assert.ok(appSource.includes('removeCreatorFile(item, index)'), 'draft files must be individually removable');
@@ -321,6 +331,8 @@ throwsCode(() => validateMetadata({
   assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
   assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
+  assert.ok(selfHosting.includes('pipr_crypto.js'), 'self hosting deployment list must include pipr_crypto.js');
+  assert.ok(selfHosting.includes('pipr-extractor-v7'), 'self hosting cache version must match sw.js');
 }
 
 {

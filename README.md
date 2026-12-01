@@ -168,9 +168,9 @@ make test-web
 
 ## Encryption and format
 
-Encrypted archives use the PPRX container. Passwords are stretched with scrypt (`N = 2^17`, `r = 8`, `p = 1`, about 128 MiB), and the complete inner PPR2 archive is encrypted with AES 256 GCM. Filenames, sizes, timestamps, and other metadata are hidden without the password; total ciphertext length remains visible.
+Encrypted archives use the PPRX container. Passwords are stretched with scrypt (`N = 2^17`, `r = 8`, `p = 1`, about 128 MiB), and the inner PPR2 archive is encrypted with chunked AES 256 GCM. Filenames, sizes, timestamps, and other metadata are hidden without the password; total ciphertext length remains visible.
 
-The 48 byte PPRX header is authenticated as associated data, so tampering with the container parameters, ciphertext, or authentication tag is detected. The password is never stored. Unencrypted PPR2 archives carry SHA256 and CRC32 integrity checks.
+The 48 byte PPRX header is authenticated as associated data. Version 2 also binds every chunk index, length, and final chunk marker, so tampering, reordering, duplication, or truncation is detected. The password is never stored. Unencrypted PPR2 archives carry SHA256 and CRC32 integrity checks.
 
 Public format references and security notes live in the documentation:
 

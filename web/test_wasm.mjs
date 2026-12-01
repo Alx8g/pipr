@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import createPiprDecoder from './pipr_decoder.js';
-import { compressFastBytes, createStreamingCodec } from './worker.js';
+import { compressFastBytes, createStreamingCodec, decodeArchiveInput, decryptPprx as decryptPprxWorker } from './worker.js';
 import { createPiprArchive, recipientNote } from './pipr_creator.js';
+import { crc32 } from './zip_writer.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pipr = path.join(repo, 'pipr');
@@ -149,6 +150,22 @@ async function expectSolid(mod, archive, folder, label) {
   return r;
 }
 
+async function expectStreamedSolidDecode(mod, archive, folder, label, password = '') {
+  const decoded = await decodeArchiveInput(mod, new Blob([archive]), password, 0);
+  assert.equal(decoded.streamed, true, `${label}: bounded streaming decode was not used`);
+  assert.ok(decoded.data instanceof Blob, `${label}: streamed output is not a Blob`);
+  assert.equal(decoded.meta.solid, true, `${label}: streamed metadata should be solid`);
+  const expected = collectFiles(folder);
+  const files = decoded.meta.entries.filter((entry) => !entry.isDir);
+  assert.equal(files.length, expected.size, `${label}: streamed file count mismatch`);
+  for (const entry of files) {
+    const bytes = Buffer.from(await decoded.data.slice(entry.offset, entry.offset + entry.size).arrayBuffer());
+    assert.ok(expected.has(entry.path), `${label}: unexpected streamed entry ${entry.path}`);
+    assert.ok(bytes.equals(expected.get(entry.path)), `${label}: streamed bytes differ for ${entry.path}`);
+  }
+  note(`${label} bounded streaming decode bit exact`);
+}
+
 function parsePprx(archive) {
   assert.ok(archive.length >= 64, 'PPRX archive too short');
   assert.equal(archive.subarray(0, 4).toString('latin1'), 'PPRX', 'PPRX magic mismatch');
@@ -186,14 +203,37 @@ function deriveKey(mod, password, pprx) {
 }
 
 async function decryptPprx(mod, archive, password) {
-  const pprx = parsePprx(archive);
-  const keyBytes = deriveKey(mod, password, pprx);
-  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: pprx.nonce, additionalData: pprx.header }, key, pprx.ciphertextAndTag);
-  const result = Buffer.from(plain);
-  assert.equal(result.length, pprx.plaintextLength, 'PPRX plaintext length mismatch');
-  assert.equal(result.subarray(0, 4).toString('latin1'), 'PPR2', 'decrypted payload is not PPR2');
-  return result;
+  const plain = await decryptPprxWorker(mod, archive, password);
+  assert.equal(Buffer.from(plain.subarray(0, 4)).toString('latin1'), 'PPR2', 'decrypted payload is not PPR2');
+  return Buffer.from(plain);
+}
+
+async function encryptPprxV1Legacy(mod, plainArchive, password) {
+  const plain = Buffer.from(plainArchive);
+  const header = Buffer.alloc(48);
+  header.write('PPRX', 0, 'latin1');
+  header[4] = 1;
+  header[5] = 1;
+  header[6] = 1;
+  header[8] = 17;
+  header[9] = 8;
+  header[10] = 1;
+  crypto.randomFillSync(header.subarray(12, 28));
+  crypto.randomFillSync(header.subarray(28, 40));
+  header.writeBigUInt64BE(BigInt(plain.length), 40);
+  const keyBytes = deriveKey(mod, password, {
+    logN: 17,
+    r: 8,
+    p: 1,
+    salt: header.subarray(12, 28),
+  });
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+  const sealed = Buffer.from(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: header.subarray(28, 40), additionalData: header, tagLength: 128 },
+    key,
+    plain,
+  ));
+  return Buffer.concat([header, sealed]);
 }
 
 async function main() {
@@ -463,11 +503,22 @@ async function testBrowserCreatedArchives(mod) {
   });
   assert.equal(largeCreated.streamed, true, 'encrypted browser archive should use streaming compression');
   assert.ok(compressionHeapBytes <= 40 * 1024 * 1024, `browser compression heap grew to ${compressionHeapBytes}`);
-  const decryptedLarge = await decryptPprx(largeMod, Buffer.from(largeCreated.archive), largePassword);
+  const largeCreatedArchive = await archivePartBytes(largeCreated.archiveParts);
+  assert.equal(largeCreatedArchive.length, largeCreated.archiveSize, 'large encrypted archive size metadata mismatch');
+  const decryptedLarge = await decryptPprx(largeMod, largeCreatedArchive, largePassword);
   await expectSolid(mod, decryptedLarge, largeRoot, 'browser created large encrypted multi file');
   const largeArchivePath = path.join(tmp, 'browser-created-large-encrypted.pipr');
-  fs.writeFileSync(largeArchivePath, largeCreated.archive);
+  fs.writeFileSync(largeArchivePath, largeCreatedArchive);
   expectNativeTree(largeArchivePath, largeRoot, 'browser-created-large-encrypted', largePassword);
+  await expectStreamedSolidDecode(mod, largeCreatedArchive, largeRoot, 'browser large encrypted archive', largePassword);
+  const legacyV1 = await encryptPprxV1Legacy(mod, solidCreated.archive, encryptedPassword);
+  const legacyV1Path = path.join(tmp, 'browser-created-legacy-v1.pipr');
+  fs.writeFileSync(legacyV1Path, legacyV1);
+  expectNativeTree(legacyV1Path, inputRoot, 'legacy-v1-browser-fixture', encryptedPassword);
+  const legacyV1Plain = await decryptPprx(mod, legacyV1, encryptedPassword);
+  await expectSolid(mod, legacyV1Plain, inputRoot, 'legacy v1 decrypt');
+  note('legacy PPRX v1 remains cross compatible');
+
   note('large encrypted browser created archive stays in low memory');
 
   const alternating = Buffer.alloc(1500000);
@@ -535,7 +586,36 @@ async function testBrowserCreatedArchives(mod) {
   const streamSolidPath = path.join(tmp, 'browser-streamed-solid.pipr');
   fs.writeFileSync(streamSolidPath, streamSolidArchive);
   expectNativeTree(streamSolidPath, streamSolidInput, 'browser-streamed-solid');
+  await expectStreamedSolidDecode(mod, streamSolidArchive, streamSolidInput, 'browser streamed solid archive');
   note('streaming browser creation crosses block and file boundaries');
+
+  const tamperPassword = 'stream tamper password';
+  const tamperCreated = await createInBrowser(mod, [
+    { name: 'tamper-stream.bin', data: storedStreamInput, lastModified: 1700000000000 },
+  ], tamperPassword, { forceStream: true });
+  const tamperArchive = await archivePartBytes(tamperCreated.archiveParts);
+  const chunkStride = 2 * 1024 * 1024 + 16;
+  assert.ok(tamperArchive.length > 48 + chunkStride + 16, 'tamper fixture must have two encrypted chunks');
+  const firstChunk = tamperArchive.subarray(48, 48 + chunkStride);
+  const secondChunk = tamperArchive.subarray(48 + chunkStride);
+  const reordered = Buffer.concat([tamperArchive.subarray(0, 48), secondChunk, firstChunk]);
+  const duplicated = Buffer.concat([tamperArchive.subarray(0, 48), firstChunk, firstChunk.subarray(0, secondChunk.length)]);
+  const flippedAad = Buffer.from(tamperArchive);
+  flippedAad[28] ^= 1;
+  const truncated = tamperArchive.subarray(0, tamperArchive.length - 1);
+  const rejectsDecode = async (bytes, password, code, labelText) => {
+    await assert.rejects(
+      () => decodeArchiveInput(mod, new Blob([bytes]), password, 0),
+      (error) => error && error.code === code,
+      labelText,
+    );
+  };
+  await rejectsDecode(truncated, tamperPassword, 'invalid-container', 'truncated final encrypted chunk was accepted');
+  await rejectsDecode(reordered, tamperPassword, 'wrong-password', 'reordered encrypted chunks were accepted');
+  await rejectsDecode(duplicated, tamperPassword, 'wrong-password', 'duplicated encrypted chunks were accepted');
+  await rejectsDecode(flippedAad, tamperPassword, 'wrong-password', 'flipped encrypted header/AAD was accepted');
+  await rejectsDecode(tamperArchive, 'wrong password', 'wrong-password', 'wrong encrypted stream password was accepted');
+  note('PPRX v2 truncation reorder duplication AAD and password tamper rejection');
 
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
@@ -555,6 +635,20 @@ async function testBrowserCreatedArchives(mod) {
   assert.equal(invalidResult.ok, 0, 'invalid magic unexpectedly decoded');
   assert.ok(invalidResult.error.length > 0, 'invalid magic did not produce an error string');
   note(`invalid archive failed cleanly (${invalidResult.error})`);
+
+  const oversizedHeader = Buffer.from(fs.readFileSync(fastArchive));
+  oversizedHeader.writeBigUInt64LE(BigInt(256 * 1024 * 1024 + 1), 6);
+  oversizedHeader.writeBigUInt64LE(BigInt(256 * 1024 * 1024 + 1), 50);
+  const variableHeaderLength = (oversizedHeader[5] & 0x40) !== 0 ? 1 + oversizedHeader[78] : 0;
+  const headerCrcInput = Buffer.concat([
+    oversizedHeader.subarray(0, 74),
+    oversizedHeader.subarray(78, 78 + variableHeaderLength),
+  ]);
+  oversizedHeader.writeUInt32LE(crc32(headerCrcInput), 74);
+  const oversizedDecode = await decodePlain(mod, oversizedHeader, 'oversized browser resource header');
+  assert.equal(oversizedDecode.ok, 0, 'oversized archive header unexpectedly decoded');
+  assert.match(oversizedDecode.error, /browser decoder resource limits/i);
+  note('oversized archive header rejected before backend allocation');
 
   console.log(`\n${passed} checks passed`);
 }
