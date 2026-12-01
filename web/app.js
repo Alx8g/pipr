@@ -714,6 +714,15 @@ function renderStandaloneCreator(item, body) {
   body.append(panel);
 }
 
+function creatorFilesRenderKey(files) {
+  return (files || []).map((file) => [
+    createFileArchivePath(file),
+    file?.name || '',
+    file?.size || 0,
+    file?.lastModified || 0,
+  ].join('\u0000')).join('\u0001');
+}
+
 function updateStandaloneItem(item) {
   const view = item.view;
   if (!view) return;
@@ -722,7 +731,7 @@ function updateStandaloneItem(item) {
   view.root.setAttribute('aria-busy', String(creator.status === 'working'));
   const key = [
     creator.status,
-    creator.files.length,
+    creatorFilesRenderKey(creator.files),
     creator.encrypt ? 'encrypt' : 'plain',
     creator.error,
     creator.shareStatus,
@@ -762,7 +771,7 @@ function updateItem(item) {
     item.zipError,
     item.creator?.open ? 'create-open' : 'create-closed',
     item.creator?.status,
-    item.creator?.files.length,
+    creatorFilesRenderKey(item.creator?.files),
     item.creator?.encrypt ? 'encrypt' : 'plain',
     item.creator?.error,
     item.creator?.shareStatus,
