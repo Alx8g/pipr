@@ -116,7 +116,7 @@ endif
 # Codec probability arithmetic is part of the compressed bitstream.  Keep
 # multiply/add rounding separate on FMA-capable targets so archives do not
 # depend on the producer's floating-point contraction mode.
-CXXFLAGS ?= -Os $(LTO_FLAG) -fno-rtti -std=c++20 -pthread -Wall -Wextra -ffp-contract=off
+CXXFLAGS ?= -O2 $(LTO_FLAG) -fno-rtti -std=c++20 -pthread -Wall -Wextra -ffp-contract=off
 CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS) $(CRYPTO_DEFS) $(ZIP_DEFS) $(VERSION_DEFS)
 ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra -ffp-contract=off $(ARCH_FLAGS) $(ZIP_DEFS) -fsanitize=address,undefined
 LDFLAGS ?=
@@ -237,7 +237,7 @@ test-inputs:
 	python3 bench/create_test_inputs.py "$(INPUTS_DIR)"
 
 # Browser decoder build and Node based verification.
-web: web/build-wasm.sh native/pipr_wasm.cpp
+web: web/build-wasm.sh native/pipr_wasm.cpp $(wildcard native/*.hpp)
 	./web/build-wasm.sh
 
 test-web: pipr web

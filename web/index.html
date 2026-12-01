@@ -10,24 +10,25 @@
 </head>
 <body>
   <main class="app">
-    <section id="dropZone" class="drop-zone" tabindex="0" aria-label="Drop pipr archives or choose files">
-      <input id="fileInput" type="file" accept=".pipr" multiple hidden>
+    <section id="dropZone" class="drop-zone" tabindex="0" aria-label="Drop files or choose files">
+      <input id="fileInput" type="file" multiple hidden>
       <input id="createFileInput" type="file" multiple hidden>
       <input id="createFolderInput" type="file" webkitdirectory multiple hidden>
       <div id="emptyState" class="empty-state">
-        <button id="chooseButton" class="choose-button" type="button" aria-label="Choose pipr archives">
+        <button id="chooseButton" class="choose-button" type="button" aria-label="Choose files">
           <svg class="drop-icon" viewBox="0 0 64 80" aria-hidden="true">
             <path class="document-sheet" d="M13 2h24l16 17v53a6 6 0 0 1-6 6H13a6 6 0 0 1-6-6V8a6 6 0 0 1 6-6Z" />
             <path class="document-fold" d="M37 2v12a5 5 0 0 0 5 5h11Z" />
             <path class="document-arrow" d="M30 29v29m-11-11 11 11 11-11" />
           </svg>
         </button>
-        <p class="drop-title">Drop a pipr archive</p>
-        <p class="drop-subtitle">or choose a file</p>
+        <p class="drop-title">Drop files or a pipr archive</p>
+        <p class="drop-subtitle">Send or open in this browser</p>
+        <p class="empty-actions"><button id="createButton" class="secondary-button" type="button">Create a pipr</button></p>
       </div>
       <div id="archiveList" class="archive-list"></div>
       <div id="addMore" class="add-more" hidden>
-        <button id="addButton" class="secondary-button" type="button">Add archives</button>
+        <button id="addButton" class="secondary-button" type="button">Add files</button>
       </div>
     </section>
     <p class="privacy">Files never leave this device.</p>

@@ -466,6 +466,30 @@ async function testBrowserCreatedArchives(mod) {
   fs.writeFileSync(alternatingArchivePath, alternatingCreated.archive);
   expectNativeFile(alternatingArchivePath, alternating, 'browser-created-alternating');
 
+  const repetitiveUnit = Buffer.from('large repeatable browser send payload\n', 'utf8');
+  const repetitive = Buffer.alloc(5 * 1024 * 1024);
+  for (let offset = 0; offset < repetitive.length; offset += repetitiveUnit.length) {
+    repetitiveUnit.copy(repetitive, offset, 0, Math.min(repetitiveUnit.length, repetitive.length - offset));
+  }
+  const repetitiveCreated = await createInBrowser(mod, [
+    { name: 'repetitive.bin', data: repetitive, lastModified: 1700000000000 },
+  ]);
+  assert.ok(repetitiveCreated.archive.length < 100 * 1024, `large repetitive browser archive expanded to ${repetitiveCreated.archive.length}`);
+  await expectSingle(mod, repetitiveCreated.archive, repetitive, 'repetitive.bin', 'browser created large repetitive');
+  const repetitiveArchivePath = path.join(tmp, 'browser-created-repetitive.pipr');
+  fs.writeFileSync(repetitiveArchivePath, repetitiveCreated.archive);
+  expectNativeFile(repetitiveArchivePath, repetitive, 'browser-created-repetitive');
+
+  const uniform = Buffer.alloc(24 * 1024 * 1024);
+  const uniformCreated = await createInBrowser(mod, [
+    { name: 'uniform.bin', data: uniform, lastModified: 1700000000000 },
+  ]);
+  assert.ok(uniformCreated.archive.length < 64 * 1024, `large uniform browser archive expanded to ${uniformCreated.archive.length}`);
+  await expectSingle(mod, uniformCreated.archive, uniform, 'uniform.bin', 'browser created large uniform');
+  const uniformArchivePath = path.join(tmp, 'browser-created-uniform.pipr');
+  fs.writeFileSync(uniformArchivePath, uniformCreated.archive);
+  expectNativeFile(uniformArchivePath, uniform, 'browser-created-uniform');
+
   assert.ok(recipientNote(false).includes('https://alx8g.github.io/pipr/'), 'recipient note missing extractor link');
   assert.ok(recipientNote(true).includes('password protected'), 'encrypted recipient note missing password guidance');
   note('browser created archive recipient note');

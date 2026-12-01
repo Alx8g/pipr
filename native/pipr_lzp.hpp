@@ -2753,6 +2753,11 @@ static inline bool entropy_block_geometry_valid(uint32_t raw_len, uint32_t comp_
     return (uint64_t)raw_len <= std::max<uint64_t>(65536, scaled + 65536);
 }
 
+static inline bool compressed_block_geometry_valid(uint32_t raw_len, size_t comp_len) noexcept {
+    if (comp_len > 0xffffffffULL) return true;
+    return entropy_block_geometry_valid(raw_len, (uint32_t)comp_len);
+}
+
 struct EncodedBlock {
     uint8_t method;
     std::vector<uint8_t> payload;
@@ -2869,13 +2874,36 @@ static inline void scan_byte_runs(const uint8_t *in, uint32_t len, RunFn &&fn) {
     }
 }
 
+// Keep even a perfect run below the decoder's archive-wide expansion policy.
+// Splitting at 256 KiB costs only a few bytes per chunk while preserving very
+// high compression for uniform data; unlimited ULEB runs would otherwise let
+// the encoder emit archives its own decoder rejects as implausibly small.
+static constexpr uint32_t RLE_MAX_LONG_RUN = 262144;
+
+static inline uint32_t rle_next_chunk(uint32_t run) noexcept {
+    uint32_t chunk = std::min<uint32_t>(run, RLE_MAX_LONG_RUN);
+    const uint32_t tail = run - chunk;
+    if (tail && tail < 4) chunk -= 4 - tail;
+    return chunk;
+}
+
+static inline size_t rle_run_encoded_size(uint32_t run) noexcept {
+    size_t total = 0;
+    while (run) {
+        const uint32_t chunk = rle_next_chunk(run);
+        total += (chunk <= 130) ? 2 : (2 + uleb128_size_u32(chunk));
+        run -= chunk;
+    }
+    return total;
+}
+
 static size_t rle_encoded_size(const uint8_t *in, uint32_t len) noexcept {
     size_t total = 0;
     uint32_t literal_begin = 0;
     scan_byte_runs(in, len, [&](uint32_t start, uint32_t run) {
         const size_t literals = (size_t)(start - literal_begin);
         total += literals + (literals + 127) / 128;
-        total += (run <= 130) ? 2 : (2 + uleb128_size_u32(run));
+        total += rle_run_encoded_size(run);
         literal_begin = start + run;
     });
     const size_t literals = (size_t)(len - literal_begin);
@@ -2900,13 +2928,18 @@ static std::vector<uint8_t> rle_encode(const uint8_t *in, uint32_t len) {
     scan_byte_runs(in, len, [&](uint32_t start, uint32_t run) {
         rle_emit_literals(out, in, literal_begin, start);
         const uint8_t b = in[start];
-        if (run <= 130) {
-            out.push_back((uint8_t)(124 + run)); // 128..254 => run length 4..130
-            out.push_back(b);
-        } else {
-            out.push_back(255);
-            write_uleb128_u32(out, run);
-            out.push_back(b);
+        uint32_t remaining = run;
+        while (remaining) {
+            const uint32_t chunk = rle_next_chunk(remaining);
+            if (chunk <= 130) {
+                out.push_back((uint8_t)(124 + chunk)); // 128..254 => run length 4..130
+                out.push_back(b);
+            } else {
+                out.push_back(255);
+                write_uleb128_u32(out, chunk);
+                out.push_back(b);
+            }
+            remaining -= chunk;
         }
         literal_begin = start + run;
     });
@@ -4024,7 +4057,12 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
 
     const uint32_t hsize = 1u << 21;
     std::vector<int32_t> head(hsize, -1);
-    std::vector<int32_t> prev(len, -1);
+    // Matches older than the LZ window are unreachable.  Keep their chain
+    // links in a power-of-two ring instead of allocating four bytes for every
+    // input byte.  A slot cannot be overwritten until its position leaves
+    // the window, so every candidate accepted below still uses its exact link.
+    const uint32_t chain_entries = (uint32_t)std::min<uint64_t>(len, WINDOW);
+    std::vector<int32_t> prev(chain_entries, -1);
     int inserted_upto = -1;
     uint32_t parse_reps[4] = {0, 0, 0, 0};
     unsigned parse_nreps = 0;
@@ -4032,7 +4070,7 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
     auto insert_pos = [&](uint32_t p) {
         if (p + MIN_MATCH <= len) {
             const uint32_t h = lz_hash4(in + p);
-            prev[p] = head[h];
+            prev[p & (WINDOW - 1)] = head[h];
             head[h] = (int32_t)p;
         }
     };
@@ -4062,7 +4100,7 @@ static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int 
                     if (best >= 256) break;
                 }
             }
-            cand = prev[cp];
+            cand = prev[cp & (WINDOW - 1)];
         }
         return best >= MIN_MATCH ? best : 0;
     };
@@ -8047,10 +8085,10 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
 }
 
 static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false, bool force_store = false) {
+    if (force_store) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
-    if (force_store) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     if (low_memory) {
         std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
         const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
@@ -8253,6 +8291,36 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_s
         }
     }
 
+    if (best_method != METHOD_STORE && !compressed_block_geometry_valid(len, best_size)) {
+        // A specialized lane can be too effective for the decoder's anti-bomb
+        // geometry on extreme input.  Prefer another candidate that was already
+        // computed when it remains decodable; only fall back to store otherwise.
+        size_t valid_size = len;
+        uint8_t valid_method = METHOD_STORE;
+        auto consider_valid = [&](uint8_t method, const std::vector<uint8_t> &candidate) {
+            if (!candidate.empty() && candidate.size() < valid_size &&
+                compressed_block_geometry_valid(len, candidate.size())) {
+                valid_size = candidate.size();
+                valid_method = method;
+            }
+        };
+        consider_valid(METHOD_RLE, rle);
+        consider_valid(METHOD_LZ, lz);
+        consider_valid(METHOD_HYBRID, hybrid);
+        consider_valid(METHOD_ZIPRECOMP, zrecomp);
+        consider_valid(METHOD_PPM_E8E9, eppm);
+        consider_valid(METHOD_LZ_E8E9, elz);
+        consider_valid(METHOD_U16RASTER, u16r);
+        consider_valid(METHOD_COLUMNAR, columnar);
+        consider_valid(METHOD_QRECORD, qrecord);
+        consider_valid(METHOD_RASTER2D, raster2d);
+        consider_valid(METHOD_VARREC, varrec);
+        consider_valid(METHOD_BWT, bwt);
+        consider_valid(METHOD_PPM, ppm);
+        best_size = valid_size;
+        best_method = valid_method;
+    }
+
     if (best_method == METHOD_STORE) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
     if (best_method == METHOD_RLE) return EncodedBlock{METHOD_RLE, std::move(rle)};
     if (best_method == METHOD_LZ) return EncodedBlock{METHOD_LZ, std::move(lz)};
@@ -8398,7 +8466,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         analyze_block_sample(input_data, (uint32_t)std::min<uint64_t>(fsize, 65536),
                              entropy, nul_frac, ctrl_frac, branch_frac);
         const bool text_like = nul_frac == 0.0 && ctrl_frac < 0.02 && entropy < 7.2;
-        if (text_like && data_blocks > 1 && fsize >= (8u << 20)) {
+        if (!force_store && text_like && data_blocks > 1 && fsize >= (8u << 20)) {
 #ifndef PIPR_FAST_SEED_PCT
 #define PIPR_FAST_SEED_PCT 5
 #endif
@@ -8574,9 +8642,20 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
     }
 
-    if (low_memory && !force_store) {
-        const uint64_t max_raw_allowed = std::max<uint64_t>(2ull << 20, total_comp * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
-        if (fsize > max_raw_allowed) return compress_buffer(input_data, input_size, threads, block_size, true, true);
+    if (!force_store) {
+        const uint64_t max_raw_allowed = std::max<uint64_t>(
+            2ull << 20, total_comp * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
+        bool invalid_geometry = fsize > max_raw_allowed;
+        for (uint32_t i = 0; i < nblocks && !invalid_geometry; ++i) {
+            invalid_geometry = comp_blocks[i].method != METHOD_STORE &&
+                !compressed_block_geometry_valid(ranges[i].len, comp_blocks[i].payload.size());
+        }
+        if (invalid_geometry) {
+            // Store output is never the desired compression result, but it is
+            // the conservative correctness fallback for extreme inputs whose
+            // otherwise best lanes are outside the decoder's anti-bomb policy.
+            return compress_buffer(input_data, input_size, threads, block_size, low_memory, true);
+        }
     }
 
     result.ok = true;

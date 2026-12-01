@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
-import { CREATE_MEMORY_CAP_BYTES, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { CREATE_MEMORY_CAP_BYTES, createFileArchivePath, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
@@ -184,10 +184,73 @@ throwsCode(() => validateMetadata({
   );
   assert.throws(
     () => planCreateFiles([{ path: 'a.txt', size: CREATE_MEMORY_CAP_BYTES + 1 }]),
-    /limited to 64 MB/i,
+    /limited to 128 MB/i,
+  );
+  assert.throws(
+    () => planCreateFiles([
+      { path: 'folder', size: 1 },
+      { path: 'folder/a.txt', size: 1 },
+    ]),
+    /file and folder use the same archive path/i,
+  );
+  assert.equal(
+    planCreateFiles([{ path: `folder/${'é'.repeat(200)}`, size: 1 }]).files.length,
+    1,
+    'valid Unicode names over 255 UTF-8 bytes remain archivable',
   );
   assert.ok(recipientNote(false).includes('zero install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
+}
+
+{
+  const memoryFile = (name, text, lastModified = 1700000000000) => {
+    const source = new Blob([text]);
+    return { source, name, size: source.size, lastModified };
+  };
+  const first = memoryFile('note.txt', 'same contents');
+  const same = memoryFile('note.txt', 'same contents');
+  const distinct = memoryFile('note.txt', 'different contents');
+  const deduped = await mergeCreateFiles([first], [same]);
+  assert.equal(deduped.length, 1, 'identical file contents should not be added twice');
+  const merged = await mergeCreateFiles([first], [distinct]);
+  assert.equal(merged.length, 2, 'distinct files with matching metadata must both stay in the draft');
+  assert.deepEqual(merged.map(createFileArchivePath), ['note.txt', 'note 2.txt']);
+  const planned = planCreateFiles(merged);
+  assert.equal(planned.files.length, 2);
+
+  const folderFile = {
+    source: new Blob(['folder contents']),
+    path: 'folder/a.txt',
+    name: 'a.txt',
+    size: 15,
+    lastModified: 1700000000000,
+  };
+  const firstFolderNamed = memoryFile('folder', 'first root file');
+  const secondFolderNamed = memoryFile('folder', 'second root file');
+  const folderMerged = await mergeCreateFiles([folderFile], [firstFolderNamed, secondFolderNamed]);
+  assert.equal(folderMerged.length, 3);
+  assert.deepEqual(folderMerged.map(createFileArchivePath), ['folder/a.txt', 'folder 2', 'folder 3']);
+  assert.equal(planCreateFiles(folderMerged).files.length, 3);
+
+  const repeated = [];
+  for (let index = 0; index < 200; index += 1) {
+    repeated.push(memoryFile('repeat.txt', `distinct ${index}`));
+  }
+  const repeatedMerged = await mergeCreateFiles([], repeated);
+  assert.equal(repeatedMerged.length, 200);
+  assert.equal(new Set(repeatedMerged.map(createFileArchivePath)).size, 200);
+
+  const longName = `${'a'.repeat(251)}.txt`;
+  const longMerged = await mergeCreateFiles([], [
+    memoryFile(longName, 'first'),
+    memoryFile(longName, 'secnd'),
+  ]);
+  assert.equal(longMerged.length, 2);
+  for (const entry of longMerged) {
+    const archivePath = createFileArchivePath(entry);
+    assert.ok(Buffer.byteLength(archivePath, 'utf8') <= 255, archivePath);
+  }
+  assert.equal(planCreateFiles(longMerged).files.length, 2);
 }
 
 
@@ -229,6 +292,16 @@ throwsCode(() => validateMetadata({
 {
   const appSource = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
   assert.ok(appSource.includes('Your browser calls this upload; nothing leaves your device.'), 'picker copy must explain browser upload wording');
+  assert.ok(appSource.includes('openStandaloneCreator(sendFiles)'), 'ordinary dropped files must enter browser creation');
+  assert.ok(appSource.includes("type: 'warmup'"), 'decoder and creator workers must warm up');
+  assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
+  assert.ok(appSource.includes('queueCreatorFileMerge(item, files)'), 'Add files must merge into an unfinished send draft');
+  assert.ok(appSource.includes('Create another'), 'standalone creation must offer a fresh draft after completion');
+  assert.ok(appSource.includes('creatorFilesRenderKey(creator.files)'), 'standalone draft rendering must notice same-count file replacement');
+  assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
+  assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');
+  const indexSource = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
   assert.ok(selfHosting.includes('format.js'), 'self hosting deployment list must include format.js');
 }
