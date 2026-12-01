@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createZip, crc32 } from './zip_writer.js';
 import { createResultMeta, decryptPprx, parsePprxHeader, validateMetadata } from './worker.js';
-import { CREATE_MEMORY_CAP_BYTES, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
+import { CREATE_MEMORY_CAP_BYTES, createFileArchivePath, mergeCreateFiles, planCreateFiles, recipientNote, suggestedArchiveName } from './pipr_creator.js';
 import { compressionLine, formatBytes } from './format.js';
 
 const encoder = new TextEncoder();
@@ -197,6 +197,23 @@ throwsCode(() => validateMetadata({
   assert.ok(recipientNote(true).includes('password I sent separately'));
 }
 
+{
+  const memoryFile = (name, text, lastModified = 1700000000000) => {
+    const source = new Blob([text]);
+    return { source, name, size: source.size, lastModified };
+  };
+  const first = memoryFile('note.txt', 'same contents');
+  const same = memoryFile('note.txt', 'same contents');
+  const distinct = memoryFile('note.txt', 'different contents');
+  const deduped = await mergeCreateFiles([first], [same]);
+  assert.equal(deduped.length, 1, 'identical file contents should not be added twice');
+  const merged = await mergeCreateFiles([first], [distinct]);
+  assert.equal(merged.length, 2, 'distinct files with matching metadata must both stay in the draft');
+  assert.deepEqual(merged.map(createFileArchivePath), ['note.txt', 'note 2.txt']);
+  const planned = planCreateFiles(merged);
+  assert.equal(planned.files.length, 2);
+}
+
 
 {
   const swSource = fs.readFileSync(new URL('./sw.js', import.meta.url), 'utf8');
@@ -239,7 +256,7 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('openStandaloneCreator(sendFiles)'), 'ordinary dropped files must enter browser creation');
   assert.ok(appSource.includes("type: 'warmup'"), 'decoder and creator workers must warm up');
   assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
-  assert.ok(appSource.includes('mergeCreatorFiles(item.creator.files, files)'), 'Add files must not drop an unfinished send draft');
+  assert.ok(appSource.includes('queueCreatorFileMerge(item, files)'), 'Add files must merge into an unfinished send draft');
   assert.ok(appSource.includes('Create another'), 'standalone creation must offer a fresh draft after completion');
   assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
   assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');

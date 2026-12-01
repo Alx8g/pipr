@@ -1,4 +1,4 @@
-import { CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, recipientNote } from './pipr_creator.js';
+import { CREATE_MEMORY_CAP_BYTES, CREATE_MEMORY_CAP_LABEL, createFileArchivePath, mergeCreateFiles, recipientNote } from './pipr_creator.js';
 import { compressionLine, formatBytes, formatPercent } from './format.js';
 
 const dropZone = document.getElementById('dropZone');
@@ -478,8 +478,9 @@ function ensureCreatorWorker() {
   return creatorWorker;
 }
 
-function startCreate(item) {
+async function startCreate(item) {
   const creator = item.creator;
+  if (creator.mergeQueue) await creator.mergeQueue;
   creator.error = '';
   creator.shareStatus = '';
   creator.showNote = false;
@@ -528,8 +529,8 @@ function startCreate(item) {
   activeCreate = item;
   updateItem(item);
   const workerFiles = creator.files.map((file) => ({
-    source: file,
-    path: file.webkitRelativePath || file.name,
+    source: file.source && typeof file.source === 'object' ? file.source : file,
+    path: createFileArchivePath(file),
     name: file.name,
     size: file.size,
     lastModified: file.lastModified,
@@ -831,20 +832,26 @@ function createStandaloneView(item) {
   return root;
 }
 
-function creatorFileKey(file) {
-  return [file.webkitRelativePath || '', file.name, file.size || 0, file.lastModified || 0].join('\u0000');
-}
-
-function mergeCreatorFiles(existingFiles, addedFiles) {
-  const merged = [...existingFiles];
-  const seen = new Set(existingFiles.map(creatorFileKey));
-  for (const file of addedFiles) {
-    const key = creatorFileKey(file);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(file);
-  }
-  return merged;
+function queueCreatorFileMerge(item, files) {
+  const creator = item.creator;
+  const selectionVersion = creator.selectionVersion || 0;
+  const priorMerge = creator.mergeQueue || Promise.resolve();
+  creator.mergeQueue = priorMerge.catch(() => {}).then(async () => {
+    const merged = await mergeCreateFiles(creator.files, files);
+    if ((creator.selectionVersion || 0) !== selectionVersion || creator.status === 'working') return;
+    creator.files = merged;
+    creator.status = 'idle';
+    creator.error = '';
+    creator.shareStatus = '';
+    creator.showNote = false;
+    creator.resultBuffer = null;
+    creator.meta = null;
+    updateItem(item);
+  }).catch(() => {
+    if ((creator.selectionVersion || 0) !== selectionVersion || creator.status === 'working') return;
+    creator.error = 'The selected files could not be read.';
+    updateItem(item);
+  });
 }
 
 function openStandaloneCreator(files = []) {
@@ -864,13 +871,7 @@ function openStandaloneCreator(files = []) {
     archiveList.prepend(createStandaloneView(item));
   }
   if (files.length && item.creator.status !== 'working') {
-    item.creator.files = mergeCreatorFiles(item.creator.files, files);
-    item.creator.status = 'idle';
-    item.creator.error = '';
-    item.creator.shareStatus = '';
-    item.creator.showNote = false;
-    item.creator.resultBuffer = null;
-    item.creator.meta = null;
+    queueCreatorFileMerge(item, files);
   }
   ensureCreatorWorker();
   updateItem(item);
@@ -1109,6 +1110,7 @@ function handleCreateInput(input) {
   createPickerItem = null;
   const files = Array.from(input.files || []);
   if (item && files.length && item.creator.status !== 'working') {
+    item.creator.selectionVersion = (item.creator.selectionVersion || 0) + 1;
     item.creator.files = files;
     item.creator.status = 'idle';
     item.creator.error = '';

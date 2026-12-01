@@ -116,6 +116,118 @@ function timestampParts(value) {
   return { sec, nsec };
 }
 
+function createFileSource(file) {
+  return file && file.source && typeof file.source === 'object' ? file.source : file;
+}
+
+export function createFileArchivePath(file) {
+  if (file && typeof file.path === 'string' && file.path) return file.path;
+  if (file && typeof file.webkitRelativePath === 'string' && file.webkitRelativePath) return file.webkitRelativePath;
+  return file && typeof file.name === 'string' ? file.name : '';
+}
+
+function createFileSize(file) {
+  const source = createFileSource(file);
+  if (Number.isSafeInteger(file?.size)) return file.size;
+  return Number.isSafeInteger(source?.size) ? source.size : 0;
+}
+
+function createFileModified(file) {
+  const source = createFileSource(file);
+  if (Number.isSafeInteger(file?.lastModified)) return file.lastModified;
+  return Number.isSafeInteger(source?.lastModified) ? source.lastModified : 0;
+}
+
+function createFileMergeKey(file) {
+  const identityPath = file?.originalPath || createFileArchivePath(file);
+  return [
+    identityPath,
+    file?.name || createFileSource(file)?.name || '',
+    createFileSize(file),
+    createFileModified(file),
+  ].join('\u0000');
+}
+
+async function createFileSourcesEqual(first, second) {
+  const firstSource = createFileSource(first);
+  const secondSource = createFileSource(second);
+  if (firstSource === secondSource) return true;
+  if (!firstSource || !secondSource) return false;
+  if (createFileSize(first) !== createFileSize(second)) return false;
+  if (typeof firstSource.slice !== 'function' || typeof secondSource.slice !== 'function') return false;
+
+  const size = createFileSize(first);
+  const chunkSize = 4 * 1024 * 1024;
+  for (let offset = 0; offset < size; offset += chunkSize) {
+    const end = Math.min(size, offset + chunkSize);
+    const [firstBuffer, secondBuffer] = await Promise.all([
+      firstSource.slice(offset, end).arrayBuffer(),
+      secondSource.slice(offset, end).arrayBuffer(),
+    ]);
+    const firstBytes = new Uint8Array(firstBuffer);
+    const secondBytes = new Uint8Array(secondBuffer);
+    if (firstBytes.length !== secondBytes.length) return false;
+    for (let index = 0; index < firstBytes.length; index += 1) {
+      if (firstBytes[index] !== secondBytes[index]) return false;
+    }
+  }
+  return true;
+}
+
+function uniqueCreateFilePath(path, usedPaths) {
+  if (!usedPaths.has(path)) return path;
+  const slash = path.lastIndexOf('/');
+  const directory = slash === -1 ? '' : `${path.slice(0, slash + 1)}`;
+  const base = slash === -1 ? path : path.slice(slash + 1);
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const extension = dot > 0 ? base.slice(dot) : '';
+  let index = 2;
+  for (;;) {
+    const candidate = `${directory}${stem} ${index}${extension}`;
+    if (!usedPaths.has(candidate)) return candidate;
+    index += 1;
+  }
+}
+
+function createFileWithPath(file, archivePath) {
+  const originalPath = createFileArchivePath(file);
+  if (archivePath === originalPath) return file;
+  const source = createFileSource(file);
+  const entry = {
+    source,
+    path: archivePath,
+    originalPath: file?.originalPath || originalPath,
+    name: file?.name || source?.name || '',
+    size: createFileSize(file),
+    lastModified: createFileModified(file),
+  };
+  if (Number.isSafeInteger(file?.mode)) entry.mode = file.mode;
+  return entry;
+}
+
+export async function mergeCreateFiles(existingFiles, addedFiles) {
+  const merged = [...existingFiles];
+  const usedPaths = new Set(merged.map(createFileArchivePath));
+  for (const addedFile of addedFiles) {
+    const addedKey = createFileMergeKey(addedFile);
+    let duplicate = false;
+    for (const existingFile of merged) {
+      if (createFileMergeKey(existingFile) !== addedKey) continue;
+      if (await createFileSourcesEqual(existingFile, addedFile)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    const archivePath = uniqueCreateFilePath(createFileArchivePath(addedFile), usedPaths);
+    const entry = createFileWithPath(addedFile, archivePath);
+    merged.push(entry);
+    usedPaths.add(archivePath);
+  }
+  return merged;
+}
+
 function fileDescriptor(input, index) {
   if (!input || typeof input !== 'object') {
     throw createError('Browser creation received an invalid file.', 'create-input');
