@@ -143,12 +143,12 @@ Other static servers are acceptable if they preserve exact bytes, serve `.wasm` 
 
 ## Service worker behavior and updates
 
-`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v2`.
+`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v4`.
 
 When deploying an update:
 
 1. Build and test the new file set.
-2. Deploy all nine files as one versioned set. A versioned directory plus an atomic symlink switch, or an equivalent static host deployment, avoids mixed versions.
+2. Deploy all ten files as one versioned set. A versioned directory plus an atomic symlink switch, or an equivalent static host deployment, avoids mixed versions.
 3. Keep `sw.js` uncached or very fresh at the HTTP cache layer so browsers notice updates.
 4. Hard refresh once in a browser and confirm the new version works.
 5. Keep the old immutable copy if you need rollback or audit comparison.
@@ -171,7 +171,7 @@ For stronger verification, compare the deployed file hashes with hashes from you
 ```sh
 cd dist/pipr
 sha256sum index.html app.js style.css sw.js worker.js zip_writer.js \
-  pipr_creator.js pipr_decoder.js pipr_decoder.wasm
+  format.js pipr_creator.js pipr_decoder.js pipr_decoder.wasm
 ```
 
 Record those hashes with the source commit. They do not protect users by themselves, but they make accidental deployment drift visible.
