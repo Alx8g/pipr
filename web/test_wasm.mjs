@@ -29,7 +29,19 @@ function writeFileRel(root, rel, data) {
   fs.writeFileSync(file, data);
 }
 
-function pinTreeTimes(root, time = new Date('2024-01-02T03:04:05.006Z')) {
+function makeDeterministicText(length, seed) {
+  const charset = 'etaoin shrdlu\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _=:$()#.\t';
+  let state = seed >>> 0;
+  const out = Buffer.alloc(length);
+  for (let i = 0; i < length; ++i) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const r = (state >>> 24) & 255;
+    out[i] = (i % 41 === 40) ? 10 : charset.charCodeAt(r % charset.length);
+  }
+  return out;
+}
+
+function pinTreeTimes(root, time = new Date('2024-01-02T03:04:05.500Z')) {
   fs.utimesSync(root, time, time);
   for (const name of fs.readdirSync(root)) {
     const full = path.join(root, name);
@@ -255,8 +267,10 @@ async function main() {
 
   const rasterFolder = path.join(tmp, 'auto-raster-folder');
   fs.mkdirSync(path.join(rasterFolder, 'sub'), { recursive: true });
-  fs.copyFileSync(path.join(repo, 'README.md'), path.join(rasterFolder, 'a.md'));
-  fs.copyFileSync(path.join(repo, 'Makefile'), path.join(rasterFolder, 'sub/Makefile'));
+  // This fixed corpus crosses the floating point contraction boundary that
+  // previously made native turbo archives undecodable in the browser.
+  fs.writeFileSync(path.join(rasterFolder, 'a.md'), makeDeterministicText(6060, 1194532961));
+  fs.writeFileSync(path.join(rasterFolder, 'sub/Makefile'), makeDeterministicText(12727, 1885721918));
   fs.writeFileSync(path.join(rasterFolder, 'sub/x.txt'), Buffer.alloc(10000, 'x'));
   pinTreeTimes(rasterFolder);
   const rasterArchive = path.join(tmp, 'auto-raster.pipr');

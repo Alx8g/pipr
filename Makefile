@@ -114,9 +114,13 @@ ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
 LTO_FLAG :=
 endif
 
+# Codec probability arithmetic is part of the compressed bitstream.  Keep
+# multiply/add rounding separate on FMA-capable targets so archives do not
+# depend on the producer's floating-point contraction mode.
 CXXFLAGS ?= -Os $(LTO_FLAG) -fno-rtti -std=c++20 -pthread -Wall -Wextra
+override CXXFLAGS += -ffp-contract=off
 CXXFLAGS += $(ARCH_FLAGS) $(ACCEL_DEFS) $(CRYPTO_DEFS) $(ZIP_DEFS) $(VERSION_DEFS)
-ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra $(ARCH_FLAGS) $(ZIP_DEFS) -fsanitize=address,undefined
+ASAN_CXXFLAGS = -O1 -g -std=c++20 -pthread -Wall -Wextra -ffp-contract=off $(ARCH_FLAGS) $(ZIP_DEFS) -fsanitize=address,undefined
 LDFLAGS ?=
 LDFLAGS += $(ACCEL_LDFLAGS)
 
