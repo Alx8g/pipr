@@ -174,32 +174,43 @@ async function createFileSourcesEqual(first, second) {
   return true;
 }
 
-function createFilePathsConflict(first, second) {
-  return first === second || first.startsWith(`${second}/`) || second.startsWith(`${first}/`);
+function createPathIndex(paths) {
+  const index = { filePaths: new Set(), directoryPaths: new Set() };
+  for (const path of paths) addCreatePathToIndex(index, path);
+  return index;
 }
 
-function createFilePathInUse(path, usedPaths) {
-  for (const usedPath of usedPaths) {
-    if (createFilePathsConflict(path, usedPath)) return true;
+function addCreatePathToIndex(index, path) {
+  index.filePaths.add(path);
+  for (const directory of parentDirectories(path)) index.directoryPaths.add(directory);
+}
+
+function createFilePathInUse(path, pathIndex) {
+  if (pathIndex.filePaths.has(path) || pathIndex.directoryPaths.has(path)) return true;
+  for (const directory of parentDirectories(path)) {
+    if (pathIndex.filePaths.has(directory)) return true;
   }
   return false;
 }
 
-function uniqueCreateFilePath(path, usedPaths) {
-  if (!createFilePathInUse(path, usedPaths)) return path;
+function uniqueCreateFilePath(path, pathIndex, suffixCounters) {
+  if (!createFilePathInUse(path, pathIndex)) return path;
   const slash = path.lastIndexOf('/');
   const directory = slash === -1 ? '' : `${path.slice(0, slash + 1)}`;
   const base = slash === -1 ? path : path.slice(slash + 1);
   const dot = base.lastIndexOf('.');
   const stem = dot > 0 ? base.slice(0, dot) : base;
   const extension = dot > 0 ? base.slice(dot) : '';
-  let index = 2;
+  let index = suffixCounters.get(path) || 2;
   for (;;) {
     const candidates = [`${directory}${stem} ${index}${extension}`];
     const rootCandidate = `${stem} ${index}${extension}`;
     if (rootCandidate !== candidates[0]) candidates.push(rootCandidate);
     for (const candidate of candidates) {
-      if (!createFilePathInUse(candidate, usedPaths)) return candidate;
+      if (!createFilePathInUse(candidate, pathIndex)) {
+        suffixCounters.set(path, index + 1);
+        return candidate;
+      }
     }
     index += 1;
   }
@@ -223,7 +234,8 @@ function createFileWithPath(file, archivePath) {
 
 export async function mergeCreateFiles(existingFiles, addedFiles) {
   const merged = [...existingFiles];
-  const usedPaths = new Set(merged.map(createFileArchivePath));
+  const pathIndex = createPathIndex(merged.map(createFileArchivePath));
+  const suffixCounters = new Map();
   for (const addedFile of addedFiles) {
     const addedKey = createFileMergeKey(addedFile);
     let duplicate = false;
@@ -235,10 +247,10 @@ export async function mergeCreateFiles(existingFiles, addedFiles) {
       }
     }
     if (duplicate) continue;
-    const archivePath = uniqueCreateFilePath(createFileArchivePath(addedFile), usedPaths);
+    const archivePath = uniqueCreateFilePath(createFileArchivePath(addedFile), pathIndex, suffixCounters);
     const entry = createFileWithPath(addedFile, archivePath);
     merged.push(entry);
-    usedPaths.add(archivePath);
+    addCreatePathToIndex(pathIndex, archivePath);
   }
   return merged;
 }

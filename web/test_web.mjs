@@ -226,6 +226,14 @@ throwsCode(() => validateMetadata({
   assert.equal(folderMerged.length, 3);
   assert.deepEqual(folderMerged.map(createFileArchivePath), ['folder/a.txt', 'folder 2', 'folder 3']);
   assert.equal(planCreateFiles(folderMerged).files.length, 3);
+
+  const repeated = [];
+  for (let index = 0; index < 200; index += 1) {
+    repeated.push(memoryFile('repeat.txt', `distinct ${index}`));
+  }
+  const repeatedMerged = await mergeCreateFiles([], repeated);
+  assert.equal(repeatedMerged.length, 200);
+  assert.equal(new Set(repeatedMerged.map(createFileArchivePath)).size, 200);
 }
 
 
