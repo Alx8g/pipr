@@ -51,6 +51,7 @@ jobs:
           install: >-
             make
             python
+            diffutils
             zip
             unzip
             mingw-w64-x86_64-gcc
