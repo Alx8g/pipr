@@ -8053,7 +8053,8 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_s
     if (low_memory) {
         std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
         const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
-        if (rle_size < (size_t)len && (!lz_valid || rle_size <= lz.size())) {
+        const bool rle_valid = rle_size < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)rle_size);
+        if (rle_valid && (!lz_valid || rle_size <= lz.size())) {
             return EncodedBlock{METHOD_RLE, rle_encode(in, len)};
         }
         if (lz_valid) {
