@@ -51,9 +51,22 @@
 #include "pipr_filters.hpp"
 #include "pipr_wrt.hpp"
 #include "pipr_solid.hpp"
-#ifndef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP
+#define PIPR_NO_ZIP_READ 1
+#define PIPR_NO_ZIP_WRITE 1
+#endif
+#if defined(_WIN32) && !defined(PIPR_ENABLE_ZIP_READ) && !defined(PIPR_NO_ZIP_READ)
+#define PIPR_NO_ZIP_READ 1
+#endif
+#ifndef PIPR_NO_ZIP_READ
 #include "pipr_zip.hpp"
+#endif
+#ifndef PIPR_NO_ZIP_WRITE
+#if defined(_WIN32) || defined(PIPR_ZIP_WRITE_PORTABLE)
+#include "pipr_zip_write_portable.hpp"
+#else
 #include "pipr_zip_write.hpp"
+#endif
 #endif
 #include "pipr_crypt.hpp"
 
@@ -2371,7 +2384,7 @@ inline int cmd_compress(int argc, char **argv) {
     progress_events().job_start(job_input_bytes, mode_name(opt.mode));
 
     if (!output_stdout && ends_with_case_insensitive(output, ".zip")) {
-#ifdef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP_WRITE
         report_cli_error("ZIP support is disabled in this build");
         return 2;
 #else
@@ -2673,7 +2686,7 @@ inline int cmd_decode(int argc, char **argv) {
             report_cli_error("refusing to extract ZIP archives to stdout");
             return 1;
         }
-#ifdef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP_READ
         report_cli_error("ZIP support is disabled in this build");
         return 2;
 #else
@@ -2790,7 +2803,7 @@ inline bool encrypted_archive_file(const std::string &path) {
 }
 
 inline int cmd_tozip(int argc, char **argv) {
-#ifdef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP_WRITE
     (void)argc;
     (void)argv;
     report_cli_error("ZIP support is disabled in this build");
@@ -2869,6 +2882,8 @@ inline int cmd_tozip(int argc, char **argv) {
 
     const fs::path output_absolute = fs::absolute(cli_path(output)).lexically_normal();
     const fs::path output_parent = output_absolute.parent_path();
+    fs::path staging_path;
+#ifndef PIPR_NO_ZIP_READ
     pipr_zip::detail::UniqueFd parent_fd(::open(output_parent.empty() ? "." : output_parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!parent_fd) {
         report_cli_error((std::string("cannot open ZIP output directory: ") + std::strerror(errno)));
@@ -2879,7 +2894,29 @@ inline int cmd_tozip(int argc, char **argv) {
         report_cli_error(error);
         return 1;
     }
-    const fs::path staging_path = output_parent / staging.leaf;
+    staging_path = output_parent / staging.leaf;
+#else
+    struct SimpleStagingCleanup {
+        fs::path path;
+        ~SimpleStagingCleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(path, cleanup_ec);
+        }
+    };
+    bool staging_created = false;
+    const uint64_t clock_seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    for (unsigned attempt = 0; attempt < 100 && !staging_created; ++attempt) {
+        const std::string leaf = ".pipr-tozip-" + std::to_string(clock_seed) + "-" + std::to_string(attempt);
+        staging_path = output_parent / leaf;
+        std::error_code create_ec;
+        staging_created = fs::create_directory(staging_path, create_ec);
+    }
+    if (!staging_created) {
+        report_cli_error("cannot create transcode staging directory");
+        return 1;
+    }
+    SimpleStagingCleanup simple_staging_cleanup{staging_path};
+#endif
     const fs::path payload_root = staging_path / "payload";
     std::error_code ec;
     if (!fs::create_directories(payload_root, ec)) {
@@ -2983,7 +3020,7 @@ inline int cmd_test(int argc, char **argv) {
         return 2;
     }
     if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
-#ifdef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP_READ
         std::fprintf(stderr, "pipr: ZIP support is disabled in this build\n");
         return 2;
 #else
@@ -3046,7 +3083,7 @@ inline int cmd_list(int argc, char **argv, bool info_mode = false) {
         return 2;
     }
     if (positional[0] != "-" && looks_like_zip_file(positional[0])) {
-#ifdef PIPR_NO_ZIP
+#ifdef PIPR_NO_ZIP_READ
         std::fprintf(stderr, "pipr: ZIP support is disabled in this build\n");
         return 2;
 #else

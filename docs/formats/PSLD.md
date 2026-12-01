@@ -85,7 +85,7 @@ A path is a byte string using `/` as the separator. It must:
 * Not contain a drive style component such as `C:x`, whether leading or nested.
 * Not contain a component ending in a dot or space.
 
-Windows is not currently a published target, but these rules keep paths portable across common filesystems.
+These rules keep paths portable across Windows, macOS, and Linux filesystems.
 
 Duplicate paths are invalid. A file path is also invalid when it is a prefix of another file or directory path, because no filesystem object can be both a file and a directory.
 

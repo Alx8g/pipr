@@ -62,18 +62,36 @@ jobs:
         run: |
           make test
           make test-aesgcm
+          make test-installers
+
+      - name: Check Windows binary DLL imports
+        if: matrix.kind == 'windows'
+        shell: msys2 {0}
+        run: |
+          objdump -p pipr.exe | awk '/DLL Name/{print $3}' | sort -u | tee dlls.txt
+          bad=0
+          while IFS= read -r dll; do
+            lower=$(printf '%s' "$dll" | tr 'A-Z' 'a-z')
+            case "$lower" in
+              kernel32.dll|shell32.dll|bcrypt.dll|advapi32.dll|user32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-crt-*.dll) ;;
+              *) echo "unexpected runtime DLL import: $dll" >&2; bad=1 ;;
+            esac
+          done < dlls.txt
+          test "$bad" -eq 0
 
       - name: Run macOS integration suite
         if: matrix.kind == 'macos'
         run: |
           make test
           make test-aesgcm
+          make test-installers
 
       - name: Run Linux integration suite
         if: matrix.kind == 'linux'
         run: |
           make PORTABLE=1 test
           make PORTABLE=1 test-aesgcm
+          make test-installers
 
   web-wasm:
     name: Web/WASM integration
