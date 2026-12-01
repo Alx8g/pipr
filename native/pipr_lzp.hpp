@@ -2746,6 +2746,13 @@ static constexpr uint8_t METHOD_RASTER2D = 13;
 static constexpr uint8_t METHOD_VARREC = 14;
 static constexpr uint8_t METHOD_BWT = 15;
 
+static constexpr uint64_t LZP_ENTROPY_MAX_EXPANSION_RATIO = 65536;
+
+static inline bool entropy_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
+    const uint64_t scaled = (uint64_t)comp_len * LZP_ENTROPY_MAX_EXPANSION_RATIO;
+    return (uint64_t)raw_len <= std::max<uint64_t>(65536, scaled + 65536);
+}
+
 struct EncodedBlock {
     uint8_t method;
     std::vector<uint8_t> payload;
@@ -4499,8 +4506,28 @@ static inline uint32_t lz_read_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static void lz_split_long_matches(std::vector<LzToken> &tokens) {
+    constexpr uint32_t MAX_MATCH_LEN = (64u << 20) + 4;
+    std::vector<LzToken> split;
+    split.reserve(tokens.size());
+    for (const LzToken &token : tokens) {
+        uint32_t remaining = token.len;
+        bool first = true;
+        while (remaining) {
+            uint32_t chunk = std::min(MAX_MATCH_LEN, remaining);
+            const uint32_t tail = remaining - chunk;
+            if (tail && tail < 4) chunk -= 4 - tail;
+            split.push_back({first ? token.lit : 0, chunk, token.dist});
+            remaining -= chunk;
+            first = false;
+        }
+    }
+    tokens = std::move(split);
+}
+
 static std::vector<uint8_t> compress_lz_block_chain(const uint8_t *in, uint32_t len, int chain_limit) {
     std::vector<LzToken> tokens = lz_parse_block(in, len, chain_limit);
+    lz_split_long_matches(tokens);
     std::vector<uint8_t> token_bits;
     lz_encode_tokens(tokens, token_bits);
 
@@ -8019,10 +8046,23 @@ static bool decompress_bwt_block(const uint8_t *in, size_t in_len, uint8_t *out,
     return pipr_bwt::decompress_into(in, in_len, out, raw_len, std::max(1, threads), &err, raw_len);
 }
 
-static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1) {
+static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_stream_context = false, int bwt_threads = 1, bool low_memory = false, bool force_store = false) {
     const size_t rle_size = rle_encoded_size(in, len);
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
+    if (force_store) return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
+    if (low_memory) {
+        std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
+        const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
+        const bool rle_valid = rle_size < (size_t)len;
+        if (rle_valid && (!lz_valid || rle_size <= lz.size())) {
+            return EncodedBlock{METHOD_RLE, rle_encode(in, len)};
+        }
+        if (lz_valid) {
+            return EncodedBlock{METHOD_LZ, std::move(lz)};
+        }
+        return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
+    }
     uint32_t zstart = 0, zend = 0;
     bool has_zip = len >= 65536 && find_zip_extent(in, len, zstart, zend);
     if (!has_zip && len >= 32) {
@@ -8318,7 +8358,7 @@ struct CompressResult {
 };
 
 inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_size,
-                                      int threads, uint64_t block_size = 0) {
+                                      int threads, uint64_t block_size = 0, bool low_memory = false, bool force_store = false) {
     CompressResult result;
     if (!input_data && input_size != 0) {
         result.error = "null input buffer";
@@ -8495,7 +8535,7 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
                 if (bi >= nblocks) break;
                 const uint8_t *src = input_data + ranges[bi].off;
                 uint32_t len = ranges[bi].len;
-                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi]);
+                comp_blocks[bi] = compress_block(src, len, fsize >= FAST_BWT_MIN_INPUT_SIZE, bwt_threads[bi], low_memory, force_store);
             }
         };
         if (nworkers == 1) {
@@ -8534,19 +8574,17 @@ inline CompressResult compress_buffer(const uint8_t *input_data, size_t input_si
         result.archive.insert(result.archive.end(), comp_blocks[i].payload.begin(), comp_blocks[i].payload.end());
     }
 
+    if (low_memory && !force_store) {
+        const uint64_t max_raw_allowed = std::max<uint64_t>(2ull << 20, total_comp * LZP_ENTROPY_MAX_EXPANSION_RATIO + (1ull << 20));
+        if (fsize > max_raw_allowed) return compress_buffer(input_data, input_size, threads, block_size, true, true);
+    }
+
     result.ok = true;
     result.compressed_size = total_comp;
     result.blocks = nblocks;
     result.workers = nworkers;
     result.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return result;
-}
-
-static constexpr uint64_t LZP_ENTROPY_MAX_EXPANSION_RATIO = 65536;
-
-static inline bool entropy_block_geometry_valid(uint32_t raw_len, uint32_t comp_len) noexcept {
-    const uint64_t scaled = (uint64_t)comp_len * LZP_ENTROPY_MAX_EXPANSION_RATIO;
-    return (uint64_t)raw_len <= std::max<uint64_t>(65536, scaled + 65536);
 }
 
 struct DecompressResult {
