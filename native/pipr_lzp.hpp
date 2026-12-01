@@ -8052,10 +8052,11 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_s
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
     if (low_memory) {
         std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
-        if (rle_size < (size_t)len && rle_size <= lz.size()) {
+        const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
+        if (rle_size < (size_t)len && (!lz_valid || rle_size <= lz.size())) {
             return EncodedBlock{METHOD_RLE, rle_encode(in, len)};
         }
-        if (!lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size())) {
+        if (lz_valid) {
             return EncodedBlock{METHOD_LZ, std::move(lz)};
         }
         return EncodedBlock{METHOD_STORE, std::vector<uint8_t>(in, in + len)};
