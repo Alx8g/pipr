@@ -358,6 +358,13 @@ async function shareCreated(item) {
   updateItem(item);
 }
 
+function resetStandaloneCreator(item) {
+  item.creator = newCreatorState();
+  item.renderKey = '';
+  ensureCreatorWorker();
+  updateItem(item);
+}
+
 function renderCreateDone(item, panel) {
   const creator = item.creator;
   const meta = creator.meta;
@@ -372,6 +379,12 @@ function renderCreateDone(item, panel) {
   downloadButton.type = 'button';
   downloadButton.addEventListener('click', () => downloadCreated(item));
   actions.append(shareButton, downloadButton);
+  if (item.createOnly) {
+    const anotherButton = element('button', 'link-button', 'Create another');
+    anotherButton.type = 'button';
+    anotherButton.addEventListener('click', () => resetStandaloneCreator(item));
+    actions.append(anotherButton);
+  }
   panel.append(title);
   if (stats) panel.append(stats);
   panel.append(actions);
