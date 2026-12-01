@@ -8110,9 +8110,11 @@ static inline uint64_t fast_bwt_block_size_cfg() {
     static const uint64_t v = []() -> uint64_t {
         const char *e = std::getenv("PIPR_BWT_BLOCK_MB");
         if (e && *e) return std::clamp<uint64_t>((uint64_t)std::atoll(e) << 20, 1ull << 20, 2000ull << 20);
-        // One BWT block up to 1 GiB keeps large transformed streams in one
-        // history while leaving memory headroom for parallel workers.
-        return 1024ull << 20;
+        // Moderate outer blocks expose independent work to the fast archive
+        // scheduler while retaining enough cross-block history for text and
+        // executable payloads.  Browser blocks still pass an explicit 2 MiB
+        // size and are unaffected by this default.
+        return 32ull << 20;
     }();
     return v;
 }

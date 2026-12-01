@@ -345,6 +345,36 @@ async function main() {
   assert.ok(fastLargeDecode.data.equals(swiftBytes), 'fast large corpus decoded bytes differ');
   note(`fast large corpus bit exact (${fastLargeDecode.meta.backend})`);
 
+  const hutterInput = path.join(tmp, 'fast-hutter-corpus.txt');
+  const hutterUnits = [];
+  for (let i = 0; i < 256; i += 1) {
+    hutterUnits.push(Buffer.from(
+      `function worker${i}(input){const state={index:${i},cache:Map};return input.replace(/token/g,"value-${i}");}\n` +
+      `{"module":"feature-${i}","flags":[true,false,true],"bytes":"0123456789abcdef"}\n`,
+      'utf8',
+    ));
+  }
+  const hutterParts = [];
+  let hutterLength = 0;
+  for (let i = 0; hutterLength < 17 * 1024 * 1024 + 123; i += 1) {
+    const chunk = Buffer.concat([
+      hutterUnits[i % hutterUnits.length],
+      Buffer.from(`// deterministic browser payload chunk ${i} with repeated source structure and json data\n`, 'utf8'),
+    ]);
+    hutterParts.push(chunk);
+    hutterLength += chunk.length;
+  }
+  const hutterBytes = Buffer.concat(hutterParts).subarray(0, 17 * 1024 * 1024 + 123);
+  fs.writeFileSync(hutterInput, hutterBytes);
+  const hutterArchive = path.join(tmp, 'fast-hutter-corpus.pipr');
+  compress(hutterInput, hutterArchive, 'fast', ['-T', '1']);
+  const hutterInfo = runPipr(['info', hutterArchive]).toString('utf8');
+  assert.match(hutterInfo, /backend=hutter/, 'large text fast archive no longer exercises the hutter decoder');
+  const hutterDecode = await decodePlain(mod, fs.readFileSync(hutterArchive), 'fast hutter corpus regression');
+  assert.equal(hutterDecode.ok, 1, `fast hutter corpus decode failed: ${hutterDecode.error}`);
+  assert.ok(hutterDecode.data.equals(hutterBytes), 'fast hutter corpus decoded bytes differ');
+  note('large fast text archive bit exact (hutter)');
+
   const password = 'correct horse battery staple';
   const passwordInput = `${password}\n`;
   const encryptedInput = path.join(tmp, 'secret.txt');
@@ -566,6 +596,23 @@ async function testBrowserCreatedArchives(mod) {
   const storedStreamPath = path.join(tmp, 'browser-streamed-stored.pipr');
   fs.writeFileSync(storedStreamPath, storedStreamArchive);
   expectNativeFile(storedStreamPath, storedStreamInput, 'browser-streamed-stored');
+
+  const parallelStreamCreated = await createInBrowser(mod, [
+    { name: 'stored-stream.bin', data: storedStreamInput, lastModified: 1700000000000 },
+  ], '', {
+    forceStream: true,
+    blockEncoderFactory: async () => {
+      const workerMod = await createPiprDecoder();
+      const workerCodec = createStreamingCodec(workerMod);
+      return {
+        encode: (bytes) => workerCodec.compressFastBlock(bytes),
+        terminate: () => {},
+      };
+    },
+  });
+  const parallelStreamArchive = await archivePartBytes(parallelStreamCreated.archiveParts);
+  assert.ok(parallelStreamArchive.equals(storedStreamArchive), 'parallel block scheduling changed streaming archive bytes');
+  note('parallel streaming block scheduling preserves exact archive bytes');
 
   const streamSolidInput = path.join(tmp, 'browser-stream-solid-input');
   const streamSolidFiles = [

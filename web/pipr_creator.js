@@ -772,48 +772,30 @@ function requireStreamingCodec(streamCodec) {
   return streamCodec;
 }
 
-async function compressLogicalStream(sections, rawSize, streamCodec, onProgress, isCancelled) {
-  requireStreamingCodec(streamCodec);
-  const blocks = [];
-  const payloadParts = [];
-  const blockCount = Math.max(1, Math.ceil(rawSize / CREATE_STREAM_BLOCK_SIZE));
-  let offset = 0;
-  streamCodec.beginStreamHashes();
-  for (let index = 0; index < blockCount; index += 1) {
-    checkCancelled(isCancelled);
-    const length = Math.max(0, Math.min(CREATE_STREAM_BLOCK_SIZE, rawSize - offset));
-    const range = await readLogicalRange(sections, offset, length);
-    const compressed = await streamCodec.compressFastBlock(range.bytes);
-    if (!compressed || !Number.isSafeInteger(compressed.method) || !Number.isSafeInteger(compressed.payloadLength) || compressed.payloadLength < 0) {
-      throw createError('The streaming compressor returned an invalid block.', 'create-failed');
-    }
-    let parts;
-    if (compressed.method === FAST_BLOCK_METHOD_STORE) {
-      if (compressed.payloadLength !== length) {
-        throw createError('The streaming compressor returned an invalid stored block.', 'create-failed');
-      }
-      parts = range.outputParts;
-    } else {
-      if (!(compressed.payload instanceof Uint8Array) || compressed.payload.length !== compressed.payloadLength) {
-        throw createError('The streaming compressor returned invalid compressed data.', 'create-failed');
-      }
-      parts = [compressed.payload];
-    }
-    const partLength = parts.reduce((sum, part) => sum + outputPartLength(part), 0);
-    if (partLength !== compressed.payloadLength) {
-      throw createError('The streaming compressor returned inconsistent block data.', 'create-failed');
-    }
-    blocks.push({
-      rawLength: length,
-      compressedLength: compressed.payloadLength,
-      method: compressed.method,
-    });
-    payloadParts.push(...parts);
-    offset += length;
-    notify(onProgress, 'compressing', offset, rawSize);
+function compressedBlockParts(compressed, length, range) {
+  if (!compressed || !Number.isSafeInteger(compressed.method) || !Number.isSafeInteger(compressed.payloadLength) || compressed.payloadLength < 0) {
+    throw createError('The streaming compressor returned an invalid block.', 'create-failed');
   }
-  if (offset !== rawSize) throw createError('Archive input could not be read completely.', 'create-input');
-  const hashes = await streamCodec.finishStreamHashes();
+  let parts;
+  if (compressed.method === FAST_BLOCK_METHOD_STORE) {
+    if (compressed.payloadLength !== length) {
+      throw createError('The streaming compressor returned an invalid stored block.', 'create-failed');
+    }
+    parts = range.outputParts;
+  } else {
+    if (!(compressed.payload instanceof Uint8Array) || compressed.payload.length !== compressed.payloadLength) {
+      throw createError('The streaming compressor returned invalid compressed data.', 'create-failed');
+    }
+    parts = [compressed.payload];
+  }
+  const partLength = parts.reduce((sum, part) => sum + outputPartLength(part), 0);
+  if (partLength !== compressed.payloadLength) {
+    throw createError('The streaming compressor returned inconsistent block data.', 'create-failed');
+  }
+  return parts;
+}
+
+function streamCompressionResult(rawSize, blocks, payloadParts, hashes) {
   const rawSha256 = asUint8Array(hashes && hashes.sha256, 'raw SHA-256 digest');
   if (rawSha256.length !== 32 || !Number.isSafeInteger(hashes.crc32)) {
     throw createError('Archive input hashing failed.', 'create-failed');
@@ -829,6 +811,158 @@ async function compressLogicalStream(sections, rawSize, streamCodec, onProgress,
   };
 }
 
+function nativeSha256Plan(rawSize) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!subtle || rawSize <= 0 || rawSize > 128 * 1024 * 1024) return null;
+  return { subtle, bytes: new Uint8Array(rawSize) };
+}
+
+async function finishLogicalHashes(streamCodec, nativePlan) {
+  const hashes = await streamCodec.finishStreamHashes();
+  if (nativePlan) {
+    hashes.sha256 = new Uint8Array(await nativePlan.subtle.digest('SHA-256', nativePlan.bytes));
+  }
+  return hashes;
+}
+
+function parallelBlockWorkerCount(blockCount) {
+  if (blockCount <= 1) return 1;
+  const hardware = Number.isSafeInteger(globalThis.navigator?.hardwareConcurrency)
+    ? globalThis.navigator.hardwareConcurrency
+    : 4;
+  return Math.max(1, Math.min(4, hardware - 1, blockCount));
+}
+
+async function compressLogicalStreamParallel(sections, rawSize, streamCodec, onProgress, isCancelled, blockEncoderFactory, workerCount) {
+  const blockCount = Math.max(1, Math.ceil(rawSize / CREATE_STREAM_BLOCK_SIZE));
+  const blocks = new Array(blockCount);
+  const blockParts = new Array(blockCount);
+  const workers = [];
+  let firstError = null;
+  try {
+    for (let index = 0; index < workerCount; index += 1) {
+      workers.push(await blockEncoderFactory());
+    }
+    const slots = workers.map((worker) => ({ worker, promise: null }));
+    streamCodec.beginStreamHashes();
+    const nativePlan = typeof streamCodec.updateStreamCrc32 === 'function' ? nativeSha256Plan(rawSize) : null;
+    let offset = 0;
+    for (let index = 0; index < blockCount; index += 1) {
+      checkCancelled(isCancelled);
+      if (firstError) throw firstError;
+      const length = Math.max(0, Math.min(CREATE_STREAM_BLOCK_SIZE, rawSize - offset));
+      const range = await readLogicalRange(sections, offset, length);
+      if (nativePlan) {
+        nativePlan.bytes.set(range.bytes, offset);
+        await streamCodec.updateStreamCrc32(range.bytes);
+      } else {
+        await streamCodec.updateStreamHashes(range.bytes);
+      }
+      let slot = null;
+      while (!(slot = slots.find((candidate) => !candidate.promise))) {
+        await Promise.race(slots.map((candidate) => candidate.promise).filter(Boolean));
+        checkCancelled(isCancelled);
+        if (firstError) throw firstError;
+      }
+      slot.promise = Promise.resolve()
+        .then(() => slot.worker.encode(range.bytes, index))
+        .then((compressed) => {
+          const parts = compressedBlockParts(compressed, length, range);
+          blocks[index] = {
+            rawLength: length,
+            compressedLength: compressed.payloadLength,
+            method: compressed.method,
+          };
+          blockParts[index] = parts;
+        })
+        .catch((error) => {
+          if (!firstError) firstError = error;
+        })
+        .finally(() => {
+          slot.promise = null;
+        });
+      offset += length;
+      notify(onProgress, 'compressing', offset, rawSize);
+    }
+    if (offset !== rawSize) throw createError('Archive input could not be read completely.', 'create-input');
+    for (;;) {
+      const active = slots.map((candidate) => candidate.promise).filter(Boolean);
+      if (!active.length) break;
+      await Promise.race(active);
+      if (firstError) throw firstError;
+    }
+    if (firstError) throw firstError;
+    if (blocks.some((block) => !block) || blockParts.some((parts) => !parts)) {
+      throw createError('The streaming compressor did not finish every block.', 'create-failed');
+    }
+    const hashes = await finishLogicalHashes(streamCodec, nativePlan);
+    return streamCompressionResult(rawSize, blocks, blockParts.flat(), hashes);
+  } finally {
+    await Promise.all(workers.map((worker) => Promise.resolve()
+      .then(() => (typeof worker.terminate === 'function' ? worker.terminate() : undefined))
+      .catch(() => {})));
+  }
+}
+
+async function compressLogicalStream(sections, rawSize, streamCodec, onProgress, isCancelled, blockEncoderFactory) {
+  requireStreamingCodec(streamCodec);
+  const blockCount = Math.max(1, Math.ceil(rawSize / CREATE_STREAM_BLOCK_SIZE));
+  const workerCount = typeof blockEncoderFactory === 'function' &&
+    typeof streamCodec.updateStreamHashes === 'function'
+    ? parallelBlockWorkerCount(blockCount)
+    : 1;
+  if (workerCount > 1) {
+    try {
+      return await compressLogicalStreamParallel(
+        sections,
+        rawSize,
+        streamCodec,
+        onProgress,
+        isCancelled,
+        blockEncoderFactory,
+        workerCount,
+      );
+    } catch (error) {
+      if (error && error.code === 'encoder-unavailable') {
+        // Nested workers are not universal.  The existing serial encoder is the
+        // compatibility fallback; parallel output is identical either way.
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  const blocks = [];
+  const payloadParts = [];
+  let offset = 0;
+  streamCodec.beginStreamHashes();
+  const nativePlan = typeof streamCodec.updateStreamCrc32 === 'function' ? nativeSha256Plan(rawSize) : null;
+  for (let index = 0; index < blockCount; index += 1) {
+    checkCancelled(isCancelled);
+    const length = Math.max(0, Math.min(CREATE_STREAM_BLOCK_SIZE, rawSize - offset));
+    const range = await readLogicalRange(sections, offset, length);
+    if (nativePlan) {
+      nativePlan.bytes.set(range.bytes, offset);
+      await streamCodec.updateStreamCrc32(range.bytes);
+    } else {
+      await streamCodec.updateStreamHashes(range.bytes);
+    }
+    const compressed = await streamCodec.compressFastBlock(range.bytes);
+    const parts = compressedBlockParts(compressed, length, range);
+    blocks.push({
+      rawLength: length,
+      compressedLength: compressed.payloadLength,
+      method: compressed.method,
+    });
+    payloadParts.push(...parts);
+    offset += length;
+    notify(onProgress, 'compressing', offset, rawSize);
+  }
+  if (offset !== rawSize) throw createError('Archive input could not be read completely.', 'create-input');
+  const hashes = await finishLogicalHashes(streamCodec, nativePlan);
+  return streamCompressionResult(rawSize, blocks, payloadParts, hashes);
+}
+
 async function createPiprArchiveStreaming(plan, options) {
   const streamCodec = requireStreamingCodec(options.streamCodec);
   const isCancelled = options.isCancelled;
@@ -841,7 +975,14 @@ async function createPiprArchiveStreaming(plan, options) {
   const sections = logicalSections(plan, manifest);
   const rawSize = sections.reduce((sum, section) => sum + section.size, 0);
   notify(options.onProgress, 'hashing', 0, 0);
-  const compressed = await compressLogicalStream(sections, rawSize, streamCodec, options.onProgress, isCancelled);
+  const compressed = await compressLogicalStream(
+    sections,
+    rawSize,
+    streamCodec,
+    options.onProgress,
+    isCancelled,
+    options.blockEncoderFactory,
+  );
   checkCancelled(isCancelled);
   const ppr2Header = buildPpr2Header({
     solid: plan.solid,
@@ -1131,8 +1272,8 @@ export async function createPiprArchive(inputFiles, options = {}) {
   if (encrypted && plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES) {
     throw createError(`Encrypted browser creation is limited to ${CREATE_ENCRYPTED_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
   }
-  const streamEncrypted = encrypted && options.streamCodec && plan.totalBytes > CREATE_ENCRYPTED_STREAMING_THRESHOLD_BYTES;
-  const useStreamingCreate = options.forceStream || plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES || streamEncrypted;
+  const streamLarge = options.streamCodec && plan.totalBytes > CREATE_ENCRYPTED_STREAMING_THRESHOLD_BYTES;
+  const useStreamingCreate = options.forceStream || plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES || streamLarge;
   if (useStreamingCreate) {
     const streamed = await createPiprArchiveStreaming(plan, options);
     checkCancelled(isCancelled);

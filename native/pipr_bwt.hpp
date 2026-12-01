@@ -2020,12 +2020,12 @@ inline bool forward_bwt_parallel(const uint8_t *input, size_t n, int threads, Fo
         const char *e = std::getenv("PIPR_BWT_FWD_T");
         return (e && *e) ? std::atoi(e) : 0;
     }();
-    // Default (PIPR_BWT_FWD_T unset): parallel only on blocks of 8 MiB or
+    // Default (PIPR_BWT_FWD_T unset): parallel only on blocks of 4 MiB or
     // more and only while the machine is not oversubscribed.  The BWT is
     // unique, so the thread choice never changes the bytes.
     int fwd_t = fwd_cfg <= 0 ? threads : std::min(fwd_cfg, threads);
     if (fwd_cfg <= 0 && fwd_t > 1) {
-        if (n < (size_t{8} << 20)) {
+        if (n < (size_t{4} << 20)) {
             fwd_t = 1;
         } else {
 #if !defined(_WIN32)
