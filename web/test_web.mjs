@@ -212,6 +212,20 @@ throwsCode(() => validateMetadata({
   assert.deepEqual(merged.map(createFileArchivePath), ['note.txt', 'note 2.txt']);
   const planned = planCreateFiles(merged);
   assert.equal(planned.files.length, 2);
+
+  const folderFile = {
+    source: new Blob(['folder contents']),
+    path: 'folder/a.txt',
+    name: 'a.txt',
+    size: 15,
+    lastModified: 1700000000000,
+  };
+  const firstFolderNamed = memoryFile('folder', 'first root file');
+  const secondFolderNamed = memoryFile('folder', 'second root file');
+  const folderMerged = await mergeCreateFiles([folderFile], [firstFolderNamed, secondFolderNamed]);
+  assert.equal(folderMerged.length, 3);
+  assert.deepEqual(folderMerged.map(createFileArchivePath), ['folder/a.txt', 'folder 2', 'folder 3']);
+  assert.equal(planCreateFiles(folderMerged).files.length, 3);
 }
 
 

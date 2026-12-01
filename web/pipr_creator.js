@@ -174,8 +174,19 @@ async function createFileSourcesEqual(first, second) {
   return true;
 }
 
+function createFilePathsConflict(first, second) {
+  return first === second || first.startsWith(`${second}/`) || second.startsWith(`${first}/`);
+}
+
+function createFilePathInUse(path, usedPaths) {
+  for (const usedPath of usedPaths) {
+    if (createFilePathsConflict(path, usedPath)) return true;
+  }
+  return false;
+}
+
 function uniqueCreateFilePath(path, usedPaths) {
-  if (!usedPaths.has(path)) return path;
+  if (!createFilePathInUse(path, usedPaths)) return path;
   const slash = path.lastIndexOf('/');
   const directory = slash === -1 ? '' : `${path.slice(0, slash + 1)}`;
   const base = slash === -1 ? path : path.slice(slash + 1);
@@ -184,8 +195,12 @@ function uniqueCreateFilePath(path, usedPaths) {
   const extension = dot > 0 ? base.slice(dot) : '';
   let index = 2;
   for (;;) {
-    const candidate = `${directory}${stem} ${index}${extension}`;
-    if (!usedPaths.has(candidate)) return candidate;
+    const candidates = [`${directory}${stem} ${index}${extension}`];
+    const rootCandidate = `${stem} ${index}${extension}`;
+    if (rootCandidate !== candidates[0]) candidates.push(rootCandidate);
+    for (const candidate of candidates) {
+      if (!createFilePathInUse(candidate, usedPaths)) return candidate;
+    }
     index += 1;
   }
 }
