@@ -90,9 +90,6 @@ export function validateArchivePath(path) {
     if (/^[A-Za-z]:/.test(part)) {
       throw createError('Drive style file paths cannot be archived.', 'invalid-path');
     }
-    if (textEncoder.encode(part).length > 255) {
-      throw createError('A file name is too long for common filesystems.', 'invalid-path');
-    }
   }
   return path;
 }

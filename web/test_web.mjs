@@ -193,9 +193,10 @@ throwsCode(() => validateMetadata({
     ]),
     /file and folder use the same archive path/i,
   );
-  assert.throws(
-    () => planCreateFiles([{ path: 'a'.repeat(256), size: 1 }]),
-    /too long for common filesystems/i,
+  assert.equal(
+    planCreateFiles([{ path: `folder/${'é'.repeat(200)}`, size: 1 }]).files.length,
+    1,
+    'valid Unicode names over 255 UTF-8 bytes remain archivable',
   );
   assert.ok(recipientNote(false).includes('zero install'));
   assert.ok(recipientNote(true).includes('password I sent separately'));
