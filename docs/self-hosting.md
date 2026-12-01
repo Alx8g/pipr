@@ -143,7 +143,7 @@ Other static servers are acceptable if they preserve exact bytes, serve `.wasm` 
 
 ## Service worker behavior and updates
 
-`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v4`.
+`sw.js` caches the application for offline use. It uses network first behavior when online and falls back to the cache when the network fails. The cache name is currently `pipr-extractor-v6`.
 
 When deploying an update:
 

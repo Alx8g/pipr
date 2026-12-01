@@ -7,6 +7,7 @@ export const CREATE_MEMORY_CAP_LABEL = '1 GB';
 export const CREATE_ENCRYPTED_MEMORY_CAP_BYTES = 128 * 1024 * 1024;
 export const CREATE_ENCRYPTED_MEMORY_CAP_LABEL = '128 MB';
 export const CREATE_STREAM_BLOCK_SIZE = 2 * 1024 * 1024;
+const CREATE_ENCRYPTED_STREAMING_THRESHOLD_BYTES = 32 * 1024 * 1024;
 export const FAST_BLOCK_METHOD_STORE = 1;
 export const CREATE_MAX_FILES = 4096;
 
@@ -723,6 +724,38 @@ function outputPartLength(part) {
   return 0;
 }
 
+async function archivePartBytes(part) {
+  if (part instanceof Uint8Array || part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
+    return asUint8Array(part, 'archive part');
+  }
+  if (typeof Blob === 'function' && part instanceof Blob && typeof part.arrayBuffer === 'function') {
+    return new Uint8Array(await part.arrayBuffer());
+  }
+  throw createError('A compressed archive part could not be read.', 'create-failed');
+}
+
+export async function concatenateArchiveParts(parts, expectedSize, isCancelled) {
+  if (!Array.isArray(parts) || !Number.isSafeInteger(expectedSize) || expectedSize < 0) {
+    throw createError('Compressed archive parts are invalid.', 'create-failed');
+  }
+  const output = new Uint8Array(expectedSize);
+  let offset = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    checkCancelled(isCancelled);
+    const bytes = await archivePartBytes(parts[index]);
+    if (bytes.length > expectedSize - offset) {
+      throw createError('Compressed archive parts have inconsistent sizes.', 'create-failed');
+    }
+    output.set(bytes, offset);
+    offset += bytes.length;
+    parts[index] = null;
+  }
+  if (offset !== expectedSize) {
+    throw createError('Compressed archive parts have inconsistent sizes.', 'create-failed');
+  }
+  return output;
+}
+
 function requireStreamingCodec(streamCodec) {
   const required = [
     'beginFileCrc',
@@ -997,11 +1030,36 @@ export async function createPiprArchive(inputFiles, options = {}) {
   if (encrypted && plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES) {
     throw createError(`Encrypted browser creation is limited to ${CREATE_ENCRYPTED_MEMORY_CAP_LABEL} of files.`, 'memory-cap');
   }
-  if (!encrypted && (options.forceStream || plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES)) {
+  const streamEncrypted = encrypted && options.streamCodec && plan.totalBytes > CREATE_ENCRYPTED_STREAMING_THRESHOLD_BYTES;
+  const useStreamingCreate = options.forceStream || plan.totalBytes > CREATE_ENCRYPTED_MEMORY_CAP_BYTES || streamEncrypted;
+  if (useStreamingCreate) {
     const streamed = await createPiprArchiveStreaming(plan, options);
     checkCancelled(isCancelled);
+    if (!encrypted) {
+      notify(options.onProgress, 'finishing', 0, 0);
+      return streamed;
+    }
+
+    notify(options.onProgress, 'encrypting', 0, 0);
+    const plainArchive = await concatenateArchiveParts(streamed.archiveParts, streamed.archiveSize, isCancelled);
+    streamed.archiveParts = null;
+    const archive = await encryptPprxArchive(plainArchive, options.password, options.deriveKey);
+    plainArchive.fill(0);
+    checkCancelled(isCancelled);
     notify(options.onProgress, 'finishing', 0, 0);
-    return streamed;
+    return {
+      archive,
+      streamed: true,
+      solid: streamed.solid,
+      encrypted,
+      rawSize: streamed.rawSize,
+      inputSize: streamed.inputSize,
+      plainSize: streamed.plainSize,
+      fileCount: streamed.fileCount,
+      directoryCount: streamed.directoryCount,
+      inputName: streamed.inputName,
+      suggestedName: streamed.suggestedName,
+    };
   }
 
   checkCancelled(isCancelled);

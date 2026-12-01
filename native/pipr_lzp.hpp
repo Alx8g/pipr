@@ -4047,6 +4047,71 @@ static inline uint32_t lz_match_len(const uint8_t *a, const uint8_t *b, const ui
     return n;
 }
 
+static bool low_memory_lz_worth_scanning(const uint8_t *in, uint32_t len) {
+    if (len < (256u << 10)) return true;
+    constexpr uint32_t PROBES = 8;
+    constexpr uint32_t CHUNK = 8192;
+    constexpr uint32_t TABLE_BITS = 14;
+    constexpr size_t TABLE_SIZE = size_t{1} << TABLE_BITS;
+    constexpr size_t TABLE_MASK = TABLE_SIZE - 1;
+    constexpr uint32_t WINDOW = 16u << 20;
+
+    std::vector<uint32_t> keys(TABLE_SIZE, 0);
+    std::vector<uint32_t> positions(TABLE_SIZE, 0);
+    std::vector<uint8_t> occupied(TABLE_SIZE, 0);
+    std::vector<uint8_t> covered(PROBES * CHUNK, 0);
+    uint32_t covered_bytes = 0;
+    uint32_t sampled_bytes = 0;
+
+    for (uint32_t probe = 0; probe < PROBES; ++probe) {
+        const uint32_t max_start = len - CHUNK;
+        const uint32_t start = (uint32_t)std::min<uint64_t>(max_start, ((uint64_t)len * probe) / PROBES);
+        const uint32_t end = start + CHUNK;
+        const uint32_t sample_base = probe * CHUNK;
+        for (uint32_t pos = start; pos + 4 <= end; ++pos) {
+            uint32_t key;
+            std::memcpy(&key, in + pos, 4);
+            const size_t hash = lz_hash4(in + pos) & TABLE_MASK;
+            uint32_t previous = 0;
+            bool found = false;
+            size_t insert_slot = TABLE_SIZE;
+            for (size_t attempt = 0; attempt < 8; ++attempt) {
+                const size_t slot = (hash + attempt) & TABLE_MASK;
+                if (!occupied[slot]) {
+                    if (insert_slot == TABLE_SIZE) insert_slot = slot;
+                    break;
+                }
+                if (keys[slot] == key) {
+                    previous = positions[slot];
+                    found = true;
+                    insert_slot = slot;
+                    break;
+                }
+            }
+            if (insert_slot != TABLE_SIZE) {
+                occupied[insert_slot] = 1;
+                keys[insert_slot] = key;
+                positions[insert_slot] = pos;
+            }
+            if (!found || previous >= pos || pos - previous > WINDOW) continue;
+            const uint32_t match = lz_match_len(in + previous, in + pos, in + len);
+            if (match >= 32) return true;
+            if (match < 8) continue;
+            const uint32_t visible = std::min(match, end - pos);
+            for (uint32_t index = 0; index < visible; ++index) {
+                const uint32_t coverage_index = sample_base + (pos - start) + index;
+                if (!covered[coverage_index]) {
+                    covered[coverage_index] = 1;
+                    ++covered_bytes;
+                }
+            }
+        }
+        sampled_bytes += CHUNK;
+        if (covered_bytes * 32 >= sampled_bytes) return true;
+    }
+    return false;
+}
+
 static std::vector<LzToken> lz_parse_block(const uint8_t *in, uint32_t len, int chain_limit = 512) {
     constexpr uint32_t MIN_MATCH = 4;
     const int CHAIN_LIMIT = chain_limit;
@@ -8090,7 +8155,9 @@ static EncodedBlock compress_block(const uint8_t *in, uint32_t len, bool large_s
     double entropy = 0, nul_frac = 0, ctrl_frac = 0, branch_frac = 0;
     analyze_block_sample(in, len, entropy, nul_frac, ctrl_frac, branch_frac);
     if (low_memory) {
-        std::vector<uint8_t> lz = compress_lz_block_chain(in, len, 16);
+        std::vector<uint8_t> lz = low_memory_lz_worth_scanning(in, len)
+            ? compress_lz_block_chain(in, len, 16)
+            : std::vector<uint8_t>();
         const bool lz_valid = !lz.empty() && lz.size() < (size_t)len && entropy_block_geometry_valid(len, (uint32_t)lz.size());
         const bool rle_valid = rle_size < (size_t)len;
         if (rle_valid && (!lz_valid || rle_size <= lz.size())) {

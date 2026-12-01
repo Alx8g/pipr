@@ -436,17 +436,24 @@ async function testBrowserCreatedArchives(mod) {
   const largeMod = await createPiprDecoder();
   let compressionHeapBytes = 0;
   const largePassword = 'large browser reply password';
+  const largeStreamCodec = createStreamingCodec(largeMod);
+  const measuredStreamCodec = {
+    ...largeStreamCodec,
+    async compressFastBlock(bytes) {
+      const compressed = await largeStreamCodec.compressFastBlock(bytes);
+      compressionHeapBytes = Math.max(compressionHeapBytes, largeMod.HEAPU8.byteLength);
+      return compressed;
+    },
+  };
   const largeCreated = await createPiprArchive(largeFiles.map(([rel, bytes], index) => ({
     path: rel,
     data: bytes,
     lastModified: 1700000000000 + index * 1000,
   })), {
     password: largePassword,
-    compressFast: async (bytes) => {
-      const compressed = await compressFastBytes(largeMod, bytes);
-      compressionHeapBytes = Math.max(compressionHeapBytes, largeMod.HEAPU8.byteLength);
-      return compressed;
-    },
+    forceStream: true,
+    compressFast: (bytes) => compressFastBytes(largeMod, bytes),
+    streamCodec: measuredStreamCodec,
     deriveKey: (passwordValue, salt) => deriveKey(largeMod, passwordValue, {
       salt,
       logN: 17,
@@ -454,6 +461,7 @@ async function testBrowserCreatedArchives(mod) {
       p: 1,
     }),
   });
+  assert.equal(largeCreated.streamed, true, 'encrypted browser archive should use streaming compression');
   assert.ok(compressionHeapBytes <= 40 * 1024 * 1024, `browser compression heap grew to ${compressionHeapBytes}`);
   const decryptedLarge = await decryptPprx(largeMod, Buffer.from(largeCreated.archive), largePassword);
   await expectSolid(mod, decryptedLarge, largeRoot, 'browser created large encrypted multi file');
