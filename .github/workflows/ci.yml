@@ -89,10 +89,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip emscripten
+          sudo apt-get install -y --no-install-recommends libarchive-dev zlib1g-dev zip unzip
+
+      - name: Install emsdk
+        run: |
+          git clone --depth 1 --branch 7.0.1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
+          "$HOME/emsdk/emsdk" install 7.0.1
+          "$HOME/emsdk/emsdk" activate 7.0.1
 
       - name: Run browser and WASM integration suites
         run: |
+          source "$HOME/emsdk/emsdk_env.sh"
           node --version
           em++ --version
           make pipr
