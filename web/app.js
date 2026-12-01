@@ -1021,7 +1021,7 @@ function handleWorkerResult(message) {
   updateItem(item);
   if (item.meta?.solid && !item.zipBuffer && !item.zipBuilding) requestZip(item);
   finishDecode(item);
-  if (!item.meta?.solid && !item.autoDownloaded) {
+  if (!item.meta?.solid && !item.autoDownloaded && !item.encrypted) {
     item.autoDownloaded = true;
     setTimeout(() => {
       if (item.status === 'done') downloadSingle(item);
@@ -1070,7 +1070,7 @@ if (worker) {
       item.zipBuilding = false;
       item.zipError = '';
       updateItem(item);
-      downloadZip(item);
+      if (!item.encrypted) downloadZip(item);
     } else if (message.type === 'zipError') {
       const item = items.get(message.jobId);
       if (!item) return;

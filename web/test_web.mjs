@@ -232,6 +232,10 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('openStandaloneCreator(sendFiles)'), 'ordinary dropped files must enter browser creation');
   assert.ok(appSource.includes("type: 'warmup'"), 'decoder and creator workers must warm up');
   assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
+  assert.ok(appSource.includes('mergeCreatorFiles(item.creator.files, files)'), 'Add files must not drop an unfinished send draft');
+  assert.ok(appSource.includes('Create another'), 'standalone creation must offer a fresh draft after completion');
+  assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
+  assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');
   const indexSource = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   assert.ok(indexSource.includes('id="createButton"'), 'landing page must expose browser creation');
   const selfHosting = fs.readFileSync(new URL('../docs/self-hosting.md', import.meta.url), 'utf8');
