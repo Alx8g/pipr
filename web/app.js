@@ -396,6 +396,14 @@ function renderCreateDone(item, panel) {
     anotherButton.type = 'button';
     anotherButton.addEventListener('click', () => resetStandaloneCreator(item));
     actions.append(anotherButton);
+  } else {
+    const closeButton = element('button', 'link-button', 'Close');
+    closeButton.type = 'button';
+    closeButton.addEventListener('click', () => {
+      creator.open = false;
+      updateItem(item);
+    });
+    actions.append(closeButton);
   }
   panel.append(title);
   if (stats) panel.append(stats);
@@ -407,7 +415,8 @@ function renderCreateDone(item, panel) {
 function renderCreateSection(item, body) {
   const creator = item.creator;
   const section = element('div', 'send-back');
-  section.append(element('p', 'made-line', 'pipr made this'));
+  if (!creator.open) section.append(element('p', 'made-line', 'pipr made this'));
+  else section.classList.add('send-back-open');
   if (!creator.open) {
     const actions = element('div', 'result-actions create-intro-actions');
     const sendButton = element('button', 'secondary-button', 'Send files back');
@@ -708,8 +717,10 @@ function renderDoneBody(item, body) {
     body.append(element('p', 'error-text', 'The decoded result is unavailable.'));
     return;
   }
-  if (item.meta.solid) renderSolidResult(item, body);
-  else renderSingleResult(item, body);
+  if (!item.creator?.open) {
+    if (item.meta.solid) renderSolidResult(item, body);
+    else renderSingleResult(item, body);
+  }
   renderCreateSection(item, body);
 }
 

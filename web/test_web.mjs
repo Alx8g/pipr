@@ -295,6 +295,8 @@ throwsCode(() => validateMetadata({
   assert.equal(compressionLine(100, 100), '');
   assert.equal(compressionLine(0, 0), '');
   assert.ok(compressionLine(100000, 99999).endsWith('<0.1% smaller'));
+  assert.equal(compressionLine(135266304, 8098), '129 MB original, 7.9 KB archive, 16,704x smaller');
+  assert.equal(compressionLine(32768, 155), '32 KB original, 155 B archive, 211x smaller');
   assert.equal(formatBytes(1536), '1.5 KB');
 }
 
@@ -306,6 +308,7 @@ throwsCode(() => validateMetadata({
   assert.ok(appSource.includes('item.meta?.solid && !item.zipBuffer && !item.zipBuilding'), 'solid archives must prepare ZIP output automatically');
   assert.ok(appSource.includes('queueCreatorFileMerge(item, files)'), 'Add files must merge into an unfinished send draft');
   assert.ok(appSource.includes('Create another'), 'standalone creation must offer a fresh draft after completion');
+  assert.ok(appSource.includes('if (!item.creator?.open)'), 'send back creation must replace the extraction result while open');
   assert.ok(appSource.includes('creatorFilesRenderKey(creator.files)'), 'standalone draft rendering must notice same-count file replacement');
   assert.ok(appSource.includes('if (!item.encrypted) downloadZip(item)'), 'encrypted solid output must wait for an explicit download');
   assert.ok(appSource.includes('!item.autoDownloaded && !item.encrypted'), 'encrypted single file output must wait for an explicit download');

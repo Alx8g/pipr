@@ -187,6 +187,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 .file-path { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
 .file-size { font-variant-numeric: tabular-nums; }
 .send-back { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+.send-back-open { margin-top: 0; padding-top: 0; border-top: 0; }
 .made-line { margin: 0; color: var(--muted); font-size: 11px; }
 .create-intro-actions { margin-top: 8px; }
 .create-panel { margin-top: 12px; }
